@@ -1,0 +1,13 @@
+{
+  "name": "@flightdeck/sdk",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@flightdeck/canvas": "workspace:*",
+    "zod": "^4.6.7"
+  }
+}
