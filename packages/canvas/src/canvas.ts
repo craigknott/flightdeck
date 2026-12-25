@@ -106,6 +106,10 @@ export class Canvas {
     return copy;
   }
 
+  get origin(): Point {
+    return [this.surface.originX, this.surface.originY];
+  }
+
   region(x: number, y: number, width: number, height: number): Canvas {
     const { pixels, stride, originX, originY, left, top, right, bottom } = this.surface;
     const startX = originX + Math.round(x);

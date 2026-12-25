@@ -9,13 +9,18 @@
     "node": ">=26"
   },
   "scripts": {
-    "typecheck": "tsc -b",
+    "typecheck": "tsc -p tsconfig.json",
     "lint": "eslint .",
-    "test": "vitest run"
+    "test": "vitest run",
+    "sheet": "node scripts/sheet.ts",
+    "try": "node scripts/try.ts",
+    "check:plugin": "node scripts/check.ts"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@flightdeck/canvas": "workspace:*",
+    "@flightdeck/engine": "workspace:*",
+    "@flightdeck/sdk": "workspace:*",
     "@types/node": "^26.6.12",
     "eslint": "^10.17.0",
     "globals": "^17.15.1",

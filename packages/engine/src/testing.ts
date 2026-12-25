@@ -12,6 +12,7 @@ import {
 } from '@flightdeck/sdk';
 import { Lanes } from './fetcher.ts';
 import { activeTheme, plainTheme } from './looks.ts';
+import type { Requester } from './network.ts';
 import { type AlertRequest, checkConfig, PluginInstance } from './plugins.ts';
 import { SignalBoard } from './signals.ts';
 import { openStore, type Store } from './store.ts';
@@ -34,6 +35,7 @@ export interface TestOptions {
   readonly media?: Readonly<Record<string, Uint8Array>>;
   readonly store?: Store;
   readonly answer?: (request: TestRequest) => TestAnswer | Promise<TestAnswer>;
+  readonly network?: Requester;
 }
 
 export interface TestLog {
@@ -103,7 +105,7 @@ export function hostPlugin(plugin: Plugin, options: TestOptions = {}): TestHost 
   const logs: TestLog[] = [];
   const signals = new SignalBoard();
 
-  const request = async (url: URL, init: RequestInit): Promise<Response> => {
+  const request: Requester = async (url, init, reach) => {
     const asked: TestRequest = {
       url: new URL(url),
       method: init.method ?? 'GET',
@@ -111,7 +113,7 @@ export function hostPlugin(plugin: Plugin, options: TestOptions = {}): TestHost 
       body: typeof init.body === 'string' ? init.body : undefined,
     };
     requests.push(asked);
-    return toResponse(await answer?.(asked));
+    return options.network ? options.network(url, init, reach) : toResponse(await answer?.(asked));
   };
 
   const instance = new PluginInstance(
@@ -119,7 +121,7 @@ export function hostPlugin(plugin: Plugin, options: TestOptions = {}): TestHost 
     config,
     {
       store,
-      lanes: new Lanes(0),
+      lanes: new Lanes(options.network ? 1 : 0),
       media: { read: async (id) => media[id] },
       signals,
       panel: { width: 128, height: 64 },

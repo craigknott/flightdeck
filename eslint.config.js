@@ -3,6 +3,7 @@ import { defineConfig, globalIgnores } from 'eslint/config';
 import globals from 'globals';
 import tseslint from 'typescript-eslint';
 import noComments from './eslint/no-comments.js';
+import pluginRules from './eslint/plugin-rules.js';
 
 export default defineConfig([
   globalIgnores([
@@ -39,6 +40,11 @@ export default defineConfig([
   {
     files: ['**/*.js', '**/*.mjs'],
     extends: [tseslint.configs.disableTypeChecked],
+  },
+  {
+    files: ['plugins/*/**/*.ts'],
+    ignores: ['**/*.test.ts'],
+    rules: pluginRules,
   },
   {
     files: ['packages/dashboard/src/**'],
