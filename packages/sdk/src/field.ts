@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isCalendarDate } from './dates.ts';
 
 export type Widget = 'textarea' | 'color' | 'date' | 'time' | 'picture' | 'coordinates' | 'days';
 
@@ -17,6 +18,7 @@ export interface FieldMeta {
 }
 
 type Extra = Omit<FieldMeta, 'title' | 'secret' | 'labels'>;
+type Key<Labels> = Extract<keyof Labels, string>;
 
 const describe = <Schema extends z.ZodType>(
   schema: Schema,
@@ -25,8 +27,11 @@ const describe = <Schema extends z.ZodType>(
 ): Schema => schema.meta({ title, ...extra });
 
 const timePattern = /^(?:(?:[01]\d|2[0-3]):[0-5]\d)?$/;
-const datePattern = /^(?:(?:\d{4}-)?(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]))?$/;
 const colorPattern = /^(?:#[0-9a-fA-F]{6})?$/;
+const dateHint = 'Use a date such as 2026-12-25, or 12-25 for every year.';
+
+const enumOf = <Labels extends Record<string, string>>(labels: Labels) =>
+  z.enum(Object.keys(labels) as [Key<Labels>, ...Key<Labels>[]]);
 
 export const field = {
   text: (
@@ -49,43 +54,31 @@ export const field = {
       step = 1,
       ...extra
     }: Extra & { fallback: number; min: number; max: number; step?: number },
-  ) =>
-    describe(
-      (step === 1 && Number.isInteger(min) ? z.int() : z.number().multipleOf(step))
-        .min(min)
-        .max(max)
-        .default(fallback),
-      title,
-      extra,
-    ),
+  ) => {
+    const base = step === 1 && Number.isInteger(min) ? z.int() : z.number().multipleOf(step);
+    return describe(base.min(min).max(max).default(fallback), title, extra);
+  },
 
   choice: <const Labels extends Record<string, string>>(
     title: string,
     labels: Labels,
-    { fallback, ...extra }: Extra & { fallback: Extract<keyof Labels, string> },
-  ) => {
-    const keys = Object.keys(labels) as [Extract<keyof Labels, string>, ...Extract<keyof Labels, string>[]];
-    return describe(z.enum(keys).default(fallback as never), title, { ...extra, labels });
-  },
+    { fallback, ...extra }: Extra & { fallback: Key<Labels> },
+  ) => describe(enumOf(labels).default(fallback as never), title, { ...extra, labels }),
 
   choices: <const Labels extends Record<string, string>>(
     title: string,
     labels: Labels,
-    { fallback = [], ...extra }: Extra & { fallback?: Extract<keyof Labels, string>[] } = {},
-  ) => {
-    const keys = Object.keys(labels) as [Extract<keyof Labels, string>, ...Extract<keyof Labels, string>[]];
-    return describe(z.array(z.enum(keys)).default(fallback as never), title, { ...extra, labels });
-  },
+    { fallback = [], ...extra }: Extra & { fallback?: Key<Labels>[] } = {},
+  ) => describe(z.array(enumOf(labels)).default(fallback as never), title, { ...extra, labels }),
 
-  pick: (title: string, options: string, extra: Extra & { fallback?: string } = {}) => {
-    const { fallback = '', ...rest } = extra;
-    return describe(z.string().max(200).default(fallback), title, { ...rest, options });
-  },
+  pick: (title: string, options: string, { fallback = '', ...extra }: Extra & { fallback?: string } = {}) =>
+    describe(z.string().max(200).default(fallback), title, { ...extra, options }),
 
-  picks: (title: string, options: string, extra: Extra & { fallback?: string[]; max?: number } = {}) => {
-    const { fallback = [], max = 50, ...rest } = extra;
-    return describe(z.array(z.string().max(200)).max(max).default(fallback), title, { ...rest, options });
-  },
+  picks: (
+    title: string,
+    options: string,
+    { fallback = [], max = 50, ...extra }: Extra & { fallback?: string[]; max?: number } = {},
+  ) => describe(z.array(z.string().max(200)).max(max).default(fallback), title, { ...extra, options }),
 
   color: (title: string, { fallback = '', ...extra }: Extra & { fallback?: string } = {}) =>
     describe(z.string().regex(colorPattern, 'Use a colour such as #ffaa14.').default(fallback), title, {
@@ -103,13 +96,11 @@ export const field = {
     describe(
       z
         .string()
-        .regex(datePattern, 'Use a date such as 2026-12-25, or 12-25 for every year.')
+        .max(10)
+        .refine((value) => value === '' || isCalendarDate(value), dateHint)
         .default(fallback),
       title,
-      {
-        ...extra,
-        widget: 'date',
-      },
+      { ...extra, widget: 'date' },
     ),
 
   picture: (title: string, extra: Extra = {}) =>
@@ -137,7 +128,7 @@ export const field = {
       z
         .array(item)
         .max(max)
-        .default(fallback as never),
+        .prefault(fallback as never),
       title,
       extra,
     ),

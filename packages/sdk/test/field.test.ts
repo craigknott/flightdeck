@@ -59,3 +59,25 @@ describe('config fields', () => {
     expect(wrong({ birthday: '12-25', color: '#ffaa14', from: '07:30' })).toBe(true);
   });
 });
+
+describe('fallback answers', () => {
+  it('are filled in like any other answer', () => {
+    const list = z.object({
+      people: field.list(
+        'People',
+        z.object({ name: field.text('Name', { fallback: 'Someone' }), token: field.secret('Token') }),
+        {
+          fallback: [{}],
+        },
+      ),
+    });
+    expect(list.parse({})).toEqual({ people: [{ name: 'Someone', token: '' }] });
+  });
+
+  it('must be real dates', () => {
+    const birthday = z.object({ date: field.date('Date') });
+    expect(birthday.safeParse({ date: '2026-02-31' }).success).toBe(false);
+    expect(birthday.safeParse({ date: '02-29' }).success).toBe(true);
+    expect(birthday.safeParse({ date: '' }).success).toBe(true);
+  });
+});

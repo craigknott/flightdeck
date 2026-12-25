@@ -1,9 +1,12 @@
+import { isFullDate } from './dates.ts';
+
 export type Units = 'imperial' | 'metric';
 
 export interface Place {
   readonly name: string;
   readonly latitude: number;
   readonly longitude: number;
+  readonly rough: { readonly latitude: number; readonly longitude: number };
   readonly located: boolean;
   readonly timezone: string;
   readonly units: Units;
@@ -53,12 +56,6 @@ const pad = (value: number) => String(value).padStart(2, '0');
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
 
-function msOf(when: When): number {
-  const ms = when instanceof Date ? when.getTime() : typeof when === 'number' ? when : Date.parse(when);
-  if (!Number.isFinite(ms)) throw new Error(`"${String(when)}" is not a date.`);
-  return ms;
-}
-
 export function createFormat(place: Place): Format {
   const { timezone, locale, hour12, units } = place;
   const names = (options: Intl.DateTimeFormatOptions) =>
@@ -67,6 +64,17 @@ export function createFormat(place: Place): Format {
   const months = { short: names({ month: 'short' }), long: names({ month: 'long' }) };
   const dates = names({ month: 'short', day: 'numeric' });
   const metric = units === 'metric';
+
+  const instant = (date: string, time = '00:00') =>
+    new Date(Temporal.PlainDateTime.from(`${date}T${time}`).toZonedDateTime(timezone).epochMilliseconds);
+
+  const msOf = (when: When): number => {
+    if (typeof when === 'number' && Number.isFinite(when)) return Math.floor(when);
+    if (typeof when === 'string' && isFullDate(when)) return instant(when).getTime();
+    const ms = when instanceof Date ? when.getTime() : Date.parse(String(when));
+    if (!Number.isFinite(ms)) throw new Error(`"${String(when)}" is not a date.`);
+    return ms;
+  };
 
   const local = (when: When): LocalTime => {
     const zoned = Temporal.Instant.fromEpochMilliseconds(msOf(when)).toZonedDateTimeISO(timezone);
@@ -109,8 +117,7 @@ export function createFormat(place: Place): Format {
   return {
     place,
     local,
-    instant: (date, time = '00:00') =>
-      new Date(Temporal.PlainDateTime.from(`${date}T${time}`).toZonedDateTime(timezone).epochMilliseconds),
+    instant,
     time: (when) => {
       const parts = local(when);
       return `${hourOf(parts)}:${pad(parts.minute)}${hour12 ? (parts.hour < 12 ? ' AM' : ' PM') : ''}`;

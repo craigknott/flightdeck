@@ -5,6 +5,7 @@ const place: Place = {
   name: 'Home',
   latitude: 41.98,
   longitude: -87.9,
+  rough: { latitude: 41.98, longitude: -87.9 },
   located: true,
   timezone: 'America/Chicago',
   units: 'imperial',
@@ -27,6 +28,7 @@ describe('format', () => {
     expect(chicago.local(noon)).toMatchObject({ date: '2026-12-25', weekday: 5, hour: 12, minute: 0 });
     expect(london.local(noon)).toMatchObject({ hour: 18 });
     expect(chicago.local('2026-12-26T05:59:00Z').date).toBe('2026-12-25');
+    expect(chicago.local(Date.parse(noon) + 83.333).hour).toBe(12);
   });
 
   it('writes times for both clocks', () => {
@@ -91,5 +93,17 @@ describe('spans', () => {
       30_000, 300_000, 7_200_000, 86_400_000, 90_000, 250,
     ]);
     expect(() => toMs('soon' as '1s')).toThrow(/30s, 5m, 2h or 1d/);
+  });
+});
+
+describe('calendar dates', () => {
+  it('reads a plain date as that day at the place, not as midnight in London', () => {
+    expect(chicago.local('2026-12-25').date).toBe('2026-12-25');
+    expect(chicago.weekday('2026-12-25', 'long')).toBe('Friday');
+    expect(chicago.daysUntil('2026-12-26', noon)).toBe(1);
+    expect(chicago.day('2026-12-25', noon)).toBe('Today');
+    expect(createFormat({ ...place, timezone: 'Pacific/Auckland' }).local('2026-12-25').date).toBe(
+      '2026-12-25',
+    );
   });
 });

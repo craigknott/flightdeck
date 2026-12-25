@@ -83,7 +83,7 @@ export interface AlertOptions {
 
 export interface Screen<Data> {
   readonly id: string;
-  alert(data: Data, options: AlertOptions): void;
+  readonly alert: (data: Data, options: AlertOptions) => void;
 }
 
 export interface JobOptions {
@@ -93,22 +93,29 @@ export interface JobOptions {
 }
 
 export interface Job {
-  refresh(): void;
+  readonly refresh: () => void;
 }
 
-export type SignalValue = boolean | number | string;
+export interface SignalTypes {
+  boolean: boolean;
+  number: number;
+  text: string;
+}
 
-export interface SignalSpec<Value extends SignalValue> {
+export type SignalType = keyof SignalTypes;
+export type SignalValue = SignalTypes[SignalType];
+
+export interface SignalSpec<Type extends SignalType> {
   readonly name: string;
-  readonly initial: Value;
+  readonly type: Type;
   readonly unit?: string;
   readonly choices?: readonly string[];
 }
 
-export interface Signal<Value extends SignalValue> {
+export interface Signal<Type extends SignalType> {
   readonly id: string;
-  readonly value: Value;
-  set(value: Value): void;
+  readonly value: SignalTypes[Type] | undefined;
+  readonly set: (value: SignalTypes[Type] | undefined) => void;
 }
 
 export type ActionSource = 'dashboard' | 'automation' | 'hook' | 'agent';
@@ -144,18 +151,14 @@ export interface Mask {
   has(x: number, y: number): boolean;
 }
 
-export interface ThemeScene extends SceneTime {
-  readonly uptime: number;
-}
-
 export interface ThemeSpec {
   readonly name: string;
   readonly summary?: string;
   readonly palette?: Partial<Palette>;
   readonly transition?: string;
   dates?(year: number): readonly DateRange[];
-  background?(canvas: Canvas, scene: ThemeScene): void;
-  decorate?(canvas: Canvas, scene: ThemeScene & { readonly content: Mask }): void;
+  background?(canvas: Canvas, scene: SceneTime): void;
+  decorate?(canvas: Canvas, scene: SceneTime & { readonly content: Mask }): void;
 }
 
 export interface TransitionFrame {
@@ -195,6 +198,7 @@ export interface RequestOptions {
   readonly maxAge?: Span;
   readonly staleFor?: Span;
   readonly timeout?: Span;
+  readonly private?: boolean;
 }
 
 export interface Fetcher {
@@ -237,21 +241,23 @@ export interface Wall<Config = unknown> {
   readonly fetch: Fetcher;
   readonly pictures: Pictures;
   readonly stopping: AbortSignal;
-  now(): Date;
-  needs(message: string): void;
-  screen<Data>(id: string, spec: ScreenSpec<Data>): Screen<Data>;
-  job(id: string, options: JobOptions, run: (signal: AbortSignal) => unknown): Job;
-  signal(id: string, spec: SignalSpec<boolean>): Signal<boolean>;
-  signal(id: string, spec: SignalSpec<number>): Signal<number>;
-  signal(id: string, spec: SignalSpec<string>): Signal<string>;
-  action<Input extends z.ZodType>(id: string, spec: ActionSpec<Input>): void;
-  options(id: string, search: (query: string) => Promise<readonly Choice[]> | readonly Choice[]): void;
-  theme(id: string, spec: ThemeSpec): void;
-  transition(id: string, spec: TransitionSpec): void;
-  onStop(run: () => unknown): void;
+  readonly now: () => Date;
+  readonly needs: (message: string) => void;
+  readonly screen: <Data>(id: string, spec: ScreenSpec<Data>) => Screen<Data>;
+  readonly job: (id: string, options: JobOptions, run: (signal: AbortSignal) => unknown) => Job;
+  readonly signal: <Type extends SignalType>(id: string, spec: SignalSpec<Type>) => Signal<Type>;
+  readonly action: <Input extends z.ZodType>(id: string, spec: ActionSpec<Input>) => void;
+  readonly options: (
+    id: string,
+    search: (query: string) => Promise<readonly Choice[]> | readonly Choice[],
+  ) => void;
+  readonly theme: (id: string, spec: ThemeSpec) => void;
+  readonly transition: (id: string, spec: TransitionSpec) => void;
+  readonly onStop: (run: () => unknown) => void;
 }
 
 export interface PluginDefinition<Config extends z.ZodObject> {
+  readonly sdk: typeof sdkVersion;
   readonly id: string;
   readonly name: string;
   readonly summary: string;
@@ -261,6 +267,7 @@ export interface PluginDefinition<Config extends z.ZodObject> {
   readonly pace?: Readonly<Record<string, Span>>;
   readonly config: Config;
   readonly credits?: readonly { readonly name: string; readonly url: string }[];
+  upgrade?(config: Record<string, unknown>): Record<string, unknown>;
   setup(wall: Wall<z.output<Config>>): void;
 }
 
@@ -275,10 +282,11 @@ export interface Plugin {
   readonly pace: Readonly<Record<string, Span>>;
   readonly config: z.ZodObject;
   readonly credits: readonly { readonly name: string; readonly url: string }[];
+  upgrade?(config: Record<string, unknown>): Record<string, unknown>;
   setup(wall: Wall<never>): void;
 }
 
 export function definePlugin<Config extends z.ZodObject>(definition: PluginDefinition<Config>): Plugin {
   const { network = [], pace = {}, credits = [], ...rest } = definition;
-  return { ...rest, sdk: sdkVersion, network, pace, credits, setup: (wall) => definition.setup(wall) };
+  return { ...rest, network, pace, credits, setup: (wall) => definition.setup(wall) };
 }
