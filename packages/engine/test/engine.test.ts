@@ -1,0 +1,468 @@
+import { type Bitmap, fromRgb565, toAscii } from '@flightdeck/canvas';
+import { definePlugin, type Plugin, type Screen, type Signal, z } from '@flightdeck/sdk';
+import { afterEach, describe, expect, it } from 'vitest';
+import { Engine } from '../src/engine.ts';
+import { openStore } from '../src/store.ts';
+import { configurationOf, makePlugin, wordScreen } from './helpers.ts';
+
+const start = Date.parse('2026-12-25T18:00:00Z');
+const second = 1000;
+const engines: Engine[] = [];
+
+afterEach(async () => {
+  await Promise.all(engines.splice(0).map((engine) => engine.stop()));
+});
+
+function build(plugins: readonly Plugin[], input: Record<string, unknown>) {
+  const clock = { now: start };
+  const logs: string[] = [];
+  const engine = new Engine({
+    library: { plugins: plugins.map((plugin) => ({ plugin, folder: '', builtIn: true })), broken: [] },
+    store: openStore(':memory:'),
+    media: { read: async () => undefined },
+    now: () => clock.now,
+  });
+  engines.push(engine);
+  engine.on('log', ({ plugin, level, message }) => logs.push(`${level} ${plugin}: ${message}`));
+  engine.configure(configurationOf(input));
+  const at = (seconds: number) => {
+    clock.now = start + seconds * second;
+    return engine.tick();
+  };
+  const showing = (seconds: number) => {
+    at(seconds);
+    const { kind, screen, item } = engine.state().showing;
+    return kind === 'idle' ? 'idle' : `${kind} ${screen ?? ''} ${item ?? ''}`;
+  };
+  return { engine, at, showing, logs, clock };
+}
+
+const on = (...ids: string[]) => Object.fromEntries(ids.map((id) => [id, { on: true }]));
+const entry = (screen: string, extra: Record<string, unknown> = {}) => ({ id: screen, screen, ...extra });
+const isDark = (frame: Uint8Array) => frame.every((value) => value === 0);
+const asText = (frame: Uint8Array) => toAscii(fromRgb565(frame, 128, 64));
+
+const words = (id: string, list: string[], extra: { seconds?: number } = {}) =>
+  makePlugin(id, (wall) => {
+    wall.screen(
+      'word',
+      wordScreen(() => list.map((word) => ({ id: word, data: word, ...extra }))),
+    );
+  });
+
+describe('turns', () => {
+  it('shows each screen for its time and then moves on', () => {
+    const { showing } = build([words('one', ['a']), words('two', ['b'])], {
+      plugins: on('one', 'two'),
+      playlist: [entry('one/word', { seconds: 5 }), entry('two/word', { seconds: 7 })],
+      display: { theme: 'none' },
+    });
+    expect(showing(0)).toBe('turn one/word a');
+    expect(showing(4.9)).toBe('turn one/word a');
+    expect(showing(5)).toBe('turn two/word b');
+    expect(showing(11.9)).toBe('turn two/word b');
+    expect(showing(12)).toBe('turn one/word a');
+  });
+
+  it('shows the time and a hint when nothing is ready, and leaves it as soon as something is', () => {
+    const list: string[] = [];
+    const { showing, at } = build([words('one', list)], {
+      plugins: on('one'),
+      playlist: [entry('one/word')],
+    });
+    expect(showing(0)).toBe('idle');
+    expect(isDark(at(0.1))).toBe(false);
+    list.push('now');
+    expect(showing(2)).toBe('turn one/word now');
+  });
+
+  it('skips entries whose own conditions do not hold', () => {
+    const { showing } = build([words('one', ['a']), words('two', ['b'])], {
+      plugins: on('one', 'two'),
+      playlist: [
+        entry('one/word', { seconds: 5, when: [{ type: 'days', days: [1] }] }),
+        entry('two/word', { seconds: 5 }),
+      ],
+    });
+    expect(showing(0)).toBe('turn two/word b');
+    expect(showing(5)).toBe('turn two/word b');
+  });
+
+  it('ignores a screen whose plugin is off', () => {
+    const { showing } = build([words('one', ['a'])], { plugins: {}, playlist: [entry('one/word')] });
+    expect(showing(0)).toBe('idle');
+  });
+
+  it('draws newer data for the item that is on the wall', () => {
+    const data = { word: 'old' };
+    const plugin = makePlugin('one', (wall) => {
+      wall.screen(
+        'word',
+        wordScreen(() => [{ id: 'same', data: data.word }]),
+      );
+    });
+    const { at } = build([plugin], {
+      plugins: on('one'),
+      playlist: [entry('one/word', { seconds: 60 })],
+      display: { theme: 'none' },
+    });
+    const before = asText(at(1));
+    data.word = 'new';
+    expect(asText(at(3))).not.toBe(before);
+  });
+});
+
+const alerting = (id: string) => {
+  const made: { screen?: Screen<unknown> } = {};
+  const plugin = makePlugin(id, (wall) => {
+    made.screen = wall.screen(
+      'word',
+      wordScreen(() => []),
+    );
+  });
+  return {
+    plugin,
+    ring: (data: string, options: Parameters<Screen<unknown>['alert']>[1]) =>
+      made.screen?.alert(data, options),
+  };
+};
+
+describe('alerts', () => {
+  const both = (alarm: Plugin, list = ['a', 'b']) =>
+    build([words('one', list), alarm], {
+      plugins: on('one', 'bell'),
+      playlist: [entry('one/word', { seconds: 20 })],
+      display: { theme: 'none' },
+    });
+
+  it('interrupts a turn and then gives the turn the rest of its time', () => {
+    const { plugin, ring } = alerting('bell');
+    const { showing } = both(plugin);
+    expect(showing(0)).toBe('turn one/word a');
+    expect(showing(5)).toBe('turn one/word a');
+    ring('door', { id: 'door', seconds: 4 });
+    expect(showing(5.1)).toBe('alert bell/word door');
+    expect(showing(9)).toBe('alert bell/word door');
+    expect(showing(9.2)).toBe('turn one/word a');
+    expect(showing(23)).toBe('turn one/word a');
+    expect(showing(24.5)).toBe('turn one/word b');
+  });
+
+  it('does not go back to an item that disappeared during the alert', () => {
+    const { plugin, ring } = alerting('bell');
+    const list = ['a', 'b'];
+    const { showing } = both(plugin, list);
+    expect(showing(0)).toBe('turn one/word a');
+    ring('door', { id: 'door', seconds: 4 });
+    expect(showing(1)).toBe('alert bell/word door');
+    list.shift();
+    expect(showing(5.1)).toBe('turn one/word b');
+  });
+
+  it('does not repeat an alert during its cooldown', () => {
+    const { plugin, ring } = alerting('bell');
+    const { showing } = both(plugin);
+    showing(0);
+    ring('door', { id: 'door', seconds: 3, cooldown: '1m' });
+    expect(showing(1)).toBe('alert bell/word door');
+    expect(showing(5)).toBe('turn one/word a');
+    ring('door', { id: 'door', seconds: 3, cooldown: '1m' });
+    expect(showing(6)).toBe('turn one/word a');
+    showing(70);
+    ring('door', { id: 'door', seconds: 3, cooldown: '1m' });
+    expect(showing(70.1)).toBe('alert bell/word door');
+  });
+
+  it('lets an urgent alert interrupt a normal one, but not the other way round', () => {
+    const { plugin, ring } = alerting('bell');
+    const { showing } = both(plugin);
+    showing(0);
+    ring('news', { id: 'news', seconds: 10 });
+    expect(showing(1)).toBe('alert bell/word news');
+    ring('fire', { id: 'fire', seconds: 10, priority: 'urgent' });
+    expect(showing(2)).toBe('alert bell/word fire');
+    ring('mail', { id: 'mail', seconds: 10 });
+    expect(showing(3)).toBe('alert bell/word fire');
+    expect(showing(12.1)).toBe('alert bell/word mail');
+  });
+
+  it('drops an alert that waited too long', () => {
+    const { plugin, ring } = alerting('bell');
+    const { showing } = both(plugin);
+    showing(0);
+    ring('fire', { id: 'fire', seconds: 30, priority: 'urgent' });
+    ring('goal', { id: 'goal', seconds: 5, expires: '10s' });
+    expect(showing(1)).toBe('alert bell/word fire');
+    expect(showing(31.1)).toBe('turn one/word a');
+  });
+
+  it('returns to a screen someone asked for', () => {
+    const { plugin, ring } = alerting('bell');
+    const { engine, showing } = both(plugin);
+    showing(0);
+    engine.showNow('one/word', { item: 'b', seconds: 60 });
+    expect(showing(1)).toBe('asked one/word b');
+    ring('door', { id: 'door', seconds: 4 });
+    expect(showing(2)).toBe('alert bell/word door');
+    expect(showing(6.1)).toBe('asked one/word b');
+    expect(showing(64.9)).toBe('turn one/word b');
+  });
+});
+
+describe('a wall that is off', () => {
+  it('is dark, and shows only urgent alerts', () => {
+    const { plugin, ring } = alerting('bell');
+    const { at, showing } = build([words('one', ['a']), plugin], {
+      plugins: on('one', 'bell'),
+      playlist: [entry('one/word')],
+      display: { on: false },
+    });
+    expect(isDark(at(0))).toBe(true);
+    ring('mail', { id: 'mail' });
+    expect(isDark(at(1))).toBe(true);
+    ring('fire', { id: 'fire', seconds: 5, priority: 'urgent' });
+    expect(isDark(at(2))).toBe(false);
+    expect(showing(3)).toBe('alert bell/word fire');
+    expect(isDark(at(7.1))).toBe(true);
+    expect(showing(8)).toBe('idle');
+  });
+
+  it('follows an automation, and starts with a fresh turn when it comes back', () => {
+    const made: { home?: Signal<'boolean'> } = {};
+    const presence = makePlugin('home', (wall) => {
+      made.home = wall.signal('anyone', { name: 'Someone is home', type: 'boolean' });
+    });
+    const { at, showing } = build([words('one', ['a']), presence], {
+      plugins: on('one', 'home'),
+      playlist: [entry('one/word')],
+      automations: [
+        {
+          id: 'away',
+          name: 'Off when nobody is home',
+          when: [{ type: 'signal', signal: 'home/anyone', test: 'is', value: false }],
+          then: [{ type: 'power', on: false }],
+        },
+      ],
+    });
+    expect(isDark(at(0))).toBe(false);
+    made.home?.set(false);
+    expect(isDark(at(2))).toBe(true);
+    made.home?.set(undefined);
+    expect(isDark(at(4))).toBe(false);
+    expect(showing(5)).toBe('turn one/word a');
+  });
+});
+
+describe('a plugin that fails', () => {
+  it('loses its turn, rests after three failures, and never stops the wall', () => {
+    let calls = 0;
+    const broken = makePlugin('bad', (wall) => {
+      wall.screen('word', {
+        ...wordScreen(() => [{ id: 'x', data: 'x' }]),
+        render: () => {
+          calls += 1;
+          throw new Error('no such thing');
+        },
+      });
+    });
+    const { showing, logs } = build([broken, words('one', ['a'])], {
+      plugins: on('bad', 'one'),
+      playlist: [entry('bad/word', { seconds: 3 }), entry('one/word', { seconds: 3 })],
+    });
+    for (let time = 0; time < 30; time += 1) expect(showing(time)).toBe('turn one/word a');
+    expect(calls).toBe(3);
+    expect(logs).toHaveLength(3);
+    expect(logs[2]).toBe('error bad: word: no such thing It rests for 10 minutes.');
+  });
+
+  it('shows why setup() failed and keeps the others running', () => {
+    const broken = makePlugin('bad', () => {
+      throw new Error('cannot start');
+    });
+    const { engine, showing } = build([broken, words('one', ['a'])], {
+      plugins: on('bad', 'one'),
+      playlist: [entry('one/word')],
+    });
+    expect(showing(0)).toBe('turn one/word a');
+    const info = engine.catalogue().find(({ id }) => id === 'bad');
+    expect(info).toMatchObject({ status: 'broken', message: 'cannot start' });
+  });
+
+  it('draws the screen without a theme that fails', () => {
+    const look = makePlugin('look', (wall) => {
+      wall.theme('broken', {
+        name: 'Broken',
+        background: () => {
+          throw new Error('no paint');
+        },
+      });
+    });
+    const { at, logs } = build([look, words('one', ['a'])], {
+      plugins: on('look', 'one'),
+      playlist: [entry('one/word')],
+      display: { theme: 'look/broken' },
+    });
+    for (let time = 0; time < 10; time += 1) expect(isDark(at(time))).toBe(false);
+    expect(logs).toHaveLength(3);
+  });
+});
+
+describe('looks', () => {
+  const seasonal = makePlugin('season', (wall) => {
+    const fill = (color: string) => (canvas: { fill: (color: string) => unknown }) => void canvas.fill(color);
+    wall.theme('winter', {
+      name: 'Winter',
+      dates: (year) => [{ from: `${year}-12-01`, to: `${year + 1}-02-28` }],
+      background: fill('#0000ff'),
+    });
+    wall.theme('christmas', {
+      name: 'Christmas',
+      dates: (year) => [{ from: `${year}-12-24`, to: `${year}-12-26` }],
+      background: fill('#ff0000'),
+    });
+  });
+  const corner = (frame: Uint8Array) => {
+    const picture: Bitmap = fromRgb565(frame, 128, 64);
+    return [...picture.pixels.slice(-4, -1)].map((value) => value > 40);
+  };
+
+  it('uses the most specific theme of the day', () => {
+    const { at, clock, engine } = build([seasonal, words('one', ['a'])], {
+      plugins: on('season', 'one'),
+      playlist: [entry('one/word')],
+    });
+    expect(corner(at(0))).toEqual([true, false, false]);
+    clock.now = Date.parse('2027-01-20T18:00:00Z');
+    expect(corner(engine.tick())).toEqual([false, false, true]);
+    clock.now = Date.parse('2027-06-20T18:00:00Z');
+    expect(corner(engine.tick())).toEqual([false, false, false]);
+  });
+
+  it('fades from one screen to the next', () => {
+    const { at } = build([words('one', ['WWWW']), words('two', ['W'])], {
+      plugins: on('one', 'two'),
+      playlist: [entry('one/word', { seconds: 5 }), entry('two/word', { seconds: 5 })],
+      display: { theme: 'none' },
+    });
+    at(0);
+    const before = at(4);
+    expect(Buffer.compare(at(5), before)).toBe(0);
+    const during = at(5.15);
+    const after = at(6);
+    expect(Buffer.compare(during, before)).not.toBe(0);
+    expect(Buffer.compare(during, after)).not.toBe(0);
+  });
+});
+
+describe('what other parts can ask of the engine', () => {
+  const inputs: unknown[] = [];
+  const talk = definePlugin({
+    sdk: 1,
+    id: 'talk',
+    name: 'Talk',
+    summary: 'Says things.',
+    icon: 'star',
+    category: 'tools',
+    config: z.object({ word: z.string().max(5).default('hey').meta({ title: 'Word' }) }),
+    setup: (wall) => {
+      wall.screen(
+        'word',
+        wordScreen(() => [{ id: 'x', data: wall.config.word }]),
+      );
+      wall.action('say', {
+        name: 'Say',
+        input: z.object({ text: z.string().min(1) }),
+        run: ({ text }, { source }) => {
+          inputs.push([text, source]);
+          return { said: text };
+        },
+      });
+      wall.options('words', (query) => [{ value: query, label: query.toUpperCase() }]);
+    },
+  });
+  const make = () => build([talk], { plugins: { talk: { on: true, config: { word: 'yo' } } } });
+
+  it('runs an action after it checked the input', async () => {
+    const { engine } = make();
+    await expect(engine.act('talk/say', { text: 'hi' }, 'hook')).resolves.toEqual({ said: 'hi' });
+    expect(inputs).toEqual([['hi', 'hook']]);
+    await expect(engine.act('talk/say', { text: '' }, 'hook')).rejects.toThrow('text:');
+    await expect(engine.act('talk/none', {}, 'hook')).rejects.toThrow('no action "none"');
+    await expect(engine.act('nobody/none', {}, 'hook')).rejects.toThrow('no action "nobody/none"');
+  });
+
+  it('answers searches, checks settings, and lists everything', async () => {
+    const { engine } = make();
+    await expect(engine.search('talk', 'words', 'bo')).resolves.toEqual([{ value: 'bo', label: 'BO' }]);
+    expect(engine.check('talk', { word: 'far too long' })).toEqual([
+      { path: ['word'], message: expect.stringContaining('5') as string },
+    ]);
+    expect(engine.check('talk', { word: 'ok' })).toEqual([]);
+    const [info] = engine.catalogue();
+    expect(info).toMatchObject({
+      id: 'talk',
+      status: 'running',
+      form: { properties: { word: { title: 'Word', default: 'hey' } } },
+      screens: [{ key: 'talk/word', samples: ['One'] }],
+      actions: [{ key: 'talk/say' }],
+    });
+    expect(() => structuredClone(engine.catalogue())).not.toThrow();
+    expect(() => structuredClone(engine.state())).not.toThrow();
+  });
+
+  it('draws previews without touching what the wall shows', () => {
+    const { engine, showing } = build([words('one', ['a']), talk], {
+      plugins: on('one', 'talk'),
+      playlist: [entry('one/word')],
+    });
+    const before = showing(0);
+    const strip = engine.preview({ screen: 'talk/word', frames: 3 });
+    expect(strip).toHaveLength(3 * 128 * 64 * 2);
+    expect(isDark(strip.subarray(0, 128 * 64 * 2))).toBe(false);
+    expect(showing(0.1)).toBe(before);
+  });
+});
+
+describe('changing settings', () => {
+  it('restarts only the plugins whose settings changed', () => {
+    const starts: string[] = [];
+    const counted = (id: string) =>
+      makePlugin(
+        id,
+        (wall) => {
+          starts.push(id);
+          wall.screen(
+            'word',
+            wordScreen(() => [{ id: 'x', data: 'x' }]),
+          );
+        },
+        { config: z.object({ word: z.string().default('') }) },
+      );
+    const { engine } = build([counted('one'), counted('two')], { plugins: on('one', 'two') });
+    expect(starts).toEqual(['one', 'two']);
+    engine.configure(
+      configurationOf({ plugins: { one: { on: true, config: { word: 'x' } }, two: { on: true } } }),
+    );
+    expect(starts).toEqual(['one', 'two', 'one']);
+    engine.configure(
+      configurationOf({
+        plugins: { one: { on: true, config: { word: 'x' } }, two: { on: true } },
+        display: { brightness: 5 },
+      }),
+    );
+    expect(starts).toEqual(['one', 'two', 'one']);
+  });
+
+  it('does not run a plugin that is held', () => {
+    const { engine, showing } = build([words('one', ['a'])], {
+      plugins: on('one'),
+      playlist: [entry('one/word')],
+    });
+    expect(showing(0)).toBe('turn one/word a');
+    engine.configure(
+      configurationOf({ plugins: on('one'), playlist: [entry('one/word')] }, { held: { one: 'It froze.' } }),
+    );
+    expect(showing(1)).toBe('idle');
+    expect(engine.catalogue()[0]).toMatchObject({ status: 'held', message: 'It froze.' });
+  });
+});

@@ -1,0 +1,483 @@
+import { type Bitmap, Canvas } from '@flightdeck/canvas';
+import {
+  type ActiveTheme,
+  type Format,
+  type PanelSize,
+  type Place,
+  type Scene,
+  type ScreenItem,
+  type ScreenSpec,
+  type ThemeSpec,
+  toMs,
+  type TransitionSpec,
+} from '@flightdeck/sdk';
+import { blank, compose, maskOf } from './compositor.ts';
+import { Line } from './line.ts';
+import { activeTheme, fade, idlePicture, plainTheme, themeOfTheDay } from './looks.ts';
+import type { AlertRequest, PluginInstance } from './plugins.ts';
+import { allHold, type DisplayState, type RuleContext } from './rules.ts';
+import type { DisplaySettings, PlaylistEntry } from './settings.ts';
+import type { Watch } from './watch.ts';
+import { messageOf } from './work.ts';
+
+export type ShowingKind = 'turn' | 'alert' | 'asked' | 'idle';
+
+interface Showing {
+  readonly kind: ShowingKind;
+  readonly screen: string;
+  readonly entry: string | null;
+  readonly urgent: boolean;
+  readonly began: number;
+  readonly seconds: number;
+  item: ScreenItem<unknown>;
+  until: number;
+}
+
+interface Waiting {
+  readonly request: AlertRequest;
+  readonly expires: number;
+  readonly urgent: boolean;
+}
+
+export interface ShowingState {
+  readonly kind: ShowingKind;
+  readonly screen: string | null;
+  readonly item: string | null;
+  readonly title: string;
+  readonly plugin: string | null;
+  readonly began: number;
+  readonly until: number | null;
+}
+
+export interface ShowContext {
+  readonly panel: PanelSize;
+  readonly place: Place;
+  readonly format: Format;
+  readonly display: DisplaySettings;
+  readonly playlist: readonly PlaylistEntry[];
+  readonly instances: ReadonlyMap<string, PluginInstance>;
+  readonly rules: Omit<RuleContext, 'now'>;
+  readonly watch: Watch;
+  readonly log: (plugin: string, level: 'warn' | 'error', message: string) => void;
+}
+
+const mostAttempts = 5;
+const shortestRest = 1500;
+const alertSeconds = 12;
+const alertExpires = 60_000;
+const restMs = 10 * 60_000;
+const failuresBeforeRest = 3;
+const mostWaiting = 20;
+const defaultMost = 2;
+const idleItem: ScreenItem<unknown> = { id: 'idle', data: null };
+
+const pluginOf = (key: string) => key.split('/')[0] ?? '';
+const themeKey = (id: string) => `${id} (theme)`;
+
+export class Show {
+  private context: ShowContext;
+  private readonly line = new Line();
+  private current: Showing | undefined;
+  private paused: { showing: Showing; left: number } | undefined;
+  private waiting: Waiting[] = [];
+  private readonly cooling = new Map<string, number>();
+  private readonly trouble = new Map<string, { count: number; until: number }>();
+  private content: Bitmap | undefined;
+  private leaving: { from: Bitmap; at: number; spec: TransitionSpec; plugin: string } | undefined;
+  private refreshedAt = 0;
+  private clock = 0;
+  private choice = 'auto';
+  private on = true;
+  private themeCache: { date: string; choice: string; id: string | undefined } | undefined;
+  private readonly started: number;
+
+  constructor(context: ShowContext, now: number) {
+    this.context = context;
+    this.started = now;
+  }
+
+  update(context: ShowContext): void {
+    this.context = context;
+    this.themeCache = undefined;
+  }
+
+  get showing(): ShowingState {
+    const { current } = this;
+    if (!current || current.kind === 'idle') {
+      return {
+        kind: 'idle',
+        screen: null,
+        item: null,
+        title: 'Nothing to show',
+        plugin: null,
+        began: current?.began ?? 0,
+        until: null,
+      };
+    }
+    const spec = this.spec(current.screen);
+    return {
+      kind: current.kind,
+      screen: current.screen,
+      item: current.item.id,
+      title: spec?.name ?? current.screen,
+      plugin: pluginOf(current.screen),
+      began: current.began,
+      until: current.until,
+    };
+  }
+
+  alert(request: AlertRequest, now: number): boolean {
+    const { id, cooldown, expires, priority } = request.options;
+    const key = `${request.screen}\n${id}`;
+    if ((this.cooling.get(key) ?? 0) > now) return false;
+    if (this.waiting.some((waiting) => `${waiting.request.screen}\n${waiting.request.options.id}` === key))
+      return false;
+    if (this.waiting.length >= mostWaiting) return false;
+    for (const [known, until] of this.cooling) if (until <= now) this.cooling.delete(known);
+    this.cooling.set(key, now + (cooldown === undefined ? 10 * 60_000 : toMs(cooldown)));
+    this.waiting.push({
+      request,
+      expires: now + (expires === undefined ? alertExpires : toMs(expires)),
+      urgent: priority === 'urgent',
+    });
+    return true;
+  }
+
+  ask(screen: string, item: ScreenItem<unknown>, seconds: number, now: number): void {
+    this.begin({ kind: 'asked', screen, entry: null, urgent: false, item, seconds }, now);
+  }
+
+  skip(now: number): void {
+    this.clock = now;
+    if (this.current) this.finish(this.current, now);
+    this.advance(now);
+  }
+
+  tick(now: number, state: DisplayState): Bitmap {
+    this.clock = now;
+    this.choice = state.theme;
+    this.on = state.on;
+    this.waiting = this.waiting.filter((waiting) => waiting.expires > now && (state.on || waiting.urgent));
+    if (!state.on && !this.current?.urgent) this.clear();
+    for (let attempt = 0; attempt < mostAttempts; attempt += 1) {
+      this.advance(now);
+      const { current } = this;
+      if (!current) break;
+      const theme = this.theme(state.theme, now);
+      const content = this.draw(current, theme.active, now);
+      if (content) {
+        const mixed = this.mix(content, now);
+        this.content = content;
+        const plain = this.spec(current.screen)?.background === 'none';
+        return this.dress(mixed, plain ? undefined : theme.spec, theme.active, now);
+      }
+      this.current = undefined;
+    }
+    this.clear();
+    return blank(this.context.panel.width, this.context.panel.height);
+  }
+
+  preview(
+    screen: string,
+    data: unknown,
+    options: { t: number; seconds: number; now: number; theme: string },
+  ): Bitmap {
+    const { active, spec } = this.theme(options.theme, options.now);
+    const found = this.spec(screen);
+    if (!found) throw new Error(`There is no screen "${screen}".`);
+    const canvas = new Canvas(this.context.panel.width, this.context.panel.height);
+    const scene = this.scene(data, options.t, options.seconds, active, options.now);
+    this.context.watch.during(pluginOf(screen), () => found.render(canvas, scene));
+    return this.dress(
+      canvas.bitmap,
+      found.background === 'none' ? undefined : spec,
+      active,
+      this.started + options.t * 1000,
+    );
+  }
+
+  previewTheme(id: string, t: number, now: number): Bitmap {
+    const { active, spec } = this.theme(id, now);
+    const canvas = new Canvas(this.context.panel.width, this.context.panel.height);
+    const title = active.name;
+    canvas.text(this.context.format.clock(now), canvas.width / 2, 14, {
+      font: '3xl',
+      color: active.text,
+      align: 'center',
+    });
+    canvas.text(title, canvas.width / 2, 42, {
+      font: 'md',
+      color: active.accent,
+      align: 'center',
+      max: canvas.width - 6,
+    });
+    return this.dress(canvas.bitmap, spec, active, this.started + t * 1000);
+  }
+
+  private clear(): void {
+    this.current = undefined;
+    this.paused = undefined;
+    this.content = undefined;
+    this.leaving = undefined;
+  }
+
+  private advance(now: number): void {
+    const before = this.current;
+    if (before && this.isOver(before, now)) this.finish(before, now);
+    const next = this.waiting.find(({ urgent }) => urgent) ?? this.waiting[0];
+    const busy = this.current?.kind === 'alert' && (this.current.urgent || !next?.urgent);
+    if (next && !busy) {
+      this.waiting = this.waiting.filter((waiting) => waiting !== next);
+      const { current } = this;
+      if (current?.kind === 'turn' || current?.kind === 'asked') {
+        this.paused = { showing: current, left: current.until - now };
+      }
+      const { screen, data, options } = next.request;
+      const item = { id: options.id, data };
+      if (this.usable(screen, now)) {
+        this.line.shown(screen, options.id, now);
+        this.begin(
+          {
+            kind: 'alert',
+            screen,
+            entry: null,
+            urgent: next.urgent,
+            item,
+            seconds: options.seconds ?? alertSeconds,
+          },
+          now,
+        );
+      }
+    }
+    if (!this.current && this.on) this.turn(now);
+  }
+
+  private finish(showing: Showing, now: number): void {
+    this.current = undefined;
+    const { paused } = this;
+    if (showing.kind !== 'alert' || !paused || !this.on) return;
+    this.paused = undefined;
+    const { showing: before, left } = paused;
+    if (left < shortestRest) return;
+    const item = before.kind === 'asked' ? before.item : this.stillWanted(before, now);
+    if (item) this.begin({ ...before, item, seconds: left / 1000 }, now);
+  }
+
+  private stillWanted({ screen, entry, item }: Showing, now: number): ScreenItem<unknown> | undefined {
+    if (!this.eligible(entry, now) || !this.usable(screen, now)) return undefined;
+    return this.itemsOf(screen).find(({ id }) => id === item.id);
+  }
+
+  private turn(now: number): void {
+    this.paused = undefined;
+    const { playlist, display } = this.context;
+    const entries = playlist
+      .filter((entry) => this.eligible(entry.id, now) && this.usable(entry.screen, now))
+      .map(({ id, screen, most }) => ({ id, screen, most: most ?? defaultMost }));
+    const turn = this.line.next(entries, ({ screen }) => this.itemsOf(screen), now);
+    if (!turn) {
+      this.begin({ kind: 'idle', screen: '', entry: null, urgent: false, item: idleItem, seconds: 2 }, now);
+      return;
+    }
+    const entry = playlist.find(({ id }) => id === turn.entry);
+    const seconds = entry?.seconds ?? turn.item.seconds ?? this.spec(turn.screen)?.seconds ?? display.seconds;
+    this.begin(
+      { kind: 'turn', screen: turn.screen, entry: turn.entry, urgent: false, item: turn.item, seconds },
+      now,
+    );
+  }
+
+  private begin(
+    next: Pick<Showing, 'kind' | 'screen' | 'entry' | 'urgent' | 'item' | 'seconds'>,
+    now: number,
+  ): void {
+    const { current, content } = this;
+    const same = current?.kind === 'idle' && next.kind === 'idle';
+    if (content && !same) this.leaving = { from: content, at: now, ...this.transition(now) };
+    const { kind, screen, entry, urgent, item, seconds } = next;
+    const began = same ? current.began : now;
+    this.current = { kind, screen, entry, urgent, item, seconds, began, until: now + seconds * 1000 };
+    this.refreshedAt = now;
+  }
+
+  private isOver(showing: Showing, now: number): boolean {
+    if (now >= showing.until) return true;
+    if (showing.kind === 'idle') return false;
+    if (showing.kind === 'asked') return this.spec(showing.screen) === undefined;
+    if (!this.usable(showing.screen, now)) return true;
+    return showing.kind === 'turn' && !this.eligible(showing.entry, now);
+  }
+
+  private eligible(entryId: string | null, now: number): boolean {
+    const entry = this.context.playlist.find(({ id }) => id === entryId);
+    return (
+      entry !== undefined && entry.on && allHold(entry.when, { ...this.context.rules, now: new Date(now) })
+    );
+  }
+
+  private usable(screen: string, now: number): boolean {
+    const instance = this.context.instances.get(pluginOf(screen));
+    return (
+      (instance?.active ?? false) &&
+      this.spec(screen) !== undefined &&
+      (this.trouble.get(screen)?.until ?? 0) <= now
+    );
+  }
+
+  private spec(screen: string): ScreenSpec<unknown> | undefined {
+    const [plugin = '', id = ''] = screen.split('/');
+    return this.context.instances.get(plugin)?.screens.get(id);
+  }
+
+  private itemsOf(screen: string): readonly ScreenItem<unknown>[] {
+    const [plugin = '', id = ''] = screen.split('/');
+    try {
+      return this.context.instances.get(plugin)?.items(id) ?? [];
+    } catch (cause) {
+      this.stumble(screen, `items: ${messageOf(cause)}`);
+      return [];
+    }
+  }
+
+  private stumble(screen: string, message: string): void {
+    const count = (this.trouble.get(screen)?.count ?? 0) + 1;
+    const resting = count >= failuresBeforeRest;
+    this.trouble.set(screen, { count: resting ? 0 : count, until: resting ? this.clock + restMs : 0 });
+    const [plugin = '', id = ''] = screen.split('/');
+    this.context.log(plugin, 'error', `${id}: ${message}${resting ? ' It rests for 10 minutes.' : ''}`);
+  }
+
+  private recover(key: string): void {
+    if ((this.trouble.get(key)?.count ?? 0) > 0) this.trouble.delete(key);
+  }
+
+  private scene(data: unknown, t: number, seconds: number, theme: ActiveTheme, now: number): Scene<unknown> {
+    const { place, format, display } = this.context;
+    const when = new Date(now);
+    return {
+      data,
+      t,
+      seconds,
+      now: when,
+      clock: display.clock ? format.clock(when) : null,
+      place,
+      format,
+      theme,
+    };
+  }
+
+  private draw(showing: Showing, theme: ActiveTheme, now: number): Bitmap | undefined {
+    const canvas = new Canvas(this.context.panel.width, this.context.panel.height);
+    if (showing.kind === 'idle') {
+      idlePicture(canvas, new Date(now), this.context.format, theme, 'Turn on a plugin to begin');
+      return canvas.bitmap;
+    }
+    const spec = this.spec(showing.screen);
+    if (!spec) return undefined;
+    if (showing.kind === 'turn' && now - this.refreshedAt >= 1000) {
+      this.refreshedAt = now;
+      showing.item = this.itemsOf(showing.screen).find(({ id }) => id === showing.item.id) ?? showing.item;
+    }
+    const scene = this.scene(showing.item.data, (now - showing.began) / 1000, showing.seconds, theme, now);
+    try {
+      this.context.watch.during(pluginOf(showing.screen), () => spec.render(canvas, scene));
+      this.recover(showing.screen);
+      return canvas.bitmap;
+    } catch (cause) {
+      this.stumble(showing.screen, messageOf(cause));
+      return undefined;
+    }
+  }
+
+  private mix(content: Bitmap, now: number): Bitmap {
+    const { leaving } = this;
+    if (!leaving) return content;
+    const { from, at, spec, plugin } = leaving;
+    const t = (now - at) / 1000;
+    if (t >= spec.seconds || t < 0) {
+      this.leaving = undefined;
+      return content;
+    }
+    const canvas = new Canvas(content.width, content.height);
+    try {
+      this.context.watch.during(plugin, () => {
+        spec.render(canvas, { from, to: content, part: t / spec.seconds, t });
+      });
+      return canvas.bitmap;
+    } catch (cause) {
+      this.leaving = undefined;
+      this.context.log(plugin, 'error', `The transition "${spec.name}" failed: ${messageOf(cause)}`);
+      return content;
+    }
+  }
+
+  private dress(content: Bitmap, spec: ThemeSpec | undefined, active: ActiveTheme, now: number): Bitmap {
+    const { panel, place, format, display } = this.context;
+    if (!spec) return compose({ content, strength: 0 });
+    const scene = { t: (now - this.started) / 1000, now: new Date(now), place, format, theme: active };
+    const layer = (paint: ((canvas: Canvas) => void) | undefined) => {
+      if (!paint) return undefined;
+      const canvas = new Canvas(panel.width, panel.height);
+      try {
+        this.context.watch.during(pluginOf(active.id), () => paint(canvas));
+        this.recover(themeKey(active.id));
+        return canvas.bitmap;
+      } catch (cause) {
+        this.stumble(themeKey(active.id), messageOf(cause));
+        return undefined;
+      }
+    };
+    return compose({
+      content,
+      strength: display.themeStrength,
+      background: layer(spec.background && ((canvas) => spec.background?.(canvas, scene))),
+      decoration: layer(
+        spec.decorate && ((canvas) => spec.decorate?.(canvas, { ...scene, content: maskOf(content) })),
+      ),
+    });
+  }
+
+  private allThemes(): Map<string, ThemeSpec> {
+    const themes = new Map<string, ThemeSpec>();
+    for (const [plugin, instance] of this.context.instances) {
+      if (instance.active) for (const [id, spec] of instance.themes) themes.set(`${plugin}/${id}`, spec);
+    }
+    return themes;
+  }
+
+  private theme(choice: string, now: number): { active: ActiveTheme; spec: ThemeSpec | undefined } {
+    const { date } = this.context.format.local(now);
+    if (this.themeCache?.date !== date || this.themeCache.choice !== choice) {
+      this.themeCache = { date, choice, id: choice === 'auto' ? this.themeToday(date) : choice };
+    }
+    const { id } = this.themeCache;
+    if (id === undefined || id === 'none' || (this.trouble.get(themeKey(id))?.until ?? 0) > now)
+      return { active: plainTheme, spec: undefined };
+    const [plugin = '', name = ''] = id.split('/');
+    const spec = this.context.instances.get(plugin)?.themes.get(name);
+    return spec ? { active: activeTheme(id, spec), spec } : { active: plainTheme, spec: undefined };
+  }
+
+  private themeToday(date: string): string | undefined {
+    try {
+      return themeOfTheDay(this.allThemes(), date);
+    } catch (cause) {
+      this.context.log(
+        'flightdeck',
+        'error',
+        `The theme of the day could not be chosen: ${messageOf(cause)}`,
+      );
+      return undefined;
+    }
+  }
+
+  private transition(now: number): { spec: TransitionSpec; plugin: string } {
+    const { transition } = this.context.display;
+    if (transition === 'none') return { spec: { ...fade, seconds: 0 }, plugin: 'flightdeck' };
+    const wanted = transition === 'auto' ? this.theme(this.choice, now).spec?.transition : transition;
+    const [plugin = '', id = ''] = (wanted ?? '').split('/');
+    const instance = this.context.instances.get(plugin);
+    const spec = instance?.active ? instance.transitions.get(id) : undefined;
+    return spec ? { spec, plugin } : { spec: fade, plugin: 'flightdeck' };
+  }
+}
