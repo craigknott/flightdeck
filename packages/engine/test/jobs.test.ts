@@ -15,7 +15,8 @@ function make(run: (signal: AbortSignal) => unknown, options: Record<string, unk
     run,
     stopping: stopper.signal,
     isOff: () => state.off,
-    report: (cause) => errors.push(cause),
+    describe: String,
+    report: (message) => errors.push(message),
     changed: () => undefined,
   });
   return { runner, stopper, state, errors };
@@ -72,7 +73,7 @@ describe('jobs', () => {
     const { runner, errors } = make(run, { every: '1h' });
     runner.refresh();
     await vi.advanceTimersByTimeAsync(1);
-    expect(runner.state).toMatchObject({ failures: 1, error: 'no answer' });
+    expect(runner.state).toMatchObject({ failures: 1, error: 'Error: no answer' });
     await vi.advanceTimersByTimeAsync(60_000);
     expect(run).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(60_000);
@@ -88,7 +89,7 @@ describe('jobs', () => {
     const { runner } = make(() => new Promise(() => undefined), { every: '1h', timeout: '5s' });
     runner.refresh();
     await vi.advanceTimersByTimeAsync(5001);
-    expect(runner.state).toMatchObject({ running: false, error: 'took longer than 5 s' });
+    expect(runner.state).toMatchObject({ running: false, error: 'Error: took longer than 5 s' });
   });
 
   it('waits while the wall is off and catches up when it is on again', async () => {

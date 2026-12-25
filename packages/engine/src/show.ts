@@ -62,6 +62,7 @@ export interface ShowContext {
 }
 
 const mostAttempts = 5;
+const dimmestBackground = 15;
 const shortestRest = 1500;
 const alertSeconds = 12;
 const alertExpires = 60_000;
@@ -169,7 +170,8 @@ export class Show {
         const mixed = this.mix(content, now);
         this.content = content;
         const plain = this.spec(current.screen)?.background === 'none';
-        return this.dress(mixed, plain ? undefined : theme.spec, theme.active, now);
+        const strength = state.brightness < dimmestBackground ? 0 : this.context.display.themeStrength;
+        return this.dress(mixed, plain ? undefined : theme.spec, theme.active, now, strength);
       }
       this.current = undefined;
     }
@@ -411,8 +413,14 @@ export class Show {
     }
   }
 
-  private dress(content: Bitmap, spec: ThemeSpec | undefined, active: ActiveTheme, now: number): Bitmap {
-    const { panel, place, format, display } = this.context;
+  private dress(
+    content: Bitmap,
+    spec: ThemeSpec | undefined,
+    active: ActiveTheme,
+    now: number,
+    strength = this.context.display.themeStrength,
+  ): Bitmap {
+    const { panel, place, format } = this.context;
     if (!spec) return compose({ content, strength: 0 });
     const scene = { t: (now - this.started) / 1000, now: new Date(now), place, format, theme: active };
     const layer = (paint: ((canvas: Canvas) => void) | undefined) => {
@@ -429,8 +437,10 @@ export class Show {
     };
     return compose({
       content,
-      strength: display.themeStrength,
-      background: layer(spec.background && ((canvas) => spec.background?.(canvas, scene))),
+      strength,
+      background: layer(
+        strength > 0 && spec.background ? (canvas) => spec.background?.(canvas, scene) : undefined,
+      ),
       decoration: layer(
         spec.decorate && ((canvas) => spec.decorate?.(canvas, { ...scene, content: maskOf(content) })),
       ),

@@ -16,9 +16,11 @@ const mediaName = /^[\w-]{1,80}\.[a-z0-9]{1,8}$/;
 const { folders, held, store: storePath, media, memory } = workerData as WorkerSetup;
 const watch = new SharedWatch(memory);
 const post = (message: FromWorker) => port.postMessage(message);
+const current: { engine?: Engine } = {};
 const note = (level: 'warn' | 'error', message: string) => {
   const plugin = work.getStore()?.plugin ?? 'flightdeck';
-  post({ type: 'event', name: 'log', value: { at: Date.now(), plugin, level, message } });
+  if (current.engine) current.engine.note(plugin, level, message);
+  else post({ type: 'event', name: 'log', value: { at: Date.now(), plugin, level, message } });
 };
 
 setInterval(() => watch.beat(), beatMs);
@@ -47,6 +49,7 @@ const engine = new Engine({
   },
 });
 
+current.engine = engine;
 engine.on('frame', (value) => post({ type: 'event', name: 'frame', value }));
 engine.on('state', (value) => post({ type: 'event', name: 'state', value }));
 engine.on('log', (value) => post({ type: 'event', name: 'log', value }));

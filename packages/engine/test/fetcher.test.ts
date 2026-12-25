@@ -1,7 +1,8 @@
 import type { Span } from '@flightdeck/sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { createFetcher, hostAllowed, Lanes } from '../src/fetcher.ts';
+import { createFetcher, Lanes } from '../src/fetcher.ts';
+import { isPrivateAddress, reachOf } from '../src/network.ts';
 import { openStore } from '../src/store.ts';
 import { Secrets } from '../src/work.ts';
 
@@ -26,8 +27,8 @@ function make(handler: Handler, { hosts = ['api.test'], pace = {}, secrets = [] 
       store,
       lanes: new Lanes(),
       stopping: stopper.signal,
-      request: async (input, init = {}) => {
-        const url = String(input instanceof Request ? input.url : input);
+      request: async (address, init) => {
+        const url = String(address);
         calls.push({
           url,
           headers: new Headers(init.headers),
@@ -50,12 +51,39 @@ const settle = async <Value>(task: Promise<Value>): Promise<Value> => {
 };
 
 describe('which addresses a plugin may reach', () => {
-  it('accepts exact names and whole subdomains', () => {
-    expect(hostAllowed('api.test', ['api.test'])).toBe(true);
-    expect(hostAllowed('a.api.test', ['api.test'])).toBe(false);
-    expect(hostAllowed('a.api.test', ['*.api.test'])).toBe(true);
-    expect(hostAllowed('evilapi.test', ['*.api.test'])).toBe(false);
-    expect(hostAllowed('anything.example', ['*'])).toBe(true);
+  it.each([
+    ['api.test', ['api.test'], 'any'],
+    ['a.api.test', ['api.test'], undefined],
+    ['a.api.test', ['*.api.test'], 'public'],
+    ['evilapi.test', ['*.api.test'], undefined],
+    ['anything.example', ['*'], 'public'],
+    ['192.168.1.5', ['*'], undefined],
+    ['127.0.0.1', ['*'], undefined],
+    ['[::1]', ['*'], undefined],
+    ['nas.local', ['*'], undefined],
+    ['router', ['*'], undefined],
+    ['192.168.1.5', ['192.168.1.5'], 'any'],
+    ['192.168.1.5', ['home'], 'any'],
+    ['nas.local', ['*', 'home'], 'any'],
+    ['api.test', ['home'], undefined],
+  ])('%s with %j: %s', (host, patterns, expected) => {
+    expect(reachOf(host, patterns)).toBe(expected);
+  });
+
+  it.each([
+    ['10.1.2.3', true],
+    ['172.31.0.1', true],
+    ['172.32.0.1', false],
+    ['169.254.169.254', true],
+    ['100.100.1.1', true],
+    ['::ffff:192.168.1.1', true],
+    ['fe80::1%en0', true],
+    ['fd00::1', true],
+    ['2606:4700::1111', false],
+    ['1.1.1.1', false],
+    ['api.test', false],
+  ])('knows whether %s is inside the home: %s', (address, expected) => {
+    expect(isPrivateAddress(address)).toBe(expected);
   });
 
   it('refuses other hosts, also after a redirect', async () => {
@@ -78,11 +106,26 @@ describe('which addresses a plugin may reach', () => {
           : new Response('done'),
       { hosts: ['api.test', 'cdn.test'] },
     );
-    const headers = { authorization: 'Bearer abc', cookie: 'a=b' };
+    const headers = { authorization: 'Bearer abc', cookie: 'a=b', 'x-token': 'mine' };
     await expect(settle(fetcher.text('https://api.test/x', { headers }))).resolves.toBe('done');
-    expect(calls[0]?.headers.get('authorization')).toBe('Bearer abc');
-    expect(calls[1]?.headers.get('authorization')).toBeNull();
-    expect(calls[1]?.headers.get('cookie')).toBeNull();
+    expect(calls[0]?.headers.get('x-token')).toBe('mine');
+    expect([...(calls[1]?.headers.keys() ?? [])]).toEqual(['accept', 'user-agent']);
+  });
+
+  it('does not send a message on to another host, or give up encryption', async () => {
+    const { fetcher, calls } = make(
+      (url) =>
+        new Response(null, {
+          status: 307,
+          headers: { location: url.endsWith('http') ? 'http://api.test/y' : 'https://cdn.test/y' },
+        }),
+      { hosts: ['api.test', 'cdn.test'] },
+    );
+    await expect(settle(fetcher.text('https://api.test/x', { body: { a: 1 } }))).rejects.toThrow(
+      'another server',
+    );
+    await expect(settle(fetcher.text('https://api.test/http'))).rejects.toThrow('without encryption');
+    expect(calls).toHaveLength(2);
   });
 
   it('turns a login in the address into a header', async () => {

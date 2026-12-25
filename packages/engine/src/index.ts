@@ -1,7 +1,8 @@
 export * from './engine.ts';
-export { FetchError, hostAllowed } from './fetcher.ts';
+export { FetchError } from './fetcher.ts';
 export * from './host.ts';
 export { type Library, type LoadedPlugin, loadPlugins, type PluginFolder } from './loader.ts';
+export { isPrivateAddress } from './network.ts';
 export { type Media, toPicture } from './pictures.ts';
 export { checkConfig, checkPlugin, type ConfigIssue, InputError, type PluginStatus } from './plugins.ts';
 export type { DisplayState } from './rules.ts';

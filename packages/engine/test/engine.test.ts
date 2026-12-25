@@ -338,6 +338,15 @@ describe('looks', () => {
     expect(corner(engine.tick())).toEqual([false, false, false]);
   });
 
+  it('leaves the background out when the wall is so dim that LEDs lose its colours', () => {
+    const { at } = build([seasonal, words('one', ['a'])], {
+      plugins: on('season', 'one'),
+      playlist: [entry('one/word')],
+      display: { brightness: 10 },
+    });
+    expect(corner(at(0))).toEqual([false, false, false]);
+  });
+
   it('fades from one screen to the next', () => {
     const { at } = build([words('one', ['WWWW']), words('two', ['W'])], {
       plugins: on('one', 'two'),
@@ -464,5 +473,43 @@ describe('changing settings', () => {
     );
     expect(showing(1)).toBe('idle');
     expect(engine.catalogue()[0]).toMatchObject({ status: 'held', message: 'It froze.' });
+  });
+});
+
+describe('secrets', () => {
+  it('appear in no message, state or error that leaves the engine', async () => {
+    const secret = 'https://cal.test/private-abc/basic.ics';
+    const leaks = makePlugin('leaks', (wall) => {
+      wall.screen('word', {
+        ...wordScreen(() => [{ id: 'x', data: 'x' }]),
+        render: () => {
+          throw new Error(`render ${secret}`);
+        },
+      });
+      wall.action('fail', {
+        name: 'Fail',
+        input: z.object({}),
+        run: () => {
+          throw new Error(`act ${secret}`);
+        },
+      });
+    });
+    const fails = makePlugin('fails', () => {
+      throw new Error(`setup ${secret}`);
+    });
+    const { engine, logs, at } = build([leaks, fails], {});
+    logs.length = 0;
+    engine.configure(
+      configurationOf(
+        { plugins: on('leaks', 'fails'), playlist: [entry('leaks/word')] },
+        { secrets: { leaks: [secret], fails: [secret] } },
+      ),
+    );
+    at(0);
+    await expect(engine.act('leaks/fail', {}, 'hook')).rejects.toThrow('act ***');
+    const everything = JSON.stringify([logs, engine.state(), engine.catalogue()]);
+    expect(everything).toContain('render ***');
+    expect(everything).toContain('setup ***');
+    expect(everything).not.toContain('private-abc');
   });
 });

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { type Fetcher, type RequestOptions, type Span, toMs } from '@flightdeck/sdk';
 import type { z } from 'zod';
+import { type Reach, reachOf, type Requester } from './network.ts';
 import type { CachedAnswer, Store } from './store.ts';
 import { pause, type Secrets, signalOf } from './work.ts';
 
@@ -45,13 +46,6 @@ export class Lanes {
   }
 }
 
-export function hostAllowed(host: string, patterns: readonly string[]): boolean {
-  return patterns.some(
-    (pattern) =>
-      pattern === '*' || pattern === host || (pattern.startsWith('*.') && host.endsWith(pattern.slice(1))),
-  );
-}
-
 export interface FetcherContext {
   readonly plugin: string;
   readonly hosts: readonly string[];
@@ -60,7 +54,7 @@ export interface FetcherContext {
   readonly store: Store;
   readonly lanes: Lanes;
   readonly stopping: AbortSignal;
-  readonly request: typeof fetch;
+  readonly request: Requester;
 }
 
 interface Prepared {
@@ -72,6 +66,7 @@ interface Prepared {
 }
 
 const loginHeaders = ['authorization', 'cookie', 'x-api-key'];
+const harmlessHeaders = new Set(['user-agent', 'accept', 'accept-language']);
 
 const isPrivate = ({ url, headers, body = '' }: Prepared, secrets: Secrets) =>
   loginHeaders.some((name) => headers.has(name)) ||
@@ -128,6 +123,7 @@ function restOf(response: Response): number | undefined {
 
 function codeOf(cause: unknown): string {
   const inner = cause instanceof Error ? (cause.cause as { code?: unknown } | undefined) : undefined;
+  if (inner?.code === 'EHOMEADDRESS') return ': it leads to an address inside the home network';
   return typeof inner?.code === 'string' ? ` (${inner.code})` : '';
 }
 
@@ -136,32 +132,32 @@ export function createFetcher(context: FetcherContext): Fetcher {
   const memory = new Map<string, CachedAnswer>();
   const underway = new Map<string, Promise<CachedAnswer>>();
 
-  const check = (url: URL) => {
+  const check = (url: URL): Reach => {
     if (url.protocol !== 'https:' && url.protocol !== 'http:') {
       throw new Error(`Flightdeck reads only http and https addresses, not ${url.protocol}`);
     }
-    if (!hostAllowed(url.hostname, hosts)) {
-      throw new Error(
-        `The plugin "${plugin}" may not reach ${url.hostname}. Add it to "network" in the plugin.`,
-      );
-    }
+    const reach = reachOf(url.hostname, hosts);
+    if (reach !== undefined) return reach;
+    throw new Error(
+      `The plugin "${plugin}" may not reach ${url.hostname}. Add it to "network" in the plugin.`,
+    );
   };
 
   const send = async (prepared: Prepared, extra: Headers): Promise<{ response: Response; host: string }> => {
     let { url, method, body } = prepared;
-    const headers = new Headers(prepared.headers);
+    let headers = new Headers(prepared.headers);
     extra.forEach((value, name) => headers.set(name, value));
     const deadline = AbortSignal.timeout(prepared.timeout);
     const signal = signalOf(stopping, deadline);
     for (let hop = 0; hop <= mostRedirects; hop += 1) {
-      check(url);
+      const reach = check(url);
       const host = url.hostname;
       const gap = pace[host];
       signal.throwIfAborted();
       await lanes.wait(host, gap === undefined ? defaultGap : toMs(gap), signal);
       let response: Response;
       try {
-        response = await request(url, { method, headers, body, redirect: 'manual', signal });
+        response = await request(url, { method, headers, body, redirect: 'manual', signal }, reach);
       } catch (cause) {
         if (deadline.aborted) throw new FetchError(host, `did not answer in ${prepared.timeout / 1000} s`);
         if (signal.aborted) throw signal.reason;
@@ -171,11 +167,17 @@ export function createFetcher(context: FetcherContext): Fetcher {
       if (next === null) return { response, host };
       await response.body?.cancel();
       const target = new URL(next, url);
-      if (target.origin !== url.origin) for (const name of ['authorization', 'cookie']) headers.delete(name);
       if (response.status === 303 || (response.status < 303 && method === 'POST')) {
         method = 'GET';
         body = undefined;
         headers.delete('content-type');
+      }
+      if (url.protocol === 'https:' && target.protocol !== 'https:') {
+        throw new FetchError(host, 'sent the request on to an address without encryption');
+      }
+      if (target.origin !== url.origin) {
+        if (body !== undefined) throw new FetchError(host, 'sent the message on to another server');
+        headers = new Headers([...headers].filter(([name]) => harmlessHeaders.has(name)));
       }
       url = target;
     }

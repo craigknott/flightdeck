@@ -1,5 +1,5 @@
 import { type JobOptions, seedOf, toMs } from '@flightdeck/sdk';
-import { messageOf, work } from './work.ts';
+import { work } from './work.ts';
 
 export interface JobState {
   readonly id: string;
@@ -18,7 +18,8 @@ export interface JobContext {
   readonly run: (signal: AbortSignal) => unknown;
   readonly stopping: AbortSignal;
   readonly isOff: () => boolean;
-  readonly report: (error: unknown) => void;
+  readonly describe: (cause: unknown) => string;
+  readonly report: (message: string) => void;
   readonly changed: () => void;
 }
 
@@ -101,7 +102,7 @@ export class JobRunner {
     try {
       return Math.max(shortestGap, toMs(typeof every === 'function' ? every() : every));
     } catch (cause) {
-      this.context.report(cause);
+      this.context.report(this.context.describe(cause));
       return 5 * 60_000;
     }
   }
@@ -126,8 +127,8 @@ export class JobRunner {
     } catch (cause) {
       if (!stopping.aborted) {
         this.failures += 1;
-        this.error = messageOf(cause);
-        this.context.report(cause);
+        this.error = this.context.describe(cause);
+        this.context.report(this.error);
       }
     }
     this.running = false;

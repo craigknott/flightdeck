@@ -103,9 +103,9 @@ export function hostPlugin(plugin: Plugin, options: TestOptions = {}): TestHost 
   const logs: TestLog[] = [];
   const signals = new SignalBoard();
 
-  const request = async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
+  const request = async (url: URL, init: RequestInit): Promise<Response> => {
     const asked: TestRequest = {
-      url: new URL(input instanceof Request ? input.url : input),
+      url: new URL(url),
       method: init.method ?? 'GET',
       headers: new Headers(init.headers),
       body: typeof init.body === 'string' ? init.body : undefined,

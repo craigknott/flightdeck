@@ -24,6 +24,7 @@ import {
 } from '@flightdeck/sdk';
 import { createFetcher, type Lanes } from './fetcher.ts';
 import { JobRunner, type JobState } from './jobs.ts';
+import type { Requester } from './network.ts';
 import { createPictures, type Media } from './pictures.ts';
 import { pluginId } from './settings.ts';
 import type { SignalBoard } from './signals.ts';
@@ -45,7 +46,7 @@ export interface Services {
   readonly panel: PanelSize;
   readonly place: Place;
   readonly format: Format;
-  readonly request: typeof fetch;
+  readonly request: Requester;
   readonly watch: Watch;
   readonly now: () => Date;
   readonly isOff: () => boolean;
@@ -161,13 +162,13 @@ export class PluginInstance {
     this.secrets = new Secrets(secrets);
     try {
       const { config, problems } = readConfig(plugin, stored);
-      this.problems.push(...problems);
+      this.problems.push(...problems.map((problem) => this.clean(problem)));
       const context = { plugin: plugin.id, name: 'setup', signal: this.stopper.signal };
       work.run(context, () =>
         services.watch.during(plugin.id, () => plugin.setup(this.wall(config) as Wall<never>)),
       );
     } catch (cause) {
-      this.failure = messageOf(cause);
+      this.failure = this.clean(messageOf(cause));
     }
     this.phase = 'listed';
   }
@@ -202,7 +203,8 @@ export class PluginInstance {
         run: (signal) => watch.during(this.plugin.id, () => job.run(signal)),
         stopping: this.stopper.signal,
         isOff,
-        report: (cause) => this.write('warn', `${id}: ${messageOf(cause)}`),
+        describe: (cause) => this.clean(messageOf(cause)),
+        report: (message) => this.write('warn', `${id}: ${message}`),
         changed,
       });
       this.runners.set(id, runner);
@@ -361,7 +363,7 @@ export class PluginInstance {
       needs: (message) => {
         if (this.phase !== 'setup')
           throw new Error('Call needs() inside setup(). In a job, throw an error instead.');
-        this.missing ??= message;
+        this.missing ??= this.clean(message);
       },
       screen: <Data>(id: string, spec: ScreenSpec<Data>): Screen<Data> => {
         if (spec.samples.length === 0) throw new Error(`The screen "${id}" needs at least one sample.`);

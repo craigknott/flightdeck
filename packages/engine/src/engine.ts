@@ -14,6 +14,7 @@ import {
 import { Lanes } from './fetcher.ts';
 import type { JobState } from './jobs.ts';
 import type { BrokenPlugin, Library, LoadedPlugin } from './loader.ts';
+import { createRequester, type Requester } from './network.ts';
 import type { Media } from './pictures.ts';
 import {
   checkConfig,
@@ -29,7 +30,7 @@ import { Show, type ShowContext, type ShowingState } from './show.ts';
 import { SignalBoard } from './signals.ts';
 import type { Store } from './store.ts';
 import { quietWatch, type Watch } from './watch.ts';
-import { messageOf } from './work.ts';
+import { messageOf, Secrets } from './work.ts';
 
 export interface Configuration {
   readonly settings: Settings;
@@ -118,7 +119,7 @@ export interface EngineOptions {
   readonly library: Library;
   readonly store: Store;
   readonly media: Media;
-  readonly request?: typeof fetch;
+  readonly request?: Requester;
   readonly now?: () => number;
   readonly watch?: Watch;
 }
@@ -159,13 +160,14 @@ export class Engine extends EventEmitter<EngineEvents> {
   private readonly library: Library;
   private readonly store: Store;
   private readonly media: Media;
-  private readonly request: typeof fetch;
+  private readonly request: Requester;
   private readonly clock: () => number;
   private readonly watch: Watch;
   private readonly lanes = new Lanes();
   private readonly signals = new SignalBoard(() => this.changed());
   private readonly instances = new Map<string, PluginInstance>();
   private readonly keys = new Map<string, string>();
+  private secrets = new Secrets([]);
   private configuration: Configuration | undefined;
   private format: Format | undefined;
   private show: Show | undefined;
@@ -179,7 +181,14 @@ export class Engine extends EventEmitter<EngineEvents> {
   private running = false;
   private complaint = { message: '', at: 0 };
 
-  constructor({ library, store, media, request = fetch, now = Date.now, watch = quietWatch }: EngineOptions) {
+  constructor({
+    library,
+    store,
+    media,
+    request = createRequester(),
+    now = Date.now,
+    watch = quietWatch,
+  }: EngineOptions) {
     super();
     this.library = library;
     this.store = store;
@@ -192,6 +201,7 @@ export class Engine extends EventEmitter<EngineEvents> {
   configure(configuration: Configuration): void {
     const { settings, secrets, held } = configuration;
     this.configuration = configuration;
+    this.secrets = new Secrets(Object.values(secrets).flat());
     const place = placeOf(settings);
     const format = createFormat(place);
     this.format = format;
@@ -284,13 +294,13 @@ export class Engine extends EventEmitter<EngineEvents> {
     const [plugin = '', id = ''] = key.split('/');
     const instance = this.instances.get(plugin);
     if (!instance) throw new InputError(`There is no action "${key}".`);
-    return asJson(await instance.act(id, input, source));
+    return asJson(await this.discreetly(() => instance.act(id, input, source)));
   }
 
   async search(plugin: string, list: string, query: string): Promise<readonly Choice[]> {
     const instance = this.instances.get(plugin);
     if (!instance) throw new InputError(`There is no plugin "${plugin}".`);
-    return instance.search(list, query);
+    return this.discreetly(() => instance.search(list, query));
   }
 
   showNow(screen: string, options: { sample?: number; item?: string; seconds: number }): void {
@@ -454,8 +464,17 @@ export class Engine extends EventEmitter<EngineEvents> {
     };
   }
 
-  private note(plugin: string, level: LogEntry['level'], message: string): void {
-    this.emit('log', { at: Date.now(), plugin, level, message });
+  note(plugin: string, level: LogEntry['level'], message: string): void {
+    this.emit('log', { at: Date.now(), plugin, level, message: this.secrets.hide(message) });
+  }
+
+  private async discreetly<Result>(run: () => Promise<Result>): Promise<Result> {
+    try {
+      return await run();
+    } catch (cause) {
+      const message = this.secrets.hide(messageOf(cause));
+      throw cause instanceof InputError ? new InputError(message) : new Error(message);
+    }
   }
 
   private changed(): void {
