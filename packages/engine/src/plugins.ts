@@ -131,6 +131,7 @@ export function checkConfig(plugin: Plugin, config: Readonly<Record<string, unkn
 }
 
 const longestMessage = 400;
+const setupName = 'setup()';
 
 export class PluginInstance {
   readonly plugin: Plugin;
@@ -163,12 +164,12 @@ export class PluginInstance {
     try {
       const { config, problems } = readConfig(plugin, stored);
       this.problems.push(...problems.map((problem) => this.clean(problem)));
-      const context = { plugin: plugin.id, name: 'setup', signal: this.stopper.signal };
+      const context = { plugin: plugin.id, name: setupName, signal: this.stopper.signal };
       work.run(context, () =>
         services.watch.during(plugin.id, () => plugin.setup(this.wall(config) as Wall<never>)),
       );
     } catch (cause) {
-      this.failure = this.clean(messageOf(cause));
+      this.failure ??= this.clean(messageOf(cause));
     }
     this.phase = 'listed';
   }
@@ -299,7 +300,11 @@ export class PluginInstance {
     const { plugin, services } = this;
     const { store, lanes, media, signals, panel, place, format, request } = services;
     const working = (what: string) => {
-      if (this.phase === 'setup') throw new Error(`setup() only registers things. Move ${what} into a job.`);
+      const during = this.phase === 'setup';
+      if (!during && work.getStore()?.name !== setupName) return;
+      const message = `setup() only registers things. Move ${what} into a job.`;
+      if (during) this.failure = message;
+      throw new Error(message);
     };
     const log: Log = {
       info: (message) => this.write('info', message),

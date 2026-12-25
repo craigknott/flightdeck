@@ -45,14 +45,16 @@ export function isHomeName(host: string): boolean {
 }
 
 export function reachOf(host: string, patterns: readonly string[]): Reach | undefined {
-  if (patterns.includes(host)) return 'any';
   const home = isHomeName(host);
-  if (patterns.includes('home') && home) return 'any';
-  const open = patterns.some(
-    (pattern) => pattern === '*' || (pattern.startsWith('*.') && host.endsWith(pattern.slice(1))),
-  );
-  if (!open || home) return undefined;
-  return patterns.includes('home') ? 'any' : 'public';
+  const named = patterns.includes(host);
+  const listed =
+    named ||
+    patterns.some(
+      (pattern) => pattern === '*' || (pattern.startsWith('*.') && host.endsWith(pattern.slice(1))),
+    );
+  if (patterns.includes('home') && (home || listed)) return 'any';
+  if (home) return named ? 'any' : undefined;
+  return listed ? 'public' : undefined;
 }
 
 const publicOnly: LookupFunction = (host, options, callback) => {

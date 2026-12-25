@@ -52,7 +52,8 @@ const settle = async <Value>(task: Promise<Value>): Promise<Value> => {
 
 describe('which addresses a plugin may reach', () => {
   it.each([
-    ['api.test', ['api.test'], 'any'],
+    ['api.test', ['api.test'], 'public'],
+    ['api.test', ['api.test', 'home'], 'any'],
     ['a.api.test', ['api.test'], undefined],
     ['a.api.test', ['*.api.test'], 'public'],
     ['evilapi.test', ['*.api.test'], undefined],
@@ -65,6 +66,8 @@ describe('which addresses a plugin may reach', () => {
     ['192.168.1.5', ['192.168.1.5'], 'any'],
     ['192.168.1.5', ['home'], 'any'],
     ['nas.local', ['*', 'home'], 'any'],
+    ['nas.local', ['nas.local'], 'any'],
+    ['nas.local', ['*.local'], undefined],
     ['api.test', ['home'], undefined],
   ])('%s with %j: %s', (host, patterns, expected) => {
     expect(reachOf(host, patterns)).toBe(expected);
