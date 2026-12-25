@@ -9,7 +9,8 @@ export default defineConfig([
   globalIgnores([
     '**/node_modules',
     '**/dist',
-    'firmware',
+    'firmware/wall',
+    'firmware/backups',
     'data',
     'coverage',
     'contact-sheets',

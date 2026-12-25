@@ -1,0 +1,51 @@
+import { describe, expect, it } from 'vitest';
+import { lightMessage, offerMessage, pictureBytes, pictureMessage, timeMessage } from '../src/wire.ts';
+import { listen, plainPicture, rowsIn, withRow } from './support/wall.ts';
+
+describe('messages to the wall', () => {
+  it('sends the whole picture first and only the changed rows after it', () => {
+    const first = plainPicture(1);
+    const whole = pictureMessage(undefined, first);
+    expect(whole).toHaveLength(3 + 8 + pictureBytes);
+    const second = withRow(withRow(withRow(first, 0, 7), 5, 8), 63, 9);
+    const [part] = listen(pictureMessage(first, second) ?? Buffer.alloc(0));
+    expect(rowsIn(part?.body ?? Buffer.alloc(8))).toEqual([0, 5, 63]);
+    expect(part?.body).toHaveLength(8 + 3 * 256);
+  });
+
+  it('sends nothing when the picture is the same', () => {
+    expect(pictureMessage(plainPicture(4), plainPicture(4))).toBeUndefined();
+  });
+
+  it('refuses a picture with the wrong size', () => {
+    expect(() => pictureMessage(undefined, new Uint8Array(100))).toThrow('16384');
+  });
+
+  it.each([
+    ['America/Chicago', '2026-12-25T18:00:00Z', -6 * 3600],
+    ['America/Chicago', '2026-07-04T18:00:00Z', -5 * 3600],
+    ['Asia/Kolkata', '2026-12-25T18:00:00Z', 5.5 * 3600],
+    ['Pacific/Kiritimati', '2026-12-25T18:00:00Z', 14 * 3600],
+  ])('sends the time and the offset of %s at %s', (timezone, at, offset) => {
+    const now = Date.parse(at);
+    const [heard] = listen(timeMessage(now + 999, timezone));
+    expect(heard?.kind).toBe('T');
+    expect(heard?.body.readUInt32LE(0)).toBe(now / 1000);
+    expect(heard?.body.readInt32LE(4)).toBe(offset);
+  });
+
+  it.each([
+    [70, 70],
+    [-5, 0],
+    [250, 100],
+    [33.4, 33],
+  ])('sends the light %d as %d', (wish, sent) => {
+    expect(listen(lightMessage(wish))[0]?.body).toEqual(Buffer.from([sent]));
+  });
+
+  it('keeps a firmware offer inside the 111 bytes that the wall can read', () => {
+    const [heard] = listen(offerMessage({ version: '10.20.300', sha256: 'a'.repeat(64), size: 3_000_000 }));
+    expect(heard?.body.toString('latin1')).toBe(`10.20.300 ${'a'.repeat(64)} 3000000`);
+    expect(heard?.body.length).toBeLessThan(112);
+  });
+});

@@ -1,0 +1,92 @@
+import { pictureMessage } from './wire.ts';
+
+export interface Pipe {
+  write(data: Uint8Array): boolean;
+  close(): void;
+}
+
+export interface LinkOptions {
+  readonly gap?: number;
+  readonly patience?: number;
+}
+
+export class PictureLink {
+  private readonly pipe: Pipe;
+  private readonly gap: number;
+  private readonly patience: number;
+  private readonly notes = new Map<string, Uint8Array>();
+  private sent: Uint8Array | undefined;
+  private newest: Uint8Array | undefined;
+  private sentAt = Number.NEGATIVE_INFINITY;
+  private stuckSince: number | undefined;
+  private timer: NodeJS.Timeout | undefined;
+  private closed = false;
+  pictures = 0;
+  bytes = 0;
+
+  constructor(pipe: Pipe, { gap = 75, patience = 12_000 }: LinkOptions = {}) {
+    this.pipe = pipe;
+    this.gap = gap;
+    this.patience = patience;
+  }
+
+  show(picture: Uint8Array): void {
+    this.newest = picture;
+    this.flush();
+  }
+
+  tell(kind: string, message: Uint8Array): void {
+    this.notes.set(kind, message);
+    this.flush();
+  }
+
+  drained(): void {
+    this.stuckSince = undefined;
+    this.flush();
+  }
+
+  check(): void {
+    if (this.stuckSince !== undefined && performance.now() - this.stuckSince > this.patience) this.close();
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.end();
+    this.pipe.close();
+  }
+
+  end(): void {
+    this.closed = true;
+    clearTimeout(this.timer);
+  }
+
+  private flush(): void {
+    for (const [kind, note] of this.notes) {
+      if (this.closed || this.stuckSince !== undefined) return;
+      this.notes.delete(kind);
+      this.write(note);
+    }
+    if (this.closed || this.stuckSince !== undefined || !this.newest) return;
+    const wait = this.sentAt + this.gap - performance.now();
+    if (wait > 0) {
+      this.timer ??= setTimeout(() => {
+        this.timer = undefined;
+        this.flush();
+      }, wait);
+      return;
+    }
+    const { newest, sent } = this;
+    this.newest = undefined;
+    const message = pictureMessage(sent, newest);
+    if (!message) return;
+    this.sent = Uint8Array.from(newest);
+    this.sentAt = performance.now();
+    this.pictures += 1;
+    this.write(message);
+  }
+
+  private write(data: Uint8Array): void {
+    this.bytes += data.length;
+    if (!this.pipe.write(data)) this.stuckSince = performance.now();
+  }
+}
