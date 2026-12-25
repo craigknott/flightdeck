@@ -36,8 +36,9 @@ function parse<Schema extends z.ZodType>(path: string, text: string, schema: Sch
   try {
     value = JSON.parse(text);
   } catch (cause) {
-    const reason = cause instanceof Error ? cause.message : 'unknown';
-    throw new VaultError(`${path} is not valid JSON (${reason}). Fix it, or move it away to start fresh.`);
+    const place = cause instanceof Error ? /line \d+ column \d+/.exec(cause.message)?.[0] : undefined;
+    const where = place === undefined ? '' : ` at ${place}`;
+    throw new VaultError(`${path} is not valid JSON${where}. Fix it, or move it away to start fresh.`);
   }
   const result = schema.safeParse(value);
   if (result.success) return result.data;

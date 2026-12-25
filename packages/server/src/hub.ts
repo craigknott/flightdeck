@@ -24,6 +24,7 @@ export interface WallInfo {
   readonly id: string;
   readonly name: string | null;
   readonly approved: boolean;
+  readonly moved: boolean;
   readonly number: string | null;
   readonly connected: boolean;
   readonly seen: number;
@@ -102,15 +103,15 @@ export class WallHub extends EventEmitter<{ changed: [] }> {
 
   connect(hello: WallHello, pipe: Pipe): PictureLink | undefined {
     const { access, note } = this.options;
-    const approved = access.wall(hello.id) !== undefined;
-    if (!approved && !this.admits(hello.id)) return undefined;
+    const approved = access.trustsWall(hello.id, hello.address);
     const before = this.known.get(hello.id);
+    if (!approved && ((before?.link && before.approved) || !this.admits(hello.id))) return undefined;
     before?.link?.close();
     const link = new PictureLink(pipe);
     const known: Known = { hello, report: undefined, link, approved, seen: this.now() };
     this.known.set(hello.id, known);
     if (!before?.link) {
-      note?.(approved ? `The wall ${this.nameOf(hello.id)} is connected.` : `A new wall wants to connect.`);
+      note?.(this.welcomeOf(hello.id, approved));
     }
     this.greet(known);
     this.emit('changed');
@@ -167,11 +168,13 @@ export class WallHub extends EventEmitter<{ changed: [] }> {
       const wall = access.wall(id);
       const known = this.known.get(id);
       const news = known?.report ?? known?.hello;
+      const isTrusted = known ? known.approved : wall !== undefined;
       return {
         id,
         name: wall?.name ?? null,
-        approved: wall !== undefined,
-        number: wall ? null : this.numberOf(id),
+        approved: isTrusted,
+        moved: wall !== undefined && !isTrusted,
+        number: isTrusted ? null : this.numberOf(id),
         connected: known?.link !== undefined,
         seen: known?.seen ?? wall?.approved ?? 0,
         address: known?.hello.address ?? null,
@@ -208,14 +211,14 @@ export class WallHub extends EventEmitter<{ changed: [] }> {
   }
 
   private refresh(): void {
-    for (const [id, known] of this.known) {
-      const wall = this.options.access.wall(id);
-      if (!wall) continue;
-      if (known.approved) this.offer(known);
-      else {
+    for (const known of this.known.values()) {
+      const { hello, approved, link } = known;
+      const trusted = this.options.access.trustsWall(hello.id, hello.address);
+      if (trusted && approved) this.offer(known);
+      else if (trusted) {
         known.approved = true;
         this.greet(known);
-      }
+      } else if (approved) link?.close();
     }
     this.emit('changed');
   }
@@ -261,8 +264,11 @@ export class WallHub extends EventEmitter<{ changed: [] }> {
     return number;
   }
 
-  private nameOf(id: string): string {
-    return this.options.access.wall(id)?.name ?? id;
+  private welcomeOf(id: string, approved: boolean): string {
+    const name = this.options.access.wall(id)?.name;
+    if (approved) return `The wall "${name ?? id}" is connected.`;
+    if (name === undefined) return 'A new wall wants to connect.';
+    return `The wall "${name}" wants to connect from a new address.`;
   }
 }
 

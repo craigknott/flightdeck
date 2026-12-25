@@ -144,6 +144,19 @@ describe('the vault', () => {
     expect(disk.read(files.settings)).toBe(text);
   });
 
+  it('does not include secret contents in JSON parse errors', () => {
+    const disk = new CrashDisk();
+    disk.create(files.secrets, '{"cal":{"k": sk-super-secret}}');
+    let message = '';
+    try {
+      new Vault(files, disk);
+    } catch (cause) {
+      message = cause instanceof Error ? cause.message : '';
+    }
+    expect(message).toMatch(/not valid JSON/);
+    expect(message).not.toContain('sk-super-secret');
+  });
+
   it('never saves settings that it could not read again', () => {
     const vault = new Vault(files, new CrashDisk());
     expect(() =>

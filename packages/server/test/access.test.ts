@@ -68,12 +68,29 @@ describe('setting the password', () => {
 
   it('gives a new code after the password was forgotten, and keeps keys and walls', async () => {
     const secret = await setUp();
-    access.approveWall('7803df', 'Kitchen');
+    access.approveWall('7803df', 'Kitchen', '192.168.7.20');
     access.forgetPassword();
     access = open();
     expect(access.setupCode).toBeDefined();
     expect(access.session(secret)).toBeUndefined();
     expect(access.walls).toHaveLength(1);
+  });
+});
+
+describe('walls', () => {
+  it('binds approval to the wall address and allows legacy null addresses', () => {
+    access.approveWall('7803df', 'Kitchen', '192.168.7.20');
+    expect(access.trustsWall('7803df', '192.168.7.20')).toBe(true);
+    expect(access.trustsWall('7803df', '192.168.7.99')).toBe(false);
+    expect(access.trustsWall('000000', '192.168.7.20')).toBe(false);
+
+    access.approveWall('7803df', 'Kitchen', '192.168.7.99');
+    expect(access.walls).toHaveLength(1);
+    expect(access.trustsWall('7803df', '192.168.7.99')).toBe(true);
+    expect(access.trustsWall('7803df', '192.168.7.20')).toBe(false);
+
+    access.approveWall('abcdef', 'Hall', null);
+    expect(access.trustsWall('abcdef', '192.168.7.50')).toBe(true);
   });
 });
 

@@ -37,6 +37,7 @@ const wallRecord = z.object({
   id: wallId,
   name: z.string(),
   approved: z.number(),
+  address: z.string().nullable().default(null),
   update: z.string().nullable().default(null),
 });
 const accessFile = z.object({
@@ -249,11 +250,15 @@ export class Access extends EventEmitter<{ revoked: [Revocation]; changed: [] }>
     return this.file.walls.find((wall) => wall.id === id);
   }
 
-  approveWall(id: string, name: string): void {
-    if (this.wall(id)) return;
-    const wall: Wall = { id, name, approved: this.now(), update: null };
-    this.write({ ...this.file, walls: [...this.file.walls, wall] });
+  approveWall(id: string, name: string, address: string | null): void {
+    const wall: Wall = { id, name, approved: this.now(), address, update: null };
+    this.write({ ...this.file, walls: [...this.file.walls.filter((other) => other.id !== id), wall] });
     this.emit('changed');
+  }
+
+  trustsWall(id: string, address: string): boolean {
+    const wall = this.wall(id);
+    return wall !== undefined && (wall.address === null || wall.address === address);
   }
 
   changeWall(id: string, change: Partial<Pick<Wall, 'name' | 'update'>>): void {

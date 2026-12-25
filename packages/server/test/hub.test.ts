@@ -73,11 +73,18 @@ describe('a wall that nobody approved', () => {
     hub.show(plainPicture(9));
     hub.setLight({ on: true, brightness: 55, alert: false });
     const { wall } = join();
-    access.approveWall(id, 'Hall');
+    access.approveWall(id, 'Hall', '192.168.7.20');
     vi.advanceTimersByTime(100);
     expect(wall.picture).toEqual(Buffer.from(plainPicture(9)));
     expect(wall.lights).toEqual([40, 55]);
-    expect(hub.list()[0]).toMatchObject({ id, name: 'Hall', approved: true, number: null, connected: true });
+    expect(hub.list()[0]).toMatchObject({
+      id,
+      name: 'Hall',
+      approved: true,
+      moved: false,
+      number: null,
+      connected: true,
+    });
   });
 
   it('is forgotten after a quarter of an hour without a connection', () => {
@@ -94,11 +101,11 @@ describe('a wall that nobody approved', () => {
 
   it('cannot crowd out others: eight may wait at once, and approved walls always get in', () => {
     const { access, hub, join } = setUp();
-    access.approveWall('ffffff', 'Kitchen');
+    access.approveWall('ffffff', 'Kitchen', '192.168.7.30');
     const strangers = Array.from({ length: 8 }, (_, index) => join({ id: `00000${index}` }));
     expect(strangers.every(({ link }) => link !== undefined)).toBe(true);
     expect(join({ id: '000009' }).link).toBeUndefined();
-    expect(join({ id: 'ffffff' }).link).toBeDefined();
+    expect(join({ id: 'ffffff', address: '192.168.7.30' }).link).toBeDefined();
     const [first] = strangers;
     hub.gone('000000', first?.link as PictureLink);
     expect(join({ id: '000009' }).link).toBeDefined();
@@ -109,7 +116,7 @@ describe('a wall that nobody approved', () => {
 describe('an approved wall', () => {
   it('gets the whole picture again after each new connection', () => {
     const { access, hub, join } = setUp();
-    access.approveWall(id, 'Hall');
+    access.approveWall(id, 'Hall', '192.168.7.20');
     hub.show(plainPicture(9));
     const first = join();
     const second = join();
@@ -123,7 +130,7 @@ describe('an approved wall', () => {
 
   it('is cut off at once when it is removed, and starts as a stranger after that', () => {
     const { access, hub, join } = setUp();
-    access.approveWall(id, 'Hall');
+    access.approveWall(id, 'Hall', '192.168.7.20');
     hub.show(plainPicture(9));
     const { wall } = join();
     access.removeWall(id);
@@ -138,7 +145,7 @@ describe('an approved wall', () => {
 
   it('gets the time every five seconds, also right after the clock steps back', () => {
     const { access, join } = setUp();
-    access.approveWall(id, 'Hall');
+    access.approveWall(id, 'Hall', '192.168.7.20');
     const { wall } = join();
     vi.advanceTimersByTime(15_000);
     expect(wall.of('T').length).toBeGreaterThanOrEqual(3);
@@ -150,7 +157,7 @@ describe('an approved wall', () => {
 
   it('is dark while the display is off, but an urgent alert lights it', () => {
     const { access, hub, join } = setUp();
-    access.approveWall(id, 'Hall');
+    access.approveWall(id, 'Hall', '192.168.7.20');
     hub.setLight({ on: true, brightness: 70, alert: false });
     const { wall } = join();
     hub.setLight({ on: false, brightness: 20, alert: false });
@@ -163,7 +170,7 @@ describe('an approved wall', () => {
 
   it('reports how it is doing', () => {
     const { access, hub, join } = setUp();
-    access.approveWall(id, 'Hall');
+    access.approveWall(id, 'Hall', '192.168.7.20');
     join();
     hub.report(id, { signal: -71, heap: 90_000, lowestHeap: 60_000 });
     hub.report('123456', { signal: -1, heap: 1, lowestHeap: 1 });
@@ -173,7 +180,7 @@ describe('an approved wall', () => {
 
   it('is closed when it takes no data for twelve seconds', () => {
     const { access, hub, join } = setUp();
-    access.approveWall(id, 'Hall');
+    access.approveWall(id, 'Hall', '192.168.7.20');
     const { wall } = join();
     wall.slow = true;
     hub.show(plainPicture(3));
@@ -182,12 +189,44 @@ describe('an approved wall', () => {
     vi.advanceTimersByTime(3000);
     expect(wall.closed).toBe(1);
   });
+
+  it('rejects a new address without displacing the connected wall, and trusts it after re-approval', () => {
+    const { access, hub, notes, join } = setUp();
+    access.approveWall(id, 'Hall', '192.168.7.20');
+    hub.show(plainPicture(9));
+    const live = join();
+    expect(hub.connect(hello({ address: '192.168.7.99' }), new FakeWall())).toBeUndefined();
+    expect(live.wall.closed).toBe(0);
+
+    hub.gone(id, live.link);
+    const moved = join({ address: '192.168.7.99' });
+    expect(moved.link).toBeDefined();
+    expect(hub.list()[0]).toMatchObject({
+      id,
+      name: 'Hall',
+      approved: false,
+      moved: true,
+      connected: true,
+    });
+    const number = hub.list()[0]?.number ?? '';
+    expect(number).toMatch(/^\d{3} \d{3}$/);
+    expect(moved.wall.picture).toEqual(Buffer.from(pairingPicture(number)));
+    expect(notes.some((message) => message.includes('new address'))).toBe(true);
+
+    access.approveWall(id, 'Hall', '192.168.7.99');
+    vi.advanceTimersByTime(100);
+    expect(moved.wall.picture).toEqual(Buffer.from(plainPicture(9)));
+    expect(hub.list()[0]).toMatchObject({ approved: true, moved: false, number: null });
+
+    access.approveWall(id, 'Hall', '192.168.7.20');
+    expect(moved.wall.closed).toBe(1);
+  });
 });
 
 describe('new firmware', () => {
   it('is offered only after the owner approved this version for this wall', () => {
     const { access, hub, join } = setUp(offer);
-    access.approveWall(id, 'Hall');
+    access.approveWall(id, 'Hall', '192.168.7.20');
     const { wall } = join();
     expect(wall.offers).toEqual([]);
     expect(hub.mayFetchFirmware('192.168.7.20')).toBe(false);
@@ -202,7 +241,7 @@ describe('new firmware', () => {
   it('is never offered to a stranger or to a wall that has it', () => {
     const { access, hub, join } = setUp(offer);
     const { wall } = join();
-    access.approveWall('ffffff', 'Kitchen');
+    access.approveWall('ffffff', 'Kitchen', '192.168.7.30');
     access.changeWall('ffffff', { update: '0.2.0' });
     const kitchen = join({ id: 'ffffff', version: '0.2.0', address: '192.168.7.30' });
     expect([...wall.offers, ...kitchen.wall.offers]).toEqual([]);
@@ -212,7 +251,7 @@ describe('new firmware', () => {
 
   it('can be fetched for ten minutes after the wall closed its picture stream', () => {
     const { access, hub, join } = setUp(offer);
-    access.approveWall(id, 'Hall');
+    access.approveWall(id, 'Hall', '192.168.7.20');
     access.changeWall(id, { update: '0.2.0' });
     const { link } = join();
     hub.gone(id, link);
