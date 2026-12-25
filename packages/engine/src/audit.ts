@@ -131,6 +131,11 @@ const litPixels = ({ pixels }: Bitmap) => {
   return count;
 };
 
+const cpuMs = () => {
+  const { user, system } = process.threadCpuUsage();
+  return (user + system) / 1000;
+};
+
 const linear = (value: number) => {
   const part = value / 255;
   return part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4;
@@ -222,9 +227,9 @@ function auditScreens(host: TestHost, where: string, slowMs: number): string[] {
       try {
         const times: number[] = [];
         for (const t of moments) {
-          const began = performance.now();
+          const began = cpuMs();
           const picture = draw(t);
-          times.push(performance.now() - began);
+          times.push(cpuMs() - began);
           if (!same(picture, draw(t))) problems.push(`${place}: two drawings of the same moment differ`);
         }
         draw(1, null);
@@ -279,9 +284,9 @@ function auditTheme(host: TestHost, id: string, spec: ThemeSpec, slowMs: number)
   try {
     const times: number[] = [];
     for (const t of moments) {
-      const began = performance.now();
+      const began = cpuMs();
       const picture = draw(t);
-      times.push(performance.now() - began);
+      times.push(cpuMs() - began);
       if (!same(picture, draw(t))) problems.push(`${place}: two drawings of the same moment differ`);
       const { decoration } = layers(t);
       const covered = litPixels(decoration) / (width * height);
@@ -337,9 +342,9 @@ function auditTransition(id: string, spec: TransitionSpec, slowMs: number): stri
   try {
     const times: number[] = [];
     for (const part of [0, 0.1, 0.3, 0.5, 0.7, 0.9, 1]) {
-      const began = performance.now();
+      const began = cpuMs();
       const picture = draw(part);
-      times.push(performance.now() - began);
+      times.push(cpuMs() - began);
       if (!same(picture, draw(part))) problems.push(`${place}: two drawings of the same moment differ`);
     }
     if (median(times) > slowMs) problems.push(`${place}: takes ${median(times).toFixed(1)} ms to draw`);

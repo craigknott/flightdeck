@@ -139,7 +139,8 @@ Good settings are few. Pick the default that most homes want, and make the plugi
 Throw an error with a plain sentence when a job fails: `throw new Error('The calendar link does not work any more.')`.
 People read it in the dashboard.
 
-`place.located` is false until the user sets a location. Use `place.rough` (rounded to about 1 km) for outside
+`place.located` is false until the user sets a location. A plugin that cannot work without one says so in `setup()`:
+`if (!wall.place.located) wall.needs('Set where your wall hangs, under Settings.')`. Use `place.rough` (rounded to about 1 km) for outside
 services. `place.latitude` and `longitude` are exact and should stay in the house.
 
 ### Dates and units
@@ -190,7 +191,8 @@ games.alert(game, { id: game.id, seconds: 20, cooldown: '10m' });
 ```
 
 - **`items()`** says what there is to show now, best first. It must be quick. Each item is one page. The playlist shows a
-  few on each turn, and the ones that waited longest come first. An item can bring its own `seconds`.
+  few on each turn, and the ones that waited longest come first. An item can bring its own `seconds`. While a page
+  shows, its data is read again every second, so a score changes in place. Keep the same `id` for the same thing.
 - **`render()`** draws one item on a 128 by 64 canvas. `t` is the time in seconds since the page came up. `clock` is a
   short time to show in a corner if there is room, or `null`.
 - **`samples`** are the previews in the dashboard and the pictures that tests draw. Give at least two: a normal one and
