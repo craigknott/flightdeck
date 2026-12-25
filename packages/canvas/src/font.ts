@@ -82,8 +82,11 @@ export function font(name: FontName): Font {
 
 const cleaned = new Map<string, string>();
 const cleanedLimit = 4096;
+const longestCached = 200;
+const longestText = 2000;
 
-export function clean(value: string, name: FontName): string {
+export function clean(text: string, name: FontName): string {
+  const value = text.length > longestText ? text.slice(0, longestText) : text;
   const key = `${name}\n${value}`;
   const cached = cleaned.get(key);
   if (cached !== undefined) return cached;
@@ -102,9 +105,11 @@ export function clean(value: string, name: FontName): string {
     }
     result += [...character.normalize('NFKD')].filter(has).join('');
   }
+  const line = result.length > longestText ? result.slice(0, longestText) : result;
+  if (value.length > longestCached) return line;
   if (cleaned.size >= cleanedLimit) cleaned.clear();
-  cleaned.set(key, result);
-  return result;
+  cleaned.set(key, line);
+  return line;
 }
 
 export interface MeasureOptions {
@@ -133,8 +138,8 @@ export function shorten(
   name: FontName = 'md',
   options: MeasureOptions = {},
 ): string {
-  if (measure(value, name, options) <= width) return value;
-  const characters = [...value];
+  if (value.length <= longestText && measure(value, name, options) <= width) return value;
+  const characters = [...value.slice(0, 2 * Math.max(0, Math.ceil(width)) + 2)];
   while (characters.length > 0) {
     characters.pop();
     const candidate = `${characters.join('').replace(/[\s,.:;-]+$/, '')}\u2026`;

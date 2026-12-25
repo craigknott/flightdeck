@@ -55,6 +55,8 @@ interface Surface {
   readonly bottom: number;
 }
 
+const largestScale = 16;
+const longestLine = 2048;
 const marqueeDefaults = { speed: 24, pause: 1.6, gap: 26 };
 
 export function marqueeSeconds(value: string, width: number, options: MarqueeOptions = {}): number {
@@ -179,10 +181,8 @@ export class Canvas {
     { alpha = 1 }: PaintOptions = {},
   ): this {
     const value = rgb(color);
-    const left = Math.round(x);
-    const top = Math.round(y);
-    const right = left + Math.round(width);
-    const bottom = top + Math.round(height);
+    const [left, right] = this.across(Math.round(x), Math.round(width));
+    const [top, bottom] = this.down(Math.round(y), Math.round(height));
     for (let row = top; row < bottom; row += 1) {
       for (let column = left; column < right; column += 1) this.blend(column, row, value, alpha);
     }
@@ -206,13 +206,14 @@ export class Canvas {
   ): this {
     const cut = height >= 7 ? 2 : 1;
     const value = rgb(color);
-    const left = Math.round(x);
-    const top = Math.round(y);
-    for (let row = 0; row < height; row += 1) {
-      const edge = Math.min(row, height - 1 - row);
+    const start = Math.round(x);
+    const first = Math.round(y);
+    const [top, bottom] = this.down(first, height);
+    for (let row = top; row < bottom; row += 1) {
+      const edge = Math.min(row - first, first + height - 1 - row);
       const inset = Math.max(0, cut - edge);
-      for (let column = inset; column < width - inset; column += 1)
-        this.blend(left + column, top + row, value, alpha);
+      const [left, right] = this.across(start + inset, width - 2 * inset);
+      for (let column = left; column < right; column += 1) this.blend(column, row, value, alpha);
     }
     return this;
   }
@@ -243,8 +244,10 @@ export class Canvas {
       );
       return this;
     }
-    let [column, row] = [Math.round(x0), Math.round(y0)];
-    const [endX, endY] = [Math.round(x1), Math.round(y1)];
+    const segment = this.clip(x0, y0, x1, y1);
+    if (!segment) return this;
+    let [column, row] = [Math.round(segment[0]), Math.round(segment[1])];
+    const [endX, endY] = [Math.round(segment[2]), Math.round(segment[3])];
     const stepX = Math.sign(endX - column);
     const stepY = Math.sign(endY - row);
     const spanX = Math.abs(endX - column);
@@ -337,13 +340,14 @@ export class Canvas {
     stops: readonly Color[],
     { alpha = 1, direction = 'down' }: PaintOptions & { direction?: 'down' | 'right' } = {},
   ): this {
-    const left = Math.round(x);
-    const top = Math.round(y);
-    const length = direction === 'down' ? height : width;
-    for (let step = 0; step < length; step += 1) {
-      const value = gradientAt(stops, length === 1 ? 0 : step / (length - 1));
-      if (direction === 'down') this.rect(left, top + step, width, 1, value, { alpha });
-      else this.rect(left + step, top, 1, height, value, { alpha });
+    const down = direction === 'down';
+    const start = Math.round(down ? y : x);
+    const length = down ? height : width;
+    const [from, to] = down ? this.down(start, length) : this.across(start, length);
+    for (let place = from; place < to; place += 1) {
+      const value = gradientAt(stops, length <= 1 ? 0 : (place - start) / (length - 1));
+      if (down) this.rect(x, place, width, 1, value, { alpha });
+      else this.rect(place, y, 1, height, value, { alpha });
     }
     return this;
   }
@@ -356,13 +360,15 @@ export class Canvas {
   ): this {
     const area = from ?? { x: 0, y: 0, width: source.width, height: source.height };
     const color = tint === undefined ? undefined : rgb(tint);
-    const left = Math.round(x);
-    const top = Math.round(y);
-    for (let row = 0; row < area.height * scale; row += 1) {
-      const fromY = area.y + Math.floor(row / scale);
+    const startX = Math.round(x);
+    const startY = Math.round(y);
+    const [top, bottom] = this.down(startY, area.height * scale);
+    const [left, right] = this.across(startX, area.width * scale);
+    for (let row = top; row < bottom; row += 1) {
+      const fromY = area.y + Math.floor((row - startY) / scale);
       if (fromY < 0 || fromY >= source.height) continue;
-      for (let column = 0; column < area.width * scale; column += 1) {
-        const step = Math.floor(column / scale);
+      for (let column = left; column < right; column += 1) {
+        const step = Math.floor((column - startX) / scale);
         const fromX = area.x + (flip ? area.width - 1 - step : step);
         if (fromX < 0 || fromX >= source.width) continue;
         const index = (fromY * source.width + fromX) * 4;
@@ -375,7 +381,7 @@ export class Canvas {
         const value: Rgb = color
           ? [color[0] * level, color[1] * level, color[2] * level]
           : [red, green, blue];
-        this.blend(left + column, top + row, value, alpha * cover);
+        this.blend(column, row, value, alpha * cover);
       }
     }
     return this;
@@ -389,10 +395,10 @@ export class Canvas {
       align = 'left',
       max,
       halo,
-      scale = 1,
       spacing = 0,
       alpha = 1,
     } = options;
+    const scale = clamp(Math.round(options.scale ?? 1), 1, largestScale);
     const whole = String(value);
     const line = clean(max === undefined ? whole : shorten(whole, max, name, { scale, spacing }), name);
     const { glyphs, capHeight } = font(name);
@@ -497,6 +503,41 @@ export class Canvas {
     for (let row = top; row < bottom; row += 1) {
       for (let column = left; column < right; column += 1) visit((row * stride + column) * 4);
     }
+  }
+
+  private across(start: number, width: number): [from: number, to: number] {
+    const { originX, left, right } = this.surface;
+    return [Math.max(left - originX, start), Math.min(right - originX, start + width)];
+  }
+
+  private down(start: number, height: number): [from: number, to: number] {
+    const { originY, top, bottom } = this.surface;
+    return [Math.max(top - originY, start), Math.min(bottom - originY, start + height)];
+  }
+
+  private clip(
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+  ): readonly [x0: number, y0: number, x1: number, y1: number] | undefined {
+    if (![x0, y0, x1, y1].every(Number.isFinite)) return undefined;
+    const { originX, originY, left, top, right, bottom } = this.surface;
+    const [spanX, spanY] = [x1 - x0, y1 - y0];
+    if (Math.abs(spanX) + Math.abs(spanY) < longestLine) return [x0, y0, x1, y1];
+    const edges = [
+      [-spanX, x0 + originX - left + 1],
+      [spanX, right - originX - x0],
+      [-spanY, y0 + originY - top + 1],
+      [spanY, bottom - originY - y0],
+    ] as const;
+    let [from, to] = [0, 1];
+    for (const [step, room] of edges) {
+      if (step === 0 && room < 0) return undefined;
+      if (step < 0) from = Math.max(from, room / step);
+      if (step > 0) to = Math.min(to, room / step);
+    }
+    return from > to ? undefined : [x0 + spanX * from, y0 + spanY * from, x0 + spanX * to, y0 + spanY * to];
   }
 
   private box(
