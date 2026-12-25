@@ -1,0 +1,17 @@
+node_modules/
+dist/
+coverage/
+data/
+.data/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+.DS_Store
+.pio/
+firmware/backups/
+firmware/.work/
+test-results/
+playwright-report/
+contact-sheets/
+.claude/settings.local.json

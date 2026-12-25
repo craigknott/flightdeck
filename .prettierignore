@@ -1,0 +1,7 @@
+pnpm-lock.yaml
+**/*.md
+firmware
+**/dist
+packages/canvas/src/fonts.json
+packages/canvas/fonts
+contact-sheets
