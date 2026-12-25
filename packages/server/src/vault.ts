@@ -1,0 +1,218 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { type Settings, settings as settingsShape } from '@flightdeck/engine';
+import { z } from 'zod';
+import type { DataFolder, Disk } from './disk.ts';
+import { replaceFile } from './disk.ts';
+import { fillRefs, type FormNode, isRef, mapForm, type Path, refsIn } from './secrets.ts';
+
+export class VaultError extends Error {
+  override readonly name = 'VaultError';
+}
+
+export class ConflictError extends Error {
+  override readonly name = 'ConflictError';
+}
+
+export class SecretUseError extends Error {
+  override readonly name = 'SecretUseError';
+  readonly path: Path;
+
+  constructor(path: Path, message: string) {
+    super(message);
+    this.path = path;
+  }
+}
+
+type SecretBook = Readonly<Record<string, Readonly<Record<string, string>>>>;
+
+const secretBook = z.record(z.string(), z.record(z.string(), z.string()));
+
+const digest = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16);
+
+const write = (value: unknown) => `${JSON.stringify(value, null, 2)}\n`;
+
+function parse<Schema extends z.ZodType>(path: string, text: string, schema: Schema): z.output<Schema> {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch (cause) {
+    const reason = cause instanceof Error ? cause.message : 'unknown';
+    throw new VaultError(`${path} is not valid JSON (${reason}). Fix it, or move it away to start fresh.`);
+  }
+  const result = schema.safeParse(value);
+  if (result.success) return result.data;
+  const issue = result.error.issues[0];
+  throw new VaultError(
+    `${path} is not right at "${issue?.path.join('.') ?? ''}": ${issue?.message ?? 'unknown problem'}. ` +
+      'Fix it, or move it away to start fresh.',
+  );
+}
+
+export interface PreparedConfig {
+  readonly stored: Record<string, unknown>;
+  readonly plain: Record<string, unknown>;
+  readonly added: Readonly<Record<string, string>>;
+}
+
+export interface SaveOptions {
+  readonly revision?: string | undefined;
+  readonly added?: SecretBook;
+}
+
+export class Vault {
+  private readonly disk: Disk;
+  private readonly files: Pick<DataFolder, 'settings' | 'secrets'>;
+  private current: Settings;
+  private book: SecretBook;
+  private settingsText: string | undefined;
+  private secretsText: string | undefined;
+
+  constructor(files: Pick<DataFolder, 'settings' | 'secrets'>, disk: Disk) {
+    this.files = files;
+    this.disk = disk;
+    this.settingsText = disk.read(files.settings);
+    this.secretsText = disk.read(files.secrets);
+    this.current =
+      this.settingsText === undefined
+        ? settingsShape.parse({})
+        : parse(files.settings, this.settingsText, settingsShape);
+    this.book = this.secretsText === undefined ? {} : parse(files.secrets, this.secretsText, secretBook);
+    if (this.settingsText !== undefined) this.tidy();
+  }
+
+  get settings(): Settings {
+    return this.current;
+  }
+
+  get revision(): string {
+    return digest(this.settingsText ?? '');
+  }
+
+  get resolved(): { settings: Settings; secrets: Record<string, string[]> } {
+    const plugins = Object.entries(this.current.plugins).map(([id, { on, config }]) => {
+      const filled = fillRefs(config, (ref) => this.find(id, ref)) as Record<string, unknown>;
+      return [id, { on, config: filled }] as const;
+    });
+    const secrets = Object.entries(this.current.plugins).map(([id, { config }]) => {
+      const known = refsIn(config).map((ref) => this.find(id, ref));
+      return [id, known.filter((secret) => secret !== undefined)] as const;
+    });
+    return {
+      settings: { ...this.current, plugins: Object.fromEntries(plugins) },
+      secrets: Object.fromEntries(secrets),
+    };
+  }
+
+  lost(plugin: string): string[] {
+    const refs = refsIn(this.current.plugins[plugin]?.config);
+    return refs.filter((ref) => this.find(plugin, ref) === undefined);
+  }
+
+  prepare(plugin: string, form: FormNode | null, config: Record<string, unknown>): PreparedConfig {
+    const added: Record<string, string> = {};
+    const stored = mapForm(form, config, {
+      secret: (value, path) => {
+        if (isRef(value)) return this.find(plugin, value.$secret) === undefined ? '' : value;
+        if (value === null || value === undefined || value === '') return '';
+        if (typeof value !== 'string') throw new SecretUseError(path, 'This must be text.');
+        const id = randomBytes(9).toString('base64url');
+        added[id] = value;
+        return { $secret: id };
+      },
+      plain: (value, path) => {
+        if (isRef(value)) throw new SecretUseError(path, 'A saved secret belongs only in its own field.');
+        return value;
+      },
+    }) as Record<string, unknown>;
+    const plain = fillRefs(stored, (id) => added[id] ?? this.find(plugin, id)) as Record<string, unknown>;
+    return { stored, plain, added };
+  }
+
+  save(change: (settings: Settings) => Settings, { revision, added = {} }: SaveOptions = {}): void {
+    if (revision !== undefined && revision !== this.revision) {
+      throw new ConflictError(
+        'The settings changed in the meantime. Load them again, then repeat your change.',
+      );
+    }
+    const { disk, files } = this;
+    if (disk.read(files.settings) !== this.settingsText || disk.read(files.secrets) !== this.secretsText) {
+      throw new ConflictError(
+        'The settings files were changed outside Flightdeck. Restart Flightdeck to use them.',
+      );
+    }
+    const next = settingsShape.parse(change(this.current));
+    const text = write(next);
+    if (text === this.settingsText) return;
+    const plugins = [...new Set([...Object.keys(this.book), ...Object.keys(added)])];
+    const union = plugins.map((plugin) => [plugin, { ...this.book[plugin], ...added[plugin] }] as const);
+    if (Object.keys(added).length > 0) this.writeSecrets(Object.fromEntries(union));
+    this.replace(files.settings, text);
+    this.settingsText = text;
+    this.current = next;
+    this.tidy();
+  }
+
+  adopt(forms: ReadonlyMap<string, FormNode>): void {
+    const found = Object.entries(this.current.plugins).flatMap(([id, { config }]) => {
+      const form = forms.get(id);
+      if (!form) return [];
+      try {
+        const { stored, added } = this.prepare(id, form, config);
+        return Object.keys(added).length > 0 ? [{ id, stored, added }] : [];
+      } catch (cause) {
+        if (cause instanceof SecretUseError) return [];
+        throw cause;
+      }
+    });
+    if (found.length === 0) return;
+    this.save(
+      (settings) => ({
+        ...settings,
+        plugins: {
+          ...settings.plugins,
+          ...Object.fromEntries(
+            found.map(({ id, stored }) => [id, { on: settings.plugins[id]?.on ?? false, config: stored }]),
+          ),
+        },
+      }),
+      { added: Object.fromEntries(found.map(({ id, added }) => [id, added])) },
+    );
+  }
+
+  private find(plugin: string, ref: string): string | undefined {
+    const known = this.book[plugin];
+    return known && Object.hasOwn(known, ref) ? known[ref] : undefined;
+  }
+
+  private replace(path: string, text: string): void {
+    try {
+      replaceFile(this.disk, path, text);
+    } catch (cause) {
+      if (this.disk.read(path) !== text) throw cause;
+    }
+  }
+
+  private writeSecrets(book: SecretBook): void {
+    const text = write(book);
+    this.replace(this.files.secrets, text);
+    this.secretsText = text;
+    this.book = book;
+  }
+
+  private tidy(): void {
+    const kept: Record<string, Record<string, string>> = {};
+    for (const [plugin, { config }] of Object.entries(this.current.plugins)) {
+      for (const ref of refsIn(config)) {
+        const secret = this.find(plugin, ref);
+        if (secret !== undefined) (kept[plugin] ??= {})[ref] = secret;
+      }
+    }
+    const count = (book: SecretBook) => Object.values(book).flatMap((refs) => Object.keys(refs)).length;
+    if (count(kept) === count(this.book)) return;
+    try {
+      this.writeSecrets(kept);
+    } catch {
+      return;
+    }
+  }
+}
