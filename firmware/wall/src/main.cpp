@@ -129,9 +129,12 @@ static bool waitForWifi(uint32_t ms) {
 }
 
 static void tryWish(const Wish& w) {
-  say("Joining", w.ssid, "", AMBER);
-  begin(w.ssid, w.pass);
-  if (!waitForWifi(25000)) {
+  bool joined = WiFi.status() == WL_CONNECTED && WiFi.localIP() && WiFi.SSID() == w.ssid && saved.ssid == w.ssid && saved.pass == w.pass;
+  if (!joined) {
+    say("Joining", w.ssid, "", AMBER);
+    begin(w.ssid, w.pass);
+  }
+  if (!joined && !waitForWifi(25000)) {
     int r = reason;
     bool key = r == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT || r == WIFI_REASON_HANDSHAKE_TIMEOUT || r == WIFI_REASON_AUTH_FAIL || r == WIFI_REASON_MIC_FAILURE;
     String text = key ? "That password didn't work for " + w.ssid + "." : r == WIFI_REASON_NO_AP_FOUND ? w.ssid + " wasn't found. The wall only sees 2.4 GHz networks." : "Couldn't join " + w.ssid + ". Check the password and try again.";
