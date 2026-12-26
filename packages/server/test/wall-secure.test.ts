@@ -488,6 +488,80 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     await erased.close();
   }, 30_000);
 
+  it('keeps the record and the key of a wall when the owner dismisses a connection that came without that key', async () => {
+    running = await start();
+    const { deck } = running;
+    const keys = () => JSON.parse(readFileSync(join(dataDir, 'secrets.json'), 'utf8')) as unknown;
+    const wall = new SimWall(running.wallPort, id, '0.2.0');
+    const first = await wall.open(caps);
+    await first.until(() => first.of('F').length + first.of('R').length === 1);
+    deck.approveWall(id, 'Office');
+    await first.until(() => first.of('K').length === 1);
+    wall.key = first.of('K')[0];
+    await first.close();
+    const signed = await wall.open(caps);
+    await signed.until(() => signed.heard.length > 0);
+    await signed.close();
+    await pause(30);
+    const held = keys();
+
+    const copy = new SimWall(running.wallPort, id, '0.1.7');
+    const unsigned = await copy.open();
+    await unsigned.until(() => unsigned.of('F').length === 1);
+    expect(deck.hub.list()[0]).toMatchObject({ approved: false, lostKey: true });
+    deck.removeWall(id);
+    await unsigned.until(() => unsigned.ended);
+    expect(deck.access.wall(id)).toMatchObject({ name: 'Office', secured: true });
+    expect(keys()).toEqual(held);
+    expect(deck.hub.list()[0]).toMatchObject({ approved: true, connected: false, lostKey: false });
+
+    const back = await wall.open(caps);
+    await back.until(() => back.heard.length > 0);
+    expect(back.heard[0]?.body.equals(wall.proof ?? Buffer.alloc(0))).toBe(true);
+    expect(deck.hub.list()[0]).toMatchObject({ approved: true, secured: true, connected: true });
+    await back.close();
+    await pause(30);
+    deck.removeWall(id);
+    expect(deck.access.wall(id)).toBeUndefined();
+    expect(keys()).toEqual({});
+  }, 30_000);
+
+  it('holds no key for a wall after secrets.json was lost, and gives a new one only when the owner approves the wall again', async () => {
+    running = await start();
+    const wall = new SimWall(running.wallPort, id, '0.2.0');
+    const first = await wall.open(caps);
+    await first.until(() => first.of('F').length + first.of('R').length === 1);
+    running.deck.approveWall(id, 'Office');
+    await first.until(() => first.of('K').length === 1);
+    wall.key = first.of('K')[0];
+    const old = wall.key?.toString('hex');
+    await first.close();
+    const signed = await wall.open(caps);
+    await signed.until(() => signed.heard.length > 0);
+    await signed.close();
+    await running.close();
+
+    rmSync(join(dataDir, 'secrets.json'));
+    running = await start();
+    const { deck } = running;
+    expect(deck.access.wall(id)).toMatchObject({ secured: true });
+    expect((await rawGet(running.wallPort, `/challenge?id=${id}`)).status).toBe(404);
+    const reset = new SimWall(running.wallPort, id, '0.2.0');
+    const unsigned = await reset.open(caps);
+    await unsigned.until(() => unsigned.of('C').length === 1);
+    await pause(50);
+    expect(unsigned.of('K')).toEqual([]);
+    expect(deck.hub.list()[0]).toMatchObject({ approved: false, lostKey: true });
+    deck.approveWall(id, 'Office');
+    await unsigned.until(() => unsigned.of('K').length === 1);
+    const fresh = unsigned.of('K')[0]?.toString('hex');
+    expect(fresh).not.toBe(old);
+    expect(JSON.parse(readFileSync(join(dataDir, 'secrets.json'), 'utf8'))).toEqual({
+      '@walls': { [id]: fresh },
+    });
+    await unsigned.close();
+  }, 30_000);
+
   it('keeps the key it just gave when the owner approves the same wall again, before and after the wall went away', async () => {
     running = await start();
     const { deck } = running;

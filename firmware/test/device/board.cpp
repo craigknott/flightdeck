@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <esp_log.h>
 #include <esp_task_wdt.h>
+#include <esp_timer.h>
 #include "bench.h"
 #include "flashfile.h"
 
@@ -86,5 +87,17 @@ esp_err_t esp_task_wdt_add(void*) {
 
 esp_err_t esp_task_wdt_reset() {
   bench::feed();
+  return ESP_OK;
+}
+
+struct esp_timer { esp_timer_cb_t call; void* with; };
+
+esp_err_t esp_timer_create(const esp_timer_create_args_t* args, esp_timer_handle_t* handle) {
+  *handle = new esp_timer{args->callback, args->arg};
+  return ESP_OK;
+}
+
+esp_err_t esp_timer_start_periodic(esp_timer_handle_t timer, uint64_t period) {
+  bench::every(period / 1000, timer->call, timer->with);
   return ESP_OK;
 }

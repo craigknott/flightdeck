@@ -85,25 +85,36 @@ export function wallSource(name: string): string {
   return readFileSync(wall('src', name), 'utf8');
 }
 
-export function checkDeviceSources(folder: string): string[] {
-  const page = readFileSync(wall('src', 'page.html'), 'utf8');
+export function checkDeviceSources(folder: string, sources = wall('src')): string[] {
+  const page = readFileSync(join(sources, 'page.html'), 'utf8');
   writeFileSync(
     join(folder, 'page.h'),
     `#pragma once\n#include <Arduino.h>\nstatic const char PAGE[] PROGMEM = R"PAGE(${page})PAGE";\n`,
   );
-  const names = readdirSync(wall('src')).filter((name) => name.endsWith('.cpp'));
+  const names = readdirSync(sources).filter((name) => name.endsWith('.cpp'));
   const flags = [
     '-std=gnu++11',
     '-fsyntax-only',
     '-Wall',
+    '-Werror',
     `-I${ours('arduino')}`,
     `-I${folder}`,
+    `-I${sources}`,
     ...current,
     `-DFW_VERSION="${wallVersion()}"`,
     '-DSERVER_ADDRESS=""',
     '-DNO_GFX',
+    '-x',
+    'c++',
+    '-',
   ];
-  for (const name of names) execFileSync('c++', [...flags, wall('src', name)], { stdio: 'pipe' });
+  for (const name of names) {
+    try {
+      execFileSync('c++', flags, { input: readFileSync(join(sources, name)), cwd: folder, stdio: 'pipe' });
+    } catch (cause) {
+      throw new Error(`${name} does not pass as C++11 without a warning.`, { cause });
+    }
+  }
   return names;
 }
 

@@ -20,6 +20,8 @@ static bool watched = false, down = false;
 static std::string unfinished;
 static std::vector<Answer> found;
 static std::map<std::string, Cut> cuts;
+struct Timer { uint64_t every, due; void (*call)(void*); void* with; };
+static std::vector<Timer> timers;
 
 static void put(const std::string& line) {
   fputs(line.c_str(), stdout);
@@ -114,8 +116,14 @@ void pass(uint32_t ms) {
   while (ms) {
     uint64_t room = target - ticks;
     uint32_t step = ms < room ? ms : (uint32_t)room;
+    for (const Timer& timer : timers) if (timer.due - ticks < step) step = (uint32_t)(timer.due - ticks);
     ticks += step;
     ms -= step;
+    for (Timer& timer : timers) {
+      if (timer.due != ticks) continue;
+      timer.due += timer.every;
+      timer.call(timer.with);
+    }
     if (watched) {
       if (ticks - fed > worst) worst = ticks - fed;
       if (ticks - fed > limit) {
@@ -125,6 +133,11 @@ void pass(uint32_t ms) {
     }
     if (ticks == target) pause();
   }
+}
+
+void every(uint64_t ms, void (*call)(void*), void* with) {
+  if (!ms || !call) broken("a timer needs a time and something to call");
+  timers.push_back({ms, ticks + ms, call, with});
 }
 
 void feed() { fed = ticks; }

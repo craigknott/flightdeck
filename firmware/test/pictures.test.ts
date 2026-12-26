@@ -611,6 +611,23 @@ describe('a wall that holds a key', () => {
     expect(readByTheWall([replayed], 8, 'current', locked).told).toMatchObject({ broken: 1, light: 70 });
   });
 
+  it('breaks off at a message without a letter, which no tag covers', () => {
+    const dim = lightMessage(10);
+    for (const nameless of [
+      [0, 1, 0],
+      [0, 0xff, 0xff],
+      [0, 0, 0],
+    ]) {
+      const slipped = Buffer.concat([proof, Buffer.from(nameless), tagged([dim])]);
+      expect(readByTheWall([slipped], 8, 'current', locked).told).toMatchObject({ broken: 1, light: 70 });
+      const later = Buffer.concat([proof, tagged([light]), Buffer.from(nameless), dim, tagOf(dim, 1)]);
+      expect(readByTheWall([later], 8, 'current', locked).told).toMatchObject({ broken: 1, light: 30 });
+    }
+    const open = Buffer.concat([Buffer.from([0, 4, 0, 65, 66, 67, 68]), dim]);
+    expect(readByTheWall([open], 8, 'current').told).toMatchObject({ broken: 1, light: 70 });
+    expect(readByTheWall([dim], 8, 'current').told).toMatchObject({ broken: 0, light: 10 });
+  });
+
   it('takes an offer or the word to forget its key only when sealed with the key of this connection', () => {
     const sealedOffer = sealedMessage(seal(locked.session, 'U', offerText(offer)));
     const forget = sealedMessage(seal(locked.session, 'K', Buffer.alloc(0)));

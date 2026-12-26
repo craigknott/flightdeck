@@ -132,9 +132,7 @@ int main(int count, char** words) {
         for (int saved = 0; saved < 2; saved++) std::printf("update %s %d %d %d\n", names[boot], tries, saved, mayUpdate(static_cast<Boot>(boot), tries, saved));
       }
     }
-    for (int keyed = 0; keyed < 2; keyed++) {
-      std::printf("found %d look=%d %s\n", keyed, mayLook(keyed), foundNeeds(keyed) == NEEDS_PROOF ? "proof" : "consent");
-    }
+    for (int keyed = 0; keyed < 2; keyed++) std::printf("found %d look=%d\n", keyed, mayLook(keyed));
     static const uint32_t quiets[] = {0, 6001, 15000, 15001};
     static const uint32_t opens[] = {0, 6000, 6001, 60000};
     static const char* links[] = {"stays", "silent", "unproven"};
@@ -142,11 +140,15 @@ int main(int count, char** words) {
       for (uint32_t quiet : quiets) {
         for (uint32_t open : opens) {
           bool signedIn = bits >> 3 & 1, proven = bits >> 2 & 1, idle = bits >> 1 & 1, due = bits & 1;
-          Link link = linkStep(signedIn, proven, quiet, open);
+          Link link = linkStep(signedIn, proven, quiet, open, 0);
           std::printf("report %d%d%d%d %u %u %s %d\n", signedIn, proven, idle, due, static_cast<unsigned>(quiet), static_cast<unsigned>(open), links[link],
                       mayReport(link, signedIn, proven, idle, due));
         }
       }
+    }
+    static const uint32_t gaps[] = {0, 60000, 60001};
+    for (int bits = 0; bits < 4; bits++) {
+      for (uint32_t gap : gaps) std::printf("wordless %d%d %u %s\n", bits >> 1 & 1, bits & 1, static_cast<unsigned>(gap), links[linkStep(bits >> 1 & 1, bits & 1, 0, 0, gap)]);
     }
     for (int link = 0; link < 3; link++) {
       for (int bits = 0; bits < 16; bits++) {

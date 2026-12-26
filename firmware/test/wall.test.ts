@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -487,6 +487,20 @@ describe('the rest of the firmware', () => {
     );
     expect(checked.length).toBeGreaterThanOrEqual(13);
   }, 120_000);
+
+  it('passes no source file that gives a warning, and reads the page from page.html whatever header lies beside it', () => {
+    const copy = join(folder, 'sources');
+    const out = join(folder, 'checked');
+    mkdirSync(copy);
+    mkdirSync(out);
+    for (const name of wallSourceNames()) writeFileSync(join(copy, name), wallSource(name));
+    writeFileSync(join(copy, 'page.h'), '#error "a page from an earlier build"\n');
+    expect(checkDeviceSources(out, copy)).toContain('portal.cpp');
+    writeFileSync(join(copy, 'words.cpp'), `${wallSource('words.cpp')}\nstatic int unused() { return 1; }\n`);
+    expect(() => checkDeviceSources(out, copy)).toThrow(
+      'words.cpp does not pass as C++11 without a warning.',
+    );
+  }, 120_000);
 });
 
 describe('the answer of the server to a request of the wall', () => {
@@ -641,15 +655,53 @@ describe('what the wall decides by itself', () => {
     expect(boots).toContain('failed valid settled unsure');
   });
 
-  const entry = (sequence: number, state: number) => {
+  const sumOf = (sequence: number) => {
+    let sum = 0;
+    for (let at = 0; at < 4; at += 1) {
+      sum ^= (sequence >>> (8 * at)) & 0xff;
+      for (let bit = 0; bit < 8; bit += 1) sum = sum & 1 ? (sum >>> 1) ^ 0xedb88320 : sum >>> 1;
+    }
+    return ~sum >>> 0;
+  };
+  const entry = (sequence: number, state: number, sum = sumOf(sequence)) => {
     const bytes = Buffer.alloc(32, 0xff);
     bytes.writeUInt32LE(sequence >>> 0, 0);
     bytes.writeUInt32LE(state >>> 0, 24);
+    bytes.writeUInt32LE(sum >>> 0, 28);
     return bytes.toString('hex');
   };
   const blank = entry(0xffffffff, 0xffffffff);
   const record = (first: string, second: string, slot: number, slots = 2, read = 1) =>
     run(['record', first, second, String(slot), String(slots), String(read)]);
+
+  it('reads the record of the chip as the chip itself wrote it', () => {
+    const stockFirst = `01000000${'ff'.repeat(20)}020000009a984347`;
+    const stockSecond = `02000000${'ff'.repeat(20)}020000007437f655`;
+    expect(entry(1, 2)).toBe(stockFirst);
+    expect(entry(2, 2)).toBe(stockSecond);
+    expect(record(stockFirst, stockSecond, 1)).toBe('settled');
+    expect(record(stockFirst, stockSecond, 0)).toBe('settled');
+    expect(record(stockFirst, `02000000${'ff'.repeat(20)}010000007437f655`, 1)).toBe('trying');
+  });
+
+  it('goes by the newest entry of the record that the chip would use, and by no entry that it would skip', () => {
+    const zeroed = '00'.repeat(32);
+    const cabled = `00000000${'ff'.repeat(28)}`;
+    expect(record(zeroed, entry(2, 2), 1)).toBe('settled');
+    expect(record(entry(2, 2), zeroed, 1)).toBe('settled');
+    expect(record(entry(1, 0xffffffff), cabled, 0)).toBe('settled');
+    expect(record(entry(1, 0xffffffff), cabled, 1)).toBe('settled');
+    expect(record(entry(2, 2), entry(4, 1, 0), 1)).toBe('settled');
+    expect(record(entry(4, 1, sumOf(2)), entry(2, 2), 1)).toBe('settled');
+    expect(record(entry(2, 1, 0), blank, 1)).toBe('settled');
+    expect(record(entry(3, 2), entry(1, 0), 0)).toBe('settled');
+    expect(record(entry(1, 1), entry(3, 2), 0)).toBe('settled');
+    expect(record(entry(3, 1), entry(1, 2), 0)).toBe('trying');
+    expect(record(entry(2, 1), entry(4, 3), 1)).toBe('trying');
+    expect(record(entry(2, 1), entry(4, 4), 1)).toBe('trying');
+    expect(record(entry(2, 2), entry(2, 1), 1)).toBe('settled');
+    expect(record(entry(2, 1), entry(2, 2), 1)).toBe('trying');
+  });
 
   it('finds a trial in either sector of the record of the chip, for the slot it runs from', () => {
     expect(record(blank, blank, 0)).toBe('settled');
@@ -662,7 +714,6 @@ describe('what the wall decides by itself', () => {
     expect(record(entry(3, 0xffffffff), entry(2, 2), 0)).toBe('settled');
     expect(record(entry(3, 1), entry(2, 2), 0)).toBe('trying');
     expect(record(entry(1, 2), entry(3, 1), 0)).toBe('trying');
-    expect(record(entry(3, 2), entry(1, 0), 0)).toBe('trying');
     expect(record(entry(1, 2), entry(3, 2), 0)).toBe('settled');
     expect(record(entry(7, 4), entry(8, 3), 1)).toBe('settled');
   });
@@ -678,7 +729,7 @@ describe('what the wall decides by itself', () => {
     expect(record(entry(1, 2), entry(2, 0xffffff01), 1)).toBe('unsure');
     expect(record(entry(2, 0xffffff01), entry(1, 2), 1)).toBe('unsure');
     expect(record(entry(1, 2), entry(2, 0xffffff01), 0)).toBe('settled');
-    expect(record(entry(2, 1), entry(4, 0xffffff01), 1)).toBe('trying');
+    expect(record(entry(2, 1), entry(4, 0xffffff01), 1)).toBe('unsure');
     expect(record(entry(2, 2), entry(2, 4), 1)).toBe('settled');
     expect(record(entry(2, 4), entry(2, 2), 1)).toBe('settled');
   });
@@ -725,8 +776,18 @@ describe('what the wall decides by itself', () => {
     expect(rows('update')).toHaveLength(24);
   });
 
-  it('looks for another server by itself only with a key, and without one asks the owner before it takes a found server', () => {
-    expect(rows('found')).toEqual(['0 look=0 consent', '1 look=1 proof']);
+  it('looks for another server by itself only with a key', () => {
+    expect(rows('found')).toEqual(['0 look=0', '1 look=1']);
+  });
+
+  it('closes a link on which no whole message came for a minute, signed or not', () => {
+    expect(rows('wordless')).toEqual(
+      ['00', '01', '10', '11'].flatMap((bits) => [
+        `${bits} 0 stays`,
+        `${bits} 60000 stays`,
+        `${bits} 60001 silent`,
+      ]),
+    );
   });
 
   it('closes a quiet link, closes a signed link that gave no proof six seconds after it opened, and reports only on a link that stays', () => {

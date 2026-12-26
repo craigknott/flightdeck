@@ -181,6 +181,7 @@ export interface Ran {
   readonly panel: string;
   readonly light: number;
   readonly shows: number;
+  readonly setup: boolean;
 }
 
 export interface Shown {
@@ -194,7 +195,7 @@ export class Wall {
   readonly said: string[] = [];
   readonly shown: Shown[] = [];
   readonly sought: string[] = [];
-  state: Ran = { t: 0, gap: 0, panel: 'nothing', light: -1, shows: 0 };
+  state: Ran = { t: 0, gap: 0, panel: 'nothing', light: -1, shows: 0, setup: false };
   left: Left | undefined;
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly wires: Wires;

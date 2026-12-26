@@ -12,6 +12,7 @@
 struct Feed {
   Canvas& canvas;
   uint32_t pictures = 0;     // how many whole pictures came in
+  uint32_t words = 0;
   uint32_t epoch = 0;
   int32_t zone = 0;
   uint8_t light = 70;

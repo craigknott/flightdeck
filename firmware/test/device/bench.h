@@ -17,6 +17,7 @@ std::string ask(const std::string& line);
 void leave(const char* why, int code) __attribute__((noreturn));
 void broken(const std::string& why) __attribute__((noreturn));
 void serial(const uint8_t* data, size_t size);
+void every(uint64_t ms, void (*call)(void*), void* with);
 void feed();
 void arm(uint32_t seconds);
 void watch();

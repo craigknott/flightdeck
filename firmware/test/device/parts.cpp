@@ -26,7 +26,7 @@ void panelShow(Canvas& c) {
 void panelLight(int percent) { light = percent < 0 ? 0 : percent; }
 
 std::string panelState() {
-  return "\"panel\":\"" + shown + "\",\"light\":" + std::to_string(light) + ",\"shows\":" + std::to_string(shows);
+  return "\"panel\":\"" + shown + "\",\"light\":" + std::to_string(light) + ",\"shows\":" + std::to_string(shows) + ",\"setup\":" + (portal ? "true" : "false");
 }
 
 void portalStart(bool) { portal = true; }

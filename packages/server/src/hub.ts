@@ -358,6 +358,14 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     return told;
   }
 
+  dismiss(id: string): void {
+    const known = this.known.get(id);
+    if (!known || known.verified) return;
+    known.link?.close();
+    this.known.delete(id);
+    this.emit('changed');
+  }
+
   lostKey(id: string): boolean {
     const known = this.known.get(id);
     return this.options.access.wall(id)?.secured === true && known !== undefined && !known.verified;

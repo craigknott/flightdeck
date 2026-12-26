@@ -104,7 +104,9 @@ changed. When a wall is slow it gets the newest picture next, not every picture 
 
 The wall opens one plain HTTP/1.0 request, `GET /wall?id=<6 hex>&v=<version>&rssi=&heap=&starts=`, and the server
 answers with an endless stream of messages. Each message is one letter, a length of two bytes (low byte first), and
-that many bytes. A wall skips letters it does not know. A new request from a wall replaces the stream that wall had.
+that many bytes. A wall skips letters it does not know, and ends the connection at a message whose letter is a zero
+byte. It also ends a connection on which no byte arrives for 15 seconds, or no whole message for a minute; the server
+sends the time every five seconds. A new request from a wall replaces the stream that wall had.
 A request whose sender has already closed the connection is dropped instead: on a poor network it can arrive after the
 wall gave up on it and opened the stream it now uses.
 
@@ -176,7 +178,14 @@ key. A wall whose server lost the key shows "Not paired": hold its button for th
 server again** on the setup page. The page ticks that box by itself only when the server said that it holds no key for
 the wall, or when its server is silent and another one said so. After a refused signature or a proof that did not come, you
 tick it yourself, so that a passing fault cannot cost a key that still works. The wall forgets its key only once the
-server you gave it has answered. Removing a wall in the dashboard tells it to forget its key.
+server you gave it has answered. Removing a wall in the dashboard tells it to forget its key. While a connection
+without a signature waits for approval under the ID of a wall that has a key, **Dismiss** only ends that connection:
+the wall's record and key stay, so the real wall signs in again, and you remove the wall from the list of approved
+walls once that connection is gone.
+
+A Flightdeck server from before this version does not know these keys. Started once on the same data folder, it
+deletes them from `secrets.json` and drops the mark that a wall has signed. Each wall with a key then shows "Not
+paired" and has to be paired again. Keep a copy of the data folder before you go back to an older server.
 
 Firmware on trial does not ask for a key. The trial starts with an update. The new firmware stays once the wall has heard
 the server for five minutes; if it does not hear the server for six minutes, or crashes, the chip starts the old
@@ -186,8 +195,11 @@ on this firmware that its server has since deleted. When its saved server answer
 the wall counts that as hearing the server: the firmware stays and the wall shows "Not paired", where a roll back would
 leave it on 0.1.7 refusing this version. A refused signature does not count, so firmware that signs wrongly still goes
 back. The wall asks the chip for the state of the
-running firmware and also reads both copies of the chip's update record itself. It is on trial when either says the
-firmware is new or waiting to be confirmed. When the chip finds no entry for the running firmware, the record alone
+running firmware and also reads both copies of the chip's update record itself. Of those two it goes by the one the
+chip's boot code would use: a copy counts only when its checksum is right and its firmware was not marked bad, and of
+two such copies the one with the higher number. A copy that was never written, or holds only zeros, says nothing. The
+wall is on trial when the chip's answer or that copy says the running firmware is new or waiting to be confirmed.
+When the chip finds no entry for the running firmware, the record alone
 decides; a fresh install over USB has one entry whose state was never set, and counts as settled. When the state cannot
 be read at all, the wall takes no key and no update, asks again every ten seconds, and connects again to ask for its key
 once the state is settled.
@@ -195,7 +207,9 @@ once the state is settled.
 The image itself is checked against the SHA-256 in the offer, and the offer is sealed, but the image is not signed by
 its builder: whoever holds the server can give the wall any firmware. Signed images are future work.
 
-**The button.** A hold of three seconds opens setup, as before. A wall with a key also reports one press and two quick
+**The button.** A hold of three seconds opens setup, as before. The wall reads the button from a timer every 5 ms, so
+a hold counts in full while the wall waits for a server that does not answer; setup then opens as soon as that wait
+ends, at most a few seconds later. A wall with a key also reports one press and two quick
 presses. When the display is off, any press turns it on. Otherwise one press skips to the next screen, which also ends
 an alert, and two presses turn the display off. An automation that keeps the display dark wins over the button. With
 the display switched on in the settings, a press then changes nothing and the log says so. With it switched off there,
@@ -278,7 +292,8 @@ One command, `pnpm verify`, runs everything that CI runs:
 - a test that walks one wall from 0.1.7 through an update, its trial, its key, a signed update, and a roll back;
 - a bench test that builds the wall's own main loop, network, update, and storage code against a stand-in for the chip
   and runs every start of the wall as a process against the real wall server: pairing, the key, signed reports, an
-  update with its trial and its roll back, finding the server, and the watchdog, on a clock that the test moves;
+  update with its trial and its roll back, finding the server, a hold of the button while no server answers, a stream
+  that stalls, and the watchdog, on a clock that the test moves;
 - a test that runs the script of the wall's setup page against a stand-in page, network, and clock;
 - a browser test of the dashboard against a real server.
 

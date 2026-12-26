@@ -488,12 +488,13 @@ describe('a wall that can hold a key', () => {
     expect(join({ caps: allCaps }).link).toBeUndefined();
     expect(real.wall.closed).toBe(0);
     if (real.link) hub.gone(id, real.link);
-    const copy = join({ caps: allCaps });
+    const copy = join({ caps: allCaps.filter((cap) => cap !== 'rle') });
     expect(copy.wall.of('K')).toEqual([]);
     expect(copy.wall.of('C')[0]?.readUInt8(0)).toBe(4);
     expect(hub.list()[0]).toMatchObject({ approved: false, moved: true, secured: false });
     const number = hub.list()[0]?.number ?? '';
     expect(Buffer.from(pairingPicture(number, true)).equals(Buffer.from(pairingPicture(number)))).toBe(false);
+    expect(copy.wall.picture).toEqual(Buffer.from(pairingPicture(number, true)));
     expect(notes.at(-1)).toBe('The wall "Office" wants to connect without its key.');
     access.changeWall(id, { name: 'Den' });
     expect(hub.list()[0]).toMatchObject({ approved: false });

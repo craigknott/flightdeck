@@ -8,7 +8,7 @@ void Feed::restart() {
   mask = 0; row = col = left = 0; run = op = half = low = 0;
   locked = proven = covered = awaiting = styled = false;
   gotTime = gotLight = gotOffer = gotStyle = gotKey = forget = false;
-  number = 0;
+  number = 0; words = 0;
 }
 
 void Feed::expect(const uint8_t proof[32], const uint8_t key_[KEY_BYTES]) {
@@ -25,7 +25,7 @@ int Feed::take(const uint8_t* data, size_t n) {
       head[have++] = data[i++];
       if (have < 3) continue;
       kind = head[0]; length = head[1] | head[2] << 8; done = have = 0;
-      if (locked && !proven && kind != 'A') return -1;
+      if (!kind || (locked && !proven && kind != 'A')) return -1;
       if (proven) {
         if (awaiting != (kind == 'M') || (awaiting && length != sizeof tag)) return -1;
         if (!awaiting && !(macStart(session, number) && macAdd(head, sizeof head))) return -1;
@@ -120,6 +120,7 @@ int Feed::finish() {
 }
 
 int Feed::apply(uint8_t k, uint16_t size) {
+  words++;
   if (k == 'F' || k == 'R') {
     if (!~mask) covered = true;
     pictures++;

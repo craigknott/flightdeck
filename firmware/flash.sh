@@ -274,6 +274,19 @@ if [[ -n "$stage_ota" ]]; then
     exit 1
   fi
   fw_version="$(tr -d '[:space:]' < "$version_file")"
+  if [[ ! "$fw_version" =~ ^[0-9A-Za-z._-]{1,23}$ ]]; then
+    echo "Error: ${version_file} must hold a version of 1 to 23 letters, digits, dots, dashes or underscores." >&2
+    exit 1
+  fi
+  built_size="$(file_size_bytes "$built_bin")"
+  if (( built_size < 100001 || built_size > 3342335 )); then
+    echo "Error: the built firmware is ${built_size} bytes. A wall takes 100001 to 3342335 bytes over Wi-Fi." >&2
+    exit 1
+  fi
+  if [[ "$(first_byte_hex "$built_bin")" != "e9" ]]; then
+    echo "Error: the built firmware does not start with the byte 0xE9." >&2
+    exit 1
+  fi
   mkdir -p "$stage_ota"
   stage_ota="$(cd "$stage_ota" && pwd)"
   tmp_bin="${stage_ota}/.firmware.bin.$$.tmp"

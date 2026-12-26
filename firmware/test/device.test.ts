@@ -590,6 +590,70 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     expect(flash().kept).not.toHaveProperty('key');
   });
 
+  it('goes to setup after a hold of three seconds, whenever that hold began while no server answered', async () => {
+    plain();
+    for (let late = 0; late < 8 * second; late += 500) {
+      const wall = await boot(true);
+      wall.order(`cut ${home.address} silent`);
+      await pass(wall, 8 * second + late);
+      expect(wall.state.setup).toBe(false);
+      wall.order('button down');
+      await pass(wall, 3200, 3200);
+      wall.order('button up');
+      await pass(wall, 6 * second);
+      expect([late, wall.state.setup]).toEqual([late, true]);
+      await wall.off();
+    }
+  });
+
+  it('tells how it started to the server that knows it, and not to one that only answered', async () => {
+    const starts = () =>
+      new URL(`http://wall${wires.last('/wall')?.target ?? ''}`).searchParams.get('starts');
+    const fake = await pretender('0123456789abcdef0123456789abcdef', image(0x36), lightMessage(100));
+    paired(home, fake.address);
+    home.hub.show(green);
+    const wall = await boot(true);
+    await pass(wall, 20 * second);
+    await wall.off();
+    expect(wires.paths(fake.port)).toContain('/wall 200');
+    keep(program(), state, { tower: home.address });
+    const again = await boot(true);
+    await pass(again, 5 * second);
+    await again.off();
+    expect(first(home)).toMatchObject({ secured: true });
+    expect(starts()).toHaveLength(2);
+    const third = await boot(true);
+    await pass(third, 5 * second);
+    expect(starts()).toHaveLength(1);
+  });
+
+  it('gives up a stream on which no whole message arrives for a minute, and keeps one on which they do', async () => {
+    const slow = await listen((_request, response) => {
+      response.useChunkedEncodingByDefault = false;
+      response.writeHead(200, { Connection: 'close' });
+      response.write(Buffer.from([0x46, 0x08, 0x40, ...Array.from({ length: 8 }, () => 0xff)]));
+      const drip = setInterval(() => response.write(Buffer.from([0])), 5 * second);
+      response.on('close', () => clearInterval(drip));
+    });
+    keep(program(), state, { ssid: 'home', tower: slow.address, proven: '1' });
+    const opened = () => wires.paths(slow.port).filter((path) => path.startsWith('/wall'));
+    const wall = await boot(true);
+    await pass(wall, 50 * second);
+    expect(opened()).toEqual(['/wall 200']);
+    await pass(wall, 30 * second);
+    expect(opened()).toEqual(['/wall 200', '/wall 200']);
+    await wall.off();
+    home.access.approveWall(id, 'Office', '127.0.0.1');
+    home.hub.show(green);
+    keep(program(), state, { tower: home.address });
+    const well = await boot(true);
+    await pass(well, 10 * second);
+    const before = streams().length;
+    await pass(well, 3 * minute);
+    expect(first(home)).toMatchObject({ connected: true });
+    expect(streams()).toHaveLength(before);
+  });
+
   it('never prints its key, in any state it goes through', async () => {
     plain();
     home.access.approveWall(id, 'Office', '127.0.0.1');

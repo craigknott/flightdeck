@@ -39,7 +39,8 @@ Flightdeck is designed to run on a trusted home network (optionally reached away
     `/firmware.bin` with HMAC-SHA256 over a one-time server challenge or a growing counter, and shows nothing until
     the server has proved the same key. After that proof every message of the stream carries a 16-byte HMAC tag over
     its position and its bytes, and the wall acts on nothing whose tag is wrong, so the stream cannot be changed,
-    replayed, or reordered. Firmware offers arrive sealed with the key of the connection. The key is issued on
+    replayed, or reordered. Someone on the path can still cut it or hold it back; the wall ends a connection on which
+    no whole message arrives for a minute and shows its own clock. Firmware offers arrive sealed with the key of the connection. The key is issued on
     approval, a new one each time, over the unencrypted LAN connection (trust on first use): someone who can read
     your network traffic at that moment could copy it. Hiding it would need a public-key exchange, which this
     firmware does not carry. Once a wall has signed, the server no longer trusts its ID or address without a

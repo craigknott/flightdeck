@@ -579,7 +579,8 @@ export class Deck extends EventEmitter<DeckEvents> {
   }
 
   removeWall(id: string): void {
-    this.access.removeWall(id);
+    if (this.hub.lostKey(id)) this.hub.dismiss(id);
+    else this.access.removeWall(id);
   }
 
   listMedia(): MediaInfo[] {

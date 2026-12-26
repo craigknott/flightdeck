@@ -3,12 +3,11 @@
 
 enum Boot { SETTLED, TRYING, UNSURE };
 enum Lookup { ANSWERED, NO_ENTRY, NOT_OTA, FAILED };
-enum Found { NEEDS_PROOF, NEEDS_CONSENT };
 enum Link { LINK_STAYS, LINK_SILENT, LINK_UNPROVEN };
 enum Step { USE_ADDRESS, PROVE_LATER, ASK_OWNER, NO_SERVER_FOUND };
 enum Trouble { FINE, UNREACHABLE, TOO_BUSY, REFUSED, UNPAIRED };
 
-constexpr uint32_t RECORD_BYTES = 32, RECORD_BLANK = 0xFFFFFFFFu, IMAGE_NEW = 0, IMAGE_PENDING = 1, IMAGE_ABORTED = 4, IMAGE_UNSET = 0xFFFFFFFFu;
+constexpr uint32_t RECORD_BYTES = 32, RECORD_BLANK = 0xFFFFFFFFu, IMAGE_NEW = 0, IMAGE_PENDING = 1, IMAGE_INVALID = 3, IMAGE_ABORTED = 4, IMAGE_UNSET = 0xFFFFFFFFu;
 constexpr int MISSES_TO_SEEK = 6, MISSES_MOST = 1000;
 
 inline uint32_t recordWord(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
@@ -17,17 +16,29 @@ inline bool imagePending(uint32_t state) { return state == IMAGE_NEW || state ==
 
 inline bool imageKnown(uint32_t state) { return state <= IMAGE_ABORTED || state == IMAGE_UNSET; }
 
+inline uint32_t recordSum(const uint8_t* p) {
+  uint32_t sum = 0;
+  for (int i = 0; i < 4; i++) {
+    sum ^= p[i];
+    for (int bit = 0; bit < 8; bit++) sum = sum & 1 ? sum >> 1 ^ 0xEDB88320u : sum >> 1;
+  }
+  return ~sum;
+}
+
+inline bool recordLive(const uint8_t* p) {
+  uint32_t state = recordWord(p + 24);
+  return recordWord(p) != RECORD_BLANK && state != IMAGE_INVALID && state != IMAGE_ABORTED && recordWord(p + 28) == recordSum(p);
+}
+
 inline Boot bootFromRecord(bool read, const uint8_t* first, const uint8_t* second, uint32_t slot, uint32_t slots) {
   if (!read || !slots || slot >= slots) return UNSURE;
-  const uint8_t* entries[2] = {first, second};
-  bool odd = false;
-  for (int i = 0; i < 2; i++) {
-    uint32_t sequence = recordWord(entries[i]), state = recordWord(entries[i] + 24);
-    if (sequence == RECORD_BLANK || (sequence - 1) % slots != slot) continue;
-    if (imagePending(state)) return TRYING;
-    if (!imageKnown(state)) odd = true;
-  }
-  return odd ? UNSURE : SETTLED;
+  bool one = recordLive(first), two = recordLive(second);
+  if (!one && !two) return SETTLED;
+  const uint8_t* chosen = one && two ? (recordWord(second) > recordWord(first) ? second : first) : one ? first : second;
+  uint32_t state = recordWord(chosen + 24);
+  if ((recordWord(chosen) - 1) % slots != slot) return SETTLED;
+  if (imagePending(state)) return TRYING;
+  return imageKnown(state) ? SETTLED : UNSURE;
 }
 
 inline Boot bootState(Lookup lookup, uint32_t state, Boot record) {
@@ -101,18 +112,16 @@ inline Command nextCommand(bool gotKey, bool forget, bool gotOffer) {
   return gotKey ? TAKE_KEY : NO_COMMAND;
 }
 
-inline Found foundNeeds(bool keyed) { return keyed ? NEEDS_PROOF : NEEDS_CONSENT; }
-
 inline bool serverKnowsUs(bool signedIn, bool proven, bool styled, bool pending, bool pictured, bool atSaved) {
   if (signedIn) return proven;
   if (!atSaved) return false;
   return styled ? !pending : pictured;
 }
 
-constexpr uint32_t QUIET_MOST = 15000, PROOF_MOST = 6000;
+constexpr uint32_t QUIET_MOST = 15000, PROOF_MOST = 6000, WORD_MOST = 60000;
 
-inline Link linkStep(bool signedIn, bool proven, uint32_t quiet, uint32_t open) {
-  if (quiet > QUIET_MOST) return LINK_SILENT;
+inline Link linkStep(bool signedIn, bool proven, uint32_t quiet, uint32_t open, uint32_t wordless) {
+  if (quiet > QUIET_MOST || wordless > WORD_MOST) return LINK_SILENT;
   if (signedIn && !proven && open > PROOF_MOST) return LINK_UNPROVEN;
   return LINK_STAYS;
 }
