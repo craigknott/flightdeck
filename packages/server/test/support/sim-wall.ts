@@ -60,6 +60,7 @@ export class SimWall {
   session: Buffer | undefined;
   proof: Buffer | undefined;
   counter = 0;
+  at: string | undefined;
   private socket: Socket | undefined;
 
   constructor(port: number, id: string, version: string) {
@@ -79,7 +80,8 @@ export class SimWall {
     this.session = keys.session;
     this.proof = keys.proof;
     this.counter = 0;
-    return signTarget(this.key, `${plain}&n=${nonce}&wn=${wallNonce}`);
+    const named = this.at === undefined ? '' : `&at=${this.at}`;
+    return signTarget(this.key, `${plain}&n=${nonce}&wn=${wallNonce}${named}`);
   }
 
   async open(caps?: string, exact?: string): Promise<Feed> {

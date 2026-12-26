@@ -480,9 +480,9 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   }
 
   private enrol(known: Known): void {
-    const { link, hello, verified, keyed } = known;
+    const { link, hello, verified, keyed, offered } = known;
     const { keys, access, note } = this.options;
-    if (!keys || !link || verified || keyed || hello.caps?.includes('hmac') !== true) return;
+    if (!keys || !link || verified || keyed || offered || hello.caps?.includes('hmac') !== true) return;
     const wall = access.wall(hello.id);
     if (!wall || wall.secured || wall.address === null || wall.address !== hello.address) return;
     try {

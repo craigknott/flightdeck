@@ -136,6 +136,13 @@ answer is not proof of who answered, so the wall holds a found address to these 
   from another one. With two Flightdeck servers on one network, check the address before you confirm it.
 - A wall with a key looks again by itself when its saved address stops answering for about 20 seconds, which survives
   a new address from DHCP. It saves a found address only after that server proved the key.
+- At an address that it has not saved, the wall writes that address into the request it signs (`&at=<address>`). The
+  server answers `401` unless that is the address the request arrived at. So a machine that only passes the wall's
+  requests on to the real server cannot get its own address saved. A server behind a port forward is reached at an
+  address that is not its own; there the wall does not follow it by itself, and you type the new address on the setup
+  page.
+- When the saved address is silent and another server answers that holds no key for this wall, the wall says "New
+  server: hold button" on its clock screen. It still saves nothing by itself: you pair it again on the setup page.
 - A key and new firmware are taken only from the saved server.
 
 **The key.** Each wall gets its own random key of 32 bytes. The server keeps it in `secrets.json`, the wall in its
@@ -153,8 +160,11 @@ flash. Neither side ever logs it, and the API never returns it.
 5. `/alive`, `/button`, and `/firmware.bin` carry a counter and a signature made with the key of the connection. The
    counter must grow, so a copied request is worth nothing. Offers of firmware come sealed with that key.
 
-A wall gets its key with the message `K` when the owner has approved it at the address it connects from. Each time the
-server sends `K` it is a new key, and the one before is worth nothing. The key itself crosses the network unprotected
+A wall gets its key with the message `K` when the owner has approved it at the address it connects from, and no update
+that the owner asked for is waiting for it. An update goes first: the server holds the key back until the wall runs
+that firmware or the owner takes the update back, and a wall that hears an offer and a key together acts on the offer.
+So firmware that cannot use its key can be replaced: ask for the update, pair the wall again, and approve it. Each time
+the server sends `K` it is a new key, and the one before is worth nothing. The key itself crosses the network unprotected
 that one time (trust on first use); a key exchange that hides it would need public-key code that this firmware does
 not carry. From
 its first signed request on, the server trusts that wall only by its signature. A wall that then connects without one,
@@ -165,7 +175,11 @@ server again** on the setup page. Removing a wall in the dashboard tells it to f
 Firmware on trial does not ask for a key. The trial starts with an update. The new firmware stays once the wall has heard
 the server for five minutes; if it does not hear the server for six minutes, or crashes, the chip starts the old
 firmware again. Only when the new firmware stays does it connect again and enrol, so a
-wall that rolls back to 0.1.7 never holds a key that firmware cannot use. The wall asks the chip for the state of the
+wall that rolls back to 0.1.7 never holds a key that firmware cannot use. A wall can hold a key from an earlier time
+on this firmware that its server has since deleted. When its saved server answers that it holds no key for the wall,
+the wall counts that as hearing the server: the firmware stays and the wall shows "Not paired", where a roll back would
+leave it on 0.1.7 refusing this version. A refused signature does not count, so firmware that signs wrongly still goes
+back. The wall asks the chip for the state of the
 running firmware and also reads both copies of the chip's update record itself. It is on trial when either says the
 firmware is new or waiting to be confirmed. When the chip finds no entry for the running firmware, the record alone
 decides; a fresh install over USB has one entry whose state was never set, and counts as settled. When the state cannot

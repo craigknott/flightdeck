@@ -3,6 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   buildAnnouncement,
@@ -389,6 +390,9 @@ describe('what the wall writes by itself', () => {
       'Server unreachable',
       'Waiting for approval',
       'Not paired: hold button',
+      'New server: hold button',
+      'New server found',
+      'Not paired',
       'Wi-Fi down',
       'Server busy',
       'Server refused',
@@ -429,6 +433,22 @@ describe('the rest of the firmware', () => {
   it('has a version that a 0.1.7 wall accepts in an offer', () => {
     expect(wallVersion()).toMatch(/^[0-9A-Za-z._-]{1,23}$/);
     expect(wallVersion()).not.toBe('0.1.7');
+  });
+
+  it('still holds the parser of 0.1.7 exactly as it was copied', () => {
+    const frozen = fileURLToPath(new URL('./legacy-0.1.7/', import.meta.url));
+    const hashes = readdirSync(frozen)
+      .sort()
+      .map((name) => {
+        const text = readFileSync(join(frozen, name), 'latin1').replaceAll('\r\n', '\n');
+        return `${name} ${createHash('sha256').update(text, 'latin1').digest('hex')}`;
+      });
+    expect(hashes).toEqual([
+      'feed.cpp 48c233db015c5926116b5463581120a79bea5df6d60bc0fb477a167ade78cad0',
+      'feed.h 52958b1e79fc40e4ef55c112c0c818c258aa09c4169ac761d3ad69e596ec096f',
+      'words.cpp 3f8987f3e169193b1470c1fba2c781f71c751c76d4fbb2a32cdda52fc331be7e',
+      'words.h a8b43fc501cc13276c166df5761469fbefee88e8b0e0e1f80fc5a9212d05e285',
+    ]);
   });
 
   it("names no file like a header of the chip's own software, whatever the case of its letters", () => {
@@ -746,6 +766,34 @@ describe('what the wall decides by itself', () => {
       '1 ask 0',
       '1 none 0',
     ]);
+  });
+
+  it('counts a server that says it holds no key for the wall as heard during a trial, only at the saved address', () => {
+    const hears = rows('hears');
+    expect(hears).toHaveLength(20);
+    expect(hears.filter((line) => line.endsWith(' 1'))).toEqual(['unpaired 11 1']);
+    expect(hears).toContain('unpaired 01 0');
+    expect(hears).toContain('unpaired 10 0');
+    expect(hears).toContain('fine 11 0');
+  });
+
+  it('asks the owner to pair again when its server refuses its key, or when it is gone and another server answers that has none', () => {
+    expect(rows('hint')).toEqual([
+      'fine 0 0',
+      'fine 1 0',
+      'unreachable 0 0',
+      'unreachable 1 1',
+      'busy 0 0',
+      'busy 1 0',
+      'refused 0 0',
+      'refused 1 0',
+      'unpaired 0 1',
+      'unpaired 1 1',
+    ]);
+  });
+
+  it('names the address it dialled inside what it signs only at a server it has not saved', () => {
+    expect(rows('names')).toEqual(['00 0', '01 0', '10 1', '11 0']);
   });
 
   it('reads the answer of the server to its request as fine, unreachable, busy, unpaired or refused', () => {

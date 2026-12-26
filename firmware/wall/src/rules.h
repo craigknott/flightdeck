@@ -81,6 +81,12 @@ inline Step setupStep(bool answers, bool found, bool keyed) {
 
 inline bool mayForget(bool fresh, Step step) { return fresh && step == USE_ADDRESS; }
 
+inline bool trialHears(Trouble opened, bool noKeyThere, bool atSaved) { return opened == UNPAIRED && noKeyThere && atSaved; }
+
+inline bool namesAddress(bool keyed, bool atSaved) { return keyed && !atSaved; }
+
+inline bool pairHint(Trouble trouble, bool strangerFound) { return trouble == UNPAIRED || (strangerFound && trouble == UNREACHABLE); }
+
 inline Found foundNeeds(bool keyed) { return keyed ? NEEDS_PROOF : NEEDS_CONSENT; }
 
 inline bool serverKnowsUs(bool signedIn, bool proven, bool styled, bool pending, bool pictured, bool atSaved) {

@@ -469,6 +469,11 @@ describe('a wall that holds a key', () => {
   const tagged = (messages: readonly Uint8Array[], first = 0) =>
     Buffer.concat(messages.flatMap((message, index) => [message, tagOf(message, first + index)]));
   const light = lightMessage(30);
+  const oneBitOff = (bytes: Uint8Array, at: number) => {
+    const changed = Buffer.from(bytes);
+    changed.writeUInt8(changed.readUInt8(at) ^ 1, at);
+    return changed;
+  };
 
   it('shows pictures once the server has proved that it holds the key too', () => {
     const stream = Buffer.concat([proof, tagged([light, pictureNow])]);
@@ -653,9 +658,29 @@ describe('a wall that holds a key', () => {
         Buffer.concat([seal(locked.session, 'U', offerText(offer)).subarray(0, 40), Buffer.from('9')]),
       ),
     ],
+    [
+      'a seal whose last byte is wrong',
+      sealedMessage(oneBitOff(seal(locked.session, 'U', offerText(offer)), 31)),
+    ],
+    [
+      'a seal whose seventeenth byte is wrong',
+      sealedMessage(oneBitOff(seal(locked.session, 'U', offerText(offer)), 16)),
+    ],
   ])('ends the connection on a command sealed with %s', (_, bad) => {
     const { told } = readByTheWall([Buffer.concat([proof, tagged([bad, pictureNow])])], 4, 'current', locked);
     expect(told).toMatchObject({ broken: 1, proven: 1, offers: 0, pictures: 0, offer: false });
+  });
+
+  it('takes the word to forget its key only when it comes with nothing else', () => {
+    const wordy = sealedMessage(seal(locked.session, 'K', Buffer.from([1])));
+    const whole = sealedMessage(seal(locked.session, 'K', Buffer.alloc(32, 5)));
+    const { told } = readByTheWall(
+      [Buffer.concat([proof, tagged([wordy, whole, pictureNow])])],
+      6,
+      'current',
+      locked,
+    );
+    expect(told).toMatchObject({ broken: 0, forgets: 0, keys: 0, pictures: 1 });
   });
 
   it('skips a sealed command that is too long to hold, and reads on', () => {

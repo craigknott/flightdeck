@@ -53,7 +53,9 @@ Flightdeck is designed to run on a trusted home network (optionally reached away
 - **Network discovery:** The server announces `_flightdeck._tcp` and its wall port by mDNS on private interfaces only,
   and answers queries only from its own subnets, on the interface of that subnet and no other. Turn it off with `--no-mdns` or `FLIGHTDECK_MDNS=0`. An mDNS
   answer proves nothing, so setup never writes a found address over a typed one. A wall with a key saves a found
-  address only after the server proved the key. A wall without a key looks only during setup and saves a found
+  address only after the server proved the key, and it signs the address it dialled into that request: the server
+  refuses a request that arrived at another address, so a machine that relays the wall to the real server cannot get
+  its own address saved. A wall without a key looks only during setup and saves a found
   address only after the owner confirmed it on the setup page; it takes a key and firmware only from its saved
   server. That confirmation is trust on first use: on a network where someone else announces a Flightdeck server,
   check the address before you confirm it, or type your own.

@@ -81,6 +81,10 @@ function reportOf(params: URLSearchParams): WallReport {
   };
 }
 
+function reached(req: IncomingMessage): string {
+  return `${normalizeAddress(req.socket.localAddress)}:${String(req.socket.localPort)}`;
+}
+
 function handleStream(
   req: IncomingMessage,
   res: ServerResponse,
@@ -100,6 +104,11 @@ function handleStream(
     return;
   }
   const params = paramsOf(entry?.signed ?? target);
+  const dialled = entry ? params.get('at') : null;
+  if (dialled !== null && dialled !== reached(req)) {
+    reply(res, 401, 'unauthorized');
+    return;
+  }
   const caps = parseCaps(params.get('caps'));
   const version = parseVersion(params.get('v'));
   const signal = parseIntParam(params.get('rssi'), -200, 0);

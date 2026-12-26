@@ -192,6 +192,30 @@ describe('the wall server and a wall with a key', () => {
     expect(hub.list().map((known) => known.id)).toEqual([id]);
   });
 
+  it('lets a wall with a key in at an address it names only when that is the address it reached', async () => {
+    await enrol();
+    wall.at = `127.0.0.1:${port}`;
+    const direct = await wall.open(caps);
+    expect(direct.status).toBe(200);
+    await direct.close();
+    for (const elsewhere of [`192.168.7.99:${port}`, `127.0.0.1:${port + 1}`, '127.0.0.1', '']) {
+      wall.at = elsewhere;
+      const relayed = await wall.open(caps);
+      expect(relayed.status).toBe(401);
+      expect(relayed.headers).toMatchObject({ connection: 'close', 'content-length': '12' });
+      await relayed.close();
+    }
+    wall.at = undefined;
+    const plain = await wall.open(caps);
+    expect(plain.status).toBe(200);
+    await plain.close();
+    const unsigned = new SimWall(port, 'ffffff', '0.2.0');
+    access.approveWall('ffffff', 'Hall', null);
+    const open = await unsigned.open(caps, '/wall?id=ffffff&v=0.2.0&caps=rle,state&at=192.168.7.99:1');
+    expect(open.status).toBe(200);
+    unsigned.drop();
+  });
+
   it('takes reports and button presses only with the signature of the connection', async () => {
     await enrol();
     const pressed: number[] = [];
@@ -248,6 +272,21 @@ describe('the wall server and a wall with a key', () => {
     expect((await rawGet(port, `${path.slice(0, -64)}${'0'.repeat(64)}`)).status).toBe(401);
   });
 
+  it('serves no firmware to a signed request once the owner took the update back', async () => {
+    putFirmware(folder, '0.3.0', image(0x44));
+    await enrol();
+    access.changeWall(id, { update: '0.3.0' });
+    const feed = await wall.open(caps);
+    await feed.until(() => wall.unsealed(feed).length === 1);
+    access.changeWall(id, { update: null });
+    expect((await rawGet(port, wall.sign(`/firmware.bin?id=${id}`))).status).toBe(403);
+    await feed.close();
+    await pause(30);
+    expect((await rawGet(port, wall.sign(`/firmware.bin?id=${id}`))).status).toBe(403);
+    access.changeWall(id, { update: '0.3.0' });
+    expect((await rawGet(port, wall.sign(`/firmware.bin?id=${id}`))).status).toBe(403);
+  });
+
   it('leaves a wall without a key exactly as before: unsigned stream, reports by address, firmware by address', async () => {
     const bytes = image(0x55);
     putFirmware(folder, '0.2.0', bytes);
@@ -274,6 +313,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
   let dataDir: string;
   let pluginsDir: string;
   let running: RunningServer | undefined;
+  let clock: number | undefined;
 
   const start = () =>
     startServer({
@@ -284,6 +324,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
       wallPort: 0,
       wallHost: '127.0.0.1',
       passwordCost: 1024,
+      now: () => clock ?? Date.now(),
     });
 
   beforeEach(() => {
@@ -296,6 +337,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
   afterEach(async () => {
     await running?.close();
     running = undefined;
+    clock = undefined;
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -346,14 +388,19 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     expect(deck.access.wall(id)).toMatchObject({ secured: true, address: '127.0.0.1' });
 
     expect(deck.vault.settings.display.on).toBe(true);
+    clock = Date.now();
     expect((await wall.get(`/button?id=${id}&e=2`)).status).toBe(200);
     await signed.until(() => !deck.vault.settings.display.on);
+    clock += 299;
     expect((await wall.get(`/button?id=${id}&e=1`)).status).toBe(200);
     await pause(60);
     expect(deck.vault.settings.display.on).toBe(false);
-    await pause(300);
+    for (let waited = 0; deck.state().display.on && waited < 200; waited += 1) await pause(10);
+    expect(deck.state().display.on).toBe(false);
+    clock += 1;
     expect((await wall.get(`/button?id=${id}&e=1`)).status).toBe(200);
     await signed.until(() => deck.vault.settings.display.on);
+    clock = undefined;
     expect(JSON.parse(secrets())).toEqual({ '@walls': { [id]: key } });
 
     putFirmware(deck.folder.firmware, '0.3.0', image(0x31));
@@ -519,6 +566,40 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     expect(keys()).toEqual({});
     expect(deck.access.wall(id)).toMatchObject({ secured: false, address: '192.168.7.99' });
     expect((await rawGet(running.wallPort, `/challenge?id=${id}`)).status).toBe(404);
+  }, 30_000);
+
+  it('gives no key while an update that the owner asked for is on offer, so that the update comes first', async () => {
+    running = await start();
+    const { deck } = running;
+    deck.approveWall(id, 'Office', '127.0.0.1');
+    putFirmware(deck.folder.firmware, '0.3.0', image(0x31));
+    deck.updateWall(id, { update: '0.3.0' });
+    const wall = new SimWall(running.wallPort, id, '0.2.0');
+    const first = await wall.open(caps);
+    await first.until(() => first.of('U').length === 1);
+    await pause(50);
+    expect(first.of('K')).toEqual([]);
+    expect((await rawGet(running.wallPort, `/challenge?id=${id}`)).status).toBe(404);
+    await first.close();
+    await pause(30);
+
+    wall.version = '0.3.0';
+    const updated = await wall.open(caps);
+    await updated.until(() => updated.of('K').length === 1);
+    expect(updated.of('U')).toEqual([]);
+    await updated.close();
+    await pause(30);
+
+    deck.approveWall(id, 'Office', '127.0.0.1');
+    const other = new SimWall(running.wallPort, id, '0.2.0');
+    deck.updateWall(id, { update: '0.3.0' });
+    const waits = await other.open(caps);
+    await waits.until(() => waits.of('U').length === 1);
+    await pause(50);
+    expect(waits.of('K')).toEqual([]);
+    deck.updateWall(id, { update: null });
+    await waits.until(() => waits.of('K').length === 1);
+    await waits.close();
   }, 30_000);
 
   it('gives no key to a wall approved for any address until the owner approves the address it connects from', async () => {

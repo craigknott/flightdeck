@@ -41,7 +41,7 @@ static String serving;
 static Trouble trouble = FINE;
 static int misses = 0;
 static uint32_t lastSeek = 0, counter = 0, opened = 0;
-static bool signedIn = false, askedKey = false;
+static bool signedIn = false, askedKey = false, noKeyThere = false, stranger = false;
 static uint8_t sessionKey[KEY_BYTES];
 
 static void say(const char* title, const String& line1, const String& line2, uint16_t color, uint32_t ms = 0) {
@@ -98,7 +98,7 @@ static void drawSetup() {
 }
 
 static void enterSetup(Why w) {
-  bool again = trouble == UNPAIRED;
+  bool again = pairHint(trouble, stranger);
   server.stop();
   mode = SETUP; why = w; since = lastTry = millis();
   phoneLeft = false;
@@ -112,7 +112,7 @@ static void enterSetup(Why w) {
 static void enterLive() {
   portalStop();
   mode = LIVE; since = lastWifi = lastData = millis(); lastTry = 0;
-  serving = saved.server; trouble = FINE; misses = 0; lastSeek = 0; signedIn = false; pressed = NO_PRESS;
+  serving = saved.server; trouble = FINE; misses = 0; lastSeek = 0; signedIn = false; stranger = false; pressed = NO_PRESS;
   Serial.printf("on %s as %s\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
 }
 
@@ -226,6 +226,7 @@ static Trouble openFeed(const String& address) {
   char path[SIGNED_MOST], id[8], mine[20];
   uint8_t key[KEY_BYTES], proof[32], session[KEY_BYTES];
   bool keyed = storeKey(key);
+  noKeyThere = false;
   snprintf(id, sizeof id, "%06x", wallId());
   int n = snprintf(path, sizeof path, "/wall?id=%s&v=%s&rssi=%d&heap=%u&starts=%s&caps=%s", id, FW_VERSION, (int)WiFi.RSSI(), (unsigned)ESP.getFreeHeap(), storeNote("why").c_str(), capsFor(keyed, updateState()));
   if (n < 0 || (size_t)n >= sizeof path) return UNREACHABLE;
@@ -234,10 +235,12 @@ static Trouble openFeed(const String& address) {
     char ask[32];
     snprintf(ask, sizeof ask, "/challenge?id=%s", id);
     int code = netGet(address, ask, &nonce, 32);
-    if (code == 404) return UNPAIRED;
+    if (code == 404) { noKeyThere = true; return UNPAIRED; }
     if (code != 200 || nonce.length() != 32 || !isHex(nonce.c_str(), 32)) return code > 0 ? REFUSED : UNREACHABLE;
     snprintf(mine, sizeof mine, "%08x%08x", (unsigned)esp_random(), (unsigned)esp_random());
-    snprintf(path + n, sizeof path - n, "&n=%s&wn=%s", nonce.c_str(), mine);
+    bool named = namesAddress(keyed, address == saved.server);
+    int more = snprintf(path + n, sizeof path - n, "&n=%s&wn=%s%s%s", nonce.c_str(), mine, named ? "&at=" : "", named ? address.c_str() : "");
+    if (more < 0 || (size_t)(n + more) >= sizeof path) return UNREACHABLE;
     if (!signTarget(key, path, sizeof path) || !sessionKeys(key, id, nonce.c_str(), mine, proof, session)) return UNREACHABLE;
   }
   Trouble result = troubleFor(netOpen(server, address, path, 4000));
@@ -260,11 +263,15 @@ static void keepServer() {
 static void seekServer() {
   String found[FOUND_MOST];
   int n = netFind(found, busy);
+  bool strange = false;
   for (int i = 0; i < n; i++) {
     if (found[i] == serving) continue;
     esp_task_wdt_reset();
-    if (openFeed(found[i]) == FINE) { serving = found[i]; trouble = FINE; misses = 0; return; }
+    Trouble result = openFeed(found[i]);
+    if (result == FINE) { serving = found[i]; trouble = FINE; misses = 0; stranger = false; return; }
+    if (result == UNPAIRED) strange = true;
   }
+  stranger = strange;
 }
 
 static void dropFeed() {
@@ -278,9 +285,10 @@ static void drawAway(uint32_t now) {
   bool wifi = WiFi.status() == WL_CONNECTED;
   bool waiting = (trouble == TOO_BUSY || trouble == REFUSED) && (feed.style & STYLE_PENDING);
   bool known = feed.epoch != 0;
-  const char* status = !wifi ? "Wi-Fi down" : trouble == UNPAIRED ? (known ? "Not paired: hold button" : "Not paired") : waiting ? (known ? "Waiting for approval" : "Not approved") : trouble == TOO_BUSY ? "Server busy" : trouble == REFUSED ? "Server refused" : known ? "Server unreachable" : "No server";
-  String line1 = !wifi ? saved.ssid : trouble == UNPAIRED ? String("Hold the button 3 s") : waiting ? String("Approve this wall") : serving;
-  const char* line2 = !wifi ? wifiTrouble(reason) : trouble == UNPAIRED ? "to pair it again" : waiting ? "in Flightdeck" : "Looking for Flightdeck";
+  bool unpaired = trouble == UNPAIRED, hint = pairHint(trouble, stranger);
+  const char* status = !wifi ? "Wi-Fi down" : unpaired ? (known ? "Not paired: hold button" : "Not paired") : hint ? (known ? "New server: hold button" : "New server found") : waiting ? (known ? "Waiting for approval" : "Not approved") : trouble == TOO_BUSY ? "Server busy" : trouble == REFUSED ? "Server refused" : known ? "Server unreachable" : "No server";
+  String line1 = !wifi ? saved.ssid : hint ? String("Hold the button 3 s") : waiting ? String("Approve this wall") : serving;
+  const char* line2 = !wifi ? wifiTrouble(reason) : hint ? "to pair it again" : waiting ? "in Flightdeck" : "Looking for Flightdeck";
   screenAway(canvas, (int64_t)feed.epoch + feed.zone + (now - clockAt) / 1000, known, feed.style, status, line1.c_str(), line2);
   panelShow(canvas);
   fromServer = false;
@@ -321,12 +329,6 @@ static void runLive() {
     }
     if (shouldAskAgain(signedIn, askedKey, updateState())) { dropFeed(); lastTry = 0; return; }
     if (feed.gotLight) { feed.gotLight = false; panelLight(feed.light); }
-    if (feed.gotKey) {
-      feed.gotKey = false;
-      uint8_t unused[KEY_BYTES];
-      if (feed.forget) { storeKeyClear(); dropFeed(); lastTry = 0; return; }
-      if (mayEnrol(storeKey(unused), updateState(), serving == saved.server) && storeKeySet(feed.key)) { keepServer(); dropFeed(); lastTry = 0; return; }
-    }
     if (feed.gotOffer) {
       feed.gotOffer = false;
       if (updateWanted(feed.offer, serving == saved.server)) {
@@ -338,6 +340,12 @@ static void runLive() {
         dropFeed(); lastTry = 0; fromServer = false;
         return;
       }
+    }
+    if (feed.gotKey) {
+      feed.gotKey = false;
+      uint8_t unused[KEY_BYTES];
+      if (feed.forget) { storeKeyClear(); dropFeed(); lastTry = 0; return; }
+      if (mayEnrol(storeKey(unused), updateState(), serving == saved.server) && storeKeySet(feed.key)) { keepServer(); dropFeed(); lastTry = 0; return; }
     }
     if (pressed != NO_PRESS) { tellButton(pressed); pressed = NO_PRESS; }
     Link link = linkStep(signedIn, feed.proven, now - lastData, now - opened);
@@ -360,6 +368,7 @@ static void runLive() {
     uint8_t unused[KEY_BYTES];
     bool keyed = storeKey(unused);
     trouble = serving.length() ? openFeed(serving) : UNREACHABLE;
+    if (trialHears(trouble, noKeyThere, serving == saved.server)) updateWorks();
     misses = missesAfter(misses, trouble, keyed);
     if (shouldSeek(keyed, misses, serving.length(), !lastSeek || millis() - lastSeek > 30000)) { seekServer(); lastSeek = millis() ? millis() : 1; }
     lastTry = millis();

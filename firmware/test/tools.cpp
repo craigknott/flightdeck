@@ -96,6 +96,11 @@ int main(int count, char** words) {
     for (int fresh = 0; fresh < 2; fresh++) {
       for (int step = 0; step < 4; step++) std::printf("forget %d %s %d\n", fresh, steps[step], mayForget(fresh, static_cast<Step>(step)));
     }
+    for (int trouble = 0; trouble < 5; trouble++) {
+      for (int bits = 0; bits < 4; bits++) std::printf("hears %s %d%d %d\n", troubles[trouble], bits >> 1 & 1, bits & 1, trialHears(static_cast<Trouble>(trouble), bits >> 1 & 1, bits & 1));
+      for (int found = 0; found < 2; found++) std::printf("hint %s %d %d\n", troubles[trouble], found, pairHint(static_cast<Trouble>(trouble), found));
+    }
+    for (int bits = 0; bits < 4; bits++) std::printf("names %d%d %d\n", bits >> 1 & 1, bits & 1, namesAddress(bits >> 1 & 1, bits & 1));
     static const int codes[] = {-1, 0, 200, 204, 301, 401, 403, 404, 500, 503};
     for (int code : codes) std::printf("code %d %s\n", code, troubles[troubleFor(code)]);
     static const int counts[] = {0, 5, 6, 999, 1000};

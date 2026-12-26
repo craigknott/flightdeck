@@ -179,7 +179,8 @@ shows before you confirm it, because it offers the first one that answers. A ser
 
 If a wall shows **Not paired**, its server no longer has its key (for example after `secrets.json` was lost). Hold the
 wall's button for three seconds, join `Flightdeck-Setup`, tick **Pair with the server again**, and approve the wall once
-more.
+more. A wall that shows **New server: hold button** found a Flightdeck server at another address that has no key for
+it; the steps are the same.
 
 ## Remote access with Tailscale
 

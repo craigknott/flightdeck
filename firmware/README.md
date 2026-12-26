@@ -123,6 +123,12 @@ The wall has a key that the server does not know, for example after the server's
 button for three seconds, join `Flightdeck-Setup`, tick **Pair with the server again**, and approve the wall in the
 dashboard. Removing a connected wall in the dashboard clears its key for you.
 
+The wall says "New server: hold button" when its own server is silent and another Flightdeck server on the network
+answers that has no key for it, for example a new installation on another computer. The steps are the same.
+
+A wall that was on 0.2.0 before, went back to 0.1.7, and is updated again can still hold its old key. It keeps the new
+firmware and says "Not paired"; pair it again as above.
+
 ## 4. Restore stock firmware
 
 To roll back to your original stock firmware at any time:
