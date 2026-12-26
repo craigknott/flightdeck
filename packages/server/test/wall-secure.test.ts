@@ -1,0 +1,388 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import type { Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { Access } from '../src/access.ts';
+import { FirmwareStore, minFirmwareOfferBytes } from '../src/firmware.ts';
+import { WallHub } from '../src/hub.ts';
+import { type RunningServer, startServer } from '../src/index.ts';
+import { newWallKey, signTarget } from '../src/wall-auth.ts';
+import { createWallServer } from '../src/wall-server.ts';
+import { CrashDisk } from './support/crash-disk.ts';
+import { rawGet, SimWall } from './support/sim-wall.ts';
+
+const id = '0a1b2c';
+const caps = 'rle,state,btn,hmac';
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function image(fill: number): Buffer {
+  const bytes = Buffer.alloc(minFirmwareOfferBytes, fill);
+  bytes[0] = 0xe9;
+  return bytes;
+}
+
+function putFirmware(folder: string, version: string, bytes: Buffer): void {
+  writeFileSync(join(folder, 'VERSION'), `${version}\n`);
+  writeFileSync(join(folder, 'firmware.bin'), bytes);
+}
+
+describe('the wall server and a wall with a key', () => {
+  let folder: string;
+  let access: Access;
+  let firmware: FirmwareStore;
+  let hub: WallHub;
+  let server: Server;
+  let port: number;
+  let book: Map<string, string>;
+  let wall: SimWall;
+
+  beforeEach(async () => {
+    folder = mkdtempSync(join(tmpdir(), 'flightdeck-wall-key-'));
+    access = new Access({ file: '/data/access.json', codeFile: '/data/code.txt', disk: new CrashDisk() });
+    firmware = new FirmwareStore(folder);
+    book = new Map();
+    hub = new WallHub({
+      access,
+      timezone: () => 'America/Chicago',
+      firmware: () => firmware.current(),
+      keys: {
+        get: (wallId) => book.get(wallId),
+        set: (wallId, key) => {
+          if (key === undefined) book.delete(wallId);
+          else book.set(wallId, key);
+        },
+      },
+    });
+    hub.start();
+    server = createWallServer({ hub, firmware });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    port = (server.address() as AddressInfo).port;
+    wall = new SimWall(port, id, '0.2.0');
+  });
+
+  afterEach(async () => {
+    wall.drop();
+    hub.stop();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(folder, { recursive: true, force: true });
+  });
+
+  async function enrol(): Promise<void> {
+    access.approveWall(id, 'Office', '127.0.0.1');
+    const first = await wall.open(caps);
+    await first.until(() => first.of('K').length === 1);
+    wall.key = first.of('K')[0];
+    await first.close();
+  }
+
+  it('gives a challenge only for a wall that has a key, as plain HTTP/1.0', async () => {
+    expect((await rawGet(port, `/challenge?id=${id}`)).status).toBe(404);
+    expect((await rawGet(port, '/challenge?id=nothex')).status).toBe(404);
+    await enrol();
+    const reply = await rawGet(port, `/challenge?id=${id}`);
+    expect(reply.status).toBe(200);
+    expect(reply.body.toString('latin1')).toMatch(/^[0-9a-f]{32}$/);
+    expect(reply.headers).toMatchObject({
+      'content-length': '32',
+      connection: 'close',
+      'cache-control': 'no-store',
+    });
+    expect(reply.headers['transfer-encoding']).toBeUndefined();
+    expect((await rawGet(port, '/challenge?id=ffffff')).status).toBe(404);
+  });
+
+  it('keeps its guards on the new paths', async () => {
+    await enrol();
+    for (const path of [`/challenge?id=${id}`, `/button?id=${id}&e=1`]) {
+      expect((await rawGet(port, path, ['X-Forwarded-For: 203.0.113.1'])).status).toBe(403);
+      expect((await rawGet(port, path, ['Origin: http://evil.example'])).status).toBe(403);
+    }
+  });
+
+  it('streams to a wall that signed, starting with its own proof, without chunks', async () => {
+    await enrol();
+    const feed = await wall.open(caps);
+    await feed.until(() => feed.heard.length >= 4);
+    expect(feed.status).toBe(200);
+    expect(feed.headers['transfer-encoding']).toBeUndefined();
+    expect(feed.headers['connection']).toBe('close');
+    expect(feed.heard[0]?.kind).toBe('A');
+    expect(feed.heard[0]?.body.equals(wall.proof ?? Buffer.alloc(0))).toBe(true);
+    expect(hub.list()[0]).toMatchObject({ secured: true, approved: true, version: '0.2.0', signal: -61 });
+    expect(feed.target).toContain('&sig=');
+  });
+
+  it('answers 401 to a wrong signature, a used one, and one from a key the server does not have', async () => {
+    await enrol();
+    const good = await wall.target(caps);
+    const bad = `${good.slice(0, -1)}${good.endsWith('0') ? '1' : '0'}`;
+    const refused = await wall.open(caps, bad);
+    expect(refused.status).toBe(401);
+    expect(refused.headers).toMatchObject({ connection: 'close', 'content-length': '12' });
+    await refused.close();
+    const first = await wall.open(caps, good);
+    expect(first.status).toBe(200);
+    await first.close();
+    expect((await wall.open(caps, good)).status).toBe(401);
+    const other = new SimWall(port, 'ffffff', '0.2.0');
+    const forged = signTarget(
+      Buffer.from(newWallKey(), 'hex'),
+      `/wall?id=ffffff&v=0.2.0&n=${'0'.repeat(32)}&wn=${'0'.repeat(16)}`,
+    );
+    expect((await other.open(caps, forged)).status).toBe(401);
+    other.drop();
+    expect(hub.list().map((known) => known.id)).toEqual([id]);
+  });
+
+  it('takes reports and button presses only with the signature of the connection', async () => {
+    await enrol();
+    const pressed: number[] = [];
+    hub.on('button', (_, presses) => pressed.push(presses));
+    const feed = await wall.open(caps);
+    await feed.until(() => feed.heard.length > 0);
+    const alive = `/alive?id=${id}&rssi=-72&heap=30000&low=21000&blk=18000&ch=11&rc=3&dr=200&up=86400`;
+    expect((await rawGet(port, alive)).status).toBe(401);
+    expect(hub.list()[0]).toMatchObject({ signal: -61, channel: null });
+    const signedAlive = wall.sign(alive);
+    expect((await rawGet(port, signedAlive)).status).toBe(200);
+    expect(hub.list()[0]).toMatchObject({
+      signal: -72,
+      heap: 30_000,
+      lowestHeap: 21_000,
+      largestBlock: 18_000,
+      channel: 11,
+      rejoins: 3,
+      dropReason: 200,
+      uptime: 86_400,
+    });
+    expect((await rawGet(port, signedAlive)).status).toBe(401);
+    expect((await rawGet(port, `/button?id=${id}&e=1`)).status).toBe(401);
+    expect((await wall.get(`/button?id=${id}&e=2`)).status).toBe(200);
+    expect((await wall.get(`/button?id=${id}&e=3`)).status).toBe(400);
+    expect((await wall.get(`/button?id=${id}&e=1`)).status).toBe(200);
+    const replayed = wall.sign(`/button?id=${id}&e=1`);
+    expect((await rawGet(port, replayed)).status).toBe(200);
+    expect((await rawGet(port, replayed)).status).toBe(401);
+    expect((await rawGet(port, replayed.replace('/button', '/alive'))).status).toBe(401);
+    expect(pressed).toEqual([2, 1, 1]);
+  });
+
+  it('serves firmware to a signed request after the stream closed, and to no unsigned one', async () => {
+    const bytes = image(0x44);
+    putFirmware(folder, '0.3.0', bytes);
+    await enrol();
+    access.changeWall(id, { update: '0.3.0' });
+    const feed = await wall.open(caps);
+    await feed.until(() => wall.unsealed(feed).length === 1);
+    expect(feed.of('U')).toEqual([]);
+    expect(wall.unsealed(feed)[0]?.body.toString('latin1')).toMatch(/^0\.3\.0 [0-9a-f]{64} 100001$/);
+    const path = wall.sign(`/firmware.bin?id=${id}`);
+    await feed.close();
+    await pause(30);
+    expect((await rawGet(port, '/firmware.bin')).status).toBe(403);
+    expect((await rawGet(port, `/firmware.bin?id=${id}`)).status).toBe(403);
+    const reply = await rawGet(port, path);
+    expect(reply.status).toBe(200);
+    expect(reply.headers).toMatchObject({ 'content-length': String(bytes.length), connection: 'close' });
+    expect(reply.headers['transfer-encoding']).toBeUndefined();
+    expect(reply.body.equals(bytes)).toBe(true);
+    expect((await rawGet(port, path)).status).toBe(401);
+    expect((await rawGet(port, `${path.slice(0, -64)}${'0'.repeat(64)}`)).status).toBe(401);
+  });
+
+  it('leaves a wall without a key exactly as before: unsigned stream, reports by address, firmware by address', async () => {
+    const bytes = image(0x55);
+    putFirmware(folder, '0.2.0', bytes);
+    access.approveWall(id, 'Office', '127.0.0.1');
+    access.changeWall(id, { update: '0.2.0' });
+    const old = new SimWall(port, id, '0.1.7');
+    const feed = await old.open();
+    await feed.until(() => feed.of('U').length === 1);
+    expect(new Set(feed.heard.map(({ kind }) => kind))).toEqual(new Set(['T', 'L', 'U']));
+    expect((await rawGet(port, `/alive?id=${id}&rssi=-80&heap=20000&low=15000`)).status).toBe(200);
+    expect(hub.list()[0]).toMatchObject({ signal: -80, lowestHeap: 15_000, secured: false, caps: [] });
+    await feed.close();
+    await pause(30);
+    const reply = await rawGet(port, '/firmware.bin');
+    expect(reply.status).toBe(200);
+    expect(reply.body.equals(bytes)).toBe(true);
+    expect((await rawGet(port, `/button?id=${id}&e=1`)).status).toBe(401);
+    expect(book.size).toBe(0);
+  });
+});
+
+describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
+  let root: string;
+  let dataDir: string;
+  let pluginsDir: string;
+  let running: RunningServer | undefined;
+
+  const start = () =>
+    startServer({
+      dataDir,
+      pluginsDir,
+      apiPort: 0,
+      apiHost: '127.0.0.1',
+      wallPort: 0,
+      wallHost: '127.0.0.1',
+      passwordCost: 1024,
+    });
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'flightdeck-life-'));
+    dataDir = join(root, 'data');
+    pluginsDir = join(root, 'plugins');
+    mkdirSync(pluginsDir, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await running?.close();
+    running = undefined;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('updates over the old way, gets its key after the trial, and then signs everything', async () => {
+    running = await start();
+    const { deck } = running;
+    const wall = new SimWall(running.wallPort, id, '0.1.7');
+    const secrets = () => readFileSync(join(dataDir, 'secrets.json'), 'utf8');
+    const told = () =>
+      [
+        JSON.stringify(deck.hub.list()),
+        JSON.stringify(deck.logs(500)),
+        readFileSync(join(dataDir, 'access.json'), 'utf8'),
+      ].join('\n');
+
+    const legacy = await wall.open();
+    await legacy.until(() => legacy.of('F').length === 1);
+    deck.approveWall(id, 'Office');
+    putFirmware(deck.folder.firmware, '0.2.0', image(0x21));
+    deck.updateWall(id, { update: '0.2.0' });
+    await legacy.until(() => legacy.of('U').length === 1);
+    expect(new Set(legacy.heard.map(({ kind }) => kind))).toEqual(new Set(['T', 'L', 'F', 'U']));
+    await legacy.close();
+    await pause(30);
+    expect((await rawGet(running.wallPort, '/firmware.bin')).body.equals(image(0x21))).toBe(true);
+
+    wall.version = '0.2.0';
+    const trial = await wall.open('rle,state');
+    await trial.until(() => trial.of('C').length === 1 && trial.of('T').length === 1);
+    await pause(50);
+    expect(trial.of('K')).toEqual([]);
+    expect(trial.of('U')).toEqual([]);
+    expect(deck.hub.list()[0]).toMatchObject({ approved: true, secured: false, caps: ['rle', 'state'] });
+    await trial.close();
+
+    const stays = await wall.open(caps);
+    await stays.until(() => stays.of('K').length === 1);
+    wall.key = stays.of('K')[0];
+    await stays.close();
+    const key = wall.key?.toString('hex') ?? '';
+    expect(JSON.parse(secrets())).toEqual({ '@walls': { [id]: key } });
+    expect(told()).not.toContain(key);
+
+    const signed = await wall.open(caps);
+    await signed.until(() => signed.heard.length > 0);
+    expect(signed.heard[0]?.body.equals(wall.proof ?? Buffer.alloc(0))).toBe(true);
+    expect(deck.hub.list()[0]).toMatchObject({ approved: true, secured: true, version: '0.2.0' });
+    expect(deck.access.wall(id)).toMatchObject({ secured: true, address: '127.0.0.1' });
+
+    expect(deck.vault.settings.display.on).toBe(true);
+    expect((await wall.get(`/button?id=${id}&e=2`)).status).toBe(200);
+    await signed.until(() => !deck.vault.settings.display.on);
+    expect((await wall.get(`/button?id=${id}&e=1`)).status).toBe(200);
+    await pause(60);
+    expect(deck.vault.settings.display.on).toBe(false);
+    await pause(300);
+    expect((await wall.get(`/button?id=${id}&e=1`)).status).toBe(200);
+    await signed.until(() => deck.vault.settings.display.on);
+    expect(JSON.parse(secrets())).toEqual({ '@walls': { [id]: key } });
+
+    putFirmware(deck.folder.firmware, '0.3.0', image(0x31));
+    deck.updateWall(id, { update: '0.3.0' });
+    await signed.until(() => wall.unsealed(signed).length === 1);
+    expect(signed.of('U')).toEqual([]);
+    const fetch = wall.sign(`/firmware.bin?id=${id}`);
+    await signed.close();
+    await pause(30);
+    expect((await rawGet(running.wallPort, '/firmware.bin')).status).toBe(403);
+    expect((await rawGet(running.wallPort, fetch)).body.equals(image(0x31))).toBe(true);
+    expect((await rawGet(running.wallPort, fetch)).status).toBe(401);
+
+    wall.version = '0.3.0';
+    const nextTrial = await wall.open(caps);
+    await nextTrial.until(() => nextTrial.heard.length > 0);
+    expect(nextTrial.heard[0]?.kind).toBe('A');
+    expect(wall.unsealed(nextTrial)).toEqual([]);
+    await nextTrial.close();
+
+    wall.version = '0.2.0';
+    const rolledBack = await wall.open(caps);
+    await rolledBack.until(() => wall.unsealed(rolledBack).length === 1);
+    expect(rolledBack.heard[0]?.kind).toBe('A');
+    await rolledBack.close();
+
+    const withoutKey = new SimWall(running.wallPort, id, '0.1.7');
+    const downgraded = await withoutKey.open();
+    await downgraded.until(() => downgraded.of('F').length === 1);
+    expect(deck.hub.list()[0]).toMatchObject({ approved: false, moved: true });
+    expect(downgraded.of('U')).toEqual([]);
+    await downgraded.close();
+    expect(told()).not.toContain(key);
+
+    await running.close();
+    running = await start();
+    const again = new SimWall(running.wallPort, id, '0.2.0');
+    again.key = wall.key;
+    const afterRestart = await again.open(caps);
+    await afterRestart.until(() => afterRestart.heard.length > 0);
+    expect(afterRestart.heard[0]?.body.equals(again.proof ?? Buffer.alloc(0))).toBe(true);
+    expect(running.deck.hub.list()[0]).toMatchObject({ approved: true, secured: true });
+
+    running.deck.removeWall(id);
+    await afterRestart.until(() => afterRestart.ended);
+    expect(again.unsealed(afterRestart).at(-1)).toEqual({ kind: 'K', body: Buffer.alloc(0) });
+    expect(JSON.parse(secrets())).toEqual({});
+    expect((await rawGet(running.wallPort, `/challenge?id=${id}`)).status).toBe(404);
+  }, 30_000);
+
+  it('gives a wall that lost its key a new one only after the owner approved it again', async () => {
+    running = await start();
+    const { deck } = running;
+    const wall = new SimWall(running.wallPort, id, '0.2.0');
+    const first = await wall.open(caps);
+    await first.until(() => first.of('F').length + first.of('R').length === 1);
+    deck.approveWall(id, 'Office');
+    await first.until(() => first.of('K').length === 1);
+    wall.key = first.of('K')[0];
+    const old = wall.key?.toString('hex');
+    await first.close();
+    const signed = await wall.open(caps);
+    await signed.until(() => signed.heard.length > 0);
+    deck.approveWall(id, 'Den');
+    expect(deck.access.wall(id)).toMatchObject({ name: 'Den', secured: true });
+    await pause(30);
+    expect(signed.ended).toBe(false);
+    await signed.close();
+    await pause(30);
+
+    wall.key = undefined;
+    const erased = await wall.open(caps);
+    await erased.until(() => erased.of('C').length === 1);
+    await pause(50);
+    expect(erased.of('K')).toEqual([]);
+    expect(erased.of('C')[0]?.readUInt8(0)).toBe(4);
+    expect(deck.hub.list()[0]).toMatchObject({ approved: false, moved: true });
+    deck.approveWall(id, 'Den');
+    await erased.until(() => erased.of('K').length === 1);
+    const fresh = erased.of('K')[0]?.toString('hex');
+    expect(fresh).not.toBe(old);
+    expect(JSON.parse(readFileSync(join(dataDir, 'secrets.json'), 'utf8'))).toEqual({
+      '@walls': { [id]: fresh },
+    });
+    await erased.close();
+  }, 30_000);
+});

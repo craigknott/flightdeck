@@ -1,0 +1,177 @@
+import { randomBytes } from 'node:crypto';
+import { connect as tcpConnect, type Socket } from 'node:net';
+import { mac, sessionKeys, signTarget } from '../../src/wall-auth.ts';
+import type { Heard } from './wall.ts';
+
+export interface RawReply {
+  readonly status: number;
+  readonly headers: Record<string, string>;
+  readonly body: Buffer;
+}
+
+function parseHead(
+  all: Buffer,
+): { status: number; headers: Record<string, string>; rest: Buffer } | undefined {
+  const split = all.indexOf('\r\n\r\n');
+  if (split < 0) return undefined;
+  const lines = all.subarray(0, split).toString('latin1').split('\r\n');
+  const headers: Record<string, string> = {};
+  for (const line of lines.slice(1)) {
+    const colon = line.indexOf(':');
+    if (colon > 0) headers[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
+  }
+  return { status: Number(lines[0]?.split(' ')[1]), headers, rest: all.subarray(split + 4) };
+}
+
+export function rawGet(port: number, path: string, extraHeaders: readonly string[] = []): Promise<RawReply> {
+  return new Promise((resolve, reject) => {
+    const socket = tcpConnect(port, '127.0.0.1');
+    const chunks: Buffer[] = [];
+    socket.on('connect', () => {
+      socket.write([`GET ${path} HTTP/1.0`, `Host: 127.0.0.1:${port}`, ...extraHeaders, '', ''].join('\r\n'));
+    });
+    socket.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    socket.on('end', () => {
+      const parsed = parseHead(Buffer.concat(chunks));
+      if (!parsed) reject(new Error('The reply has no headers.'));
+      else resolve({ status: parsed.status, headers: parsed.headers, body: parsed.rest });
+    });
+    socket.on('error', reject);
+  });
+}
+
+export interface Feed {
+  readonly status: number;
+  readonly headers: Record<string, string>;
+  readonly heard: Heard[];
+  readonly target: string;
+  ended: boolean;
+  of(kind: string): Buffer[];
+  until(check: () => boolean, patience?: number): Promise<void>;
+  close(): Promise<void>;
+}
+
+export class SimWall {
+  readonly port: number;
+  readonly id: string;
+  version: string;
+  key: Buffer | undefined;
+  session: Buffer | undefined;
+  proof: Buffer | undefined;
+  counter = 0;
+  private socket: Socket | undefined;
+
+  constructor(port: number, id: string, version: string) {
+    this.port = port;
+    this.id = id;
+    this.version = version;
+  }
+
+  async target(caps: string | undefined): Promise<string> {
+    const plain = `/wall?id=${this.id}&v=${this.version}&rssi=-61&heap=41000&starts=${caps === undefined ? '' : `&caps=${caps}`}`;
+    if (!this.key) return plain;
+    const challenge = await rawGet(this.port, `/challenge?id=${this.id}`);
+    if (challenge.status !== 200) throw new Error(`The server gave no challenge: ${challenge.status}`);
+    const nonce = challenge.body.toString('latin1');
+    const wallNonce = randomBytes(8).toString('hex');
+    const keys = sessionKeys(this.key, this.id, nonce, wallNonce);
+    this.session = keys.session;
+    this.proof = keys.proof;
+    this.counter = 0;
+    return signTarget(this.key, `${plain}&n=${nonce}&wn=${wallNonce}`);
+  }
+
+  async open(caps?: string, exact?: string): Promise<Feed> {
+    const target = exact ?? (await this.target(caps));
+    if (!this.key && exact === undefined) this.session = undefined;
+    return new Promise((resolve, reject) => {
+      const socket = tcpConnect(this.port, '127.0.0.1');
+      this.socket = socket;
+      let pending: Buffer = Buffer.alloc(0);
+      let feed: Feed | undefined;
+      const waiting: (() => void)[] = [];
+      const wake = () => {
+        for (const check of waiting.splice(0)) check();
+      };
+      const read = () => {
+        if (!feed) return;
+        while (pending.length >= 3) {
+          const size = pending.readUInt16LE(1);
+          if (pending.length < 3 + size) break;
+          feed.heard.push({ kind: pending.toString('latin1', 0, 1), body: pending.subarray(3, 3 + size) });
+          pending = pending.subarray(3 + size);
+        }
+        wake();
+      };
+      socket.on('connect', () => {
+        socket.write(`GET ${target} HTTP/1.0\r\nHost: 127.0.0.1:${this.port}\r\n\r\n`);
+      });
+      socket.on('data', (chunk) => {
+        pending = Buffer.concat([pending, Buffer.from(chunk)]);
+        if (!feed) {
+          const parsed = parseHead(pending);
+          if (!parsed) return;
+          pending = parsed.status === 200 ? parsed.rest : Buffer.alloc(0);
+          const heard: Heard[] = [];
+          feed = {
+            status: parsed.status,
+            headers: parsed.headers,
+            heard,
+            target,
+            ended: false,
+            of: (kind) => heard.filter((message) => message.kind === kind).map(({ body }) => body),
+            until: (check, patience = 2000) =>
+              new Promise<void>((done, fail) => {
+                const timer = setTimeout(() => fail(new Error('The wall waited too long.')), patience);
+                const look = () => {
+                  if (!check()) {
+                    waiting.push(look);
+                    return;
+                  }
+                  clearTimeout(timer);
+                  done();
+                };
+                look();
+              }),
+            close: () =>
+              new Promise<void>((done) => {
+                if (socket.destroyed) done();
+                else socket.once('close', () => done()).destroy();
+              }),
+          };
+          resolve(feed);
+        }
+        read();
+      });
+      socket.on('close', () => {
+        if (feed) feed.ended = true;
+        wake();
+      });
+      socket.on('error', reject);
+    });
+  }
+
+  sign(path: string): string {
+    if (!this.session) return path;
+    this.counter += 1;
+    return signTarget(this.session, `${path}&c=${this.counter}`);
+  }
+
+  get(path: string): Promise<RawReply> {
+    return rawGet(this.port, this.sign(path));
+  }
+
+  unsealed(feed: Feed): { kind: string; body: Buffer }[] {
+    const { session } = this;
+    if (!session) return [];
+    return feed.of('S').flatMap((body) => {
+      const inner = body.subarray(32);
+      if (!mac(session, inner).equals(body.subarray(0, 32))) return [];
+      return [{ kind: inner.toString('latin1', 0, 1), body: inner.subarray(1) }];
+    });
+  }
+
+  drop(): void {
+    this.socket?.destroy();
+  }
+}

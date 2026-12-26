@@ -1,0 +1,437 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Access } from '../src/access.ts';
+import { pairingPicture, WallHub, type WallHello } from '../src/hub.ts';
+import {
+  Challenges,
+  challengeLife,
+  counterOf,
+  mac,
+  newWallKey,
+  seal,
+  sessionKeys,
+  signedPart,
+  signTarget,
+} from '../src/wall-auth.ts';
+import { type ClockStyle, type FirmwareOffer, offerText } from '../src/wire.ts';
+import { CrashDisk } from './support/crash-disk.ts';
+import { FakeWall, plainPicture } from './support/wall.ts';
+
+const id = '0a1b2c';
+const address = '192.168.7.20';
+const offer: FirmwareOffer = { version: '0.3.0', sha256: 'c'.repeat(64), size: 900_000 };
+const allCaps = ['rle', 'state', 'btn', 'hmac'] as const;
+
+const hello = (changes: Partial<WallHello> = {}): WallHello => ({
+  id,
+  address,
+  version: '0.2.0',
+  signal: -60,
+  heap: 41_000,
+  starts: '',
+  ...changes,
+});
+
+function setUp(firmware?: FirmwareOffer) {
+  const access = new Access({ file: '/data/access.json', codeFile: '/data/code.txt', disk: new CrashDisk() });
+  const notes: string[] = [];
+  const book = new Map<string, string>();
+  const style: { now: ClockStyle } = { now: { hour24: false, dayFirst: false } };
+  const hub = new WallHub({
+    access,
+    timezone: () => 'America/Chicago',
+    firmware: () => firmware,
+    note: (message) => notes.push(message),
+    keys: {
+      get: (wall) => book.get(wall),
+      set: (wall, key) => {
+        if (key === undefined) book.delete(wall);
+        else book.set(wall, key);
+      },
+    },
+    style: () => style.now,
+  });
+  hub.start();
+  const join = (changes: Partial<WallHello> = {}) => {
+    const wall = new FakeWall();
+    const link = hub.connect(hello(changes), wall);
+    return { wall, link };
+  };
+  const target = (wall = id, key = book.get(wall) ?? '', nonce = hub.challenge(wall) ?? '') =>
+    signTarget(
+      Buffer.from(key, 'hex'),
+      `/wall?id=${wall}&v=0.2.0&caps=rle,state,btn,hmac&n=${nonce}&wn=0123456789abcdef`,
+    );
+  const enrol = () => {
+    access.approveWall(id, 'Office', address);
+    const first = join({ caps: allCaps });
+    const key = first.wall.of('K')[0] ?? Buffer.alloc(0);
+    if (first.link) hub.gone(id, first.link);
+    return key;
+  };
+  const signIn = (changes: Partial<WallHello> = {}) => {
+    const entry = hub.enter(id, target());
+    if (!entry) throw new Error('The hub refused a right signature.');
+    return { ...join({ caps: allCaps, keys: entry.keys, ...changes }), keys: entry.keys };
+  };
+  return { access, hub, notes, book, style, join, target, enrol, signIn };
+}
+
+beforeEach(() => {
+  vi.useFakeTimers({ now: Date.parse('2026-12-25T18:00:00Z') });
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('a signature of the wall', () => {
+  const key = Buffer.alloc(32, 3);
+
+  it('covers the whole request before it, and nothing is accepted after it', () => {
+    const signed = signTarget(key, '/alive?id=0a1b2c&rssi=-60&c=4');
+    expect(signedPart(key, signed)).toBe('/alive?id=0a1b2c&rssi=-60&c=4');
+    expect(signedPart(key, `${signed}&rssi=0`)).toBeUndefined();
+    expect(signedPart(key, signed.replace('rssi=-60', 'rssi=-61'))).toBeUndefined();
+    expect(signedPart(key, signed.replace('/alive', '/button'))).toBeUndefined();
+    expect(signedPart(key, '/alive?id=0a1b2c')).toBeUndefined();
+    expect(signedPart(key, `/alive?id=0a1b2c&sig=${'0'.repeat(64)}`)).toBeUndefined();
+    expect(signedPart(key, `/alive?id=0a1b2c&sig=${'g'.repeat(64)}`)).toBeUndefined();
+    expect(signedPart(Buffer.alloc(32, 4), signed)).toBeUndefined();
+    expect(() => signTarget(key, `/alive?x=${'1'.repeat(320)}`)).toThrow('too long');
+    expect(signedPart(key, `/alive?x=${'1'.repeat(400)}&sig=${'0'.repeat(64)}`)).toBeUndefined();
+  });
+
+  it('carries a number that only counts at the very end', () => {
+    expect(counterOf('/alive?id=0a1b2c&c=12')).toBe(12);
+    expect(counterOf('/alive?c=12&id=0a1b2c')).toBeUndefined();
+    expect(counterOf('/alive?id=0a1b2c&c=012')).toBeUndefined();
+    expect(counterOf('/alive?id=0a1b2c&c=12345678901')).toBeUndefined();
+  });
+
+  it('gives a proof and a connection key that differ from each other and from one connection to the next', () => {
+    const one = sessionKeys(key, id, 'a'.repeat(32), 'b'.repeat(16));
+    const two = sessionKeys(key, id, 'a'.repeat(32), 'c'.repeat(16));
+    const three = sessionKeys(key, 'ffffff', 'a'.repeat(32), 'b'.repeat(16));
+    const all = [one, two, three].flatMap(({ proof, session }) => [
+      proof.toString('hex'),
+      session.toString('hex'),
+    ]);
+    expect(new Set(all).size).toBe(6);
+    expect(seal(one.session, 'U', Buffer.from('x')).subarray(0, 32).equals(mac(one.session, 'Ux'))).toBe(
+      true,
+    );
+    expect(newWallKey()).toMatch(/^[0-9a-f]{64}$/);
+    expect(newWallKey()).not.toBe(newWallKey());
+  });
+});
+
+describe('a challenge of the server', () => {
+  it('is good once, for its own wall, for half a minute', () => {
+    let now = 1_800_000_000_000;
+    const challenges = new Challenges(() => now);
+    const [first, second, third] = [challenges.issue(id), challenges.issue(id), challenges.issue(id)];
+    expect(first).toMatch(/^[0-9a-f]{32}$/);
+    expect(first).not.toBe(second);
+    expect(challenges.spend('ffffff', first)).toBe(false);
+    expect(challenges.spend(id, first)).toBe(true);
+    expect(challenges.spend(id, first)).toBe(false);
+    expect(challenges.spend(id, `${second.slice(0, 31)}${second.endsWith('0') ? '1' : '0'}`)).toBe(false);
+    expect(challenges.spend(id, 'x'.repeat(32))).toBe(false);
+    now += challengeLife - 1000;
+    expect(challenges.spend(id, second)).toBe(true);
+    now += 3000;
+    expect(challenges.spend(id, third)).toBe(false);
+    expect(new Challenges(() => now).spend(id, challenges.issue(id))).toBe(false);
+  });
+
+  it('does not grow in memory for challenges that nobody answers', () => {
+    let now = 1_800_000_000_000;
+    const challenges = new Challenges(() => now);
+    const spent = Array.from({ length: 50 }, () => challenges.issue(id)).map((nonce) =>
+      challenges.spend(id, nonce),
+    );
+    expect(spent.every(Boolean)).toBe(true);
+    now += 2 * challengeLife;
+    challenges.spend(id, challenges.issue(id));
+    expect(Reflect.get(challenges, 'used')).toHaveProperty('size', 1);
+  });
+});
+
+describe('a wall of the old firmware next to the new one', () => {
+  it('hears byte for byte what it heard before, whatever the server can do now', () => {
+    const plainAccess = new Access({ file: '/a.json', codeFile: '/c.txt', disk: new CrashDisk() });
+    const plainHub = new WallHub({
+      access: plainAccess,
+      timezone: () => 'America/Chicago',
+      firmware: () => offer,
+    });
+    const { access, hub, join, style } = setUp(offer);
+    style.now = { hour24: true, dayFirst: true };
+    const old = new FakeWall();
+    plainHub.connect(hello({ version: '0.1.7' }), old);
+    const { wall } = join({ version: '0.1.7' });
+    for (const [each, list] of [
+      [plainHub, plainAccess],
+      [hub, access],
+    ] as const) {
+      each.show(plainPicture(1));
+      list.approveWall(id, 'Office', address);
+      list.changeWall(id, { update: offer.version });
+      each.show(plainPicture(2));
+      each.setLight({ on: false, brightness: 30, alert: false });
+    }
+    expect(wall.heard.map(({ kind }) => kind).join('')).toBe(old.heard.map(({ kind }) => kind).join(''));
+    const pairing = wall.heard.findIndex(({ kind }) => kind === 'F');
+    const afterPairing = (heard: typeof wall.heard) => heard.filter((_, index) => index !== pairing);
+    expect(afterPairing(wall.heard)).toEqual(afterPairing(old.heard));
+    expect(wall.heard[pairing]?.body.length).toBe(old.heard[pairing]?.body.length);
+    expect(new Set(wall.heard.map(({ kind }) => kind))).toEqual(new Set(['T', 'L', 'F', 'U']));
+    expect(hub.list()[0]).toMatchObject({ approved: true, secured: false, caps: [] });
+    expect(hub.expectedFirmware(address)).toEqual(offer);
+  });
+
+  it('is never given a key, also when it is approved for any address', () => {
+    const { access, join, book } = setUp();
+    access.approveWall(id, 'Office', address);
+    expect(join({ version: '0.1.7' }).wall.of('K')).toEqual([]);
+    expect(join({ caps: ['rle', 'state'] }).wall.of('K')).toEqual([]);
+    access.approveWall(id, 'Office', null);
+    expect(join({ caps: allCaps }).wall.of('K')).toEqual([]);
+    expect(book.size).toBe(0);
+  });
+});
+
+describe('a wall that can hold a key', () => {
+  it('gets one when it is approved at the address it connects from, and the same one until it used it', () => {
+    const { access, join, book, hub } = setUp();
+    const stranger = join({ caps: allCaps });
+    expect(stranger.wall.of('K')).toEqual([]);
+    access.approveWall(id, 'Office', address);
+    const key = stranger.wall.of('K');
+    expect(key).toHaveLength(1);
+    expect(key[0]?.toString('hex')).toBe(book.get(id));
+    access.changeWall(id, { name: 'Den' });
+    expect(stranger.wall.of('K')).toHaveLength(1);
+    expect(
+      join({ caps: allCaps })
+        .wall.of('K')[0]
+        ?.equals(key[0] ?? Buffer.alloc(0)),
+    ).toBe(true);
+    expect(access.wall(id)?.secured).toBe(false);
+    expect(hub.challenge(id)).toMatch(/^[0-9a-f]{32}$/);
+    expect(hub.challenge('ffffff')).toBeUndefined();
+  });
+
+  it('is told first of all that the server holds the key, then gets its picture', () => {
+    const { enrol, signIn, hub, access, notes } = setUp();
+    const key = enrol();
+    hub.show(plainPicture(9));
+    const { wall, keys } = signIn();
+    expect(wall.heard[0]).toEqual({ kind: 'A', body: keys.proof });
+    expect(keys.proof.equals(sessionKeys(key, id, '0'.repeat(32), '0'.repeat(16)).proof)).toBe(false);
+    expect(wall.of('K')).toEqual([]);
+    expect(wall.heard.map(({ kind }) => kind)).toEqual(expect.arrayContaining(['T', 'L', 'C']));
+    expect(wall.of('F').length + wall.of('R').length).toBe(1);
+    expect(access.wall(id)?.secured).toBe(true);
+    expect(hub.list()[0]).toMatchObject({ approved: true, secured: true, connected: true, caps: allCaps });
+    expect(notes.join(' ')).not.toContain(key.toString('hex'));
+    expect(JSON.stringify(hub.list())).not.toContain(key.toString('hex'));
+  });
+
+  it('is let in from a new address, because the key says who it is', () => {
+    const { enrol, signIn, hub } = setUp();
+    enrol();
+    const { link } = signIn({ address: '192.168.7.99' });
+    expect(link).toBeDefined();
+    expect(hub.list()[0]).toMatchObject({ approved: true, moved: false, address: '192.168.7.99' });
+  });
+
+  it('is not let in with a signature that was used, is too old, is for another wall, or is from another key', () => {
+    const { enrol, hub, target, book, access } = setUp();
+    enrol();
+    const once = target();
+    expect(hub.enter(id, once)).toBeDefined();
+    expect(hub.enter(id, once)).toBeUndefined();
+    const late = target();
+    vi.advanceTimersByTime(challengeLife + 2000);
+    expect(hub.enter(id, late)).toBeUndefined();
+    expect(hub.enter(id, target(id, newWallKey()))).toBeUndefined();
+    expect(
+      hub.enter(id, target(id, book.get(id), hub.challenge(id)).replace('caps=rle', 'caps=xle')),
+    ).toBeUndefined();
+    expect(hub.enter(id, target(id, book.get(id), 'f'.repeat(32)))).toBeUndefined();
+    access.approveWall('ffffff', 'Other', '192.168.7.21');
+    book.set('ffffff', newWallKey());
+    expect(hub.enter(id, target('ffffff'))).toBeUndefined();
+    expect(hub.enter('ffffff', target('ffffff', book.get('ffffff'), hub.challenge(id)))).toBeUndefined();
+    const short = signTarget(
+      Buffer.from(book.get(id) ?? '', 'hex'),
+      `/wall?id=${id}&n=${hub.challenge(id) ?? ''}&wn=12`,
+    );
+    expect(hub.enter(id, short)).toBeUndefined();
+    expect(hub.enter(id, target())).toBeDefined();
+  });
+
+  it('is a stranger when it comes without its key, and cannot push the real wall away', () => {
+    const { enrol, signIn, join, hub, notes, access } = setUp();
+    enrol();
+    const real = signIn();
+    expect(join({ caps: allCaps }).link).toBeUndefined();
+    expect(real.wall.closed).toBe(0);
+    if (real.link) hub.gone(id, real.link);
+    const copy = join({ caps: allCaps });
+    expect(copy.wall.of('K')).toEqual([]);
+    expect(copy.wall.of('C')[0]?.readUInt8(0)).toBe(4);
+    expect(hub.list()[0]).toMatchObject({ approved: false, moved: true, secured: false });
+    const number = hub.list()[0]?.number ?? '';
+    expect(Buffer.from(pairingPicture(number, true)).equals(Buffer.from(pairingPicture(number)))).toBe(false);
+    expect(notes.at(-1)).toBe('The wall "Office" wants to connect without its key.');
+    access.changeWall(id, { name: 'Den' });
+    expect(hub.list()[0]).toMatchObject({ approved: false });
+    expect(hub.lostKey(id)).toBe(true);
+  });
+
+  it('gets a new key after the owner approved it again without the old one', () => {
+    const { enrol, signIn, join, hub, access, book } = setUp();
+    const old = enrol();
+    const real = signIn();
+    expect(hub.lostKey(id)).toBe(false);
+    if (real.link) hub.gone(id, real.link);
+    const copy = join({ caps: allCaps });
+    hub.resetKey(id);
+    access.approveWall(id, 'Office', address);
+    const fresh = copy.wall.of('K');
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0]).toHaveLength(32);
+    expect(fresh[0]?.equals(old)).toBe(false);
+    expect(fresh[0]?.toString('hex')).toBe(book.get(id));
+    expect(hub.list()[0]).toMatchObject({ approved: true, secured: false });
+  });
+
+  it('loses its connection at once when its key is reset while it is connected', () => {
+    const { enrol, signIn, hub, access } = setUp();
+    enrol();
+    const { wall } = signIn();
+    hub.resetKey(id);
+    expect(wall.closed).toBe(1);
+    expect(access.wall(id)?.secured).toBe(false);
+    expect(hub.signedBy(id, '/alive?id=0a1b2c&c=1&sig=' + '0'.repeat(64))).toBeUndefined();
+  });
+
+  it('is told to forget its key when the owner removes it, and the server forgets it too', () => {
+    const { enrol, signIn, access, book, hub } = setUp();
+    enrol();
+    const { wall, keys } = signIn();
+    access.removeWall(id);
+    const sealed = wall.of('S').at(-1) ?? Buffer.alloc(0);
+    expect(sealed.equals(seal(keys.session, 'K', Buffer.alloc(0)))).toBe(true);
+    expect(wall.closed).toBe(1);
+    expect(book.has(id)).toBe(false);
+    expect(hub.challenge(id)).toBeUndefined();
+    expect(hub.list()).toEqual([]);
+  });
+});
+
+describe('what a wall with a key may ask', () => {
+  it('counts its requests, and no request counts twice', () => {
+    const { enrol, signIn, hub } = setUp();
+    enrol();
+    const { keys } = signIn();
+    const ask = (counter: number, path = '/alive') =>
+      signTarget(keys.session, `${path}?id=${id}&c=${counter}`);
+    expect(hub.signedBy(id, ask(1))).toBe(`/alive?id=${id}&c=1`);
+    expect(hub.signedBy(id, ask(1))).toBeUndefined();
+    expect(hub.signedBy(id, ask(5))).toBeDefined();
+    expect(hub.signedBy(id, ask(4))).toBeUndefined();
+    expect(hub.signedBy(id, ask(5, '/button'))).toBeUndefined();
+    expect(hub.signedBy(id, signTarget(keys.session, `/alive?id=${id}`))).toBeUndefined();
+    expect(hub.signedBy(id, signTarget(Buffer.alloc(32, 1), `/alive?id=${id}&c=9`))).toBeUndefined();
+    expect(hub.signedBy('ffffff', ask(9))).toBeUndefined();
+    expect(hub.signedBy(id, ask(6))).toBeDefined();
+    expect(hub.secures(id)).toBe(true);
+  });
+
+  it('starts counting again with each connection, under a new key', () => {
+    const { enrol, signIn, hub } = setUp();
+    enrol();
+    const first = signIn();
+    const old = signTarget(first.keys.session, `/alive?id=${id}&c=3`);
+    const second = signIn();
+    expect(second.keys.session.equals(first.keys.session)).toBe(false);
+    expect(hub.signedBy(id, old)).toBeUndefined();
+    expect(hub.signedBy(id, signTarget(second.keys.session, `/alive?id=${id}&c=1`))).toBeDefined();
+  });
+
+  it('gets offers of firmware sealed, and may fetch for ten minutes after it closed the stream', () => {
+    const { enrol, signIn, hub, access } = setUp(offer);
+    enrol();
+    const { wall, keys, link } = signIn();
+    expect(wall.of('S')).toEqual([]);
+    access.changeWall(id, { update: offer.version });
+    expect(wall.of('U')).toEqual([]);
+    expect(wall.of('S')[0]?.equals(seal(keys.session, 'U', offerText(offer)))).toBe(true);
+    expect(hub.signedFirmware(id)).toEqual(offer);
+    expect(hub.expectedFirmware(address)).toBeUndefined();
+    if (link) hub.gone(id, link);
+    vi.advanceTimersByTime(9 * 60_000);
+    expect(hub.signedFirmware(id)).toEqual(offer);
+    expect(hub.signedBy(id, signTarget(keys.session, `/firmware.bin?id=${id}&c=1`))).toBeDefined();
+    vi.advanceTimersByTime(61_000);
+    expect(hub.signedFirmware(id)).toBeUndefined();
+    expect(hub.signedBy(id, signTarget(keys.session, `/firmware.bin?id=${id}&c=2`))).toBeUndefined();
+  });
+
+  it('gets no offer of the version it runs, and none after the owner took the approval back', () => {
+    const { enrol, signIn, hub, access } = setUp(offer);
+    enrol();
+    access.changeWall(id, { update: offer.version });
+    expect(signIn({ version: offer.version }).wall.of('S')).toEqual([]);
+    expect(hub.signedFirmware(id)).toBeUndefined();
+    const { wall } = signIn();
+    expect(wall.of('S')).toHaveLength(1);
+    access.changeWall(id, { update: null });
+    expect(hub.signedFirmware(id)).toBeUndefined();
+  });
+
+  it('may press its button only while it is connected with its key', () => {
+    const { enrol, signIn, join, hub, access } = setUp();
+    const pressed: [string, number][] = [];
+    hub.on('button', (wall, presses) => pressed.push([wall, presses]));
+    hub.press(id, 1);
+    access.approveWall(id, 'Office', address);
+    const plain = join({ caps: allCaps });
+    hub.press(id, 1);
+    expect(pressed).toEqual([]);
+    if (plain.link) hub.gone(id, plain.link);
+    const { link } = signIn();
+    hub.press(id, 2);
+    hub.press('ffffff', 1);
+    if (link) hub.gone(id, link);
+    hub.press(id, 1);
+    expect(pressed).toEqual([[id, 2]]);
+    expect(enrol).toBeDefined();
+  });
+
+  it('learns how to write its own clock, and again when the settings change', () => {
+    const { access, join, style } = setUp();
+    const { wall } = join({ caps: ['state'] });
+    expect(wall.of('C').map((body) => body.readUInt8(0))).toEqual([4]);
+    access.approveWall(id, 'Office', address);
+    style.now = { hour24: true, dayFirst: false };
+    vi.advanceTimersByTime(1000);
+    style.now = { hour24: true, dayFirst: true };
+    vi.advanceTimersByTime(3000);
+    expect(wall.of('C').map((body) => body.readUInt8(0))).toEqual([4, 0, 1, 3]);
+    expect(join({ caps: ['rle'] }).wall.of('C')).toEqual([]);
+  });
+
+  it('reports more about itself, and an old wall still reports what it always did', () => {
+    const { access, join, hub } = setUp();
+    access.approveWall(id, 'Office', address);
+    join();
+    hub.report(id, { signal: -70, heap: 30_000, lowestHeap: 20_000 });
+    expect(hub.list()[0]).toMatchObject({ signal: -70, lowestHeap: 20_000, channel: null, rejoins: null });
+    const report = { largestBlock: 18_000, channel: 11, rejoins: 3, dropReason: 200, uptime: 86_400 };
+    hub.report(id, { signal: -71, heap: 29_000, lowestHeap: 19_000, ...report });
+    expect(hub.list()[0]).toMatchObject({ signal: -71, heap: 29_000, lowestHeap: 19_000, ...report });
+  });
+});

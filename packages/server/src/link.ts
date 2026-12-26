@@ -1,19 +1,22 @@
-import { pictureMessage } from './wire.ts';
+import { pictureMessage, smallestPictureMessage } from './wire.ts';
 
 export interface Pipe {
   write(data: Uint8Array): boolean;
   close(): void;
+  finish?(): void;
 }
 
 export interface LinkOptions {
   readonly gap?: number;
   readonly patience?: number;
+  readonly packed?: boolean;
 }
 
 export class PictureLink {
   private readonly pipe: Pipe;
   private readonly gap: number;
   private readonly patience: number;
+  private readonly packed: boolean;
   private readonly notes = new Map<string, Uint8Array>();
   private sent: Uint8Array | undefined;
   private newest: Uint8Array | undefined;
@@ -24,10 +27,11 @@ export class PictureLink {
   pictures = 0;
   bytes = 0;
 
-  constructor(pipe: Pipe, { gap = 75, patience = 12_000 }: LinkOptions = {}) {
+  constructor(pipe: Pipe, { gap = 75, patience = 12_000, packed = false }: LinkOptions = {}) {
     this.pipe = pipe;
     this.gap = gap;
     this.patience = patience;
+    this.packed = packed;
   }
 
   show(picture: Uint8Array): void {
@@ -55,6 +59,13 @@ export class PictureLink {
     this.pipe.close();
   }
 
+  finish(): void {
+    if (this.closed) return;
+    this.end();
+    if (this.pipe.finish) this.pipe.finish();
+    else this.pipe.close();
+  }
+
   end(): void {
     this.closed = true;
     clearTimeout(this.timer);
@@ -77,7 +88,7 @@ export class PictureLink {
     }
     const { newest, sent } = this;
     this.newest = undefined;
-    const message = pictureMessage(sent, newest);
+    const message = this.packed ? smallestPictureMessage(sent, newest) : pictureMessage(sent, newest);
     if (!message) return;
     this.sent = Uint8Array.from(newest);
     this.sentAt = performance.now();

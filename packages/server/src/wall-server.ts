@@ -8,8 +8,9 @@ import {
   isPrivateIp,
   normalizeAddress,
 } from './hosts.ts';
-import type { WallHub } from './hub.ts';
+import { type WallCap, wallCaps, type WallHub, type WallReport } from './hub.ts';
 import type { Pipe } from './link.ts';
+import type { FirmwareOffer } from './wire.ts';
 
 export interface WallServerOptions {
   readonly hub: WallHub;
@@ -17,6 +18,7 @@ export interface WallServerOptions {
   readonly allowedHosts?: readonly string[];
 }
 
+const lingerMs = 2000;
 const integerPattern = /^-?\d+$/;
 const startsPattern = /^[0-9a-fA-F]{0,24}$/;
 const versionPattern = /^[0-9A-Za-z._-]{1,32}$/;
@@ -56,19 +58,49 @@ function parseStarts(raw: string | null): string {
   return startsPattern.test(trimmed) ? trimmed.toLowerCase() : '';
 }
 
+function parseCaps(raw: string | null): WallCap[] {
+  const named = (raw ?? '').split(',');
+  return wallCaps.filter((cap) => named.includes(cap));
+}
+
+const hasSignature = (target: string): boolean => target.includes('&sig=');
+
+const paramsOf = (target: string): URLSearchParams =>
+  new URLSearchParams(target.slice(target.indexOf('?') + 1));
+
+function reportOf(params: URLSearchParams): WallReport {
+  return {
+    signal: parseIntParam(params.get('rssi'), -200, 0),
+    heap: parseIntParam(params.get('heap'), 0, 100_000_000),
+    lowestHeap: parseIntParam(params.get('low'), 0, 100_000_000),
+    largestBlock: parseIntParam(params.get('blk'), 0, 100_000_000),
+    channel: parseIntParam(params.get('ch'), 1, 14),
+    rejoins: parseIntParam(params.get('rc'), 0, 4_294_967_295),
+    dropReason: parseIntParam(params.get('dr'), 0, 255),
+    uptime: parseIntParam(params.get('up'), 0, 4_294_967_295),
+  };
+}
+
 function handleStream(
   req: IncomingMessage,
   res: ServerResponse,
   hub: WallHub,
   address: string,
-  params: URLSearchParams,
+  target: string,
 ): void {
-  const parsedId = wallId.safeParse(params.get('id') ?? '');
+  const parsedId = wallId.safeParse(paramsOf(target).get('id') ?? '');
   if (!parsedId.success) {
     reply(res, 400, 'invalid wall id');
     return;
   }
   const id = parsedId.data;
+  const entry = hasSignature(target) ? hub.enter(id, target) : undefined;
+  if (hasSignature(target) && !entry) {
+    reply(res, 401, 'unauthorized');
+    return;
+  }
+  const params = paramsOf(entry?.signed ?? target);
+  const caps = parseCaps(params.get('caps'));
   const version = parseVersion(params.get('v'));
   const signal = parseIntParam(params.get('rssi'), -200, 0);
   const heap = parseIntParam(params.get('heap'), 0, 100_000_000);
@@ -98,9 +130,18 @@ function handleStream(
     close: () => {
       if (!res.destroyed) res.destroy();
     },
+    finish: () => {
+      if (res.destroyed) return;
+      res.end();
+      setTimeout(() => res.destroy(), lingerMs).unref();
+    },
   };
 
-  const link = hub.connect({ id, address, version, signal, heap, starts }, pipe);
+  const hello = { id, address, version, signal, heap, starts };
+  const link = hub.connect(
+    caps.length > 0 || entry ? { ...hello, caps, ...(entry ? { keys: entry.keys } : {}) } : hello,
+    pipe,
+  );
   if (!link) {
     reply(res, 503, 'busy');
     return;
@@ -156,6 +197,16 @@ export function createWallServer({ hub, firmware, allowedHosts }: WallServerOpti
       return;
     }
 
+    const target = req.url ?? '/';
+
+    if (url.pathname === '/challenge') {
+      const parsedId = wallId.safeParse(url.searchParams.get('id') ?? '');
+      const nonce = parsedId.success ? hub.challenge(parsedId.data) : undefined;
+      if (nonce === undefined) reply(res, 404, 'not found');
+      else reply(res, 200, nonce);
+      return;
+    }
+
     if (url.pathname === '/alive') {
       const parsedId = wallId.safeParse(url.searchParams.get('id') ?? '');
       if (!parsedId.success) {
@@ -163,25 +214,55 @@ export function createWallServer({ hub, firmware, allowedHosts }: WallServerOpti
         return;
       }
       const id = parsedId.data;
-      const matches = hub.list().some((wall) => wall.id === id && wall.address === address);
-      if (matches) {
-        hub.report(id, {
-          signal: parseIntParam(url.searchParams.get('rssi'), -200, 0),
-          heap: parseIntParam(url.searchParams.get('heap'), 0, 100_000_000),
-          lowestHeap: parseIntParam(url.searchParams.get('low'), 0, 100_000_000),
-        });
+      if (hasSignature(target) || hub.secures(id)) {
+        const signed = hub.signedBy(id, target);
+        if (signed === undefined) {
+          reply(res, 401, 'unauthorized');
+          return;
+        }
+        hub.report(id, reportOf(paramsOf(signed)));
+        reply(res, 200, 'ok');
+        return;
       }
+      const matches = hub.list().some((wall) => wall.id === id && wall.address === address);
+      if (matches) hub.report(id, reportOf(url.searchParams));
+      reply(res, 200, 'ok');
+      return;
+    }
+
+    if (url.pathname === '/button') {
+      const parsedId = wallId.safeParse(url.searchParams.get('id') ?? '');
+      const signed = parsedId.success ? hub.signedBy(parsedId.data, target) : undefined;
+      if (!parsedId.success || signed === undefined) {
+        reply(res, 401, 'unauthorized');
+        return;
+      }
+      const presses = paramsOf(signed).get('e');
+      if (presses !== '1' && presses !== '2') {
+        reply(res, 400, 'bad request');
+        return;
+      }
+      hub.press(parsedId.data, presses === '1' ? 1 : 2);
       reply(res, 200, 'ok');
       return;
     }
 
     if (url.pathname === '/wall') {
-      handleStream(req, res, hub, address, url.searchParams);
+      handleStream(req, res, hub, address, target);
       return;
     }
 
     if (url.pathname === '/firmware.bin') {
-      const expected = hub.expectedFirmware(address);
+      let expected: FirmwareOffer | undefined;
+      if (hasSignature(target)) {
+        const parsedId = wallId.safeParse(url.searchParams.get('id') ?? '');
+        const signed = parsedId.success ? hub.signedBy(parsedId.data, target) : undefined;
+        if (!parsedId.success || signed === undefined) {
+          reply(res, 401, 'unauthorized');
+          return;
+        }
+        expected = hub.signedFirmware(parsedId.data);
+      } else expected = hub.expectedFirmware(address);
       if (!expected) {
         reply(res, 403, 'forbidden');
         return;
