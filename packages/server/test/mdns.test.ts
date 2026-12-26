@@ -701,24 +701,33 @@ describe('MdnsAdvertiser', () => {
     expect(events).toEqual([`via ${home.address}`, `send ${mdnsGroup}:${mdnsPort} ttl 120`, 'sent']);
   });
 
-  it('selects the longest matching subnet for multicast replies regardless of interface order', async () => {
-    const broad: MdnsInterface = { address: '10.1.2.3', netmask: '255.0.0.0' };
-    const narrow: MdnsInterface = { address: '10.20.30.1', netmask: '255.255.255.0' };
-    for (const list of [
-      [broad, narrow],
-      [narrow, broad],
-    ]) {
-      const { events, join } = fakeMulticast();
-      const running = advertiser({ multicast: true, interfaces: () => list });
-      await running.start();
-      const socket = join.mock.contexts[0] as Socket;
-      await vi.waitFor(() => expect(events).toHaveLength(burst(120).length));
-      events.length = 0;
-      const query = encodeQuery(serviceName, typePtr);
-      socket.emit('message', query, { address: '10.20.30.42', port: mdnsPort });
-      await vi.waitFor(() => expect(events).toContain('sent'));
-      expect(events).toEqual([`via ${narrow.address}`, `send ${mdnsGroup}:${mdnsPort} ttl 120`, 'sent']);
-    }
+  it.each<[string, readonly MdnsInterface[]]>([
+    [
+      'broad before narrow',
+      [
+        { address: '10.1.2.3', netmask: '255.0.0.0' },
+        { address: '10.20.30.1', netmask: '255.255.255.0' },
+      ],
+    ],
+    [
+      'narrow before broad',
+      [
+        { address: '10.20.30.1', netmask: '255.255.255.0' },
+        { address: '10.1.2.3', netmask: '255.0.0.0' },
+      ],
+    ],
+  ])('selects the longest matching subnet for multicast replies (%s)', async (_order, list) => {
+    const { events, join } = fakeMulticast();
+    const running = advertiser({ multicast: true, interfaces: () => list });
+    await running.start();
+    const socket = join.mock.contexts.at(-1) as Socket;
+    expect(socket.address().port).toBe(running.port);
+    await vi.waitFor(() => expect(events).toHaveLength(burst(120).length));
+    events.length = 0;
+    const query = encodeQuery(serviceName, typePtr);
+    socket.emit('message', query, { address: '10.20.30.42', port: mdnsPort });
+    await vi.waitFor(() => expect(events).toContain('sent'));
+    expect(events).toEqual(['via 10.20.30.1', `send ${mdnsGroup}:${mdnsPort} ttl 120`, 'sent']);
   });
 
   it('notes once and closes on a socket error', async () => {
