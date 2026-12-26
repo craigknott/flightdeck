@@ -364,17 +364,18 @@ describe('a wall that can hold a key', () => {
     }
     expect(hub.list().every(({ connected }) => !connected)).toBe(true);
     failing = false;
+    let deaf = false;
     hub.on('changed', () => {
-      if (failing) throw new Error('no listener');
+      if (deaf) throw new Error('no listener');
     });
     expect(hub.connect(hello({ id: 'aaaaaa' }), new FakeWall())).toBeDefined();
-    failing = true;
+    deaf = true;
     const wall = new FakeWall();
     expect(() => hub.connect(hello({ id: 'bbbbbb', address: '192.168.7.90' }), wall)).toThrow(
       'could not be greeted',
     );
     expect(wall.closed).toBe(1);
-    failing = false;
+    deaf = false;
     expect(hub.list().find(({ id: listed }) => listed === 'bbbbbb')).toMatchObject({ connected: false });
     expect(hub.connect(hello({ id: 'cccccc', address: '192.168.7.91' }), new FakeWall())).toBeDefined();
   });
