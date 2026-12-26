@@ -1,9 +1,9 @@
 #include "ota.h"
-#include <HTTPClient.h>
 #include <Update.h>
 #include <esp_ota_ops.h>
 #include <esp_task_wdt.h>
 #include <esp_partition.h>
+#include "net.h"
 #include "panel.h"
 #include "screens.h"
 #include "sign.h"
@@ -66,24 +66,19 @@ void updateMind() {
 }
 
 static bool install(const std::string& sha, uint32_t size, Canvas& c, const String& address, const char* path) {
-  std::string host;
-  uint16_t port;
-  if (!splitHost(address.c_str(), host, port)) return false;
   WiFiClient net;
-  HTTPClient http;
-  http.useHTTP10(true);
-  http.setTimeout(10000);
-  if (!http.begin(net, host.c_str(), port, path) || http.GET() != 200 || http.getSize() != (int)size) { http.end(); return false; }
-  if (!Update.begin(size)) { http.end(); return false; }
+  long length = -1;
+  if (netOpen(net, address, path, 10000, &length) != 200 || length != (long)size) { net.stop(); return false; }
+  if (!Update.begin(size)) { net.stop(); return false; }
   static uint8_t buf[4096];
   Digest digest;
-  if (!digest.start()) { http.end(); Update.abort(); return false; }
+  if (!digest.start()) { net.stop(); Update.abort(); return false; }
   uint32_t got = 0, last = millis();
   int shown = -1;
   while (got < size && millis() - last < 15000) {
     esp_task_wdt_reset();
     size_t n = net.available();
-    if (!n) { if (!net.connected()) break; delay(2); continue; }
+    if (!n) { if (!net.connected() && !net.available()) break; delay(2); continue; }
     int r = net.read(buf, min({n, sizeof buf, (size_t)(size - got)}));
     if (r <= 0) continue;
     if (!digest.add(buf, r) || Update.write(buf, r) != (size_t)r) break;
@@ -92,7 +87,7 @@ static bool install(const std::string& sha, uint32_t size, Canvas& c, const Stri
     int percent = got * 100ull / size;
     if (percent != shown) { shown = percent; screenUpdate(c, percent); panelShow(c); }
   }
-  http.end();
+  net.stop();
   bool right = digest.matches(sha.c_str());
   if (got != size || !right) { Update.abort(); return false; }
   return Update.end();

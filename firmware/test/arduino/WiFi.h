@@ -35,6 +35,7 @@ class WiFiClient : public Stream {
   void stop();
   uint8_t connected();
   int available();
+  int read();
   int read(uint8_t* buffer, size_t size);
   int setNoDelay(bool on);
 };

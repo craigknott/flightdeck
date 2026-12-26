@@ -79,10 +79,11 @@ int main(int count, char** words) {
     static const char* names[] = {"settled", "trying", "unsure"};
     static const char* lookups[] = {"answered", "no-entry", "not-ota", "failed"};
     static const char* steps[] = {"use", "prove", "ask", "none"};
-    static const uint32_t images[] = {0, 1, 2, 3, 4, 0xFFFFFFFFu};
-    static const char* imageNames[] = {"new", "pending", "valid", "invalid", "aborted", "undefined"};
+    static const uint32_t images[] = {0, 1, 2, 3, 4, 0xFFFFFFFFu, 5, 0xFFFFFF01u};
+    static const char* imageNames[] = {"new", "pending", "valid", "invalid", "aborted", "undefined", "five", "odd"};
+    static const char* troubles[] = {"fine", "unreachable", "busy", "refused", "unpaired"};
     for (int lookup = 0; lookup < 4; lookup++) {
-      for (int image = 0; image < 6; image++) {
+      for (int image = 0; image < 8; image++) {
         for (int record = 0; record < 3; record++) {
           std::printf("boot %s %s %s %s\n", lookups[lookup], imageNames[image], names[record], names[bootState(static_cast<Lookup>(lookup), images[image], static_cast<Boot>(record))]);
         }
@@ -91,6 +92,19 @@ int main(int count, char** words) {
     for (int bits = 0; bits < 8; bits++) {
       std::printf("search %d%d%d %d\n", bits >> 2 & 1, bits >> 1 & 1, bits & 1, shouldSearch(bits >> 2 & 1, bits >> 1 & 1, bits & 1));
       std::printf("step %d%d%d %s\n", bits >> 2 & 1, bits >> 1 & 1, bits & 1, steps[setupStep(bits >> 2 & 1, bits >> 1 & 1, bits & 1)]);
+    }
+    for (int fresh = 0; fresh < 2; fresh++) {
+      for (int step = 0; step < 4; step++) std::printf("forget %d %s %d\n", fresh, steps[step], mayForget(fresh, static_cast<Step>(step)));
+    }
+    static const int codes[] = {-1, 0, 200, 204, 301, 401, 403, 404, 500, 503};
+    for (int code : codes) std::printf("code %d %s\n", code, troubles[troubleFor(code)]);
+    static const int counts[] = {0, 5, 6, 999, 1000};
+    for (int misses : counts) {
+      for (int trouble = 0; trouble < 5; trouble++) {
+        for (int keyed = 0; keyed < 2; keyed++) std::printf("misses %d %s %d %d\n", misses, troubles[trouble], keyed, missesAfter(misses, static_cast<Trouble>(trouble), keyed));
+      }
+      for (int bits = 0; bits < 4; bits++) std::printf("unproven %d %d%d %d\n", misses, bits >> 1 & 1, bits & 1, missesUnproven(misses, bits >> 1 & 1, bits & 1));
+      for (int bits = 0; bits < 8; bits++) std::printf("seek %d %d%d%d %d\n", misses, bits >> 2 & 1, bits >> 1 & 1, bits & 1, shouldSeek(bits >> 2 & 1, misses, bits >> 1 & 1, bits & 1));
     }
     for (int boot = 0; boot < 3; boot++) {
       for (int bits = 0; bits < 4; bits++) std::printf("again %s %d%d %d\n", names[boot], bits >> 1 & 1, bits & 1, shouldAskAgain(bits >> 1 & 1, bits & 1, static_cast<Boot>(boot)));
@@ -107,13 +121,17 @@ int main(int count, char** words) {
     for (int keyed = 0; keyed < 2; keyed++) {
       std::printf("found %d look=%d %s\n", keyed, mayLook(keyed), foundNeeds(keyed) == NEEDS_PROOF ? "proof" : "consent");
     }
-    static const uint32_t quiets[] = {0, 6000, 6001, 15000, 15001};
+    static const uint32_t quiets[] = {0, 6001, 15000, 15001};
+    static const uint32_t opens[] = {0, 6000, 6001, 60000};
     static const char* links[] = {"stays", "silent", "unproven"};
     for (int bits = 0; bits < 16; bits++) {
       for (uint32_t quiet : quiets) {
-        bool signedIn = bits >> 3 & 1, proven = bits >> 2 & 1, idle = bits >> 1 & 1, due = bits & 1;
-        Link link = linkStep(signedIn, proven, quiet);
-        std::printf("report %d%d%d%d %u %s %d\n", signedIn, proven, idle, due, static_cast<unsigned>(quiet), links[link], mayReport(link, signedIn, proven, idle, due));
+        for (uint32_t open : opens) {
+          bool signedIn = bits >> 3 & 1, proven = bits >> 2 & 1, idle = bits >> 1 & 1, due = bits & 1;
+          Link link = linkStep(signedIn, proven, quiet, open);
+          std::printf("report %d%d%d%d %u %u %s %d\n", signedIn, proven, idle, due, static_cast<unsigned>(quiet), static_cast<unsigned>(open), links[link],
+                      mayReport(link, signedIn, proven, idle, due));
+        }
       }
     }
     for (int link = 0; link < 3; link++) {
@@ -126,6 +144,14 @@ int main(int count, char** words) {
       std::printf("knows %d%d%d%d%d%d %d\n", bits >> 5 & 1, bits >> 4 & 1, bits >> 3 & 1, bits >> 2 & 1, bits >> 1 & 1, bits & 1,
                   serverKnowsUs(bits >> 5 & 1, bits >> 4 & 1, bits >> 3 & 1, bits >> 2 & 1, bits >> 1 & 1, bits & 1));
     }
+    return 0;
+  }
+  if (what == "reply" && count == 3) {
+    std::vector<unsigned char> text = input();
+    size_t most = std::strtoul(words[2], nullptr, 10), used = 0;
+    Reply reply;
+    while (used < text.size() && used < most && reply.take(static_cast<char>(text[used++]))) {}
+    std::printf("%d %ld %d %d %zu\n", reply.code, reply.length, reply.done, reply.bad, used);
     return 0;
   }
   if (what == "digest" && count >= 4) {

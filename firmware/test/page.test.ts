@@ -152,6 +152,27 @@ describe('the setup page', () => {
     });
   });
 
+  it('keeps an address the owner typed while the wall was joining, and says what it found', async () => {
+    let state: Reply = { body: { state: 'joining', text: '' } };
+    const page = await joining(() => state);
+    await page.press('form', 'onsubmit');
+    page.byId('server').value = '192.168.1.20:8770';
+    state = { body: { state: 'found', text: '192.168.1.45:9876' } };
+    await page.later();
+    expect(page.byId('server').value).toBe('192.168.1.20:8770');
+    expect(page.byId('go').textContent).toBe('Connect');
+    expect(page.byId('go').disabled).toBe(false);
+    expect(page.byId('said').textContent).toContain('192.168.1.45:9876');
+    expect(page.byId('said').textContent).toContain('kept the address you typed');
+    await page.press('form', 'onsubmit');
+    expect(page.joins()[1]).toEqual({
+      ssid: 'Home',
+      pass: 'secret',
+      server: '192.168.1.20:8770',
+      fresh: '0',
+    });
+  });
+
   it('still reaches the confirmation when the owner looks for networks again while joining', async () => {
     let state: Reply = { body: { state: 'joining', text: '' } };
     let scan = networks();

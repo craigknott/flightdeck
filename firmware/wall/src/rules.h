@@ -6,26 +6,35 @@ enum Lookup { ANSWERED, NO_ENTRY, NOT_OTA, FAILED };
 enum Found { NEEDS_PROOF, NEEDS_CONSENT };
 enum Link { LINK_STAYS, LINK_SILENT, LINK_UNPROVEN };
 enum Step { USE_ADDRESS, PROVE_LATER, ASK_OWNER, NO_SERVER_FOUND };
+enum Trouble { FINE, UNREACHABLE, TOO_BUSY, REFUSED, UNPAIRED };
 
-constexpr uint32_t RECORD_BYTES = 32, RECORD_BLANK = 0xFFFFFFFFu, IMAGE_NEW = 0, IMAGE_PENDING = 1;
+constexpr uint32_t RECORD_BYTES = 32, RECORD_BLANK = 0xFFFFFFFFu, IMAGE_NEW = 0, IMAGE_PENDING = 1, IMAGE_ABORTED = 4, IMAGE_UNSET = 0xFFFFFFFFu;
+constexpr int MISSES_TO_SEEK = 6, MISSES_MOST = 1000;
 
 inline uint32_t recordWord(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 
 inline bool imagePending(uint32_t state) { return state == IMAGE_NEW || state == IMAGE_PENDING; }
 
+inline bool imageKnown(uint32_t state) { return state <= IMAGE_ABORTED || state == IMAGE_UNSET; }
+
 inline Boot bootFromRecord(bool read, const uint8_t* first, const uint8_t* second, uint32_t slot, uint32_t slots) {
   if (!read || !slots || slot >= slots) return UNSURE;
   const uint8_t* entries[2] = {first, second};
+  bool odd = false;
   for (int i = 0; i < 2; i++) {
     uint32_t sequence = recordWord(entries[i]), state = recordWord(entries[i] + 24);
     if (sequence == RECORD_BLANK || (sequence - 1) % slots != slot) continue;
     if (imagePending(state)) return TRYING;
+    if (!imageKnown(state)) odd = true;
   }
-  return SETTLED;
+  return odd ? UNSURE : SETTLED;
 }
 
 inline Boot bootState(Lookup lookup, uint32_t state, Boot record) {
-  if (lookup == ANSWERED) return imagePending(state) || record == TRYING ? TRYING : SETTLED;
+  if (lookup == ANSWERED) {
+    if (imagePending(state) || record == TRYING) return TRYING;
+    return imageKnown(state) && record == SETTLED ? SETTLED : UNSURE;
+  }
   if (lookup == NOT_OTA) return SETTLED;
   if (lookup == NO_ENTRY) return record;
   return UNSURE;
@@ -41,6 +50,25 @@ inline bool mayUpdate(Boot boot, int tries, bool atSaved) { return boot == SETTL
 
 inline bool mayLook(bool keyed) { return keyed; }
 
+inline int missesAfter(int misses, Trouble opened, bool keyed) {
+  if (opened == FINE) return keyed ? misses : 0;
+  return misses < MISSES_MOST ? misses + 1 : misses;
+}
+
+inline int missesUnproven(int misses, bool signedIn, bool proven) {
+  return signedIn && !proven && misses < MISSES_MOST ? misses + 1 : misses;
+}
+
+inline bool shouldSeek(bool keyed, int misses, bool hasAddress, bool rested) {
+  return mayLook(keyed) && rested && (misses >= MISSES_TO_SEEK || !hasAddress);
+}
+
+inline Trouble troubleFor(int code) {
+  if (code == 200) return FINE;
+  if (code <= 0) return UNREACHABLE;
+  return code == 503 ? TOO_BUSY : code == 401 ? UNPAIRED : REFUSED;
+}
+
 inline bool shouldAskAgain(bool keyed, bool askedForKey, Boot boot) { return !keyed && !askedForKey && boot == SETTLED; }
 
 inline bool shouldSearch(bool hasAddress, bool sameAsSaved, bool answers) { return !answers && (!hasAddress || sameAsSaved); }
@@ -50,6 +78,8 @@ inline Step setupStep(bool answers, bool found, bool keyed) {
   if (!found) return NO_SERVER_FOUND;
   return keyed ? PROVE_LATER : ASK_OWNER;
 }
+
+inline bool mayForget(bool fresh, Step step) { return fresh && step == USE_ADDRESS; }
 
 inline Found foundNeeds(bool keyed) { return keyed ? NEEDS_PROOF : NEEDS_CONSENT; }
 
@@ -61,9 +91,9 @@ inline bool serverKnowsUs(bool signedIn, bool proven, bool styled, bool pending,
 
 constexpr uint32_t QUIET_MOST = 15000, PROOF_MOST = 6000;
 
-inline Link linkStep(bool signedIn, bool proven, uint32_t quiet) {
+inline Link linkStep(bool signedIn, bool proven, uint32_t quiet, uint32_t open) {
   if (quiet > QUIET_MOST) return LINK_SILENT;
-  if (signedIn && !proven && quiet > PROOF_MOST) return LINK_UNPROVEN;
+  if (signedIn && !proven && open > PROOF_MOST) return LINK_UNPROVEN;
   return LINK_STAYS;
 }
 

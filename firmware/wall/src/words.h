@@ -15,3 +15,17 @@ void clockText(int64_t localSeconds, bool hours24, char* out, size_t room);
 void dateText(int64_t localSeconds, bool dayFirst, char* out, size_t room);
 const char* wifiTrouble(int reason);
 bool sameNetwork(const uint8_t a[4], const uint8_t b[4], const uint8_t mask[4]);
+
+struct Reply {
+  int code;
+  long length;
+  bool done, bad;
+  Reply() : code(0), length(-1), done(false), bad(false), at(0), lines(0), total(0), cut(false) {}
+  bool take(char c);
+
+ private:
+  char line[48];
+  size_t at, lines, total;
+  bool cut;
+  void end();
+};

@@ -1,29 +1,49 @@
 #include "net.h"
-#include <HTTPClient.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <string>
 #include "discovery.h"
 #include "words.h"
 
-int netGet(const String& address, const char* path, String* body, size_t most, int ms) {
+static bool ended(WiFiClient& net) { return !net.connected() && !net.available(); }
+
+int netOpen(WiFiClient& net, const String& address, const char* path, int ms, long* length) {
   std::string host;
   uint16_t port;
   if (!splitHost(address.c_str(), host, port)) return -1;
-  WiFiClient net;
-  HTTPClient http;
-  http.setConnectTimeout(ms);
-  http.setTimeout(ms);
-  int code = -1;
-  if (http.begin(net, host.c_str(), port, path)) {
-    code = http.GET();
-    int size = http.getSize();
-    if (body && code == 200) {
-      if (size < 0 || (size_t)size > most) code = -1;
-      else *body = http.getString();
-    }
+  if (!net.connect(host.c_str(), port, ms)) return -1;
+  net.setNoDelay(true);
+  net.printf("GET %s HTTP/1.0\r\nHost: %s\r\n\r\n", path, address.c_str());
+  Reply reply;
+  uint32_t start = millis();
+  while (!reply.done && !reply.bad && millis() - start < (uint32_t)ms) {
+    int c = net.read();
+    if (c >= 0) { reply.take((char)c); continue; }
+    if (ended(net)) break;
+    delay(1);
   }
-  http.end();
+  if (!reply.done) { net.stop(); return -1; }
+  if (length) *length = reply.length;
+  return reply.code;
+}
+
+int netGet(const String& address, const char* path, String* body, size_t most, int ms) {
+  WiFiClient net;
+  long length = -1;
+  int code = netOpen(net, address, path, ms, &length);
+  if (body && code == 200) {
+    *body = "";
+    uint32_t start = millis();
+    bool fits = length >= 0 && (size_t)length <= most;
+    while (fits && body->length() < (size_t)length && millis() - start < (uint32_t)ms) {
+      int c = net.read();
+      if (c >= 0) { *body += (char)c; continue; }
+      if (ended(net)) break;
+      delay(1);
+    }
+    if (!fits || body->length() != (size_t)length) code = -1;
+  }
+  net.stop();
   return code;
 }
 

@@ -1,7 +1,9 @@
 #include "words.h"
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 std::string jsonText(const std::string& s) {
   std::string out = "\"";
@@ -109,4 +111,40 @@ bool sameNetwork(const uint8_t a[4], const uint8_t b[4], const uint8_t mask[4]) 
   if (!(mask[0] | mask[1] | mask[2] | mask[3])) return false;
   for (int i = 0; i < 4; i++) if ((a[i] ^ b[i]) & mask[i]) return false;
   return true;
+}
+
+constexpr size_t REPLY_LINES = 48, REPLY_BYTES = 2048;
+
+void Reply::end() {
+  static const char NAME[] = "content-length:";
+  if (at && line[at - 1] == '\r' && !cut) at--;
+  line[at] = 0;
+  if (!lines) {
+    bool right = at >= 12 && !strncmp(line, "HTTP/1.", 7) && isdigit((unsigned char)line[7]) && line[8] == ' ' && isdigit((unsigned char)line[9]) && isdigit((unsigned char)line[10]) && isdigit((unsigned char)line[11]) && (at == 12 || line[12] == ' ');
+    if (right) code = (line[9] - '0') * 100 + (line[10] - '0') * 10 + (line[11] - '0'); else bad = true;
+  } else if (!at && !cut) {
+    done = true;
+  } else if (lines >= REPLY_LINES) {
+    bad = true;
+  } else if (at >= sizeof NAME - 1 && !strncasecmp(line, NAME, sizeof NAME - 1)) {
+    const char* p = line + sizeof NAME - 1;
+    while (*p == ' ' || *p == '\t') p++;
+    long n = 0;
+    size_t digits = 0;
+    while (isdigit((unsigned char)*p) && digits < 9) { n = n * 10 + (*p++ - '0'); digits++; }
+    while (*p == ' ' || *p == '\t') p++;
+    if (cut || !digits || *p || (length >= 0 && length != n)) bad = true; else length = n;
+  }
+  lines++;
+  at = 0;
+  cut = false;
+}
+
+bool Reply::take(char c) {
+  if (done || bad) return false;
+  if (++total > REPLY_BYTES) { bad = true; return false; }
+  if (c == '\n') end();
+  else if (at < sizeof line - 1) line[at++] = c;
+  else cut = true;
+  return !done && !bad;
 }

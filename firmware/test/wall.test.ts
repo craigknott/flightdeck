@@ -469,6 +469,82 @@ describe('the rest of the firmware', () => {
   }, 120_000);
 });
 
+describe('the answer of the server to a request of the wall', () => {
+  const reply = (text: string, most = 100_000) => run(['reply', String(most)], text);
+  const head =
+    'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 32\r\nConnection: close\r\n\r\n';
+
+  it('reads the code and the length and stops at the blank line, before the body', () => {
+    expect(reply(`${head}0123456789abcdef0123456789abcdef`)).toBe(`200 32 1 0 ${String(head.length)}`);
+    expect(reply('HTTP/1.0 404 Not Found\n\nbody')).toBe('404 -1 1 0 24');
+    expect(reply('HTTP/1.1 503\r\ncontent-length:0\r\n\r\n')).toBe('503 0 1 0 34');
+    expect(reply('HTTP/1.1 200 OK\r\nCONTENT-LENGTH: \t879696 \r\n\r\n')).toBe('200 879696 1 0 45');
+  });
+
+  it('is not done when the answer stops anywhere before the blank line', () => {
+    for (let most = 0; most < head.length; most++) {
+      const [, , done, bad, used] = reply(head, most).split(' ');
+      expect([most, done, bad, used]).toEqual([most, '0', '0', String(most)]);
+    }
+  });
+
+  it('refuses a first line that is not an answer', () => {
+    for (const first of [
+      '',
+      'HTTP/2 200',
+      'HTTP/1.1 20',
+      'HTTP/1.1 2000 OK',
+      'HTTP/1.x 200 OK',
+      'GET / HTTP/1.1',
+      'HTTP/1.1  200 OK',
+    ])
+      expect(reply(`${first}\r\n\r\n`).split(' ').slice(2, 4)).toEqual(['0', '1']);
+  });
+
+  it('refuses a length that is not a plain number, that is too long, or that is given twice with two values', () => {
+    const withLength = (line: string) => reply(`HTTP/1.1 200 OK\r\n${line}\r\n\r\n`).split(' ').slice(1, 4);
+    expect(withLength('Content-Length: 12')).toEqual(['12', '1', '0']);
+    expect(withLength('Content-Length: 12\r\nContent-Length: 12')).toEqual(['12', '1', '0']);
+    expect(withLength('Content-Length: 12\r\nContent-Length: 13')).toEqual(['12', '0', '1']);
+    expect(withLength('Content-Length: -1')).toEqual(['-1', '0', '1']);
+    expect(withLength('Content-Length: 1x')).toEqual(['-1', '0', '1']);
+    expect(withLength('Content-Length:')).toEqual(['-1', '0', '1']);
+    expect(withLength('Content-Length: 1234567890')).toEqual(['-1', '0', '1']);
+    expect(withLength(`Content-Length: ${' '.repeat(40)}12`)).toEqual(['-1', '0', '1']);
+    expect(withLength('X-Content-Length: 99')).toEqual(['-1', '1', '0']);
+  });
+
+  it('skips long lines it has no use for, and gives up on an answer with too many lines or bytes', () => {
+    const long = `X-Long: ${'a'.repeat(300)}`;
+    expect(reply(`HTTP/1.1 200 OK\r\n${long}\r\nContent-Length: 8\r\n\r\n`).split(' ').slice(0, 4)).toEqual([
+      '200',
+      '8',
+      '1',
+      '0',
+    ]);
+    expect(
+      reply(`HTTP/1.1 200 OK\r\n${'a'.repeat(47)}\r\n\r\n`)
+        .split(' ')
+        .slice(0, 4),
+    ).toEqual(['200', '-1', '1', '0']);
+    expect(
+      reply(`HTTP/1.1 200 OK\r\n${'a'.repeat(48)}\r\n\r\n`)
+        .split(' ')
+        .slice(0, 4),
+    ).toEqual(['200', '-1', '1', '0']);
+    const many = `HTTP/1.1 200 OK\r\n${'A: b\r\n'.repeat(48)}\r\n`;
+    expect(reply(many).split(' ').slice(2, 4)).toEqual(['0', '1']);
+    expect(
+      reply(`HTTP/1.1 200 OK\r\n${'A: b\r\n'.repeat(47)}\r\n`)
+        .split(' ')
+        .slice(2, 4),
+    ).toEqual(['1', '0']);
+    const endless = `HTTP/1.1 200 OK\r\n${'a'.repeat(5000)}`;
+    expect(reply(endless)).toBe('200 -1 0 1 2049');
+    expect(reply('a'.repeat(5000))).toBe('0 -1 0 1 2049');
+  });
+});
+
 describe('the hash of a downloaded update', () => {
   const pieces = [randomBytes(1), randomBytes(200), randomBytes(64), Buffer.alloc(0), randomBytes(33)];
   const words = pieces.map((piece) => piece.toString('hex'));
@@ -509,17 +585,20 @@ describe('what the wall decides by itself', () => {
       .filter((line) => line.startsWith(`${start} `))
       .map((line) => line.slice(start.length + 1));
 
-  it('is on trial when the chip or its record says new or pending, reads the record when the chip finds no entry, and is unsure otherwise', () => {
+  it('is on trial when the chip or its record says new or pending, settled only when both are sure of a state they know, and unsure otherwise', () => {
     const boots = rows('boot');
-    expect(boots).toHaveLength(72);
+    expect(boots).toHaveLength(96);
     for (const line of boots) {
       const [lookup = '', image = '', record = ''] = line.split(' ');
       const pending = image === 'new' || image === 'pending';
+      const known = image !== 'five' && image !== 'odd';
       const expected =
         lookup === 'answered'
           ? pending || record === 'trying'
             ? 'trying'
-            : 'settled'
+            : known && record === 'settled'
+              ? 'settled'
+              : 'unsure'
           : lookup === 'not-ota'
             ? 'settled'
             : lookup === 'no-entry'
@@ -530,7 +609,12 @@ describe('what the wall decides by itself', () => {
     expect(boots).toContain('answered new settled trying');
     expect(boots).toContain('answered pending unsure trying');
     expect(boots).toContain('answered valid trying trying');
-    expect(boots).toContain('answered valid unsure settled');
+    expect(boots).toContain('answered valid unsure unsure');
+    expect(boots).toContain('answered five settled unsure');
+    expect(boots).toContain('answered odd settled unsure');
+    expect(boots).toContain('answered odd trying trying');
+    expect(boots).toContain('answered aborted settled settled');
+    expect(boots).toContain('answered invalid settled settled');
     expect(boots).toContain('answered undefined settled settled');
     expect(boots).toContain('no-entry valid trying trying');
     expect(boots).toContain('no-entry valid unsure unsure');
@@ -567,6 +651,21 @@ describe('what the wall decides by itself', () => {
     expect(record(entry(1, 2), entry(2, 1), 1, 2, 0)).toBe('unsure');
     expect(record(blank, blank, 0, 0)).toBe('unsure');
     expect(record(blank, blank, 2, 2)).toBe('unsure');
+  });
+
+  it('is unsure when the record of its own slot holds a state it does not know, and ignores such a state for the other slot', () => {
+    expect(record(entry(1, 2), entry(2, 5), 1)).toBe('unsure');
+    expect(record(entry(1, 2), entry(2, 0xffffff01), 1)).toBe('unsure');
+    expect(record(entry(2, 0xffffff01), entry(1, 2), 1)).toBe('unsure');
+    expect(record(entry(1, 2), entry(2, 0xffffff01), 0)).toBe('settled');
+    expect(record(entry(2, 1), entry(4, 0xffffff01), 1)).toBe('trying');
+    expect(record(entry(2, 2), entry(2, 4), 1)).toBe('settled');
+    expect(record(entry(2, 4), entry(2, 2), 1)).toBe('settled');
+  });
+
+  it('neither asks for a key nor takes an update while a state it does not know leaves it unsure', () => {
+    expect(rows('wall')).toContain('unsure 0 caps=rle,state enrol=00');
+    expect(rows('update').filter((line) => line.startsWith('unsure ') && line.endsWith(' 1'))).toEqual([]);
   });
 
   it('asks the server again, this time for a key, once its firmware has settled on a connection that did not ask', () => {
@@ -610,29 +709,113 @@ describe('what the wall decides by itself', () => {
     expect(rows('found')).toEqual(['0 look=0 consent', '1 look=1 proof']);
   });
 
-  it('closes a quiet or unproven link and reports only on a link that stays', () => {
+  it('closes a quiet link, closes a signed link that gave no proof six seconds after it opened, and reports only on a link that stays', () => {
     const reports = rows('report');
-    expect(reports).toHaveLength(80);
+    expect(reports).toHaveLength(256);
     for (const line of reports) {
-      const [bits = '', quiet = '', link, told] = line.split(' ');
+      const [bits = '', quiet = '', open = '', link, told] = line.split(' ');
       const [signedIn, proven, idle, due] = [...bits].map((bit) => bit === '1');
       const silent = Number(quiet) > 15_000;
-      const unproven = !silent && signedIn === true && proven !== true && Number(quiet) > 6000;
+      const unproven = !silent && signedIn === true && proven !== true && Number(open) > 6000;
       const expected = silent ? 'silent' : unproven ? 'unproven' : 'stays';
       const tells =
         expected === 'stays' && idle === true && due === true && (signedIn !== true || proven === true);
-      expect(`${bits} ${quiet} ${link ?? ''} ${told ?? ''}`).toBe(
-        `${bits} ${quiet} ${expected} ${tells ? 1 : 0}`,
+      expect(`${bits} ${quiet} ${open} ${link ?? ''} ${told ?? ''}`).toBe(
+        `${bits} ${quiet} ${open} ${expected} ${tells ? 1 : 0}`,
       );
     }
-    expect(reports).toContain('1011 6001 unproven 0');
-    expect(reports).toContain('1011 6000 stays 0');
-    expect(reports).toContain('1111 6001 stays 1');
-    expect(reports).toContain('1111 15001 silent 0');
-    expect(reports).toContain('0011 15000 stays 1');
-    expect(reports).toContain('0011 15001 silent 0');
-    expect(reports).toContain('0001 0 stays 0');
-    expect(reports).toContain('0010 0 stays 0');
+    expect(reports).toContain('1011 0 6001 unproven 0');
+    expect(reports).toContain('1011 0 6000 stays 0');
+    expect(reports).toContain('1011 6001 6000 stays 0');
+    expect(reports).toContain('1111 0 60000 stays 1');
+    expect(reports).toContain('1111 15001 60000 silent 0');
+    expect(reports).toContain('0011 15000 60000 stays 1');
+    expect(reports).toContain('0011 15001 0 silent 0');
+    expect(reports).toContain('0001 0 0 stays 0');
+    expect(reports).toContain('0010 0 0 stays 0');
+  });
+
+  it('forgets its key for a new pairing only once the server it was given answered', () => {
+    expect(rows('forget')).toEqual([
+      '0 use 0',
+      '0 prove 0',
+      '0 ask 0',
+      '0 none 0',
+      '1 use 1',
+      '1 prove 0',
+      '1 ask 0',
+      '1 none 0',
+    ]);
+  });
+
+  it('reads the answer of the server to its request as fine, unreachable, busy, unpaired or refused', () => {
+    expect(rows('code')).toEqual([
+      '-1 unreachable',
+      '0 unreachable',
+      '200 fine',
+      '204 refused',
+      '301 refused',
+      '401 unpaired',
+      '403 refused',
+      '404 refused',
+      '500 refused',
+      '503 busy',
+    ]);
+  });
+
+  it('counts a link that opened as a miss until a keyed wall saw the proof, and never counts past its limit', () => {
+    const misses = rows('misses');
+    expect(misses).toHaveLength(50);
+    for (const line of misses) {
+      const [before = '', trouble = '', keyed = '', after = ''] = line.split(' ');
+      const expected =
+        trouble === 'fine' ? (keyed === '1' ? Number(before) : 0) : Math.min(Number(before) + 1, 1000);
+      expect(`${before} ${trouble} ${keyed} ${after}`).toBe(
+        `${before} ${trouble} ${keyed} ${String(expected)}`,
+      );
+    }
+    expect(misses).toContain('5 fine 1 5');
+    expect(misses).toContain('5 fine 0 0');
+    expect(misses).toContain('5 unpaired 1 6');
+    expect(misses).toContain('1000 unreachable 1 1000');
+    expect(rows('unproven')).toEqual([
+      '0 00 0',
+      '0 01 0',
+      '0 10 1',
+      '0 11 0',
+      '5 00 5',
+      '5 01 5',
+      '5 10 6',
+      '5 11 5',
+      '6 00 6',
+      '6 01 6',
+      '6 10 7',
+      '6 11 6',
+      '999 00 999',
+      '999 01 999',
+      '999 10 1000',
+      '999 11 999',
+      '1000 00 1000',
+      '1000 01 1000',
+      '1000 10 1000',
+      '1000 11 1000',
+    ]);
+  });
+
+  it('looks for another server only with a key, after six misses or with no address, and not more often than it may', () => {
+    const seeks = rows('seek');
+    expect(seeks).toHaveLength(40);
+    for (const line of seeks) {
+      const [misses = '', bits = '', seek = ''] = line.split(' ');
+      const [keyed, hasAddress, rested] = [...bits].map((bit) => bit === '1');
+      const expected = keyed === true && rested === true && (Number(misses) >= 6 || hasAddress !== true);
+      expect(`${misses} ${bits} ${seek}`).toBe(`${misses} ${bits} ${expected ? 1 : 0}`);
+    }
+    expect(seeks).toContain('6 111 1');
+    expect(seeks).toContain('5 111 0');
+    expect(seeks).toContain('0 101 1');
+    expect(seeks).toContain('1000 011 0');
+    expect(seeks).toContain('6 110 0');
   });
 
   it('never reports on a link that it closes, whatever else is true', () => {

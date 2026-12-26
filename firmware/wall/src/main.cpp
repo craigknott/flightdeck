@@ -1,6 +1,5 @@
 // The wall: joins the Wi-Fi, shows what the server sends, and can be set up from a phone by scanning a code.
 #include <Arduino.h>
-#include <HTTPClient.h>
 #include <WiFi.h>
 #include <esp_log.h>
 #include <esp_task_wdt.h>
@@ -23,7 +22,6 @@ constexpr uint32_t MINUTE = 60000;
 
 enum Mode { JOINING, LIVE, SETUP };
 enum Why { NEW, ASKED, NO_WIFI, NO_SERVER };
-enum Trouble { FINE, UNREACHABLE, TOO_BUSY, REFUSED, UNPAIRED };
 
 static Canvas canvas;
 static Feed feed(canvas);
@@ -72,7 +70,10 @@ static void busy() {
 static bool findServer(String& address) {
   String found[FOUND_MOST];
   int n = netFind(found, busy);
-  for (int i = 0; i < n; i++) if (serverAnswers(found[i])) { address = found[i]; return true; }
+  for (int i = 0; i < n; i++) {
+    esp_task_wdt_reset();
+    if (serverAnswers(found[i])) { address = found[i]; return true; }
+  }
   return false;
 }
 
@@ -145,14 +146,14 @@ static void tryWish(const Wish& w) {
   }
   String address = w.server, found;
   uint8_t unused[KEY_BYTES];
-  if (w.fresh) storeKeyClear();
-  bool keyed = storeKey(unused);
+  bool keyed = storeKey(unused) && !w.fresh;
   bool ok = address.length() && serverAnswers(address);
   if (shouldSearch(address.length(), address == saved.server, ok)) {
     say("Looking", "for Flightdeck", "on " + w.ssid, AMBER);
     if (!findServer(found)) found = "";
   }
   Step step = setupStep(ok, found.length(), keyed);
+  if (mayForget(w.fresh, step)) storeKeyClear();
   bool prove = step == PROVE_LATER;
   saved.ssid = w.ssid; saved.pass = w.pass; saved.proven = ok || prove;
   if (address.length()) saved.server = address;
@@ -222,9 +223,6 @@ static void tellButton(Press p) {
 }
 
 static Trouble openFeed(const String& address) {
-  std::string host;
-  uint16_t port;
-  if (!splitHost(address.c_str(), host, port)) return UNREACHABLE;
   char path[SIGNED_MOST], id[8], mine[20];
   uint8_t key[KEY_BYTES], proof[32], session[KEY_BYTES];
   bool keyed = storeKey(key);
@@ -242,26 +240,15 @@ static Trouble openFeed(const String& address) {
     snprintf(path + n, sizeof path - n, "&n=%s&wn=%s", nonce.c_str(), mine);
     if (!signTarget(key, path, sizeof path) || !sessionKeys(key, id, nonce.c_str(), mine, proof, session)) return UNREACHABLE;
   }
-  if (!server.connect(host.c_str(), port, 3000)) return UNREACHABLE;
-  server.setNoDelay(true);
-  server.printf("GET %s HTTP/1.0\r\nHost: %s\r\n\r\n", path, address.c_str());
-  server.setTimeout(4);
-  String line = server.readStringUntil('\n');
-  bool ok = line.startsWith("HTTP/1.") && line.indexOf(" 200") > 0;
-  Trouble bad = !line.startsWith("HTTP/1.") ? UNREACHABLE : line.indexOf(" 503") > 0 ? TOO_BUSY : line.indexOf(" 401") > 0 ? UNPAIRED : REFUSED;
-  for (int i = 0; ok && i < 40; i++) {
-    line = server.readStringUntil('\n');
-    if (line != "\r") continue;
-    feed.restart();
-    signedIn = keyed; counter = 0;
-    askedKey = keyed || updateState() == SETTLED;
-    if (keyed) { feed.expect(proof, session); memcpy(sessionKey, session, KEY_BYTES); }
-    lastData = opened = millis(); lastTold = 0;
-    storeNote("why", "");
-    return FINE;
-  }
-  server.stop();
-  return ok ? UNREACHABLE : bad;
+  Trouble result = troubleFor(netOpen(server, address, path, 4000));
+  if (result != FINE) { server.stop(); return result; }
+  feed.restart();
+  signedIn = keyed; counter = 0;
+  askedKey = keyed || updateState() == SETTLED;
+  if (keyed) { feed.expect(proof, session); memcpy(sessionKey, session, KEY_BYTES); }
+  lastData = opened = millis(); lastTold = 0;
+  storeNote("why", "");
+  return FINE;
 }
 
 static void keepServer() {
@@ -282,6 +269,7 @@ static void seekServer() {
 
 static void dropFeed() {
   server.stop();
+  misses = missesUnproven(misses, signedIn, feed.proven);
   signedIn = false;
   if (serving != saved.server) serving = saved.server;
 }
@@ -326,6 +314,7 @@ static void runLive() {
     }
     feed.gotStyle = false;
     if (serverKnowsUs(signedIn, feed.proven, feed.styled, feed.style & STYLE_PENDING, pictured, serving == saved.server)) keepServer();
+    if (signedIn && feed.proven) misses = 0;
     if (feed.gotTime) {      // comes every 5 seconds
       feed.gotTime = false; clockAt = now;
       if (fromServer && serving == saved.server) updateWorks();
@@ -351,7 +340,7 @@ static void runLive() {
       }
     }
     if (pressed != NO_PRESS) { tellButton(pressed); pressed = NO_PRESS; }
-    Link link = linkStep(signedIn, feed.proven, now - lastData);
+    Link link = linkStep(signedIn, feed.proven, now - lastData, now - opened);
     if (link != LINK_STAYS) { if (link == LINK_UNPROVEN && serving == saved.server) trouble = UNPAIRED; dropFeed(); return; }
     bool due = lastTold ? now - lastTold > 5 * MINUTE : now - opened > 3000;
     if (mayReport(link, signedIn, feed.proven, !n, due)) { lastTold = now ? now : 1; tellServer(); }
@@ -368,10 +357,11 @@ static void runLive() {
     if (!saved.proven && now - since > 2 * MINUTE) { enterSetup(NO_SERVER); return; }
   }
   if (WiFi.status() == WL_CONNECTED && (!lastTry || now - lastTry > 3000)) {
-    trouble = serving.length() ? openFeed(serving) : UNREACHABLE;
-    misses = trouble == FINE ? 0 : misses + 1;
     uint8_t unused[KEY_BYTES];
-    if (trouble != FINE && mayLook(storeKey(unused)) && (misses >= 6 || !serving.length()) && (!lastSeek || millis() - lastSeek > 30000)) { seekServer(); lastSeek = millis() ? millis() : 1; }
+    bool keyed = storeKey(unused);
+    trouble = serving.length() ? openFeed(serving) : UNREACHABLE;
+    misses = missesAfter(misses, trouble, keyed);
+    if (shouldSeek(keyed, misses, serving.length(), !lastSeek || millis() - lastSeek > 30000)) { seekServer(); lastSeek = millis() ? millis() : 1; }
     lastTry = millis();
   }
   delay(5);
