@@ -129,13 +129,12 @@ nobody has to type an address, and the port can be any port. The wall listens on
 answer is not proof of who answered, so the wall holds a found address to these rules:
 
 - An address you typed is never replaced by a found one.
-- A wall with a key looks again when its saved address stops answering for about 20 seconds, which survives a new
-  address from DHCP. It saves a found address only after that server proved the key.
-- A wall without a key takes a found address during setup, shows it on the phone and on the panel, and treats it as a
-  guess until that server says it approved the wall. While it is a guess the wall may look again. Once a server has
-  approved it, a wall without a key keeps that address and never looks again, because it could not tell its server
-  from another one. With two Flightdeck servers on one network, type the address.
-- New firmware is taken only from the saved server.
+- A wall without a key looks only during setup, and only asks: the setup page shows the address it found, and the
+  wall saves it when you tap **Use this server**. It never looks again by itself, because it could not tell its server
+  from another one. With two Flightdeck servers on one network, check the address before you confirm it.
+- A wall with a key looks again by itself when its saved address stops answering for about 20 seconds, which survives
+  a new address from DHCP. It saves a found address only after that server proved the key.
+- A key and new firmware are taken only from the saved server.
 
 **The key.** Each wall gets its own random key of 32 bytes. The server keeps it in `secrets.json`, the wall in its
 flash. Neither side ever logs it, and the API never returns it.

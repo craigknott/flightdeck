@@ -140,24 +140,26 @@ static void tryWish(const Wish& w) {
     say(key ? "Wrong password" : "Couldn't join", w.ssid, "Try again on your phone", RED, 8000);
     return;
   }
-  String address = w.server;
+  String address = w.server, found;
   uint8_t unused[KEY_BYTES];
   if (w.fresh) storeKeyClear();
   bool keyed = storeKey(unused);
   bool typed = address.length() && address != saved.server;
   bool ok = address.length() && serverAnswers(address);
-  bool found = false;
   if (!ok && !typed) {
-    String other;
     say("Looking", "for Flightdeck", "on " + w.ssid, AMBER);
-    ok = found = findServer(other);
-    if (found && mayAdopt(keyed, typed)) address = other;
-    else if (found) address = saved.server;
+    if (!findServer(found)) found = "";
   }
-  saved.ssid = w.ssid; saved.pass = w.pass; saved.proven = ok && (!found || keyed);
+  bool prove = found.length() && foundNeeds(keyed) == NEEDS_PROOF;
+  saved.ssid = w.ssid; saved.pass = w.pass; saved.proven = ok || prove;
   if (address.length()) saved.server = address;
   storeSave();
-  if (!ok) {
+  if (found.length() && !prove) {
+    portalSay("found", found);
+    say("Found server", found, "Confirm on your phone", AMBER, 60000);
+    return;
+  }
+  if (!ok && !prove) {
     String text = "The wall joined " + w.ssid;
     if (w.server.length()) text += ", but the server didn't answer at " + w.server + ". Check that address under More, or clear it to let the wall look for the server, and check that this network is allowed to reach it.";
     else text += ", but found no Flightdeck server there. Start Flightdeck, or type its address under More.";
@@ -166,10 +168,9 @@ static void tryWish(const Wish& w) {
     why = NO_SERVER;
     return;
   }
-  if (found && keyed) portalSay("done", "The wall is on " + w.ssid + " and is looking for the Flightdeck server it was paired with. You can close this page.");
-  else if (found) portalSay("done", "The wall is on " + w.ssid + " and found Flightdeck at " + address + ". Approve the wall there. If that is not your server, type the right address under More.");
+  if (prove) portalSay("done", "The wall is on " + w.ssid + " and is looking for the Flightdeck server it was paired with. You can close this page.");
   else portalSay("done", "The wall is on " + w.ssid + " and uses Flightdeck at " + address + ". You can close this page.");
-  say("Connected", w.ssid, found && keyed ? String("Looking for Flightdeck") : address, GREEN);
+  say("Connected", w.ssid, prove ? String("Looking for Flightdeck") : address, GREEN);
   uint32_t t = millis();                    // leave the phone a moment to read it
   while (millis() - t < 5000) { portalRun(); esp_task_wdt_reset(); delay(5); }
   enterLive();
@@ -187,12 +188,7 @@ static void runSetup() {
     if (!portalFinds(saved.ssid)) return;     // trying to join takes the radio away from a phone for much longer
     begin(saved.ssid, saved.pass);
   }
-  if (waitForWifi(12000)) {
-    String address;
-    uint8_t unused[KEY_BYTES];
-    if (saved.proven || serverAnswers(saved.server)) { enterLive(); return; }
-    if (mayAdopt(storeKey(unused), false) && findServer(address)) { saved.server = address; storeSave(); enterLive(); return; }
-  }
+  if (waitForWifi(12000) && (saved.proven || serverAnswers(saved.server))) { enterLive(); return; }
   WiFi.disconnect();
   lastTry = millis();
 }
@@ -335,7 +331,7 @@ static void runLive() {
       feed.gotKey = false;
       uint8_t unused[KEY_BYTES];
       if (feed.forget) { storeKeyClear(); dropFeed(); lastTry = 0; return; }
-      if (mayEnrol(storeKey(unused), updateState()) && storeKeySet(feed.key)) { keepServer(); dropFeed(); lastTry = 0; return; }
+      if (mayEnrol(storeKey(unused), updateState(), serving == saved.server) && storeKeySet(feed.key)) { keepServer(); dropFeed(); lastTry = 0; return; }
     }
     if (feed.gotOffer) {
       feed.gotOffer = false;
@@ -369,7 +365,7 @@ static void runLive() {
     trouble = serving.length() ? openFeed(serving) : UNREACHABLE;
     misses = trouble == FINE ? 0 : misses + 1;
     uint8_t unused[KEY_BYTES];
-    if (trouble != FINE && mayLook(storeKey(unused), saved.proven) && (misses >= 6 || !serving.length()) && (!lastSeek || millis() - lastSeek > 30000)) { seekServer(); lastSeek = millis() ? millis() : 1; }
+    if (trouble != FINE && mayLook(storeKey(unused)) && (misses >= 6 || !serving.length()) && (!lastSeek || millis() - lastSeek > 30000)) { seekServer(); lastSeek = millis() ? millis() : 1; }
     lastTry = millis();
   }
   delay(5);

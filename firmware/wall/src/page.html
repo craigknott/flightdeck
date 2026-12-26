@@ -82,6 +82,7 @@ async function watch(){
   try{
     const d=await(await fetch("/state")).json();
     if(d.state==="done"){say(d.text,"done");return}
+    if(d.state==="found"){$("server").value=d.text;$("more").open=true;$("go").disabled=false;$("go").textContent="Use this server";say("The wall found Flightdeck at "+d.text+". If that is your server, tap Use this server. If not, type the right address.");return}
     if(d.state==="error"){say(d.text,"error");$("go").disabled=false;if(d.text.includes("server"))$("more").open=true;return}
   }catch(e){say("The wall is changing networks. It shows there how it went.")}
   timer=setTimeout(watch,1500);

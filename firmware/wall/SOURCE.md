@@ -23,7 +23,7 @@ and `version.py`.
 | `main.cpp` | Discovery, the signed connection, button reports, more in `/alive`, clearer words for what is wrong |
 | `store.*` | The wall's key in NVS |
 | `update.*` | The download host, port, and path are passed in, so that the request can be signed and reaches the wall port; the trial reports when it has passed; a trial state the chip cannot read counts as on trial |
-| `portal.*`, `page.html` | `Flightdeck-Setup`, server address optional, "Pair with the server again" |
+| `portal.*`, `page.html` | `Flightdeck-Setup`, server address optional, a found server to confirm, "Pair with the server again" |
 | `screens.*`, `words.*` | Date and 24-hour clock, status lines, the reason for a Wi-Fi drop in words |
 | `test/host.cpp` | Follows the new screen functions |
 

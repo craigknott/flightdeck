@@ -16,4 +16,4 @@ const char* portalCode();              // the network's password, new each time
 Phone portalPhone();
 bool portalFinds(const String& ssid);  // a short look for one network, hidden ones too
 bool portalWish(Wish& w);              // true once when somebody pressed Connect
-void portalSay(const char* state, const String& text);  // "busy", "error" or "done"; the page shows it
+void portalSay(const char* state, const String& text);  // "busy", "error", "done", or "found" with the address to confirm; the page shows it

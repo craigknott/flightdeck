@@ -52,10 +52,11 @@ Flightdeck is designed to run on a trusted home network (optionally reached away
   - Signing gives authenticity, not secrecy: a LAN observer can still read frames in transit.
 - **Network discovery:** The server announces `_flightdeck._tcp` and its wall port by mDNS on private interfaces only,
   and answers direct queries only from its own subnets. Turn it off with `--no-mdns` or `FLIGHTDECK_MDNS=0`. An mDNS
-  answer proves nothing, so a wall never replaces a typed address with a found one, a wall with a key saves a found
-  address only after the server proved the key, and a wall without a key stops looking once a server has approved it
-  and takes firmware only from its saved server. During first setup a wall without a key does trust the first
-  Flightdeck server that answers on its network; the phone and the panel show which address that was.
+  answer proves nothing, so a wall never replaces a typed address with a found one. A wall with a key saves a found
+  address only after the server proved the key. A wall without a key looks only during setup and saves a found
+  address only after the owner confirmed it on the setup page; it takes a key and firmware only from its saved
+  server. That confirmation is trust on first use: on a network where someone else announces a Flightdeck server,
+  check the address before you confirm it, or type your own.
 - **Plugin trust model:** Plugins execute inside a dedicated `worker_threads` host with server privileges. The
   `network` manifest list prevents accidental egress and informs users, but **is not a sandbox**. Only install custom
   plugins you wrote or trust.

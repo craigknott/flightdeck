@@ -73,14 +73,15 @@ int main(int count, char** words) {
     }
     for (int boot = 0; boot < 3; boot++) {
       for (int keyed = 0; keyed < 2; keyed++) {
-        std::printf("wall %s %d caps=%s enrol=%d\n", names[boot], keyed, capsFor(keyed, static_cast<Boot>(boot)), mayEnrol(keyed, static_cast<Boot>(boot)));
+        std::printf("wall %s %d caps=%s enrol=%d%d\n", names[boot], keyed, capsFor(keyed, static_cast<Boot>(boot)), mayEnrol(keyed, static_cast<Boot>(boot), false),
+                    mayEnrol(keyed, static_cast<Boot>(boot), true));
       }
       for (int tries = 0; tries < 4; tries++) {
         for (int saved = 0; saved < 2; saved++) std::printf("update %s %d %d %d\n", names[boot], tries, saved, mayUpdate(static_cast<Boot>(boot), tries, saved));
       }
     }
-    for (int bits = 0; bits < 4; bits++) {
-      std::printf("look %d%d %d adopt %d\n", bits >> 1 & 1, bits & 1, mayLook(bits >> 1 & 1, bits & 1), mayAdopt(bits >> 1 & 1, bits & 1));
+    for (int keyed = 0; keyed < 2; keyed++) {
+      std::printf("found %d look=%d %s\n", keyed, mayLook(keyed), foundNeeds(keyed) == NEEDS_PROOF ? "proof" : "consent");
     }
     for (int bits = 0; bits < 64; bits++) {
       std::printf("knows %d%d%d%d%d%d %d\n", bits >> 5 & 1, bits >> 4 & 1, bits >> 3 & 1, bits >> 2 & 1, bits >> 1 & 1, bits & 1,

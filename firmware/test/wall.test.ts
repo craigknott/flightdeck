@@ -450,14 +450,14 @@ describe('what the wall decides by itself', () => {
     ]);
   });
 
-  it('asks for a key and takes one only when it has none and its firmware is settled', () => {
+  it('asks for a key only when it has none and its firmware is settled, and takes one only from its saved server', () => {
     expect(rows('wall')).toEqual([
-      'settled 0 caps=rle,state,btn,hmac enrol=1',
-      'settled 1 caps=rle,state,btn,hmac enrol=0',
-      'trying 0 caps=rle,state enrol=0',
-      'trying 1 caps=rle,state,btn,hmac enrol=0',
-      'unsure 0 caps=rle,state enrol=0',
-      'unsure 1 caps=rle,state,btn,hmac enrol=0',
+      'settled 0 caps=rle,state,btn,hmac enrol=01',
+      'settled 1 caps=rle,state,btn,hmac enrol=00',
+      'trying 0 caps=rle,state enrol=00',
+      'trying 1 caps=rle,state,btn,hmac enrol=00',
+      'unsure 0 caps=rle,state enrol=00',
+      'unsure 1 caps=rle,state,btn,hmac enrol=00',
     ]);
   });
 
@@ -467,22 +467,25 @@ describe('what the wall decides by itself', () => {
     expect(rows('update')).toHaveLength(24);
   });
 
-  it('looks for another server only with a key or before any server knew it, and takes a found one in setup only without a key and without a typed address', () => {
-    expect(rows('look')).toEqual(['00 1 adopt 1', '01 0 adopt 0', '10 1 adopt 0', '11 1 adopt 0']);
+  it('looks for another server by itself only with a key, and without one asks the owner before it takes a found server', () => {
+    expect(rows('found')).toEqual(['0 look=0 consent', '1 look=1 proof']);
   });
 
-  it('keeps a server only on its proof, on its word that the wall is approved, or as before for a server that says neither', () => {
+  it('keeps a server only on its proof, and without a key never one it did not save', () => {
     const known = rows('knows');
     expect(known).toHaveLength(64);
     for (const line of known) {
       const [bits = '', kept] = line.split(' ');
       const [signedIn, proven, styled, pending, pictured, atSaved] = [...bits].map((bit) => bit === '1');
-      const expected = signedIn ? proven : styled ? !pending : pictured && atSaved;
+      const expected = signedIn ? proven : atSaved === true && (styled ? !pending : pictured);
       expect(`${bits} ${kept ?? ''}`).toBe(`${bits} ${expected === true ? 1 : 0}`);
     }
     expect(known).toContain('001111 0');
-    expect(known).toContain('001000 1');
+    expect(known).toContain('001000 0');
+    expect(known).toContain('001010 0');
+    expect(known).toContain('001001 1');
     expect(known).toContain('100011 0');
+    expect(known).toContain('110000 1');
     expect(known).toContain('000010 0');
     expect(known).toContain('000011 1');
   });
