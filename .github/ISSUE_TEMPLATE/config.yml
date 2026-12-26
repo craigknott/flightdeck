@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions, ideas & showcase (GitHub Discussions)
+    url: https://github.com/craigknott/flightdeck/discussions
+    about: Ask setup questions, share custom plugins, or show off photos of your FlightWall.
+  - name: Report a security vulnerability privately
+    url: https://github.com/craigknott/flightdeck/security/advisories/new
+    about: Do not disclose security bugs in public issues.

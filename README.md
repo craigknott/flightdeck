@@ -1,56 +1,45 @@
 # Flightdeck
 
+[![CI](https://github.com/craigknott/flightdeck/actions/workflows/ci.yml/badge.svg)](https://github.com/craigknott/flightdeck/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-f5a623.svg)](LICENSE)
+[![Node 26+](https://img.shields.io/badge/node-26%2B-38d97c.svg)](.node-version)
+
 Flightdeck is a local-first, extensible plugin platform for the **FlightWall Mini** (a 128×64 RGB HUB75 LED panel driven
 by an ESP32-S3). A single Node 26 server renders every frame, blends seasonal and holiday themes, evaluates
-automations, and streams changed rows to the wall while keeping home data on your own machine.
+automations, and streams only changed rows to the wall while keeping home data on your own network.
 
-- Architecture & protocol: [docs/design.md](docs/design.md)
-- Writing custom plugins: [docs/plugins.md](docs/plugins.md)
-- Firmware backup, flash, OTA, and restore: [firmware/README.md](firmware/README.md)
+![Animated showcase of Flightdeck plugins on a 128x64 LED matrix](docs/assets/demo.gif)
 
-## Hardware
+- **Install & deploy (source, Docker, systemd, launchd, Tailscale):** [docs/install.md](docs/install.md)
+- **Architecture & protocol:** [docs/design.md](docs/design.md)
+- **Write a plugin:** [docs/plugins.md](docs/plugins.md)
+- **Firmware backup, flash, OTA & restore:** [firmware/README.md](firmware/README.md)
+- **Contribute:** [CONTRIBUTING.md](CONTRIBUTING.md) · **Security:** [SECURITY.md](SECURITY.md)
 
-- **Display:** FlightWall Mini / Huidu HD-WF2 (`esp32-s3-devkitc-1`, 8 MB flash, `dio`, no PSRAM, 128×64 HUB75 panel)
-- **Wall firmware:** Thin MIT firmware in `firmware/wall` (upstream
-  [pbarcio/flightwall-mini](https://github.com/pbarcio/flightwall-mini) v0.1.7)
-- **Ports:**
-  - `8770` — Plain HTTP/1.0 raw binary wall stream (`/healthz`, `/alive`, `/wall`, `/firmware.bin`; private LAN IPs only,
-    no proxy/tunnel headers, no chunked encoding, `Connection: close`)
-  - `8771` — Authenticated dashboard UI, REST API, live RGB565 WebSocket (`/api/live`), and token-gated webhooks
-    (`/hooks/:plugin/:action`)
+## Dashboard
+
+Control your wall from any desktop or phone with live RGB565 WebSocket previews, auto-generated plugin forms, `$secret`
+isolation, playlists, automations, pairing approvals, and scoped webhook tokens.
+
+| Live console (desktop) | Plugins & previews (desktop) | Mobile |
+| :---: | :---: | :---: |
+| ![Flightdeck live console on desktop](docs/assets/dashboard-live.png) | ![Flightdeck plugin inspector showing Presence](docs/assets/dashboard-plugins.png) | <img src="docs/assets/dashboard-mobile.png" alt="Flightdeck live console on mobile" width="210" /> |
 
 ## Quick start
 
 ### Local (Node 26+)
 
 ```sh
+git clone https://github.com/craigknott/flightdeck.git
+cd flightdeck
 pnpm install
 pnpm build:dashboard
 node packages/server/src/cli.ts start
 ```
 
-On the first start, Flightdeck prints a **one-time setup code** in the terminal. Open `http://localhost:8771`, enter the
-code, and set your password (at least 10 characters). Data is stored in `~/.flightdeck` unless `FLIGHTDECK_DATA` or
-`--data <dir>` is set.
-
-Common flags and environment variables:
-
-| Flag | Env var | Default |
-|---|---|---|
-| `--data <dir>` | `FLIGHTDECK_DATA` | `~/.flightdeck` |
-| `--port <num>` | `FLIGHTDECK_PORT` | `8771` |
-| `--host <addr>` | `FLIGHTDECK_HOST` | `0.0.0.0` |
-| `--wall-port <num>` | `FLIGHTDECK_WALL_PORT` | `8770` |
-| `--wall-host <addr>` | `FLIGHTDECK_WALL_HOST` | `0.0.0.0` |
-| `--allow-host <name>` | `FLIGHTDECK_ALLOW_HOSTS` | IP, local names, `*.ts.net` |
-| `--dashboard <dir>` | `FLIGHTDECK_DASHBOARD` | `packages/dashboard/dist` |
-| `--plugins <dir>` | `FLIGHTDECK_PLUGINS` | `plugins/` |
-
-To clear a forgotten password and invalidate existing sessions:
-
-```sh
-node packages/server/src/cli.ts reset-password
-```
+On first start, Flightdeck prints a **one-time setup code** in the terminal. Open `http://localhost:8771`, enter the
+code, and set your password (10+ characters). Data lives in `~/.flightdeck` unless `FLIGHTDECK_DATA` or `--data <dir>`
+is set.
 
 ### Docker
 
@@ -65,10 +54,12 @@ docker run -d --name flightdeck \
 docker logs flightdeck
 ```
 
-Check container logs for the one-time setup code on first boot. Note that the wall port (`8770`) only accepts private
-network addresses and refuses proxy headers.
+For `docker-compose.yml`, `systemd`, `launchd`, Tailscale, password resets, and troubleshooting, see
+[docs/install.md](docs/install.md).
 
 ## Built-in plugins (18)
+
+![Gallery of 12 Flightdeck plugins rendered on 128x64 LEDs](docs/assets/plugins-gallery.png)
 
 | Plugin | Category | Network | Summary |
 |---|---|---|---|
@@ -91,6 +82,17 @@ network addresses and refuses proxy headers.
 | `weather` | weather | `api.open-meteo.com`, `api.weather.gov` | The weather now, the next hours and days, rain on the way, and severe weather warnings. |
 | `word-clock` | time | Local only | The time in words: a grid of letters, a sentence in large type, or a playful guess. |
 
+## Hardware
+
+- **Display:** FlightWall Mini / Huidu HD-WF2 (`esp32-s3-devkitc-1`, 8 MB flash, `dio`, no PSRAM, 128×64 HUB75 panel)
+- **Wall firmware:** Thin MIT firmware in `firmware/wall` (upstream
+  [pbarcio/flightwall-mini](https://github.com/pbarcio/flightwall-mini) v0.1.7)
+- **Ports:**
+  - `8770` — Plain HTTP/1.0 raw binary wall stream (`/healthz`, `/alive`, `/wall`, `/firmware.bin`; private LAN IPs only,
+    no proxy/tunnel headers, no chunked encoding, `Connection: close`)
+  - `8771` — Authenticated dashboard UI, REST API, live RGB565 WebSocket (`/api/live`), and token-gated webhooks
+    (`/hooks/:plugin/:action`)
+
 ## iOS Shortcuts setup for Presence
 
 Presence calculates whether a phone is inside your home geofence **once in memory and immediately discards the
@@ -101,7 +103,8 @@ coordinates**. Neither `flightdeck.db` nor `settings.json` ever stores submitted
 2. Open **Plugins → Presence**, toggle **Enabled** on, add each household member (for example `Key: alex`,
    `Name: Alex`), adjust **Home radius** if desired (default `150 m`), and click **Save**.
 3. Under **Actions and hooks → Update presence**, click **Create hook token**.
-4. Name the token (for example `Alex Phone`), keep the scope as `hook:presence/update`, and set **Pinned JSON input** to:
+4. Name the token (for example `Alex Phone`), keep the scope as `hook:presence/update`, and verify **Pinned JSON
+   input** contains only:
    ```json
    { "person": "alex" }
    ```
@@ -145,4 +148,21 @@ To roll back to stock at any time:
 ./firmware/restore.sh --latest
 ```
 
-See [firmware/README.md](firmware/README.md) for full instructions, bootloader tips, and OTA staging.
+`firmware/restore.sh` also requires a matching `.sha256` sidecar on every restore path. See
+[firmware/README.md](firmware/README.md) for full instructions, bootloader tips, and OTA staging.
+
+## Contributing
+
+Contributions, new plugins, and hardware notes are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, coding
+rules, plugin checks (`pnpm check:plugin <id>`), and `pnpm verify`, and ask questions or share wall photos in
+[GitHub Discussions](https://github.com/craigknott/flightdeck/discussions).
+
+## License
+
+MIT — see [LICENSE](LICENSE).
+
+Upstream credits:
+
+- `firmware/wall/` — [pbarcio/flightwall-mini](https://github.com/pbarcio/flightwall-mini) (MIT License, see
+  [firmware/wall/LICENSE](firmware/wall/LICENSE))
+- `firmware/wall/lib/qrcodegen` — Project Nayuki QR Code generator (MIT License)

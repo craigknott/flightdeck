@@ -1,0 +1,47 @@
+name: Bug report
+description: Report a defect in Flightdeck server, engine, dashboard, plugins, or firmware scripts
+title: '[Bug]: '
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities, please use [GitHub Security Advisories](https://github.com/craigknott/flightdeck/security/advisories/new) instead of a public issue.
+        Remove any API keys, tokens, calendar URLs, or home coordinates from logs before pasting.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A concise description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start Flightdeck with...
+        2. Open...
+        3. Click...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Node version or Docker tag, browser (if dashboard), and firmware version (if wall hardware).
+      placeholder: macOS 15 / Node 26.14 / Chrome / fw 0.1.7
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or error output
+      description: Redact any secrets, tokens, or personal data.
+      render: text

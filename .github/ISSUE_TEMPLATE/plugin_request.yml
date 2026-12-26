@@ -1,0 +1,29 @@
+name: Plugin idea or request
+description: Propose a new plugin or improvement to an existing 128×64 LED screen
+title: '[Plugin]: '
+labels: [enhancement]
+body:
+  - type: input
+    id: name
+    attributes:
+      label: Plugin name
+      placeholder: Transit departures
+    validations:
+      required: true
+  - type: textarea
+    id: display
+    attributes:
+      label: What should it show on 128×64 LEDs?
+      description: Describe the primary value, supporting details, and any useful alerts or signals.
+    validations:
+      required: true
+  - type: textarea
+    id: source
+    attributes:
+      label: Data source / API
+      description: Public feed, local LAN device, webhook, or offline calculation. Note any rate limits or auth needs.
+  - type: textarea
+    id: privacy
+    attributes:
+      label: Privacy or configuration notes
+      description: Does this plugin need coordinates, secrets, or personal data? How should defaults behave?

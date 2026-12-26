@@ -3,6 +3,15 @@
   "version": "0.1.0",
   "private": true,
   "description": "A plugin platform for LED flight walls",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/craigknott/flightdeck.git"
+  },
+  "homepage": "https://github.com/craigknott/flightdeck#readme",
+  "bugs": {
+    "url": "https://github.com/craigknott/flightdeck/issues"
+  },
   "type": "module",
   "packageManager": "pnpm@12.23.0",
   "engines": {
