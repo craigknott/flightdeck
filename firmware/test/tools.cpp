@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 #include "button.h"
-#include "mdns.h"
+#include "discovery.h"
 #include "rules.h"
 #include "screens.h"
 #include "sign.h"

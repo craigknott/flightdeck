@@ -22,7 +22,13 @@ import {
   streamTag,
 } from '../../packages/server/src/wall-auth.ts';
 import { pictureBytes } from '../../packages/server/src/wire.ts';
-import { buildUpstreamChecks, buildWallTools, checkDeviceSources, wallVersion } from './build.ts';
+import {
+  buildUpstreamChecks,
+  buildWallTools,
+  checkDeviceSources,
+  shadowedChipHeaders,
+  wallVersion,
+} from './build.ts';
 
 let folder = '';
 let tools = '';
@@ -421,10 +427,14 @@ describe('the rest of the firmware', () => {
     expect(wallVersion()).not.toBe('0.1.7');
   });
 
+  it("names no file like a header of the chip's own software, whatever the case of its letters", () => {
+    expect(shadowedChipHeaders()).toEqual([]);
+  });
+
   it('compiles every source file as C++11 against the Arduino interfaces that it uses', () => {
     const checked = checkDeviceSources(folder);
     expect(checked).toEqual(
-      expect.arrayContaining(['main.cpp', 'net.cpp', 'portal.cpp', 'store.cpp', 'update.cpp']),
+      expect.arrayContaining(['main.cpp', 'net.cpp', 'portal.cpp', 'store.cpp', 'ota.cpp']),
     );
     expect(checked.length).toBeGreaterThanOrEqual(13);
   }, 120_000);

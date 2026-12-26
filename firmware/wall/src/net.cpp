@@ -3,7 +3,7 @@
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <string>
-#include "mdns.h"
+#include "discovery.h"
 #include "words.h"
 
 int netGet(const String& address, const char* path, String* body, size_t most, int ms) {

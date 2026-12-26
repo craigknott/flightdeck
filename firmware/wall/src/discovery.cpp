@@ -1,4 +1,4 @@
-#include "mdns.h"
+#include "discovery.h"
 #include <string.h>
 
 static const uint8_t QUESTION[MDNS_QUESTION_BYTES] = {

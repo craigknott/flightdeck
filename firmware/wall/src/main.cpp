@@ -14,7 +14,7 @@
 #include "screens.h"
 #include "sign.h"
 #include "store.h"
-#include "update.h"
+#include "ota.h"
 #include "words.h"
 
 constexpr int BUTTON = 17;                  // S1 on the board
@@ -23,7 +23,7 @@ constexpr uint32_t MINUTE = 60000;
 
 enum Mode { JOINING, LIVE, SETUP };
 enum Why { NEW, ASKED, NO_WIFI, NO_SERVER };
-enum Trouble { FINE, UNREACHABLE, BUSY, REFUSED, UNPAIRED };
+enum Trouble { FINE, UNREACHABLE, TOO_BUSY, REFUSED, UNPAIRED };
 
 static Canvas canvas;
 static Feed feed(canvas);
@@ -248,7 +248,7 @@ static Trouble openFeed(const String& address) {
   server.setTimeout(4);
   String line = server.readStringUntil('\n');
   bool ok = line.startsWith("HTTP/1.") && line.indexOf(" 200") > 0;
-  Trouble bad = !line.startsWith("HTTP/1.") ? UNREACHABLE : line.indexOf(" 503") > 0 ? BUSY : line.indexOf(" 401") > 0 ? UNPAIRED : REFUSED;
+  Trouble bad = !line.startsWith("HTTP/1.") ? UNREACHABLE : line.indexOf(" 503") > 0 ? TOO_BUSY : line.indexOf(" 401") > 0 ? UNPAIRED : REFUSED;
   for (int i = 0; ok && i < 40; i++) {
     line = server.readStringUntil('\n');
     if (line != "\r") continue;
@@ -288,9 +288,9 @@ static void dropFeed() {
 
 static void drawAway(uint32_t now) {
   bool wifi = WiFi.status() == WL_CONNECTED;
-  bool waiting = (trouble == BUSY || trouble == REFUSED) && (feed.style & STYLE_PENDING);
+  bool waiting = (trouble == TOO_BUSY || trouble == REFUSED) && (feed.style & STYLE_PENDING);
   bool known = feed.epoch != 0;
-  const char* status = !wifi ? "Wi-Fi down" : trouble == UNPAIRED ? (known ? "Not paired: hold button" : "Not paired") : waiting ? (known ? "Waiting for approval" : "Not approved") : trouble == BUSY ? "Server busy" : trouble == REFUSED ? "Server refused" : known ? "Server unreachable" : "No server";
+  const char* status = !wifi ? "Wi-Fi down" : trouble == UNPAIRED ? (known ? "Not paired: hold button" : "Not paired") : waiting ? (known ? "Waiting for approval" : "Not approved") : trouble == TOO_BUSY ? "Server busy" : trouble == REFUSED ? "Server refused" : known ? "Server unreachable" : "No server";
   String line1 = !wifi ? saved.ssid : trouble == UNPAIRED ? String("Hold the button 3 s") : waiting ? String("Approve this wall") : serving;
   const char* line2 = !wifi ? wifiTrouble(reason) : trouble == UNPAIRED ? "to pair it again" : waiting ? "in Flightdeck" : "Looking for Flightdeck";
   screenAway(canvas, (int64_t)feed.epoch + feed.zone + (now - clockAt) / 1000, known, feed.style, status, line1.c_str(), line2);

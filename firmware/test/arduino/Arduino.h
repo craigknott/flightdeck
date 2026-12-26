@@ -10,6 +10,8 @@
 using std::max;
 using std::min;
 
+typedef enum { OK = 0, FAIL, PENDING, BUSY, CANCEL } STATUS;
+
 #define PROGMEM
 #define HEX 16
 #define INPUT_PULLUP 5

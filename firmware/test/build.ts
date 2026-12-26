@@ -40,7 +40,7 @@ export function buildLegacyPictureReader(folder: string): string {
 export function buildWallTools(folder: string): string {
   const files = [
     ours('tools.cpp'),
-    ...sources('canvas', 'screens', 'words', 'sign', 'mdns'),
+    ...sources('canvas', 'screens', 'words', 'sign', 'discovery'),
     ours('sha256.cpp'),
   ];
   return build(folder, 'tools', current, [...files, qrCode(folder)]);
@@ -57,6 +57,16 @@ export function buildUpstreamChecks(folder: string): string {
 
 export function wallVersion(): string {
   return readFileSync(wall('VERSION'), 'utf8').trim();
+}
+
+export function shadowedChipHeaders(): string[] {
+  const taken = new Set(
+    readFileSync(ours('chip-headers.txt'), 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((name) => name.toLowerCase()),
+  );
+  return readdirSync(wall('src')).filter((name) => taken.has(name.toLowerCase()));
 }
 
 export function checkDeviceSources(folder: string): string[] {
