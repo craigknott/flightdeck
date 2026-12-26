@@ -163,8 +163,8 @@ launchctl load -w ~/Library/LaunchAgents/local.flightdeck.server.plist
    runs the upstream 0.1.7 firmware can instead update over Wi-Fi from the **Walls** tab.
 2. Power the wall. It opens the Wi-Fi network `Flightdeck-Setup`; join it with your phone and pick your 2.4 GHz
    network. The wall looks for the Flightdeck server and shows the address it found; tap **Use this server** if it is
-   yours. If it finds none, or not yours (see below), type `<lan-ip>:<wall-port>` under **More**; a typed address is
-   never replaced.
+   yours. If it finds none, or not yours (see below), type `<lan-ip>:<wall-port>` under **More**; setup never
+   replaces an address you typed.
 3. Open the Flightdeck dashboard **Walls** tab. The unapproved wall displays a 6-digit pairing number on both the LED
    panel and the dashboard.
 4. Enter a friendly name (for example `Living Room`) and click **Approve**. The approval binds the wall ID to its LAN IP

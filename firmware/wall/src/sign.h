@@ -5,13 +5,13 @@
 constexpr size_t KEY_BYTES = 32;
 constexpr size_t SIGNED_MOST = 320;
 
-void sha256(const uint8_t* data, size_t n, uint8_t out[32]);
-void shaStart();
-void shaAdd(const uint8_t* data, size_t n);
-void shaEnd(uint8_t out[32]);
-void macStart(const uint8_t key[KEY_BYTES], uint32_t number);
-void macAdd(const uint8_t* data, size_t n);
-void macEnd(const uint8_t key[KEY_BYTES], uint8_t out[32]);
+bool sha256(const uint8_t* data, size_t n, uint8_t out[32]);
+bool shaStart();
+bool shaAdd(const uint8_t* data, size_t n);
+bool shaEnd(uint8_t out[32]);
+bool macStart(const uint8_t key[KEY_BYTES], uint32_t number);
+bool macAdd(const uint8_t* data, size_t n);
+bool macEnd(const uint8_t key[KEY_BYTES], uint8_t out[32]);
 bool hmac(const uint8_t key[KEY_BYTES], const uint8_t* text, size_t n, uint8_t out[32]);
 bool sameBytes(const uint8_t* a, const uint8_t* b, size_t n);
 void toHex(const uint8_t* in, size_t n, char* out);

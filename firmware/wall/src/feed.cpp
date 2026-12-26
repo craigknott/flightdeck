@@ -28,7 +28,7 @@ int Feed::take(const uint8_t* data, size_t n) {
       if (locked && !proven && kind != 'A') return -1;
       if (proven) {
         if (awaiting != (kind == 'M') || (awaiting && length != sizeof tag)) return -1;
-        if (!awaiting) { macStart(session, number); macAdd(head, sizeof head); }
+        if (!awaiting && !(macStart(session, number) && macAdd(head, sizeof head))) return -1;
       }
       if (kind == 'F' && (length < 8 || (length - 8) % 256)) return -1;
       if (kind == 'R' && length < 8) return -1;
@@ -62,7 +62,7 @@ int Feed::take(const uint8_t* data, size_t n) {
         col = 0; run = op = half = 0;
       }
     }
-    if (proven && kind != 'M' && i > from) macAdd(data + from, i - from);
+    if (proven && kind != 'M' && i > from && !macAdd(data + from, i - from)) return -1;
     if (done == length) {
       int ended = finish();
       if (ended < 0) return -1;
@@ -107,7 +107,7 @@ int Feed::finish() {
   if (!proven) return apply(k, length);
   if (k != 'M') {
     uint8_t sum[32];
-    macEnd(session, sum);
+    if (!macEnd(session, sum)) return -1;
     memcpy(due, sum, sizeof due);
     heldKind = k; heldLength = length;
     awaiting = true;

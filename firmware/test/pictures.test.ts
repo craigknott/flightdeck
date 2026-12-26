@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -59,6 +60,7 @@ interface Told {
   proven?: number;
   key?: string;
   each?: number[];
+  shaOps?: number;
 }
 
 interface Locked {
@@ -73,6 +75,7 @@ function readByTheWall(
   seed: number,
   program: Program = 'current',
   locked?: Locked,
+  shaFailAt?: number,
 ): { told: Told; shown: Buffer[] } {
   runs += 1;
   const out = join(folder, `shown-${runs}.raw`);
@@ -87,6 +90,7 @@ function readByTheWall(
   const text = execFileSync(programs[program], [out, String(seed), ...keys], {
     input: Buffer.concat(input),
     encoding: 'utf8',
+    env: { ...process.env, ...(shaFailAt === undefined ? {} : { SHA_FAIL_AT: String(shaFailAt) }) },
   });
   const raw = readFileSync(out);
   rmSync(out);
@@ -505,6 +509,42 @@ describe('a wall that holds a key', () => {
     const { told, shown } = readByTheWall([Buffer.concat([proof, rest])], 6, 'current', locked);
     expect(told).toMatchObject({ broken: 1, proven: 1, pictures: 0, light: lit });
     expect(shown).toHaveLength(0);
+  });
+
+  it('shows nothing and takes no command when the chip fails at any step of making a tag', () => {
+    const sealedOffer = sealedMessage(seal(locked.session, 'U', offerText(offer)));
+    const stream = Buffer.concat([proof, tagged([sealedOffer, pictureNow])]);
+    const whole = readByTheWall([stream], 9, 'current', locked);
+    expect(whole.told).toMatchObject({ broken: 0, pictures: 1, offers: 1 });
+    const steps = whole.told.shaOps ?? 0;
+    expect(steps).toBeGreaterThanOrEqual(10);
+    const offerSteps = readByTheWall([Buffer.concat([proof, tagged([sealedOffer])])], 9, 'current', locked)
+      .told.shaOps;
+    for (let step = 0; step < steps; step += 1) {
+      const { told, shown } = readByTheWall([stream], 9, 'current', locked, step);
+      expect(told).toMatchObject({ broken: 1, pictures: 0 });
+      if (step < (offerSteps ?? 0)) expect(told).toMatchObject({ offers: 0, offer: false });
+      expect(shown).toHaveLength(0);
+    }
+    const outerPad = Buffer.from(locked.session.map((byte) => byte ^ 0x5c));
+    const ofNothing = createHash('sha256')
+      .update(Buffer.concat([outerPad, Buffer.alloc(32, 0x5c), Buffer.alloc(32)]))
+      .digest()
+      .subarray(0, 16);
+    for (const guess of [Buffer.alloc(16), ofNothing]) {
+      const guessed = Buffer.concat([proof, pictureNow, tagMessage(guess)]);
+      const most = readByTheWall([guessed], 9, 'current', locked).told.shaOps ?? 0;
+      expect(most).toBeGreaterThanOrEqual(5);
+      for (let step = 0; step <= most; step += 1) {
+        const { told, shown } = readByTheWall([guessed], 9, 'current', locked, step);
+        expect(told).toMatchObject({ broken: 1, pictures: 0 });
+        expect(shown).toHaveLength(0);
+      }
+    }
+    expect(readByTheWall([stream], 9, 'current', locked, steps).told).toMatchObject({
+      broken: 0,
+      pictures: 1,
+    });
   });
 
   it('holds a picture back until its tag has come', () => {

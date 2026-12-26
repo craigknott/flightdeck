@@ -7,6 +7,8 @@
 #include "words.h"
 
 static Canvas canvas;
+extern long shaFailAt;
+extern long shaOps;
 
 #ifndef LEGACY
 static bool fromHex(const char* text, unsigned char* out, size_t n) {
@@ -32,6 +34,7 @@ int main(int count, char** words) {
   bool keyed = count == 5;
   if (keyed && (!fromHex(words[3], proof, 32) || !fromHex(words[4], session, 32))) return 2;
   int keys = 0, forgets = 0, offers = 0, proven = 0;
+  if (std::getenv("SHA_FAIL_AT")) shaFailAt = std::atol(std::getenv("SHA_FAIL_AT"));
 #endif
   unsigned char size[4];
   int sessions = 0, broken = 0;
@@ -89,6 +92,9 @@ int main(int count, char** words) {
   toHex(feed.key, 32, key);
   std::printf(",\"style\":%d,\"keys\":%d,\"forgets\":%d,\"offers\":%d,\"proven\":%d,\"key\":\"%s\"", feed.style, keys, forgets, offers, proven,
               keys ? key : "");
+#endif
+#ifndef LEGACY
+  std::printf(",\"shaOps\":%ld", shaOps);
 #endif
   std::printf(",\"each\":[%s]}\n", each.c_str());
 }

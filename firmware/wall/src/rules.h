@@ -1,11 +1,31 @@
 #pragma once
+#include <stdint.h>
 
 enum Boot { SETTLED, TRYING, UNSURE };
+enum Lookup { ANSWERED, NO_ENTRY, NOT_OTA, FAILED };
 enum Found { NEEDS_PROOF, NEEDS_CONSENT };
+enum Step { USE_ADDRESS, PROVE_LATER, ASK_OWNER, NO_SERVER_FOUND };
 
-inline Boot bootState(bool answered, bool pending, bool absent) {
-  if (answered) return pending ? TRYING : SETTLED;
-  return absent ? SETTLED : UNSURE;
+constexpr uint32_t RECORD_BYTES = 32, RECORD_BLANK = 0xFFFFFFFFu, IMAGE_NEW = 0, IMAGE_PENDING = 1;
+
+inline uint32_t recordWord(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+
+inline Boot bootFromRecord(bool read, const uint8_t* first, const uint8_t* second, uint32_t slot, uint32_t slots) {
+  if (!read || !slots || slot >= slots) return UNSURE;
+  const uint8_t* entries[2] = {first, second};
+  for (int i = 0; i < 2; i++) {
+    uint32_t sequence = recordWord(entries[i]), state = recordWord(entries[i] + 24);
+    if (sequence == RECORD_BLANK || (sequence - 1) % slots != slot) continue;
+    if (state == IMAGE_NEW || state == IMAGE_PENDING) return TRYING;
+  }
+  return SETTLED;
+}
+
+inline Boot bootState(Lookup lookup, bool pending, Boot record) {
+  if (lookup == ANSWERED) return pending ? TRYING : SETTLED;
+  if (lookup == NOT_OTA) return SETTLED;
+  if (lookup == NO_ENTRY) return record;
+  return UNSURE;
 }
 
 inline const char* capsFor(bool keyed, Boot boot) {
@@ -17,6 +37,16 @@ inline bool mayEnrol(bool keyed, Boot boot, bool atSaved) { return !keyed && boo
 inline bool mayUpdate(Boot boot, int tries, bool atSaved) { return boot == SETTLED && tries < 3 && atSaved; }
 
 inline bool mayLook(bool keyed) { return keyed; }
+
+inline bool shouldAskAgain(bool keyed, bool askedForKey, Boot boot) { return !keyed && !askedForKey && boot == SETTLED; }
+
+inline bool shouldSearch(bool hasAddress, bool sameAsSaved, bool answers) { return !answers && (!hasAddress || sameAsSaved); }
+
+inline Step setupStep(bool answers, bool found, bool keyed) {
+  if (answers) return USE_ADDRESS;
+  if (!found) return NO_SERVER_FOUND;
+  return keyed ? PROVE_LATER : ASK_OWNER;
+}
 
 inline Found foundNeeds(bool keyed) { return keyed ? NEEDS_PROOF : NEEDS_CONSENT; }
 

@@ -9,7 +9,7 @@ flashing, and restoring your board. [wall/SOURCE.md](wall/SOURCE.md) lists what 
 - **Finds the server by itself.** The server announces `_flightdeck._tcp` with its wall port. The wall asks for it
   during setup and shows what it found; one tap on **Use this server** saves it, so a custom `--wall-port` needs no
   typing. A wall with a key also asks again when the saved address stops answering, and checks the key before it
-  saves the new address, so a new DHCP address needs no typing either. A typed address is never replaced.
+  saves the new address, so a new DHCP address needs no typing either. Setup never replaces an address you typed.
 - **A key for each wall.** After you approve it, the wall gets a 32-byte key, signs its requests with HMAC-SHA256,
   shows pictures only from the server that holds the same key, and checks a tag on every message of the stream.
 - **Button `S1` (GPIO 17).** Hold three seconds for setup, as before. One press skips to the next screen or ends an

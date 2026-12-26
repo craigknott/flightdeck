@@ -43,7 +43,7 @@ static String serving;
 static Trouble trouble = FINE;
 static int misses = 0;
 static uint32_t lastSeek = 0, counter = 0, opened = 0;
-static bool signedIn = false;
+static bool signedIn = false, askedKey = false;
 static uint8_t sessionKey[KEY_BYTES];
 
 static void say(const char* title, const String& line1, const String& line2, uint16_t color, uint32_t ms = 0) {
@@ -147,22 +147,22 @@ static void tryWish(const Wish& w) {
   uint8_t unused[KEY_BYTES];
   if (w.fresh) storeKeyClear();
   bool keyed = storeKey(unused);
-  bool typed = address.length() && address != saved.server;
   bool ok = address.length() && serverAnswers(address);
-  if (!ok && !typed) {
+  if (shouldSearch(address.length(), address == saved.server, ok)) {
     say("Looking", "for Flightdeck", "on " + w.ssid, AMBER);
     if (!findServer(found)) found = "";
   }
-  bool prove = found.length() && foundNeeds(keyed) == NEEDS_PROOF;
+  Step step = setupStep(ok, found.length(), keyed);
+  bool prove = step == PROVE_LATER;
   saved.ssid = w.ssid; saved.pass = w.pass; saved.proven = ok || prove;
   if (address.length()) saved.server = address;
   storeSave();
-  if (found.length() && !prove) {
+  if (step == ASK_OWNER) {
     portalSay("found", found);
     say("Found server", found, "Confirm on your phone", AMBER, 60000);
     return;
   }
-  if (!ok && !prove) {
+  if (step == NO_SERVER_FOUND) {
     String text = "The wall joined " + w.ssid;
     if (w.server.length()) text += ", but the server didn't answer at " + w.server + ". Check that address under More, or clear it to let the wall look for the server, and check that this network is allowed to reach it.";
     else text += ", but found no Flightdeck server there. Start Flightdeck, or type its address under More.";
@@ -254,6 +254,7 @@ static Trouble openFeed(const String& address) {
     if (line != "\r") continue;
     feed.restart();
     signedIn = keyed; counter = 0;
+    askedKey = keyed || updateState() == SETTLED;
     if (keyed) { feed.expect(proof, session); memcpy(sessionKey, session, KEY_BYTES); }
     lastData = opened = millis(); lastTold = 0;
     storeNote("why", "");
@@ -327,8 +328,9 @@ static void runLive() {
     if (serverKnowsUs(signedIn, feed.proven, feed.styled, feed.style & STYLE_PENDING, pictured, serving == saved.server)) keepServer();
     if (feed.gotTime) {      // comes every 5 seconds
       feed.gotTime = false; clockAt = now;
-      if (fromServer && serving == saved.server && updateWorks()) { uint8_t unused[KEY_BYTES]; if (!storeKey(unused)) { dropFeed(); lastTry = 0; return; } }
+      if (fromServer && serving == saved.server) updateWorks();
     }
+    if (shouldAskAgain(signedIn, askedKey, updateState())) { dropFeed(); lastTry = 0; return; }
     if (feed.gotLight) { feed.gotLight = false; panelLight(feed.light); }
     if (feed.gotKey) {
       feed.gotKey = false;

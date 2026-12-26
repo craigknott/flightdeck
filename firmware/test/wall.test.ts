@@ -437,16 +437,75 @@ describe('what the wall decides by itself', () => {
       .filter((line) => line.startsWith(`${start} `))
       .map((line) => line.slice(start.length + 1));
 
-  it('is on trial when the chip says so, settled when the chip says so or has no record, and unsure otherwise', () => {
-    expect(rows('boot')).toEqual([
-      '000 unsure',
-      '001 settled',
-      '010 unsure',
-      '011 settled',
-      '100 settled',
-      '101 settled',
-      '110 trying',
-      '111 trying',
+  it('believes the chip about the trial, reads the record itself when the chip finds no entry, and is unsure otherwise', () => {
+    const boots = rows('boot');
+    expect(boots).toHaveLength(24);
+    for (const line of boots) {
+      const [lookup, pending, record, state] = line.split(' ');
+      const expected =
+        lookup === 'answered'
+          ? pending === '1'
+            ? 'trying'
+            : 'settled'
+          : lookup === 'not-ota'
+            ? 'settled'
+            : lookup === 'no-entry'
+              ? record
+              : 'unsure';
+      expect(`${line}`).toBe(`${lookup ?? ''} ${pending ?? ''} ${record ?? ''} ${expected ?? ''}`);
+      expect(state).toBeDefined();
+    }
+    expect(boots).toContain('no-entry 0 trying trying');
+    expect(boots).toContain('no-entry 0 unsure unsure');
+    expect(boots).toContain('failed 0 settled unsure');
+  });
+
+  const entry = (sequence: number, state: number) => {
+    const bytes = Buffer.alloc(32, 0xff);
+    bytes.writeUInt32LE(sequence >>> 0, 0);
+    bytes.writeUInt32LE(state >>> 0, 24);
+    return bytes.toString('hex');
+  };
+  const blank = entry(0xffffffff, 0xffffffff);
+  const record = (first: string, second: string, slot: number, slots = 2, read = 1) =>
+    run(['record', first, second, String(slot), String(slots), String(read)]);
+
+  it('finds a trial in either sector of the record of the chip, for the slot it runs from', () => {
+    expect(record(blank, blank, 0)).toBe('settled');
+    expect(record(blank, blank, 1)).toBe('settled');
+    expect(record(entry(1, 2), entry(2, 1), 1)).toBe('trying');
+    expect(record(entry(2, 1), entry(1, 2), 1)).toBe('trying');
+    expect(record(entry(1, 2), entry(2, 0), 1)).toBe('trying');
+    expect(record(entry(1, 2), entry(2, 1), 0)).toBe('settled');
+    expect(record(entry(1, 2), entry(2, 2), 1)).toBe('settled');
+    expect(record(entry(3, 0xffffffff), entry(2, 2), 0)).toBe('settled');
+    expect(record(entry(3, 1), entry(2, 2), 0)).toBe('trying');
+    expect(record(entry(7, 4), entry(8, 3), 1)).toBe('settled');
+  });
+
+  it('is unsure when the record could not be read or makes no sense', () => {
+    expect(record(entry(1, 2), entry(2, 1), 1, 2, 0)).toBe('unsure');
+    expect(record(blank, blank, 0, 0)).toBe('unsure');
+    expect(record(blank, blank, 2, 2)).toBe('unsure');
+  });
+
+  it('asks the server again, this time for a key, once its firmware has settled on a connection that did not ask', () => {
+    const again = rows('again').filter((line) => line.endsWith(' 1'));
+    expect(again).toEqual(['settled 00 1']);
+    expect(rows('again')).toHaveLength(12);
+  });
+
+  it('looks for a server in setup only when no address was typed or the saved one is silent, and never saves what it found', () => {
+    expect(rows('search')).toEqual(['000 1', '001 0', '010 1', '011 0', '100 0', '101 0', '110 1', '111 0']);
+    expect(rows('step')).toEqual([
+      '000 none',
+      '001 none',
+      '010 ask',
+      '011 prove',
+      '100 use',
+      '101 use',
+      '110 use',
+      '111 use',
     ]);
   });
 

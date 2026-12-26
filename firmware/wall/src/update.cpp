@@ -17,17 +17,20 @@ extern "C" bool verifyRollbackLater() { return true; }
 static Trial trial;
 static Boot boot = UNSURE;
 
-static bool recordReadable() {
+static Boot fromRecord(const esp_partition_t* running) {
   const esp_partition_t* record = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, nullptr);
-  uint8_t probe[32];
-  return record && esp_partition_read(record, 0, probe, sizeof probe) == ESP_OK;
+  uint8_t first[RECORD_BYTES], second[RECORD_BYTES];
+  bool read = running && record && esp_partition_read(record, 0, first, sizeof first) == ESP_OK && esp_partition_read(record, 0x1000, second, sizeof second) == ESP_OK;
+  if (!read) return UNSURE;
+  return bootFromRecord(true, first, second, (uint32_t)running->subtype - ESP_PARTITION_SUBTYPE_APP_OTA_MIN, esp_ota_get_app_partition_count());
 }
 
 static void look() {
+  const esp_partition_t* running = esp_ota_get_running_partition();
   esp_ota_img_states_t s = ESP_OTA_IMG_UNDEFINED;
-  esp_err_t e = esp_ota_get_state_partition(esp_ota_get_running_partition(), &s);
-  bool absent = e == ESP_ERR_NOT_SUPPORTED || (e == ESP_ERR_NOT_FOUND && recordReadable());
-  boot = bootState(e == ESP_OK, s == ESP_OTA_IMG_PENDING_VERIFY, absent);
+  esp_err_t e = esp_ota_get_state_partition(running, &s);
+  Lookup lookup = e == ESP_OK ? ANSWERED : e == ESP_ERR_NOT_SUPPORTED ? NOT_OTA : e == ESP_ERR_NOT_FOUND ? NO_ENTRY : FAILED;
+  boot = bootState(lookup, s == ESP_OTA_IMG_PENDING_VERIFY, lookup == NO_ENTRY ? fromRecord(running) : UNSURE);
   trial.on = boot == TRYING;
 }
 

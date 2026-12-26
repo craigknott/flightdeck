@@ -119,16 +119,18 @@ that many bytes. A wall skips letters it does not know.
 | `S` | A sealed command: 32 bytes of HMAC, then a letter and its bytes. Carries `U`, or `K` with no bytes for "forget your key" | Walls that signed their request |
 | `M` | A tag of 16 bytes for the message before it | Walls that signed their request, after every message that follows `A` |
 
-What the wall can do it says in `&caps=rle,state,btn,hmac`. A wall that sends no `caps` gets exactly the stream of
-0.1.7, byte for byte. The server sends `R` only when it is smaller than `F` for that picture. The first `R` of a
-connection must carry every row; before that the wall refuses kept dots, some rows, and no rows.
+What the wall can do it says in `&caps=rle,state,btn,hmac`. A wall that sends no `caps` and no signature gets exactly the
+stream of 0.1.7, byte for byte; a request that is signed always gets `A` and the tags. The server sends `R` only when it is smaller than `F` for that picture. Until a picture
+with every row has arrived on the connection, as `F` or as `R`, the wall refuses an `R` with kept dots, with some rows,
+or with no rows.
 
 **Finding the server.** The server announces `_flightdeck._tcp` with its wall port over mDNS (`--no-mdns` turns that
 off), and looks every 15 seconds for a network that appeared after it started. During setup the wall asks for it, so
 nobody has to type an address, and the port can be any port. The wall listens only to answers from its own subnet. An
 answer is not proof of who answered, so the wall holds a found address to these rules:
 
-- An address you typed is never replaced by a found one.
+- The saved address changes in two ways only: you submit one on the setup page, or a server proves the wall's key.
+  Setup never writes a found address over the one you typed.
 - A wall without a key looks only during setup, and only asks: the setup page shows the address it found, and the
   wall saves it when you tap **Use this server**. It never looks again by itself, because it could not tell its server
   from another one. With two Flightdeck servers on one network, check the address before you confirm it.
@@ -160,11 +162,13 @@ for example after its flash was erased, is a stranger again and shows a pairing 
 key. A wall whose server lost the key shows "Not paired": hold its button for three seconds, and choose **Pair with the
 server again** on the setup page. Removing a wall in the dashboard tells it to forget its key.
 
-Firmware on trial does not ask for a key. The trial is the five minutes after an update in which the wall goes back to
-the old firmware if it cannot hear the server. Only when the new firmware stays does it connect again and enrol, so a
-wall that rolls back to 0.1.7 never holds a key that firmware cannot use. When the chip cannot say whether the
-firmware is on trial, the wall treats it as on trial, takes no key and no update, and asks the chip again every ten
-seconds. A fresh install over USB has no such record and counts as settled.
+Firmware on trial does not ask for a key. The trial starts with an update. The new firmware stays once the wall has heard
+the server for five minutes; if it does not hear the server for six minutes, or crashes, the chip starts the old
+firmware again. Only when the new firmware stays does it connect again and enrol, so a
+wall that rolls back to 0.1.7 never holds a key that firmware cannot use. When the chip finds no entry for the
+running firmware, the wall reads both copies of the chip's update record itself; a fresh install over USB has none and
+counts as settled. When the state cannot be read at all, the wall takes no key and no update, asks again every ten
+seconds, and connects again to ask for its key once the state is settled.
 
 The image itself is checked against the SHA-256 in the offer, and the offer is sealed, but the image is not signed by
 its builder: whoever holds the server can give the wall any firmware. Signed images are future work.

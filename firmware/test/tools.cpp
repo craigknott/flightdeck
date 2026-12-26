@@ -66,10 +66,30 @@ int main(int count, char** words) {
     std::puts(hex);
     return 0;
   }
+  if (what == "record" && count == 7) {
+    unsigned char first[32], second[32];
+    if (!fromHex(words[2], first, 32) || !fromHex(words[3], second, 32)) return 2;
+    static const char* states[] = {"settled", "trying", "unsure"};
+    std::puts(states[bootFromRecord(std::atoi(words[6]), first, second, std::strtoul(words[4], nullptr, 10), std::strtoul(words[5], nullptr, 10))]);
+    return 0;
+  }
   if (what == "rules") {
     static const char* names[] = {"settled", "trying", "unsure"};
+    static const char* lookups[] = {"answered", "no-entry", "not-ota", "failed"};
+    static const char* steps[] = {"use", "prove", "ask", "none"};
+    for (int lookup = 0; lookup < 4; lookup++) {
+      for (int pending = 0; pending < 2; pending++) {
+        for (int record = 0; record < 3; record++) {
+          std::printf("boot %s %d %s %s\n", lookups[lookup], pending, names[record], names[bootState(static_cast<Lookup>(lookup), pending, static_cast<Boot>(record))]);
+        }
+      }
+    }
     for (int bits = 0; bits < 8; bits++) {
-      std::printf("boot %d%d%d %s\n", bits >> 2 & 1, bits >> 1 & 1, bits & 1, names[bootState(bits >> 2 & 1, bits >> 1 & 1, bits & 1)]);
+      std::printf("search %d%d%d %d\n", bits >> 2 & 1, bits >> 1 & 1, bits & 1, shouldSearch(bits >> 2 & 1, bits >> 1 & 1, bits & 1));
+      std::printf("step %d%d%d %s\n", bits >> 2 & 1, bits >> 1 & 1, bits & 1, steps[setupStep(bits >> 2 & 1, bits >> 1 & 1, bits & 1)]);
+    }
+    for (int boot = 0; boot < 3; boot++) {
+      for (int bits = 0; bits < 4; bits++) std::printf("again %s %d%d %d\n", names[boot], bits >> 1 & 1, bits & 1, shouldAskAgain(bits >> 1 & 1, bits & 1, static_cast<Boot>(boot)));
     }
     for (int boot = 0; boot < 3; boot++) {
       for (int keyed = 0; keyed < 2; keyed++) {
