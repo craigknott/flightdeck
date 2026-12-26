@@ -93,7 +93,7 @@ export class Wires {
     await until(() => {
       const line = this.line(port);
       if (!line) return false;
-      return over(line) || (line.plain ? line.socket.bytesRead >= sent : line.response !== undefined);
+      return over(line) || (line.plain ? line.socket.bytesRead >= sent : line.response?.headersSent === true);
     }, `for the server to read the ${sent} bytes that port ${port} sent`);
   }
 

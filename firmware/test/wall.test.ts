@@ -496,7 +496,8 @@ describe('the rest of the firmware', () => {
     for (const name of wallSourceNames()) writeFileSync(join(copy, name), wallSource(name));
     writeFileSync(join(copy, 'page.h'), '#error "a page from an earlier build"\n');
     expect(checkDeviceSources(out, copy)).toContain('portal.cpp');
-    writeFileSync(join(copy, 'words.cpp'), `${wallSource('words.cpp')}\nstatic int unused() { return 1; }\n`);
+    const planted = '#include <stdio.h>\nvoid planted() { printf("%d\\n", "text"); }\n';
+    writeFileSync(join(copy, 'words.cpp'), `${wallSource('words.cpp')}\n${planted}`);
     expect(() => checkDeviceSources(out, copy)).toThrow(
       'words.cpp does not pass as C++11 without a warning.',
     );
