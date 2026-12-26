@@ -9,6 +9,42 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
+function formatUptime(seconds: number): string {
+  const days = Math.floor(seconds / 86_400);
+  const hours = Math.floor((seconds % 86_400) / 3600);
+  if (days > 0) return `${days} d ${hours} h`;
+  const minutes = Math.floor((seconds % 3600) / 60);
+  return hours > 0 ? `${hours} h ${minutes} min` : `${minutes} min`;
+}
+
+const authReasons = new Set([2, 14, 15, 202, 204]);
+
+function dropReasonLabel(reason: number): string {
+  if (reason === 0) return 'None';
+  if (reason === 200) return 'Signal lost';
+  if (reason === 201) return 'Network not found';
+  if (authReasons.has(reason)) return 'Password refused';
+  return `Code ${reason}`;
+}
+
+function linkLabel(wall: WallInfo): { readonly text: string; readonly tone: string; readonly title: string } {
+  if (wall.secured) {
+    return { text: 'Signed', tone: 'ok', title: 'This wall proves who it is with its own key.' };
+  }
+  if (wall.caps.includes('hmac')) {
+    return {
+      text: 'Key pending',
+      tone: 'amber',
+      title: 'This wall gets its key once it is approved at the address it connects from.',
+    };
+  }
+  return {
+    text: 'Unsigned',
+    tone: '',
+    title: 'This wall is trusted by its address. Firmware 0.2.0 or newer adds a key.',
+  };
+}
+
 export interface WallsViewProps {
   readonly walls: readonly WallInfo[];
   readonly firmware: FirmwareStatus;
@@ -125,7 +161,7 @@ export function WallsView({ walls, firmware, onWallsChanged, onRefresh, onError 
                       ID {wall.id}
                       {wall.address ? ` · ${wall.address}` : ''}
                       {wall.version ? ` · fw ${wall.version}` : ''}
-                      {wall.moved ? ' · moved address' : ''}
+                      {wall.lostKey ? ' · connected without its key' : wall.moved ? ' · moved address' : ''}
                     </div>
                   </div>
                   <div className="row-controls">
@@ -145,7 +181,7 @@ export function WallsView({ walls, firmware, onWallsChanged, onRefresh, onError 
                       disabled={busyId === wall.id}
                       onClick={() => void handleApprove(wall)}
                     >
-                      Approve
+                      {wall.lostKey ? 'Approve again' : 'Approve'}
                     </button>
                     <button
                       type="button"
@@ -170,13 +206,15 @@ export function WallsView({ walls, firmware, onWallsChanged, onRefresh, onError 
         </h3>
         {approved.length === 0 ? (
           <p className="empty">
-            No approved walls yet. Point a FlightWall Mini at your server on port 8770 to pair it here.
+            No approved walls yet. A wall with Flightdeck firmware finds this server by itself during setup. A
+            wall with the original firmware needs this server's address and wall port.
           </p>
         ) : (
           <div className="row-list">
             {approved.map((wall) => {
               const canOffer = firmware.available !== null && wall.version !== firmware.available.version;
               const isQueued = firmware.available !== null && wall.update === firmware.available.version;
+              const link = linkLabel(wall);
               return (
                 <div key={wall.id} className="row-item" data-wall-id={wall.id}>
                   <div className="row-head">
@@ -185,6 +223,9 @@ export function WallsView({ walls, firmware, onWallsChanged, onRefresh, onError 
                       <strong style={{ fontSize: 15 }}>{wall.name ?? wall.id}</strong>
                       <span className={`badge ${wall.connected ? 'ok' : ''}`}>
                         {wall.connected ? 'Connected' : 'Offline'}
+                      </span>
+                      <span className={`badge ${link.tone}`} title={link.title} data-wall-link={link.text}>
+                        {link.text}
                       </span>
                       <span className="signal-key">ID {wall.id}</span>
                     </div>
@@ -255,6 +296,42 @@ export function WallsView({ walls, firmware, onWallsChanged, onRefresh, onError 
                         {wall.heap !== null ? formatBytes(wall.heap) : '—'}
                       </span>
                     </div>
+                    {wall.lowestHeap !== null && (
+                      <div>
+                        <span className="wall-stat-label">Lowest heap</span>
+                        <span className="wall-stat-val">{formatBytes(wall.lowestHeap)}</span>
+                      </div>
+                    )}
+                    {wall.largestBlock !== null && (
+                      <div>
+                        <span className="wall-stat-label">Largest block</span>
+                        <span className="wall-stat-val">{formatBytes(wall.largestBlock)}</span>
+                      </div>
+                    )}
+                    {wall.channel !== null && (
+                      <div>
+                        <span className="wall-stat-label">Wi-Fi channel</span>
+                        <span className="wall-stat-val">{wall.channel}</span>
+                      </div>
+                    )}
+                    {wall.rejoins !== null && (
+                      <div>
+                        <span className="wall-stat-label">Wi-Fi rejoins</span>
+                        <span className="wall-stat-val">{wall.rejoins}</span>
+                      </div>
+                    )}
+                    {wall.dropReason !== null && (
+                      <div>
+                        <span className="wall-stat-label">Last Wi-Fi drop</span>
+                        <span className="wall-stat-val">{dropReasonLabel(wall.dropReason)}</span>
+                      </div>
+                    )}
+                    {wall.uptime !== null && (
+                      <div>
+                        <span className="wall-stat-label">Uptime</span>
+                        <span className="wall-stat-val">{formatUptime(wall.uptime)}</span>
+                      </div>
+                    )}
                     <div>
                       <span className="wall-stat-label">Frames sent</span>
                       <span className="wall-stat-val">{wall.pictures}</span>

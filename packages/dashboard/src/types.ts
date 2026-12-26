@@ -72,10 +72,18 @@ export interface WallInfo {
   readonly signal: number | null;
   readonly heap: number | null;
   readonly lowestHeap: number | null;
+  readonly largestBlock: number | null;
+  readonly channel: number | null;
+  readonly rejoins: number | null;
+  readonly dropReason: number | null;
+  readonly uptime: number | null;
   readonly starts: string | null;
   readonly update: string | null;
   readonly pictures: number;
   readonly bytes: number;
+  readonly caps: readonly string[];
+  readonly secured: boolean;
+  readonly lostKey: boolean;
 }
 
 export interface LogEntry {
