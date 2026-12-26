@@ -276,10 +276,14 @@ One command, `pnpm verify`, runs everything that CI runs:
   checks: the parser of the current firmware and a frozen copy of the 0.1.7 parser both show the same pictures; packed
   pictures, damaged streams, signatures, mDNS packets, the button, and the clock are checked against the server's code;
 - a test that walks one wall from 0.1.7 through an update, its trial, its key, a signed update, and a roll back;
+- a bench test that builds the wall's own main loop, network, update, and storage code against a stand-in for the chip
+  and runs every start of the wall as a process against the real wall server: pairing, the key, signed reports, an
+  update with its trial and its roll back, finding the server, and the watchdog, on a clock that the test moves;
 - a test that runs the script of the wall's setup page against a stand-in page, network, and clock;
 - a browser test of the dashboard against a real server.
 
-What tests here cannot prove: how colours look on the real panel, flashing on your exact board, and anything that
-only the chip does, such as Wi-Fi and flash storage. `pnpm verify` does not build the firmware for the ESP32-S3;
-`./firmware/flash.sh --build-only` does, and needs PlatformIO. CI builds it in a separate `firmware` job and checks the
-size and first byte of the image.
+What tests here cannot prove: how colours look on the real panel, flashing on your exact board, and anything that only
+the chip does, such as Wi-Fi and flash storage. The bench copies what the chip's documentation says about its boot
+loader, storage, and watchdog; it does not show that the chip does the same. `pnpm verify` does not build the firmware
+for the ESP32-S3; `./firmware/flash.sh --build-only` does, and needs PlatformIO. CI builds it in a separate `firmware`
+job and checks the size and first byte of the image.

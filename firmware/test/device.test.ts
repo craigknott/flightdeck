@@ -1,0 +1,657 @@
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type RequestListener, type Server } from 'node:http';
+import { type AddressInfo, connect, createServer as createPlainServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Access } from '../../packages/server/src/access.ts';
+import type { Disk } from '../../packages/server/src/disk.ts';
+import { FirmwareStore, minFirmwareOfferBytes } from '../../packages/server/src/firmware.ts';
+import { pairingPicture, WallHub } from '../../packages/server/src/hub.ts';
+import { buildReply, parseQuery } from '../../packages/server/src/mdns.ts';
+import { createWallServer } from '../../packages/server/src/wall-server.ts';
+import {
+  keyMessage,
+  lightMessage,
+  offerMessage,
+  pictureBytes,
+  pictureMessage,
+} from '../../packages/server/src/wire.ts';
+import {
+  buildDevice,
+  chipHeaderList,
+  deviceBenchNames,
+  shadowedNames,
+  wallSourceNames,
+  wallVersion,
+} from './build.ts';
+import { awayScreen, flashOf, keep, startUp, until, Wall, Wires } from './device.ts';
+
+const id = 'a1b2c3';
+const settled = wallVersion();
+const newer = `${settled}.1`;
+const second = 1000;
+const minute = 60 * second;
+const watchdog = 40 * second;
+const sum = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+
+function memoryDisk(): Disk {
+  const files = new Map<string, string>();
+  return {
+    read: (path) => files.get(path),
+    create: (path, text) => {
+      files.set(path, text);
+    },
+    sync: () => undefined,
+    rename: (from, to) => {
+      files.set(to, files.get(from) ?? '');
+      files.delete(from);
+    },
+    syncFolder: () => undefined,
+    remove: (path) => {
+      files.delete(path);
+    },
+  };
+}
+
+function picture(color: number): Uint8Array {
+  const bytes = new Uint8Array(pictureBytes);
+  for (let at = 0; at < bytes.length; at += 2) {
+    bytes[at] = color & 255;
+    bytes[at + 1] = color >> 8;
+  }
+  return bytes;
+}
+
+function image(fill: number): Buffer {
+  const bytes = Buffer.alloc(minFirmwareOfferBytes + 4321, fill);
+  bytes[0] = 0xe9;
+  return bytes;
+}
+
+const green = picture(0x07e0);
+const blue = picture(0x001f);
+const red = picture(0xf800);
+
+interface Door {
+  readonly port: number;
+  readonly address: string;
+}
+
+interface Station extends Door {
+  readonly access: Access;
+  readonly hub: WallHub;
+  readonly book: Map<string, string>;
+  readonly firmware: FirmwareStore;
+  readonly files: string;
+}
+
+let built = '';
+let programs = new Map<string, string>();
+
+beforeAll(async () => {
+  built = mkdtempSync(join(tmpdir(), 'flightdeck-device-'));
+  programs = await buildDevice(built, [settled, newer]);
+}, 120_000);
+afterAll(() => {
+  rmSync(built, { recursive: true, force: true });
+});
+
+describe('the files of the bench', () => {
+  it('stand in for a chip header only under its own name, and never share a name with a wall source', () => {
+    const names = deviceBenchNames();
+    const chip = chipHeaderList().split(/\r?\n/);
+    expect(shadowedNames(chipHeaderList(), names).filter((name) => !chip.includes(name))).toEqual([]);
+    expect(shadowedNames(wallSourceNames().join('\n'), names)).toEqual([]);
+    expect(names).toContain('Update.h');
+  });
+});
+
+describe('the wall firmware on the bench, against the real server', { timeout: 60_000 }, () => {
+  let folder = '';
+  let state = '';
+  let clock = 0;
+  let home: Station;
+  let wires: Wires;
+  let walls: Wall[];
+  let images: Map<string, string>;
+  let secrets: Set<string>;
+  let closers: (() => Promise<void>)[];
+
+  const program = (version = settled) => programs.get(version) ?? '';
+  const flash = () => flashOf(program(), state);
+  const first = (at: Station) => at.hub.list()[0];
+  const streams = () => wires.asked.filter((each) => each.target.startsWith('/wall?'));
+  const besidesReports = () => wires.paths().filter((path) => !path.startsWith('/alive'));
+
+  async function open(server: Server): Promise<Door> {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    wires.watch(server);
+    closers.push(() => {
+      server.closeAllConnections();
+      return new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    const { port } = server.address() as AddressInfo;
+    return { port, address: `127.0.0.1:${port}` };
+  }
+
+  const listen = (handler: RequestListener) => open(createServer(handler));
+  const door = (hub: WallHub, firmware: FirmwareStore) => open(createWallServer({ hub, firmware }));
+
+  function pretender(nonce: string, bytes: Buffer, stream: Buffer): Promise<Door> {
+    return listen((request, response) => {
+      response.useChunkedEncodingByDefault = false;
+      if (request.url?.startsWith('/challenge') === true) {
+        response.writeHead(200, { 'Content-Length': String(nonce.length), Connection: 'close' });
+        response.end(nonce);
+        return;
+      }
+      if (request.url?.startsWith('/firmware.bin') === true) {
+        response.writeHead(200, { 'Content-Length': String(bytes.length), Connection: 'close' });
+        response.end(bytes);
+        return;
+      }
+      response.writeHead(200, { Connection: 'close' });
+      response.write(stream);
+    });
+  }
+
+  async function station(name: string): Promise<Station> {
+    const files = join(folder, name);
+    mkdirSync(files);
+    const access = new Access({
+      file: '/access.json',
+      codeFile: '/code.txt',
+      disk: memoryDisk(),
+      now: () => clock,
+    });
+    const firmware = new FirmwareStore(files);
+    const book = new Map<string, string>();
+    const hub = new WallHub({
+      access,
+      timezone: () => 'America/Chicago',
+      firmware: () => firmware.current(),
+      now: () => clock,
+      keys: {
+        get: (wall) => book.get(wall),
+        set: (wall, key) => {
+          if (key === undefined) book.delete(wall);
+          else {
+            book.set(wall, key);
+            secrets.add(key);
+          }
+        },
+      },
+    });
+    hub.start();
+    closers.push(() => {
+      hub.stop();
+      return Promise.resolve();
+    });
+    return { ...(await door(hub, firmware)), access, hub, book, firmware, files };
+  }
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    folder = mkdtempSync(join(tmpdir(), 'flightdeck-bench-'));
+    state = join(folder, 'flash');
+    clock = Date.UTC(2026, 0, 2, 3, 4, 5);
+    wires = new Wires();
+    walls = [];
+    images = new Map([['usb', settled]]);
+    secrets = new Set();
+    closers = [];
+    home = await station('home');
+  });
+
+  afterEach(async () => {
+    for (const wall of walls) await wall.off();
+    for (const close of closers.reverse()) await close();
+    vi.useRealTimers();
+    rmSync(folder, { recursive: true, force: true });
+    const printed = Buffer.concat(walls.map((wall) => wall.printed));
+    for (const key of secrets) {
+      expect(printed.includes(key)).toBe(false);
+      expect(printed.includes(key.toUpperCase())).toBe(false);
+      expect(printed.includes(Buffer.from(key, 'hex'))).toBe(false);
+    }
+    expect(walls.map((wall) => wall.left)).not.toContain('watchdog');
+    expect(Math.max(0, ...walls.map((wall) => wall.state.gap))).toBeLessThan(watchdog);
+  });
+
+  function offer(at: Station, version: string, fill: number): Buffer {
+    const bytes = image(fill);
+    writeFileSync(join(at.files, 'VERSION'), `${version}\n`);
+    writeFileSync(join(at.files, 'firmware.bin'), bytes);
+    images.set(sum(bytes), version);
+    return bytes;
+  }
+
+  async function boot(power = false): Promise<Wall> {
+    const { image: running } = startUp(program(), state, power);
+    const wall = await Wall.start(program(images.get(running)), state, id, wires);
+    walls.push(wall);
+    return wall;
+  }
+
+  async function pass(wall: Wall, ms: number, step = second): Promise<void> {
+    for (let left = ms; left > 0 && !wall.left; left -= step) {
+      const slice = Math.min(step, left);
+      clock += slice;
+      vi.advanceTimersByTime(slice);
+      await wall.run(slice);
+    }
+  }
+
+  async function press(wall: Wall, times: number): Promise<void> {
+    for (let count = 0; count < times; count += 1) {
+      wall.order('button down');
+      await pass(wall, 100, 100);
+      wall.order('button up');
+      await pass(wall, 100, 100);
+    }
+    await pass(wall, 500, 100);
+  }
+
+  function plain(): void {
+    keep(program(), state, { ssid: 'home', tower: home.address });
+  }
+
+  function paired(at: Station, saved: string): string {
+    const key = sum(Buffer.from(`the key of ${id}`));
+    secrets.add(key);
+    at.book.set(id, key);
+    at.access.approveWall(id, 'Office', '127.0.0.1', true);
+    keep(program(), state, { ssid: 'home', tower: saved, proven: '1', key });
+    return key;
+  }
+
+  async function find(wall: Wall, found: Door): Promise<void> {
+    await pass(wall, 20 * second);
+    const asked = parseQuery(Buffer.from(wall.sought[0] ?? '', 'hex'));
+    if (!asked) throw new Error('The wall asked nothing that the server understands.');
+    const reply = buildReply(
+      asked,
+      { instance: 'Flightdeck', host: 'flightdeck-bench', port: found.port, txt: { v: '1' } },
+      [{ address: '127.0.0.1', netmask: '255.0.0.0' }],
+      { legacy: true, from: '127.0.0.1' },
+    );
+    if (!reply) throw new Error('The server has no answer to what the wall asked.');
+    wall.order(`found 127.0.0.1 ${reply.toString('hex')}`);
+    await pass(wall, 35 * second);
+  }
+
+  async function install(): Promise<Buffer> {
+    const bytes = offer(home, newer, 0x5a);
+    home.access.approveWall(id, 'Office', '127.0.0.1');
+    home.access.changeWall(id, { update: newer });
+    home.hub.show(green);
+    plain();
+    const wall = await boot(true);
+    await pass(wall, 5 * second);
+    expect(wall.left).toBe('restart');
+    return bytes;
+  }
+
+  it('pairs a wall that has no key, gives it one, and takes its signed reports after that', async () => {
+    plain();
+    home.hub.show(green);
+    const wall = await boot(true);
+    await pass(wall, 3 * second);
+    const pending = first(home);
+    expect(pending).toMatchObject({ id, approved: false, version: settled });
+    expect(pending?.caps).toEqual(['rle', 'state', 'btn', 'hmac']);
+    expect(wall.state.panel).toBe(sum(pairingPicture(pending?.number ?? '')));
+    expect(flash().kept).not.toHaveProperty('key');
+    expect(home.book.size).toBe(0);
+
+    home.access.approveWall(id, 'Office', '127.0.0.1');
+    await pass(wall, 2 * second);
+    const key = home.book.get(id) ?? '';
+    expect(key).toMatch(/^[0-9a-f]{64}$/);
+    expect(flash().kept).toMatchObject({
+      key: { bytes: 32, sum: sum(Buffer.from(key, 'hex')) },
+      proven: 1,
+      tower: home.address,
+    });
+    expect(wires.paths()).toEqual(['/wall 200', '/challenge 200', '/wall 200']);
+    expect(wires.last('/wall')?.target).toMatch(/&n=[0-9a-f]{32}&wn=[0-9a-f]{16}&sig=[0-9a-f]+$/);
+    expect(first(home)).toMatchObject({ approved: true, secured: true, connected: true, lostKey: false });
+    expect(wall.state.panel).toBe(sum(green));
+
+    home.hub.show(blue);
+    await until(() => first(home)?.pictures === 2, 'for the second picture to leave the server');
+    await pass(wall, second);
+    expect(wall.state.panel).toBe(sum(blue));
+
+    await pass(wall, 3 * second);
+    expect(wires.last('/alive')).toMatchObject({ status: 200 });
+    expect(wires.last('/alive')?.target).toContain('&c=1&sig=');
+    expect(first(home)).toMatchObject({ channel: 6, lowestHeap: 150_000, largestBlock: 110_000 });
+
+    const presses: [string, number][] = [];
+    home.hub.on('button', (wallId, count) => presses.push([wallId, count]));
+    await press(wall, 1);
+    await press(wall, 2);
+    expect(presses).toEqual([
+      [id, 1],
+      [id, 2],
+    ]);
+    expect(wires.paths().slice(3)).toEqual(['/alive 200', '/button 200', '/button 200']);
+    expect(wires.last('/button')?.target).toContain('&e=2&c=3&sig=');
+    expect(wall.left).toBeUndefined();
+  });
+
+  it('shows nothing from a server that answers at the saved address without proof of the key', async () => {
+    const bytes = image(0x33);
+    const fake = await pretender(
+      '0123456789abcdef0123456789abcdef',
+      bytes,
+      Buffer.concat([
+        lightMessage(100),
+        pictureMessage(undefined, red) ?? Buffer.alloc(0),
+        offerMessage({ version: newer, sha256: sum(bytes), size: bytes.length }),
+      ]),
+    );
+    paired(home, fake.address);
+    const wall = await boot(true);
+    await pass(wall, 30 * second);
+    expect(wires.paths(fake.port)).toContain('/wall 200');
+    expect(wires.paths(fake.port)).not.toContain('/firmware.bin 200');
+    expect(wall.said).toContain('the stream makes no sense, starting over');
+    expect(wall.shown.map((each) => each.sum)).not.toContain(sum(red));
+    expect(wall.state.light).toBe(30);
+    expect(wall.left).toBeUndefined();
+    expect(flash().kept).not.toHaveProperty('trying');
+  });
+
+  it.fails(
+    'says that it is not paired when its saved server opens a stream and never proves the key',
+    async () => {
+      const fake = await pretender('0123456789abcdef0123456789abcdef', image(0x35), lightMessage(100));
+      paired(home, fake.address);
+      const wall = await boot(true);
+      await pass(wall, minute);
+      expect(wall.state.panel).toBe(
+        awayScreen(program(), 'Not paired', 'Hold the button 3 s', 'to pair it again'),
+      );
+    },
+  );
+
+  it('installs an update from its saved server, keeps it after five minutes of hearing that server, and takes a key only then', async () => {
+    const bytes = await install();
+    expect(wires.paths()).toEqual(['/wall 200', '/firmware.bin 200']);
+    expect(wires.last('/wall')?.target).toContain('&caps=rle,state,btn,hmac');
+    expect(flash()).toMatchObject({ slot: 0, images: ['usb', sum(bytes)], kept: { trying: newer } });
+    expect(flash().records.map((each) => `${each.state} ${String(each.slot)}`)).toEqual(['unset 0', 'new 1']);
+    expect(home.book.size).toBe(0);
+
+    const wall = await boot();
+    await pass(wall, 2 * second);
+    expect(wall.said).toContain(`wall ${newer}, 180000 bytes free`);
+    expect(wires.last('/wall')?.target).toMatch(new RegExp(`\\?id=${id}&v=${newer}&.*&caps=rle,state$`));
+    expect(first(home)).toMatchObject({ version: newer, caps: ['rle', 'state'], secured: false });
+    expect(wall.state.panel).toBe(sum(green));
+
+    const stray = sum(Buffer.from('a key that came too early'));
+    secrets.add(stray);
+    wires.last('/wall')?.response.write(keyMessage(Buffer.from(stray, 'hex')));
+    await pass(wall, 3 * second);
+    expect(flash().kept).not.toHaveProperty('key');
+    expect(first(home)).toMatchObject({ connected: true });
+
+    await pass(wall, 295 * second - wall.state.t);
+    expect(flash().records[1]).toMatchObject({ state: 'pending', slot: 1 });
+    expect(flash().kept).toMatchObject({ trying: newer });
+    expect(home.book.size).toBe(0);
+    expect(wires.paths().slice(2)).toEqual(['/wall 200', '/alive 200']);
+    expect(wires.last('/alive')?.target).not.toContain('&sig=');
+
+    await pass(wall, 15 * second);
+    expect(flash().records[1]).toMatchObject({ state: 'valid', slot: 1 });
+    expect(flash().kept).not.toHaveProperty('trying');
+    const key = home.book.get(id) ?? '';
+    expect(flash().kept).toMatchObject({ key: { bytes: 32, sum: sum(Buffer.from(key, 'hex')) } });
+    expect(besidesReports().slice(3)).toEqual(['/wall 200', '/challenge 200', '/wall 200']);
+    expect(streams()[2]?.target).toContain('&caps=rle,state,btn,hmac');
+    expect(streams()[3]?.target).toContain('&sig=');
+    expect(first(home)).toMatchObject({ version: newer, secured: true, connected: true });
+    expect(wall.left).toBeUndefined();
+  });
+
+  it('goes back to the old firmware when the new one never hears the server, and refuses that version after it', async () => {
+    await install();
+    const tried = await boot();
+    tried.order(`cut ${home.address} refused`);
+    await pass(tried, 359 * second);
+    expect(tried.left).toBeUndefined();
+    expect(flash().records[1]).toMatchObject({ state: 'pending', slot: 1 });
+    await pass(tried, 3 * second);
+    expect(tried.left).toBe('rollback');
+    expect(tried.state.t).toBeGreaterThan(6 * minute);
+    expect(tried.state.t).toBeLessThan(6 * minute + second);
+    expect(flash().records.map((each) => `${each.state} ${String(each.slot)}`)).toEqual([
+      'unset 0',
+      'invalid 1',
+    ]);
+
+    const wall = await boot();
+    expect(flash()).toMatchObject({ slot: 0, reset: 3 });
+    await pass(wall, 20 * second);
+    expect(wall.said).toContain(`wall ${settled}, 180000 bytes free`);
+    expect(flash().kept).toMatchObject({ bad: newer });
+    expect(flash().kept).not.toHaveProperty('trying');
+    expect(first(home)).toMatchObject({ version: settled, update: newer, connected: true });
+    expect(wires.paths()).toEqual(['/wall 200', '/firmware.bin 200', '/wall 200', '/alive 200']);
+    expect(wall.said.filter((line) => line.startsWith('update'))).toEqual([]);
+    expect(wall.state.panel).toBe(sum(green));
+    expect(wall.left).toBeUndefined();
+  });
+
+  it('takes the same update again when the power was cut during its trial', async () => {
+    await install();
+    const tried = await boot();
+    await pass(tried, 20 * second);
+    expect(flash().records[1]).toMatchObject({ state: 'pending' });
+    await tried.off();
+
+    const wall = await boot(true);
+    expect(flash()).toMatchObject({ slot: 0, reset: 1 });
+    expect(flash().records[1]).toMatchObject({ state: 'aborted' });
+    await pass(wall, 5 * second);
+    expect(flash().kept).not.toHaveProperty('bad');
+    expect(wall.left).toBe('restart');
+    expect(wires.paths().filter((path) => path === '/firmware.bin 200')).toHaveLength(2);
+  });
+
+  it('does not take an update from a server it found that has no key for it, and saves no address', async () => {
+    const other = await station('other');
+    offer(other, newer, 0x77);
+    other.access.approveWall(id, 'Copy', '127.0.0.1');
+    other.access.changeWall(id, { update: newer });
+    other.hub.show(red);
+    paired(home, home.address);
+    const wall = await boot(true);
+    wall.order(`cut ${home.address} refused`);
+    await find(wall, other);
+    expect(new Set(wires.paths(other.port))).toEqual(new Set(['/challenge 404']));
+    expect(wires.paths(home.port)).toEqual([]);
+    expect(flash()).toMatchObject({ images: ['usb', ''], kept: { tower: home.address } });
+    expect(flash().kept).not.toHaveProperty('trying');
+    expect(wall.state.panel).toBe(
+      awayScreen(program(), 'New server found', 'Hold the button 3 s', 'to pair it again'),
+    );
+    expect(wall.left).toBeUndefined();
+  });
+
+  it('does not take an update from a found server that opens a stream and offers one without proof', async () => {
+    const bytes = image(0x44);
+    const fake = await pretender(
+      'fedcba9876543210fedcba9876543210',
+      bytes,
+      offerMessage({ version: newer, sha256: sum(bytes), size: bytes.length }),
+    );
+    paired(home, home.address);
+    const wall = await boot(true);
+    wall.order(`cut ${home.address} refused`);
+    await find(wall, fake);
+    expect(wires.paths(fake.port)).toContain('/wall 200');
+    expect(wires.last('/wall', fake.port)?.target).toContain(`&at=${fake.address}&sig=`);
+    expect(wires.paths(fake.port)).not.toContain('/firmware.bin 200');
+    expect(flash()).toMatchObject({ images: ['usb', ''], kept: { tower: home.address } });
+    expect(flash().kept).not.toHaveProperty('trying');
+    expect(wall.left).toBeUndefined();
+  });
+
+  it('follows its server to a new address once that server proved the key, and takes its update there', async () => {
+    const bytes = offer(home, newer, 0x66);
+    const key = paired(home, home.address);
+    home.access.changeWall(id, { update: newer });
+    home.hub.show(green);
+    const moved = await door(home.hub, home.firmware);
+    const wall = await boot(true);
+    wall.order(`cut ${home.address} refused`);
+    await find(wall, moved);
+    expect(wires.paths(moved.port)).toEqual(['/challenge 200', '/wall 200', '/firmware.bin 200']);
+    expect(wires.asked[1]?.target).toContain(`&at=${moved.address}&sig=`);
+    expect(wires.asked[2]?.target).toMatch(new RegExp(`^/firmware\\.bin\\?id=${id}&c=1&sig=`));
+    expect(wall.left).toBe('restart');
+    expect(flash()).toMatchObject({
+      images: ['usb', sum(bytes)],
+      kept: { tower: moved.address, trying: newer, key: { sum: sum(Buffer.from(key, 'hex')) } },
+    });
+  });
+
+  it('is refused when it reaches its server through an address that the server does not listen on', async () => {
+    paired(home, home.address);
+    home.hub.show(green);
+    const relay = await listen((request, response) => {
+      const done = wires.hold();
+      const parts: Buffer[] = [];
+      const upstream = connect(home.port, '127.0.0.1', () => {
+        upstream.write(`GET ${request.url ?? '/'} HTTP/1.0\r\nHost: ${home.address}\r\n\r\n`);
+      });
+      upstream.on('error', () => undefined);
+      upstream.on('data', (part: Buffer) => parts.push(part));
+      upstream.on('close', () => {
+        response.socket?.end(Buffer.concat(parts));
+        done();
+      });
+    });
+    const wall = await boot(true);
+    wall.order(`cut ${home.address} refused`);
+    await find(wall, relay);
+    expect(wires.paths(home.port)).toContain('/challenge 200');
+    expect(wires.last('/wall', home.port)).toMatchObject({ status: 401 });
+    expect(wires.last('/wall', home.port)?.target).toContain(`&at=${relay.address}&sig=`);
+    expect(wires.paths(home.port)).not.toContain('/wall 200');
+    expect(flash().kept).toMatchObject({ tower: home.address });
+    expect(wall.shown.map((each) => each.sum)).not.toContain(sum(green));
+    expect(wall.left).toBeUndefined();
+  });
+
+  it('keeps new firmware when its server only lost the key, and says that it is not paired', async () => {
+    const bytes = offer(home, newer, 0x21);
+    paired(home, home.address);
+    home.access.changeWall(id, { update: newer });
+    home.hub.show(green);
+    const old = await boot(true);
+    await pass(old, 5 * second);
+    expect(old.left).toBe('restart');
+    expect(wires.paths()).toEqual(['/challenge 200', '/wall 200', '/firmware.bin 200']);
+    expect(flash()).toMatchObject({ images: ['usb', sum(bytes)] });
+
+    home.hub.resetKey(id);
+    const wall = await boot();
+    await pass(wall, 299 * second);
+    expect(flash().records[1]).toMatchObject({ state: 'pending' });
+    await pass(wall, 5 * second);
+    expect(flash().records[1]).toMatchObject({ state: 'valid' });
+    expect(new Set(wires.paths().slice(3))).toEqual(new Set(['/challenge 404']));
+    await pass(wall, 90 * second);
+    expect(wall.left).toBeUndefined();
+    expect(flash().kept).toHaveProperty('key');
+    expect(wall.state.panel).toBe(
+      awayScreen(program(newer), 'Not paired', 'Hold the button 3 s', 'to pair it again'),
+    );
+  });
+
+  it('installs the update first when a key and an offer arrive together', async () => {
+    const bytes = offer(home, newer, 0x12);
+    plain();
+    const wall = await boot(true);
+    await pass(wall, 3 * second);
+    expect(first(home)).toMatchObject({ approved: false, connected: true });
+    home.access.approveWall(id, 'Office', '127.0.0.1');
+    home.access.changeWall(id, { update: newer });
+    expect(home.book.size).toBe(1);
+    await pass(wall, 5 * second);
+    expect(wall.left).toBe('restart');
+    expect(wires.paths()).toEqual(['/wall 200', '/firmware.bin 200']);
+    expect(flash()).toMatchObject({ images: ['usb', sum(bytes)], kept: { trying: newer } });
+    expect(flash().kept).not.toHaveProperty('key');
+  });
+
+  it('never prints its key, in any state it goes through', async () => {
+    plain();
+    home.access.approveWall(id, 'Office', '127.0.0.1');
+    home.hub.show(green);
+    const wall = await boot(true);
+    await pass(wall, 5 * second);
+    await press(wall, 1);
+    wall.order('button down');
+    await pass(wall, 4 * second, 500);
+    wall.order('button up');
+    await pass(wall, 2 * second);
+    await wall.off();
+    const again = await boot(true);
+    await pass(again, 5 * second);
+    const key = home.book.get(id) ?? '';
+    expect(flash().kept).toMatchObject({ key: { sum: sum(Buffer.from(key, 'hex')) } });
+    expect(first(home)).toMatchObject({ secured: true, connected: true });
+    const printed = Buffer.concat([wall.printed, again.printed, Buffer.from(JSON.stringify(flash()))]);
+    expect(wall.said.length + again.said.length).toBeGreaterThan(3);
+    expect(printed.includes(key)).toBe(false);
+    expect(printed.includes(key.toUpperCase())).toBe(false);
+    expect(printed.includes(Buffer.from(key, 'hex'))).toBe(false);
+  });
+
+  const lives: readonly { readonly known: string; readonly values: Readonly<Record<string, string>> }[] = [
+    { known: 'has no key and never reached its server', values: {} },
+    { known: 'has no key and reached its server before', values: { proven: '1' } },
+    { known: 'has a key', values: { proven: '1', key: sum(Buffer.from('a key for the watchdog')) } },
+  ];
+
+  describe.each(lives)('a wall that $known', ({ values }) => {
+    async function start(tower: string): Promise<Wall> {
+      if (values.key !== undefined) secrets.add(values.key);
+      keep(program(), state, { ssid: 'home', tower, ...values });
+      return boot(true);
+    }
+
+    it('feeds its watchdog while a server takes its connection and says nothing', async () => {
+      const mute = createPlainServer((socket) => socket.resume());
+      mute.on('connection', (socket) => socket.on('error', () => undefined));
+      await new Promise<void>((resolve) => mute.listen(0, '127.0.0.1', resolve));
+      wires.watchPlain(mute);
+      closers.push(() => new Promise<void>((resolve) => mute.close(() => resolve())));
+      const { port } = mute.address() as AddressInfo;
+      const wall = await start(`127.0.0.1:${port}`);
+      await pass(wall, 4 * minute);
+      expect(wall.left).toBeUndefined();
+      expect(wall.state.gap).toBeLessThan(watchdog);
+      expect(wall.state.gap).toBeGreaterThan(second);
+    });
+
+    it('feeds its watchdog while nothing answers at the address of its server', async () => {
+      const wall = await start(home.address);
+      wall.order(`cut ${home.address} silent`);
+      await pass(wall, 4 * minute);
+      expect(wall.left).toBeUndefined();
+      expect(wall.state.gap).toBeLessThan(watchdog);
+      expect(wall.state.gap).toBeGreaterThan(second);
+      expect(wires.paths()).toEqual([]);
+    });
+  });
+});

@@ -1,6 +1,8 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { availableParallelism } from 'node:os';
+import { basename, join } from 'node:path';
+import { promisify } from 'node:util';
 
 const firmware = join(import.meta.dirname, '..');
 const wall = (...path: string[]) => join(firmware, 'wall', ...path);
@@ -9,6 +11,8 @@ const checks = ['-g', '-O1', '-fsanitize=address,undefined', '-fno-sanitize-reco
 const current = [`-I${wall('src')}`, `-I${wall('lib', 'qrcodegen')}`];
 const frozen = [`-I${ours('legacy-0.1.7')}`, ...current];
 const sources = (...names: string[]) => names.map((name) => wall('src', `${name}.cpp`));
+const compile = promisify(execFile);
+const chipOnly = ['panel.cpp', 'portal.cpp'];
 
 function qrCode(folder: string): string {
   const code = join(folder, 'qrcodegen.o');
@@ -101,4 +105,55 @@ export function checkDeviceSources(folder: string): string[] {
   ];
   for (const name of names) execFileSync('c++', [...flags, wall('src', name)], { stdio: 'pipe' });
   return names;
+}
+
+async function together(jobs: readonly (() => Promise<unknown>)[]): Promise<void> {
+  let next = 0;
+  const lane = async () => {
+    while (next < jobs.length) {
+      const job = jobs[next];
+      next += 1;
+      await job?.();
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(availableParallelism(), jobs.length) }, lane));
+}
+
+export function deviceBenchNames(): string[] {
+  return readdirSync(ours('device'), { recursive: true, encoding: 'utf8' }).map((name) => basename(name));
+}
+
+export async function buildDevice(folder: string, versions: readonly string[]): Promise<Map<string, string>> {
+  const flags = ['-std=gnu++11', ...checks, `-I${ours('device')}`, ...current, '-DSERVER_ADDRESS=""'];
+  const isSource = (name: string) => name.endsWith('.cpp');
+  const files = [
+    ...readdirSync(ours('device'))
+      .filter(isSource)
+      .map((name) => ({ file: ours('device', name), object: `bench-${basename(name, '.cpp')}` })),
+    ...readdirSync(wall('src'))
+      .filter((name) => isSource(name) && !chipOnly.includes(name))
+      .map((name) => ({ file: wall('src', name), object: basename(name, '.cpp') })),
+  ];
+  const shared = [qrCode(folder)];
+  const own = new Map(versions.map((version) => [version, [] as string[]]));
+  const jobs: (() => Promise<unknown>)[] = [];
+  for (const { file, object } of files) {
+    const versioned = readFileSync(file, 'utf8').includes('FW_VERSION');
+    for (const version of versioned ? versions : [undefined]) {
+      const made = join(folder, version === undefined ? `${object}.o` : `${object}-${version}.o`);
+      const named = version === undefined ? [] : [`-DFW_VERSION="${version}"`];
+      (version === undefined ? shared : (own.get(version) ?? [])).push(made);
+      jobs.push(() => compile('c++', [...flags, ...named, '-c', file, '-o', made]));
+    }
+  }
+  await together(jobs);
+  const programs = new Map<string, string>();
+  await together(
+    versions.map((version) => async () => {
+      const program = join(folder, `wall-${version}`);
+      await compile('c++', [...checks, ...shared, ...(own.get(version) ?? []), '-o', program]);
+      programs.set(version, program);
+    }),
+  );
+  return programs;
 }
