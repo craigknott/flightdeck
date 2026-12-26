@@ -33,7 +33,7 @@ export interface LiveViewProps {
   readonly revision: string;
   readonly plugins: readonly PluginInfo[];
   readonly logs: readonly LogEntry[];
-  readonly onDisplayUpdated: (revision: string, display: DisplaySettings) => void;
+  readonly onDisplayUpdated: (previous: string, revision: string, display: DisplaySettings) => void;
   readonly onError: (message: string, status?: number) => void;
 }
 
@@ -87,7 +87,7 @@ export function LiveView({
     setBusy(true);
     try {
       const result = await updateDisplay({ ...patch, revision });
-      onDisplayUpdated(result.revision, result.display);
+      onDisplayUpdated(result.previous, result.revision, result.display);
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);
       else onError('Could not update display.');

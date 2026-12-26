@@ -270,7 +270,7 @@ static bool seekServer() {
     esp_task_wdt_reset();
     Trouble result = openFeed(found[i]);
     if (result == FINE) { serving = found[i]; trouble = FINE; misses = 0; stranger = false; return true; }
-    if (result == UNPAIRED) strange = true;
+    if (holdsNoKey(result, noKeyThere)) strange = true;
   }
   stranger = strange;
   return false;
@@ -306,7 +306,6 @@ static void runLive() {
   if (server.connected() || server.available()) {
     int n = server.available() ? server.read(buf, sizeof buf) : 0;
     if (n > 0) lastData = now;
-    if (heardWell(signedIn, feed.proven, n > 0)) lastGood = now;
     bool pictured = false;
     for (int at = 0; at < n;) {
       uint32_t before = feed.pictures;
@@ -324,8 +323,9 @@ static void runLive() {
       pictured = true;
     }
     feed.gotStyle = false;
+    if (heardWell(signedIn, feed.proven, n > 0)) lastGood = now;
     if (serverKnowsUs(signedIn, feed.proven, feed.styled, feed.style & STYLE_PENDING, pictured, serving == saved.server)) keepServer();
-    if (signedIn && feed.proven) misses = 0;
+    if (signedIn && feed.proven) { misses = 0; stranger = false; }
     if (feed.gotTime) {      // comes every 5 seconds
       feed.gotTime = false; clockAt = now;
       if (fromServer && serving == saved.server) updateWorks();
@@ -375,7 +375,7 @@ static void runLive() {
     if (shouldSeek(keyed, misses, serving.length(), !lastSeek || millis() - lastSeek > 30000)) { found = seekServer(); lastSeek = millis() ? millis() : 1; }
     if (!found) {
       trouble = serving.length() ? openFeed(serving) : UNREACHABLE;
-      disowned = trouble == UNPAIRED && noKeyThere;
+      disowned = holdsNoKey(trouble, noKeyThere);
       if (trialHears(trouble, noKeyThere, serving == saved.server)) updateWorks();
       misses = missesAfter(misses, trouble, keyed);
     }

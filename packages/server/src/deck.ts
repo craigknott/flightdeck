@@ -72,14 +72,18 @@ export interface MediaInfo {
   readonly contentType: string;
 }
 
+export interface DisplayChange {
+  readonly previous: string;
+  readonly revision: string;
+  readonly display: DisplaySettings;
+}
+
 export interface DeckEvents {
   frame: [picture: Uint8Array];
   state: [state: EngineState];
   walls: [walls: WallInfo[]];
   log: [entry: LogEntry];
-  display: [
-    change: { readonly previous: string; readonly revision: string; readonly display: DisplaySettings },
-  ];
+  display: [change: DisplayChange];
 }
 
 export interface DeckOptions {
@@ -434,7 +438,7 @@ export class Deck extends EventEmitter<DeckEvents> {
     });
   }
 
-  async updateDisplay(patch: Partial<DisplaySettings>, revision?: string): Promise<void> {
+  async updateDisplay(patch: Partial<DisplaySettings>, revision?: string): Promise<DisplayChange> {
     const change = await this.serialize(async () => {
       const previous = this.vault.revision;
       this.vault.save((settings) => ({ ...settings, display: { ...settings.display, ...patch } }), {
@@ -446,6 +450,7 @@ export class Deck extends EventEmitter<DeckEvents> {
       return saved;
     });
     this.emit('display', change);
+    return change;
   }
 
   async savePluginConfig(
@@ -554,7 +559,13 @@ export class Deck extends EventEmitter<DeckEvents> {
     const lostKey = this.hub.lostKey(id);
     const moved = record !== undefined && !record.secured && record.address !== address;
     if (lostKey || moved) this.hub.resetKey(id);
-    this.access.approveWall(id, name, address, !lostKey && this.access.wall(id)?.secured === true);
+    this.access.approveWall(
+      id,
+      name,
+      address,
+      !lostKey && record?.secured === true,
+      lostKey ? (record?.update ?? null) : null,
+    );
   }
 
   updateWall(id: string, change: { readonly name?: string; readonly update?: string | null }): void {

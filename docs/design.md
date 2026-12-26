@@ -172,7 +172,7 @@ its first signed request on, the server trusts that wall only by its signature. 
 for example after its flash was erased, is a stranger again and shows a pairing number; approving it again makes a new
 key. A wall whose server lost the key shows "Not paired": hold its button for three seconds, and choose **Pair with the
 server again** on the setup page. The page ticks that box by itself only when the server said that it holds no key for
-the wall, or when another server answered that has none. After a refused signature or a proof that did not come, you
+the wall, or when its server is silent and another one said so. After a refused signature or a proof that did not come, you
 tick it yourself, so that a passing fault cannot cost a key that still works. The wall forgets its key only once the
 server you gave it has answered. Removing a wall in the dashboard tells it to forget its key.
 
@@ -195,8 +195,9 @@ its builder: whoever holds the server can give the wall any firmware. Signed ima
 
 **The button.** A hold of three seconds opens setup, as before. A wall with a key also reports one press and two quick
 presses. When the display is off, any press turns it on. Otherwise one press skips to the next screen, which also ends
-an alert, and two presses turn the display off. An automation that keeps the display dark wins over the button: a
-press then changes nothing, and the log says so. The server ignores presses from a wall without a key, because without
+an alert, and two presses turn the display off. An automation that keeps the display dark wins over the button. With
+the display switched on in the settings, a press then changes nothing and the log says so. With it switched off there,
+the press switches it on, and the wall lights up when the automation ends. The server ignores presses from a wall without a key, because without
 a signature anybody on the network could send them.
 
 **What the wall reports.** Every five minutes: signal strength, free memory, the least free memory since start, the

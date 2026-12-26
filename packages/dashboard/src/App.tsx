@@ -213,10 +213,13 @@ export function App() {
     setLostSecrets(res.lostSecrets);
   }, []);
 
-  const handleDisplayUpdated = useCallback((nextRevision: string, display: DisplaySettings) => {
-    setRevision(nextRevision);
-    setSettings((prev) => (prev ? { ...prev, display } : prev));
-  }, []);
+  const handleDisplayUpdated = useCallback(
+    (previous: string, nextRevision: string, display: DisplaySettings) => {
+      setRevision((current) => revisionAfter(current, previous, nextRevision));
+      setSettings((prev) => (prev ? { ...prev, display } : prev));
+    },
+    [],
+  );
 
   const handleUploadMedia = useCallback(async (file: File): Promise<MediaInfo> => {
     const res = await uploadMedia(file);

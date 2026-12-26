@@ -81,7 +81,9 @@ inline Step setupStep(bool answers, bool found, bool keyed) {
 
 inline bool mayForget(bool fresh, Step step) { return fresh && step == USE_ADDRESS; }
 
-inline bool trialHears(Trouble opened, bool noKeyThere, bool atSaved) { return opened == UNPAIRED && noKeyThere && atSaved; }
+inline bool holdsNoKey(Trouble opened, bool noKeyThere) { return opened == UNPAIRED && noKeyThere; }
+
+inline bool trialHears(Trouble opened, bool noKeyThere, bool atSaved) { return holdsNoKey(opened, noKeyThere) && atSaved; }
 
 inline bool namesAddress(bool keyed, bool atSaved) { return keyed && !atSaved; }
 

@@ -347,6 +347,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     const session = this.sessions.get(id);
     const known = this.known.get(id);
     const told = session !== undefined && known?.verified === true && session.link === known.link;
+    known?.link?.drop('offer');
     if (told) known.link?.tell('key', sealedMessage(seal(session.key, 'K', new Uint8Array())));
     this.sessions.delete(id);
     try {
@@ -449,7 +450,11 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
       } else if (trusted) {
         known.approved = true;
         this.greet(known);
-      } else if (approved) link?.close();
+      } else if (approved) {
+        link?.close();
+        known.approved = false;
+        known.offered = undefined;
+      }
     }
     this.emit('changed');
   }

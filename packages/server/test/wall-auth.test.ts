@@ -532,6 +532,26 @@ describe('a wall that can hold a key', () => {
     expect(hub.secures(id)).toBe(true);
   });
 
+  it('is told only to forget its key when the owner removes it while an offer still waits to be sent', () => {
+    const { enrol, signIn, hub, access, book } = setUp({
+      version: '0.3.0',
+      sha256: 'ab'.repeat(32),
+      size: 200_000,
+    });
+    enrol();
+    const { wall } = signIn();
+    wall.slow = true;
+    hub.setLight({ on: true, brightness: 12, alert: false });
+    expect(wall.of('S')).toEqual([]);
+    access.changeWall(id, { update: '0.3.0' });
+    expect(wall.of('S')).toEqual([]);
+    access.removeWall(id);
+    const sealed = wall.of('S');
+    expect(sealed).toHaveLength(1);
+    expect(sealed[0]?.subarray(32).toString('latin1')).toBe('K');
+    expect(book.has(id)).toBe(false);
+  });
+
   it('is told to forget its key when the owner removes it, and the server forgets it too', () => {
     const { enrol, signIn, access, book, hub } = setUp();
     enrol();

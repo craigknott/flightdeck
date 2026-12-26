@@ -49,7 +49,7 @@ export interface SettingsViewProps {
   } | null;
   readonly onClearPrefill: () => void;
   readonly onSaved: (res: SettingsResponse) => void;
-  readonly onDisplayUpdated: (revision: string, display: DisplaySettings) => void;
+  readonly onDisplayUpdated: (previous: string, revision: string, display: DisplaySettings) => void;
   readonly onUploadMedia: (file: File) => Promise<MediaInfo>;
   readonly onMediaChanged: (next: readonly MediaInfo[]) => void;
   readonly onError: (message: string, status?: number) => void;
@@ -212,7 +212,7 @@ export function SettingsView({
       setDisplayBaseRevision(res.revision);
       if (placeBaseRevision === prevDisplayRev) setPlaceBaseRevision(res.revision);
       setDisplayDirty(false);
-      onDisplayUpdated(res.revision, res.display);
+      onDisplayUpdated(res.previous, res.revision, res.display);
       setNotice('Display defaults saved.');
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);

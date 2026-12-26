@@ -67,6 +67,10 @@ export class PictureLink {
     this.flush();
   }
 
+  drop(kind: string): void {
+    this.notes.delete(kind);
+  }
+
   drained(): void {
     this.stuckSince = undefined;
     this.flush();

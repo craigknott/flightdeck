@@ -147,8 +147,12 @@ export const getLogs = (limit = 200): Promise<{ readonly logs: readonly LogEntry
 
 export const updateDisplay = (
   patch: Partial<DisplaySettings> & { readonly revision?: string },
-): Promise<{ readonly ok: true; readonly revision: string; readonly display: DisplaySettings }> =>
-  request('/api/display', { method: 'POST', body: patch });
+): Promise<{
+  readonly ok: true;
+  readonly previous: string;
+  readonly revision: string;
+  readonly display: DisplaySettings;
+}> => request('/api/display', { method: 'POST', body: patch });
 
 export const showNow = (payload: {
   readonly screen: string;

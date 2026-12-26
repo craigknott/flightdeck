@@ -777,6 +777,12 @@ describe('what the wall decides by itself', () => {
     expect(hears).toContain('fine 11 0');
   });
 
+  it('takes a server to hold no key for it only when that server said so, not when a signature was refused', () => {
+    const none = rows('nokey');
+    expect(none).toHaveLength(10);
+    expect(none.filter((line) => line.endsWith(' 1'))).toEqual(['unpaired 1 1']);
+  });
+
   it('asks the owner to pair again when its server refuses its key, or when it is gone and another server answers that has none', () => {
     expect(rows('hint')).toEqual([
       'fine 0 0',

@@ -559,9 +559,14 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     const waiting = await stranger.open(caps);
     await waiting.until(() => waiting.of('C').length === 1);
     expect(deck.hub.list()[0]).toMatchObject({ approved: false, lostKey: true });
+    putFirmware(deck.folder.firmware, '0.3.0', image(0x31));
+    deck.updateWall(id, { update: '0.3.0' });
     deck.approveWall(id, 'Office', '192.168.7.99');
     await pause(60);
     expect(waiting.of('K')).toEqual([]);
+    expect(waiting.of('U')).toEqual([]);
+    expect(deck.access.wall(id)).toMatchObject({ update: '0.3.0' });
+    expect((await rawGet(running.wallPort, '/firmware.bin')).status).toBe(403);
     expect(deck.hub.list()[0]).toMatchObject({ approved: false, moved: true });
     expect(keys()).toEqual({});
     expect(deck.access.wall(id)).toMatchObject({ secured: false, address: '192.168.7.99' });
@@ -637,6 +642,48 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     const repaired = await wall.open(caps);
     await repaired.until(() => repaired.of('K').length === 1);
     await repaired.close();
+  }, 30_000);
+
+  it('sends a 0.1.7 wall nothing more when the owner approves it again, and drops the update it had asked for as before', async () => {
+    running = await start();
+    const { deck } = running;
+    const wall = new SimWall(running.wallPort, id, '0.1.7');
+    const legacy = await wall.open();
+    await legacy.until(() => legacy.of('F').length === 1);
+    deck.approveWall(id, 'Office');
+    putFirmware(deck.folder.firmware, '0.2.0', image(0x21));
+    deck.updateWall(id, { update: '0.2.0' });
+    await legacy.until(() => legacy.of('U').length === 1);
+    const heard = legacy.heard.filter(({ kind }) => kind !== 'T' && kind !== 'F').length;
+    deck.approveWall(id, 'Den');
+    await pause(80);
+    expect(legacy.of('U')).toHaveLength(1);
+    expect(legacy.heard.filter(({ kind }) => kind !== 'T' && kind !== 'F')).toHaveLength(heard);
+    expect(new Set(legacy.heard.map(({ kind }) => kind))).toEqual(new Set(['T', 'L', 'F', 'U']));
+    expect(deck.access.wall(id)).toMatchObject({ name: 'Den', update: null });
+    expect((await rawGet(running.wallPort, '/firmware.bin')).status).toBe(403);
+    await legacy.close();
+  }, 30_000);
+
+  it('serves no firmware to the old address once a wall that was offered an update is approved somewhere else', async () => {
+    running = await start();
+    const { deck } = running;
+    const wall = new SimWall(running.wallPort, id, '0.1.7');
+    const legacy = await wall.open();
+    await legacy.until(() => legacy.of('F').length === 1);
+    deck.approveWall(id, 'Office');
+    putFirmware(deck.folder.firmware, '0.2.0', image(0x21));
+    deck.updateWall(id, { update: '0.2.0' });
+    await legacy.until(() => legacy.of('U').length === 1);
+    await legacy.close();
+    await pause(30);
+    deck.approveWall(id, 'Office', '192.168.7.99');
+    expect(deck.hub.mayFetchFirmware('127.0.0.1')).toBe(false);
+    expect((await rawGet(running.wallPort, '/firmware.bin')).status).toBe(403);
+    deck.updateWall(id, { update: '0.2.0' });
+    expect(deck.hub.mayFetchFirmware('127.0.0.1')).toBe(false);
+    expect((await rawGet(running.wallPort, '/firmware.bin')).status).toBe(403);
+    expect(deck.hub.list()[0]).toMatchObject({ approved: false, moved: true });
   }, 30_000);
 
   it('gives no key to a wall approved for any address until the owner approves the address it connects from', async () => {

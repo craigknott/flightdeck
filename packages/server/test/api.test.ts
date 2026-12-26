@@ -5,7 +5,7 @@ import { connect as tcpConnect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import sharp from 'sharp';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { type RunningServer, startServer } from '../src/index.ts';
 
@@ -702,6 +702,46 @@ describe('secrets, revisions, hooks, and previews', () => {
       display: { on: boolean; theme: string; seconds: number; brightness: number };
     };
     expect(body.display).toMatchObject({ on: false, theme: 'none', seconds: 25, brightness: 30 });
+  });
+
+  it('answers a display change with its own revision, so that a save from before a later change is refused', async () => {
+    const { deck } = running;
+    const before = deck.vault.revision;
+    const playlist = deck.vault.settings.playlist;
+    expect(playlist.length).toBeGreaterThan(0);
+    const change = deck.updateDisplay.bind(deck);
+    let later: Promise<void> | undefined;
+    vi.spyOn(deck, 'updateDisplay').mockImplementation((patch, revision) => {
+      const first = change(patch, revision);
+      later = deck.saveSettings({ playlist: [] });
+      return first;
+    });
+    const response = await customRequest(
+      running.apiPort,
+      'POST',
+      '/api/display',
+      sameOriginHeaders(),
+      JSON.stringify({ brightness: 31, revision: before }),
+    );
+    await later;
+    expect(response.status).toBe(200);
+    const body = JSON.parse(response.body.toString('utf8')) as {
+      previous: string;
+      revision: string;
+      display: { brightness: number };
+    };
+    expect(body).toMatchObject({ previous: before, display: { brightness: 31 } });
+    expect(body.revision).not.toBe(before);
+    expect(body.revision).not.toBe(deck.vault.revision);
+    const stale = await customRequest(
+      running.apiPort,
+      'PATCH',
+      '/api/settings',
+      sameOriginHeaders(),
+      JSON.stringify({ revision: body.revision, playlist }),
+    );
+    expect(stale.status).toBe(409);
+    expect(deck.vault.settings.playlist).toEqual([]);
   });
 
   it('serializes concurrent plugin reloads and rejects malformed multipart uploads with 400', async () => {

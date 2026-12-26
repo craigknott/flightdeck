@@ -674,8 +674,8 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
       ...(seconds !== undefined ? { seconds } : {}),
       ...(frameRate !== undefined ? { frameRate } : {}),
     };
-    await deck.updateDisplay(patch, revision);
-    return c.json({ ok: true, revision: deck.vault.revision, display: deck.vault.settings.display });
+    const change = await deck.updateDisplay(patch, revision);
+    return c.json({ ok: true, ...change });
   });
 
   app.post('/api/show', async (c) => {
