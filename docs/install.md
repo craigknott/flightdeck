@@ -162,8 +162,8 @@ launchctl load -w ~/Library/LaunchAgents/local.flightdeck.server.plist
 1. Back up and flash the thin firmware as described in [firmware/README.md](../firmware/README.md). A wall that already
    runs the upstream 0.1.7 firmware can instead update over Wi-Fi from the **Walls** tab.
 2. Power the wall. It opens the Wi-Fi network `Flightdeck-Setup`; join it with your phone and pick your 2.4 GHz
-   network. The wall finds the Flightdeck server by itself. If it does not (see below), type `<lan-ip>:<wall-port>`
-   under **More**.
+   network. The wall finds the Flightdeck server by itself and shows the address it found. If it finds none, or not
+   yours (see below), type `<lan-ip>:<wall-port>` under **More**; a typed address is never replaced.
 3. Open the Flightdeck dashboard **Walls** tab. The unapproved wall displays a 6-digit pairing number on both the LED
    panel and the dashboard.
 4. Enter a friendly name (for example `Living Room`) and click **Approve**. The approval binds the wall ID to its LAN IP
@@ -171,7 +171,9 @@ launchctl load -w ~/Library/LaunchAgents/local.flightdeck.server.plist
 
 Discovery uses mDNS, which stays inside one network segment. It does not reach a server in a Docker container with
 bridge networking, on another VLAN, or behind a firewall that blocks UDP 5353; type the address in those cases, or run
-the container with host networking. On macOS, the system service `sharingd` may hold port `8770`; start Flightdeck with another
+the container with host networking. With more than one Flightdeck server on a network, type the address too, because
+a new wall takes the first one that answers. A server that starts before its network is up begins to announce within
+15 seconds of the network appearing. On macOS, the system service `sharingd` may hold port `8770`; start Flightdeck with another
 `--wall-port` and walls with firmware 0.2.0 find it there.
 
 If a wall shows **Not paired**, its server no longer has its key (for example after `secrets.json` was lost). Hold the

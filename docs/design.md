@@ -117,15 +117,25 @@ that many bytes. A wall skips letters it does not know.
 | `K` | A key of 32 bytes for a wall that has none | Walls that sent `hmac`, once approved at their address |
 | `A` | The server's proof that it holds the wall's key. Always the first message | Walls that signed their request |
 | `S` | A sealed command: 32 bytes of HMAC, then a letter and its bytes. Carries `U`, or `K` with no bytes for "forget your key" | Walls that signed their request |
+| `M` | A tag of 16 bytes for the message before it | Walls that signed their request, after every message that follows `A` |
 
 What the wall can do it says in `&caps=rle,state,btn,hmac`. A wall that sends no `caps` gets exactly the stream of
-0.1.7, byte for byte. The server sends `R` only when it is smaller than `F` for that picture.
+0.1.7, byte for byte. The server sends `R` only when it is smaller than `F` for that picture. The first `R` of a
+connection must carry every row; before that the wall refuses kept dots, some rows, and no rows.
 
 **Finding the server.** The server announces `_flightdeck._tcp` with its wall port over mDNS (`--no-mdns` turns that
-off). During setup the wall asks for it, so nobody has to type an address, and the port can be any port. When the saved
-address stops answering for about 20 seconds the wall asks again, which survives a new address from DHCP. The wall
-listens only to answers from its own subnet. A wall with a key saves a new address only after that server proved the
-key; a wall without one only after the server showed that it approved it.
+off), and looks every 15 seconds for a network that appeared after it started. During setup the wall asks for it, so
+nobody has to type an address, and the port can be any port. The wall listens only to answers from its own subnet. An
+answer is not proof of who answered, so the wall holds a found address to these rules:
+
+- An address you typed is never replaced by a found one.
+- A wall with a key looks again when its saved address stops answering for about 20 seconds, which survives a new
+  address from DHCP. It saves a found address only after that server proved the key.
+- A wall without a key takes a found address during setup, shows it on the phone and on the panel, and treats it as a
+  guess until that server says it approved the wall. While it is a guess the wall may look again. Once a server has
+  approved it, a wall without a key keeps that address and never looks again, because it could not tell its server
+  from another one. With two Flightdeck servers on one network, type the address.
+- New firmware is taken only from the saved server.
 
 **The key.** Each wall gets its own random key of 32 bytes. The server keeps it in `secrets.json`, the wall in its
 flash. Neither side ever logs it, and the API never returns it.
@@ -135,10 +145,17 @@ flash. Neither side ever logs it, and the API never returns it.
    `/wall?...&n=<challenge>&wn=<its number>&sig=<hmac>`. A wrong signature gets `401`.
 3. The server answers with `A`: an HMAC over both numbers. The wall shows nothing until that is right, so nobody
    else can feed it pictures. Both sides derive a key for this connection from the same two numbers.
-4. `/alive`, `/button`, and `/firmware.bin` carry a counter and a signature made with the key of the connection. The
+4. After every message that follows, the server sends `M`: the first 16 bytes of an HMAC, made with the key of the
+   connection, over the number of the message (four bytes, counted from 0) and the whole message. The wall acts on a
+   message, and shows a picture, only when its tag is right, and ends the connection otherwise. So nobody can change,
+   add, repeat, or reorder what the server sends.
+5. `/alive`, `/button`, and `/firmware.bin` carry a counter and a signature made with the key of the connection. The
    counter must grow, so a copied request is worth nothing. Offers of firmware come sealed with that key.
 
-A wall gets its key with the message `K`, once, when the owner has approved it at the address it connects from. From
+A wall gets its key with the message `K` when the owner has approved it at the address it connects from. Each time the
+server sends `K` it is a new key, and the one before is worth nothing. The key itself crosses the network unprotected
+that one time (trust on first use); a key exchange that hides it would need public-key code that this firmware does
+not carry. From
 its first signed request on, the server trusts that wall only by its signature. A wall that then connects without one,
 for example after its flash was erased, is a stranger again and shows a pairing number; approving it again makes a new
 key. A wall whose server lost the key shows "Not paired": hold its button for three seconds, and choose **Pair with the
@@ -146,7 +163,12 @@ server again** on the setup page. Removing a wall in the dashboard tells it to f
 
 Firmware on trial does not ask for a key. The trial is the five minutes after an update in which the wall goes back to
 the old firmware if it cannot hear the server. Only when the new firmware stays does it connect again and enrol, so a
-wall that rolls back to 0.1.7 never holds a key that firmware cannot use.
+wall that rolls back to 0.1.7 never holds a key that firmware cannot use. When the chip cannot say whether the
+firmware is on trial, the wall treats it as on trial, takes no key and no update, and asks the chip again every ten
+seconds. A fresh install over USB has no such record and counts as settled.
+
+The image itself is checked against the SHA-256 in the offer, and the offer is sealed, but the image is not signed by
+its builder: whoever holds the server can give the wall any firmware. Signed images are future work.
 
 **The button.** A hold of three seconds opens setup, as before. A wall with a key also reports one press and two quick
 presses. When the display is off, any press turns it on. Otherwise one press skips to the next screen, which also ends
@@ -189,7 +211,8 @@ The dashboard can show where people are, so it is locked by default.
   a wall that you have not approved sees only its pairing number.
 - A wall with our firmware signs its requests with its own key, and shows pictures only from a server that proved the
   same key. See [The wall protocol](#the-wall-protocol). The pictures themselves still travel as plain HTTP: someone
-  who can read the traffic of your network can see them, but cannot pose as the wall or as the server.
+  who can read the traffic of your network can see them, but cannot pose as the wall or as the server, and cannot
+  change what the server sends.
 - A wall with the unchanged upstream firmware sends only an id. It is trusted by its address, so someone on your own
   network who copies the id and the address of such a wall could still watch its pictures. The **Walls** page shows
   which walls are signed.
