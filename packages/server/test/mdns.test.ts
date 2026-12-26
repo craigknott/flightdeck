@@ -14,6 +14,7 @@ import {
   parseQuery,
   privateInterfaces,
   type MdnsAdvertiserOptions,
+  type MdnsInterface,
   type MdnsQuery,
   type MdnsService,
 } from '../src/mdns.ts';
@@ -552,6 +553,45 @@ describe('MdnsAdvertiser', () => {
     expect(await running.start()).toBe(true);
     expect(note).toHaveBeenCalledTimes(1);
     expect(running.port).toBeGreaterThan(0);
+  });
+
+  it('starts announcing by itself when a network appears after the server started', async () => {
+    const { events, join } = fakeMulticast();
+    const note = vi.fn();
+    const present: MdnsInterface[] = [];
+    const running = advertiser({ multicast: true, interfaces: () => present, note, recheckMs: 20 });
+    expect(await running.start()).toBe(true);
+    expect(running.announcing).toBe(false);
+    expect(note.mock.calls).toEqual([
+      ['Network discovery is waiting: it could not join the multicast group on any network yet.'],
+    ]);
+    expect(join).not.toHaveBeenCalled();
+    present.push(home);
+    await vi.waitFor(() => expect(running.announcing).toBe(true));
+    expect(join.mock.calls[0]).toEqual([mdnsGroup, home.address]);
+    expect(note.mock.calls.at(-1)).toEqual([
+      'Network discovery is on: walls can find this server by themselves.',
+    ]);
+    await vi.waitFor(() => expect(events).toContain(`via ${home.address}`));
+    present.length = 0;
+    await vi.waitFor(() => expect(running.announcing).toBe(false));
+    expect(note).toHaveBeenCalledTimes(2);
+  });
+
+  it('announces again only on a network it had to join again', async () => {
+    const { events, join } = fakeMulticast();
+    let member = false;
+    join.mockImplementation(() => {
+      if (member) throw Object.assign(new Error('already a member'), { code: 'EADDRINUSE' });
+      member = true;
+    });
+    const running = advertiser({ multicast: true, interfaces: () => [home], recheckMs: 20 });
+    await running.start();
+    await vi.waitFor(() => expect(join.mock.calls.length).toBeGreaterThanOrEqual(4));
+    await vi.waitFor(() => expect(events.filter((event) => event.startsWith('send'))).toHaveLength(2));
+    expect(running.announcing).toBe(true);
+    member = false;
+    await vi.waitFor(() => expect(events.filter((event) => event.startsWith('send'))).toHaveLength(3));
   });
 
   it('multicasts to port 5353 queriers on their subnet and ignores public sources', async () => {

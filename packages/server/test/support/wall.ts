@@ -1,4 +1,5 @@
 import type { Pipe } from '../../src/link.ts';
+import { streamTag } from '../../src/wall-auth.ts';
 import { pictureBytes } from '../../src/wire.ts';
 
 export interface Heard {
@@ -19,6 +20,53 @@ export function listen(stream: Buffer): Heard[] {
   return heard;
 }
 
+export function messageBytes({ kind, body }: Heard): Buffer {
+  const head = Buffer.alloc(3);
+  head.write(kind, 0, 'latin1');
+  head.writeUInt16LE(body.length, 1);
+  return Buffer.concat([head, body]);
+}
+
+export class TagCheck {
+  private readonly session: Uint8Array;
+  private held: Heard | undefined;
+  private number = 0;
+  private opened = false;
+  tagged = 0;
+  wrong = 0;
+
+  constructor(session: Uint8Array) {
+    this.session = session;
+  }
+
+  take(message: Heard): Heard | undefined {
+    if (!this.opened) {
+      this.opened = true;
+      if (message.kind !== 'A') this.wrong += 1;
+      return message;
+    }
+    if (!this.held) {
+      if (message.kind === 'M') this.wrong += 1;
+      else this.held = message;
+      return undefined;
+    }
+    const { held } = this;
+    this.held = undefined;
+    const right = streamTag(this.session, this.number, messageBytes(held));
+    this.number += 1;
+    if (message.kind !== 'M' || !right.equals(message.body)) {
+      this.wrong += 1;
+      return undefined;
+    }
+    this.tagged += 1;
+    return held;
+  }
+
+  get waiting(): boolean {
+    return this.held !== undefined;
+  }
+}
+
 export function rowsIn(body: Buffer): number[] {
   const mask = body.readBigUInt64LE(0);
   return Array.from({ length: 64 }, (_, row) => row).filter((row) => (mask >> BigInt(row)) & 1n);
@@ -27,11 +75,20 @@ export function rowsIn(body: Buffer): number[] {
 export class FakeWall implements Pipe {
   readonly picture = Buffer.alloc(pictureBytes, 0xaa);
   readonly heard: Heard[] = [];
+  readonly raw: Heard[] = [];
   slow = false;
   closed = 0;
+  check: TagCheck | undefined;
+
+  expect(session: Uint8Array): void {
+    this.check = new TagCheck(session);
+  }
 
   write(data: Uint8Array): boolean {
-    for (const message of listen(Buffer.from(data))) {
+    for (const each of listen(Buffer.from(data))) {
+      this.raw.push(each);
+      const message = this.check ? this.check.take(each) : each;
+      if (!message) continue;
       this.heard.push(message);
       if (message.kind !== 'F') continue;
       rowsIn(message.body).forEach((row, index) => {

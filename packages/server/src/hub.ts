@@ -2,7 +2,7 @@ import { randomInt } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { Canvas, header, toRgb565 } from '@flightdeck/sdk';
 import type { Access } from './access.ts';
-import { PictureLink, type Pipe } from './link.ts';
+import { PictureLink, taggedPipe, type Pipe } from './link.ts';
 import {
   Challenges,
   counterOf,
@@ -212,12 +212,23 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   connect(hello: WallHello, pipe: Pipe): PictureLink | undefined {
     const { access, note } = this.options;
     const verified = hello.keys !== undefined && access.wall(hello.id) !== undefined;
-    if (verified) access.secureWall(hello.id, true);
+    if (verified) {
+      try {
+        access.secureWall(hello.id, true);
+      } catch {
+        note?.('A wall could not connect: its record could not be saved in access.json.');
+        return undefined;
+      }
+    }
     const approved = verified || this.trusts(hello, false);
     const before = this.known.get(hello.id);
     if (!approved && ((before?.link && before.approved) || !this.admits(hello.id))) return undefined;
     before?.link?.close();
-    const link = new PictureLink(pipe, { packed: hello.caps?.includes('rle') === true });
+    const proven = hello.keys !== undefined && verified;
+    if (proven) pipe.write(proofMessage(hello.keys.proof));
+    const link = new PictureLink(proven ? taggedPipe(pipe, hello.keys.session) : pipe, {
+      packed: hello.caps?.includes('rle') === true,
+    });
     const known: Known = {
       hello,
       report: undefined,
@@ -239,7 +250,6 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
         link,
         seen: this.now(),
       });
-      link.tell('proof', proofMessage(hello.keys.proof));
     }
     if (!before?.link) {
       note?.(this.welcomeOf(hello.id, approved));
@@ -460,7 +470,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     const wall = access.wall(hello.id);
     if (!wall || wall.secured || wall.address === null || wall.address !== hello.address) return;
     try {
-      const key = keys.get(hello.id) ?? newWallKey();
+      const key = newWallKey();
       keys.set(hello.id, key);
       known.keyed = true;
       link.tell('key', keyMessage(Buffer.from(key, 'hex')));

@@ -3,7 +3,7 @@ import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Access } from '../src/access.ts';
 import { FirmwareStore, minFirmwareOfferBytes } from '../src/firmware.ts';
 import { WallHub } from '../src/hub.ts';
@@ -113,6 +113,37 @@ describe('the wall server and a wall with a key', () => {
     expect(feed.heard[0]?.body.equals(wall.proof ?? Buffer.alloc(0))).toBe(true);
     expect(hub.list()[0]).toMatchObject({ secured: true, approved: true, version: '0.2.0', signal: -61 });
     expect(feed.target).toContain('&sig=');
+    hub.show(Buffer.alloc(128 * 64 * 2, 0x21));
+    await feed.until(() => feed.of('F').length + feed.of('R').length >= 1 && feed.tags?.waiting === false);
+    expect(feed.tags).toMatchObject({ wrong: 0, waiting: false });
+    expect(feed.tags?.tagged).toBe(feed.heard.length - 1);
+    expect(feed.of('M')).toEqual([]);
+  });
+
+  it('sends no tags on a stream that was not signed', async () => {
+    access.approveWall(id, 'Office', '127.0.0.1');
+    hub.show(Buffer.alloc(128 * 64 * 2, 0x21));
+    const feed = await wall.open(undefined);
+    await feed.until(() => feed.of('F').length === 1);
+    expect(feed.tags).toBeUndefined();
+    expect(feed.of('M')).toEqual([]);
+    expect(feed.of('A')).toEqual([]);
+  });
+
+  it('answers 500 and keeps running when a request fails inside the server', async () => {
+    await enrol();
+    const feed = await wall.open(caps);
+    await feed.until(() => feed.heard.length >= 2);
+    const report = vi.spyOn(hub, 'report').mockImplementation(() => {
+      throw new Error('disk full');
+    });
+    const failed = await wall.get(`/alive?id=${id}&rssi=-50&heap=1`);
+    expect(failed.status).toBe(500);
+    expect(failed.headers).toMatchObject({ connection: 'close' });
+    expect(failed.headers['transfer-encoding']).toBeUndefined();
+    report.mockRestore();
+    expect((await rawGet(port, '/healthz')).status).toBe(200);
+    expect((await wall.get(`/alive?id=${id}&rssi=-50&heap=1`)).status).toBe(200);
   });
 
   it('answers 401 to a wrong signature, a used one, and one from a key the server does not have', async () => {

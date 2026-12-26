@@ -117,6 +117,8 @@ export const styleMessage = ({ hour24, dayFirst }: ClockStyle, pending: boolean)
 
 export const proofMessage = (proof: Uint8Array): Buffer => message('A', proof);
 
+export const tagMessage = (tag: Uint8Array): Buffer => message('M', tag);
+
 export const keyMessage = (key: Uint8Array): Buffer => message('K', key);
 
 export const sealedMessage = (sealed: Uint8Array): Buffer => message('S', sealed);

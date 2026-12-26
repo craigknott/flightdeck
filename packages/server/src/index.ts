@@ -56,7 +56,7 @@ export interface RunningServer {
   readonly wallPort: number;
   readonly apiPort: number;
   readonly setupCode: string | undefined;
-  readonly discovered: boolean;
+  readonly announcing: 'off' | 'waiting' | 'on';
   readonly close: () => Promise<void>;
 }
 
@@ -122,8 +122,7 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
     await deck.start();
     const boundWallPort = await listen(wallServer, wallPort, wallHost);
     const boundApiPort = await listen(api.server, apiPort, apiHost);
-    const wildcard = wallHost === '0.0.0.0' || wallHost === '::';
-    if (discovery && (wildcard || interfacesFor(wallHost, privateInterfaces()).length > 0)) {
+    if (discovery) {
       advertiser = new MdnsAdvertiser({
         service: {
           instance: 'Flightdeck',
@@ -135,7 +134,8 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
         note: (message) => deck.note(message),
       });
     }
-    const discovered = (await advertiser?.start()) ?? false;
+    const started = (await advertiser?.start()) ?? false;
+    const announcing = !started ? 'off' : advertiser?.announcing === true ? 'on' : 'waiting';
     return {
       deck,
       wallServer,
@@ -143,7 +143,7 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
       wallPort: boundWallPort,
       apiPort: boundApiPort,
       setupCode: deck.access.setupCode,
-      discovered,
+      announcing,
       close,
     };
   } catch (cause) {

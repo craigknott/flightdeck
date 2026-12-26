@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { connect as tcpConnect, type Socket } from 'node:net';
 import { mac, sessionKeys, signTarget } from '../../src/wall-auth.ts';
-import type { Heard } from './wall.ts';
+import { TagCheck, type Heard } from './wall.ts';
 
 export interface RawReply {
   readonly status: number;
@@ -45,6 +45,7 @@ export interface Feed {
   readonly headers: Record<string, string>;
   readonly heard: Heard[];
   readonly target: string;
+  readonly tags: TagCheck | undefined;
   ended: boolean;
   of(kind: string): Buffer[];
   until(check: () => boolean, patience?: number): Promise<void>;
@@ -89,6 +90,7 @@ export class SimWall {
       this.socket = socket;
       let pending: Buffer = Buffer.alloc(0);
       let feed: Feed | undefined;
+      const tags = this.session && target.includes('&sig=') ? new TagCheck(this.session) : undefined;
       const waiting: (() => void)[] = [];
       const wake = () => {
         for (const check of waiting.splice(0)) check();
@@ -98,7 +100,9 @@ export class SimWall {
         while (pending.length >= 3) {
           const size = pending.readUInt16LE(1);
           if (pending.length < 3 + size) break;
-          feed.heard.push({ kind: pending.toString('latin1', 0, 1), body: pending.subarray(3, 3 + size) });
+          const each = { kind: pending.toString('latin1', 0, 1), body: pending.subarray(3, 3 + size) };
+          const message = tags ? tags.take(each) : each;
+          if (message) feed.heard.push(message);
           pending = pending.subarray(3 + size);
         }
         wake();
@@ -118,6 +122,7 @@ export class SimWall {
             headers: parsed.headers,
             heard,
             target,
+            tags,
             ended: false,
             of: (kind) => heard.filter((message) => message.kind === kind).map(({ body }) => body),
             until: (check, patience = 2000) =>

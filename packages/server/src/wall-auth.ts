@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
 export const wallKeyBytes = 32;
+export const streamTagBytes = 16;
 export const challengeLife = 30_000;
 const signedMost = 320;
 const signaturePattern = /^(.{1,320})&sig=([0-9a-f]{64})$/s;
@@ -49,6 +50,12 @@ export function sessionKeys(key: Uint8Array, id: string, nonce: string, wallNonc
 export function seal(session: Uint8Array, kind: string, body: Uint8Array): Buffer {
   const inner = Buffer.concat([Buffer.from(kind, 'latin1'), body]);
   return Buffer.concat([mac(session, inner), inner]);
+}
+
+export function streamTag(session: Uint8Array, number: number, message: Uint8Array): Buffer {
+  const count = Buffer.alloc(4);
+  count.writeUInt32LE(number >>> 0);
+  return createHmac('sha256', session).update(count).update(message).digest().subarray(0, streamTagBytes);
 }
 
 export const isWallNonce = (text: string): boolean => wallNoncePattern.test(text);

@@ -32,6 +32,7 @@ const legacyTtl = 10;
 const multicastTtl = 120;
 const repliesPerSecond = 20;
 const repeatDelayMs = 1000;
+const recheckDelayMs = 15_000;
 
 const serviceLabels = [...flightdeckServiceType.split('.'), 'local'];
 const enumerationLabels = ['_services', '_dns-sd', '_udp', 'local'];
@@ -77,6 +78,7 @@ export interface MdnsAdvertiserOptions {
   readonly port?: number;
   readonly bind?: string;
   readonly multicast?: boolean;
+  readonly recheckMs?: number;
   readonly note?: (message: string) => void;
 }
 
@@ -384,6 +386,9 @@ export class MdnsAdvertiser {
   #starting: Promise<boolean> | undefined;
   #stopping: Promise<void> | undefined;
   #repeat: NodeJS.Timeout | undefined;
+  #recheck: NodeJS.Timeout | undefined;
+  #joined = new Set<string>();
+  #waiting = false;
   #announced: readonly MdnsInterface[] = [];
   #outbox: Promise<void> = Promise.resolve();
 
@@ -393,6 +398,10 @@ export class MdnsAdvertiser {
 
   get port(): number | undefined {
     return this.#socket?.address().port;
+  }
+
+  get announcing(): boolean {
+    return this.#socket !== undefined && this.#announced.length > 0;
   }
 
   start(): Promise<boolean> {
@@ -432,6 +441,7 @@ export class MdnsAdvertiser {
       if (this.#socket !== socket) return;
       this.#socket = undefined;
       clearTimeout(this.#repeat);
+      clearInterval(this.#recheck);
       socket.close();
       this.#note(`Network discovery stopped working (${errorCode(cause)}).`);
     });
@@ -439,25 +449,42 @@ export class MdnsAdvertiser {
   }
 
   #join(socket: Socket): void {
+    socket.setMulticastTTL(255);
+    socket.setMulticastLoopback(true);
+    this.#reconcile(socket);
+    this.#waiting = this.#announced.length === 0;
+    if (this.#waiting) {
+      this.#note('Network discovery is waiting: it could not join the multicast group on any network yet.');
+    }
+    this.#repeat = setTimeout(() => this.#announce(multicastTtl), repeatDelayMs);
+    this.#repeat.unref();
+    this.#recheck = setInterval(() => this.#reconcile(socket), this.#options.recheckMs ?? recheckDelayMs);
+    this.#recheck.unref();
+  }
+
+  #reconcile(socket: Socket): void {
+    if (this.#socket !== socket) return;
     const interfaces = this.#interfaces();
-    let joined = 0;
+    const present = new Set(interfaces.map(({ address }) => address));
+    for (const address of this.#joined) if (!present.has(address)) this.#joined.delete(address);
+    const fresh: string[] = [];
     for (const { address } of interfaces) {
       try {
         socket.addMembership(mdnsGroup, address);
-        joined += 1;
       } catch {
         continue;
       }
+      this.#joined.add(address);
+      fresh.push(address);
     }
-    if (joined === 0) {
-      this.#note('Network discovery could not join the local multicast group on any network interface.');
+    this.#announced = interfaces.filter(({ address }) => this.#joined.has(address));
+    for (const address of fresh) {
+      this.#multicast(buildAnnouncement(this.#options.service, address, multicastTtl), address);
     }
-    socket.setMulticastTTL(255);
-    socket.setMulticastLoopback(true);
-    this.#announced = interfaces;
-    this.#announce(multicastTtl);
-    this.#repeat = setTimeout(() => this.#announce(multicastTtl), repeatDelayMs);
-    this.#repeat.unref();
+    if (this.#waiting && this.#announced.length > 0) {
+      this.#waiting = false;
+      this.#note('Network discovery is on: walls can find this server by themselves.');
+    }
   }
 
   #announce(ttl: number): void {
@@ -532,12 +559,14 @@ export class MdnsAdvertiser {
   async #shutDown(): Promise<void> {
     await this.#starting;
     clearTimeout(this.#repeat);
+    clearInterval(this.#recheck);
     if (!this.#socket) return;
     this.#announce(0);
     await this.#outbox;
     const socket = this.#socket;
     this.#socket = undefined;
     this.#announced = [];
+    this.#joined.clear();
     if (socket) await closeSocket(socket);
   }
 }

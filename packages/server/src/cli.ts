@@ -131,7 +131,12 @@ async function main(): Promise<void> {
   process.stdout.write(`Flightdeck is running.\n`);
   process.stdout.write(`Dashboard: http://${displayHost}:${running.apiPort}\n`);
   process.stdout.write(`Wall feed: http://${wallDisplayHost}:${running.wallPort}\n`);
-  process.stdout.write(`Discovery: ${running.discovered ? 'walls find this server by themselves' : 'off'}\n`);
+  const found = {
+    on: 'walls find this server by themselves',
+    waiting: 'waiting for a private network to announce on',
+    off: 'off',
+  }[running.announcing];
+  process.stdout.write(`Discovery: ${found}\n`);
   process.stdout.write(`Data dir:  ${dataDir}\n`);
   if (running.setupCode !== undefined) {
     process.stdout.write(`\nOne-time setup code: ${running.setupCode}\n`);

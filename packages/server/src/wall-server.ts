@@ -164,132 +164,145 @@ function handleStream(
   res.on('error', gone);
 }
 
-export function createWallServer({ hub, firmware, allowedHosts }: WallServerOptions): Server {
+export function createWallServer(options: WallServerOptions): Server {
   return createServer((req, res) => {
-    res.useChunkedEncodingByDefault = false;
-    if (req.method !== 'GET') {
-      reply(res, 405, 'method not allowed', { Allow: 'GET' });
-      return;
-    }
-    const address = normalizeAddress(req.socket.remoteAddress);
-    if (!isPrivateIp(address)) {
-      reply(res, 403, 'forbidden');
-      return;
-    }
-    if (hasProxyHeaders(req.headers) || hasCorsHeaders(req.headers)) {
-      reply(res, 403, 'forbidden');
-      return;
-    }
-    if (!isAllowedWallHost(req.headers.host, allowedHosts)) {
-      reply(res, 403, 'forbidden');
-      return;
-    }
-    let url: URL;
     try {
-      url = new URL(req.url ?? '/', 'http://wall.local');
+      answer(req, res, options);
     } catch {
+      if (res.headersSent) res.destroy();
+      else reply(res, 500, 'server error');
+    }
+  });
+}
+
+function answer(
+  req: IncomingMessage,
+  res: ServerResponse,
+  { hub, firmware, allowedHosts }: WallServerOptions,
+): void {
+  res.useChunkedEncodingByDefault = false;
+  if (req.method !== 'GET') {
+    reply(res, 405, 'method not allowed', { Allow: 'GET' });
+    return;
+  }
+  const address = normalizeAddress(req.socket.remoteAddress);
+  if (!isPrivateIp(address)) {
+    reply(res, 403, 'forbidden');
+    return;
+  }
+  if (hasProxyHeaders(req.headers) || hasCorsHeaders(req.headers)) {
+    reply(res, 403, 'forbidden');
+    return;
+  }
+  if (!isAllowedWallHost(req.headers.host, allowedHosts)) {
+    reply(res, 403, 'forbidden');
+    return;
+  }
+  let url: URL;
+  try {
+    url = new URL(req.url ?? '/', 'http://wall.local');
+  } catch {
+    reply(res, 400, 'bad request');
+    return;
+  }
+
+  if (url.pathname === '/healthz') {
+    reply(res, 200, 'ok');
+    return;
+  }
+
+  const target = req.url ?? '/';
+
+  if (url.pathname === '/challenge') {
+    const parsedId = wallId.safeParse(url.searchParams.get('id') ?? '');
+    const nonce = parsedId.success ? hub.challenge(parsedId.data) : undefined;
+    if (nonce === undefined) reply(res, 404, 'not found');
+    else reply(res, 200, nonce);
+    return;
+  }
+
+  if (url.pathname === '/alive') {
+    const parsedId = wallId.safeParse(url.searchParams.get('id') ?? '');
+    if (!parsedId.success) {
+      reply(res, 400, 'invalid wall id');
+      return;
+    }
+    const id = parsedId.data;
+    if (hasSignature(target) || hub.secures(id)) {
+      const signed = hub.signedBy(id, target);
+      if (signed === undefined) {
+        reply(res, 401, 'unauthorized');
+        return;
+      }
+      hub.report(id, reportOf(paramsOf(signed)));
+      reply(res, 200, 'ok');
+      return;
+    }
+    const matches = hub.list().some((wall) => wall.id === id && wall.address === address);
+    if (matches) hub.report(id, reportOf(url.searchParams));
+    reply(res, 200, 'ok');
+    return;
+  }
+
+  if (url.pathname === '/button') {
+    const parsedId = wallId.safeParse(url.searchParams.get('id') ?? '');
+    const signed = parsedId.success ? hub.signedBy(parsedId.data, target) : undefined;
+    if (!parsedId.success || signed === undefined) {
+      reply(res, 401, 'unauthorized');
+      return;
+    }
+    const presses = paramsOf(signed).get('e');
+    if (presses !== '1' && presses !== '2') {
       reply(res, 400, 'bad request');
       return;
     }
+    hub.press(parsedId.data, presses === '1' ? 1 : 2);
+    reply(res, 200, 'ok');
+    return;
+  }
 
-    if (url.pathname === '/healthz') {
-      reply(res, 200, 'ok');
-      return;
-    }
+  if (url.pathname === '/wall') {
+    handleStream(req, res, hub, address, target);
+    return;
+  }
 
-    const target = req.url ?? '/';
-
-    if (url.pathname === '/challenge') {
-      const parsedId = wallId.safeParse(url.searchParams.get('id') ?? '');
-      const nonce = parsedId.success ? hub.challenge(parsedId.data) : undefined;
-      if (nonce === undefined) reply(res, 404, 'not found');
-      else reply(res, 200, nonce);
-      return;
-    }
-
-    if (url.pathname === '/alive') {
-      const parsedId = wallId.safeParse(url.searchParams.get('id') ?? '');
-      if (!parsedId.success) {
-        reply(res, 400, 'invalid wall id');
-        return;
-      }
-      const id = parsedId.data;
-      if (hasSignature(target) || hub.secures(id)) {
-        const signed = hub.signedBy(id, target);
-        if (signed === undefined) {
-          reply(res, 401, 'unauthorized');
-          return;
-        }
-        hub.report(id, reportOf(paramsOf(signed)));
-        reply(res, 200, 'ok');
-        return;
-      }
-      const matches = hub.list().some((wall) => wall.id === id && wall.address === address);
-      if (matches) hub.report(id, reportOf(url.searchParams));
-      reply(res, 200, 'ok');
-      return;
-    }
-
-    if (url.pathname === '/button') {
+  if (url.pathname === '/firmware.bin') {
+    let expected: FirmwareOffer | undefined;
+    if (hasSignature(target)) {
       const parsedId = wallId.safeParse(url.searchParams.get('id') ?? '');
       const signed = parsedId.success ? hub.signedBy(parsedId.data, target) : undefined;
       if (!parsedId.success || signed === undefined) {
         reply(res, 401, 'unauthorized');
         return;
       }
-      const presses = paramsOf(signed).get('e');
-      if (presses !== '1' && presses !== '2') {
-        reply(res, 400, 'bad request');
-        return;
-      }
-      hub.press(parsedId.data, presses === '1' ? 1 : 2);
-      reply(res, 200, 'ok');
+      expected = hub.signedFirmware(parsedId.data);
+    } else expected = hub.expectedFirmware(address);
+    if (!expected) {
+      reply(res, 403, 'forbidden');
       return;
     }
-
-    if (url.pathname === '/wall') {
-      handleStream(req, res, hub, address, target);
+    const bundle = firmware.read();
+    if (!bundle) {
+      reply(res, 404, 'not found');
       return;
     }
-
-    if (url.pathname === '/firmware.bin') {
-      let expected: FirmwareOffer | undefined;
-      if (hasSignature(target)) {
-        const parsedId = wallId.safeParse(url.searchParams.get('id') ?? '');
-        const signed = parsedId.success ? hub.signedBy(parsedId.data, target) : undefined;
-        if (!parsedId.success || signed === undefined) {
-          reply(res, 401, 'unauthorized');
-          return;
-        }
-        expected = hub.signedFirmware(parsedId.data);
-      } else expected = hub.expectedFirmware(address);
-      if (!expected) {
-        reply(res, 403, 'forbidden');
-        return;
-      }
-      const bundle = firmware.read();
-      if (!bundle) {
-        reply(res, 404, 'not found');
-        return;
-      }
-      if (
-        bundle.offer.version !== expected.version ||
-        bundle.offer.sha256 !== expected.sha256 ||
-        bundle.offer.size !== expected.size
-      ) {
-        reply(res, 409, 'firmware changed');
-        return;
-      }
-      res.writeHead(200, {
-        'Content-Type': 'application/octet-stream',
-        'Content-Length': String(bundle.bytes.length),
-        'Cache-Control': 'no-store',
-        Connection: 'close',
-      });
-      res.end(bundle.bytes);
+    if (
+      bundle.offer.version !== expected.version ||
+      bundle.offer.sha256 !== expected.sha256 ||
+      bundle.offer.size !== expected.size
+    ) {
+      reply(res, 409, 'firmware changed');
       return;
     }
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(bundle.bytes.length),
+      'Cache-Control': 'no-store',
+      Connection: 'close',
+    });
+    res.end(bundle.bytes);
+    return;
+  }
 
-    reply(res, 404, 'not found');
-  });
+  reply(res, 404, 'not found');
 }

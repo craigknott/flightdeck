@@ -1,9 +1,23 @@
-import { pictureMessage, smallestPictureMessage } from './wire.ts';
+import { streamTag } from './wall-auth.ts';
+import { pictureMessage, smallestPictureMessage, tagMessage } from './wire.ts';
 
 export interface Pipe {
   write(data: Uint8Array): boolean;
   close(): void;
   finish?(): void;
+}
+
+export function taggedPipe(pipe: Pipe, session: Uint8Array): Pipe {
+  let number = 0;
+  const tagged: Pipe = {
+    write: (data) => {
+      const tag = tagMessage(streamTag(session, number, data));
+      number += 1;
+      return pipe.write(Buffer.concat([data, tag]));
+    },
+    close: () => pipe.close(),
+  };
+  return pipe.finish ? { ...tagged, finish: () => pipe.finish?.() } : tagged;
 }
 
 export interface LinkOptions {
@@ -61,6 +75,8 @@ export class PictureLink {
 
   finish(): void {
     if (this.closed) return;
+    for (const note of this.notes.values()) this.write(note);
+    this.notes.clear();
     this.end();
     if (this.pipe.finish) this.pipe.finish();
     else this.pipe.close();
