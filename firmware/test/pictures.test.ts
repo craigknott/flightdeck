@@ -100,6 +100,39 @@ function readByTheWall(
   return { told: JSON.parse(text) as Told, shown };
 }
 
+function readRangeByTheWall(
+  sessions: Buffer[],
+  seed: number,
+  locked: Locked,
+  start: number,
+  end: number,
+): { tolds: Told[]; shown: Buffer[] } {
+  runs += 1;
+  const out = join(folder, `shown-${runs}.raw`);
+  const input = sessions.flatMap((session) => {
+    const size = Buffer.alloc(4);
+    size.writeUInt32LE(session.length);
+    return [size, session];
+  });
+  const keys = [locked.proof, locked.session].map((bytes) => Buffer.from(bytes).toString('hex'));
+  const text = execFileSync(programs.current, [out, String(seed), ...keys], {
+    input: Buffer.concat(input),
+    encoding: 'utf8',
+    env: { ...process.env, SHA_FAIL_RANGE: `${start}:${end}` },
+  });
+  const raw = readFileSync(out);
+  rmSync(out);
+  const shown = Array.from({ length: raw.length / pictureBytes }, (_, index) =>
+    Buffer.from(raw.subarray(index * pictureBytes, (index + 1) * pictureBytes)),
+  );
+  const tolds = text
+    .trimEnd()
+    .split('\n')
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as Told);
+  return { tolds, shown };
+}
+
 function raw(letter: string, body: Uint8Array | readonly number[]): Buffer {
   const head = Buffer.alloc(3);
   head.write(letter, 0, 'latin1');
@@ -520,12 +553,13 @@ describe('a wall that holds a key', () => {
     expect(steps).toBeGreaterThanOrEqual(10);
     const offerSteps = readByTheWall([Buffer.concat([proof, tagged([sealedOffer])])], 9, 'current', locked)
       .told.shaOps;
-    for (let step = 0; step < steps; step += 1) {
-      const { told, shown } = readByTheWall([stream], 9, 'current', locked, step);
+    const streamRun = readRangeByTheWall([stream], 9, locked, 0, steps - 1);
+    expect(streamRun.tolds).toHaveLength(steps);
+    expect(streamRun.shown).toHaveLength(0);
+    streamRun.tolds.forEach((told, step) => {
       expect(told).toMatchObject({ broken: 1, pictures: 0 });
       if (step < (offerSteps ?? 0)) expect(told).toMatchObject({ offers: 0, offer: false });
-      expect(shown).toHaveLength(0);
-    }
+    });
     const outerPad = Buffer.from(locked.session.map((byte) => byte ^ 0x5c));
     const ofNothing = createHash('sha256')
       .update(Buffer.concat([outerPad, Buffer.alloc(32, 0x5c), Buffer.alloc(32)]))
@@ -535,11 +569,10 @@ describe('a wall that holds a key', () => {
       const guessed = Buffer.concat([proof, pictureNow, tagMessage(guess)]);
       const most = readByTheWall([guessed], 9, 'current', locked).told.shaOps ?? 0;
       expect(most).toBeGreaterThanOrEqual(5);
-      for (let step = 0; step <= most; step += 1) {
-        const { told, shown } = readByTheWall([guessed], 9, 'current', locked, step);
-        expect(told).toMatchObject({ broken: 1, pictures: 0 });
-        expect(shown).toHaveLength(0);
-      }
+      const guessRun = readRangeByTheWall([guessed], 9, locked, 0, most);
+      expect(guessRun.tolds).toHaveLength(most + 1);
+      expect(guessRun.shown).toHaveLength(0);
+      for (const told of guessRun.tolds) expect(told).toMatchObject({ broken: 1, pictures: 0 });
     }
     expect(readByTheWall([stream], 9, 'current', locked, steps).told).toMatchObject({
       broken: 0,

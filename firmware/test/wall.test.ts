@@ -370,7 +370,8 @@ describe('what the wall writes by itself', () => {
   });
 
   it('says what is wrong with the Wi-Fi in words that fit', () => {
-    const said = new Set(Array.from({ length: 256 }, (_, reason) => run(['trouble', String(reason)])));
+    const reasons = Array.from({ length: 256 }, (_, reason) => String(reason)).join('\n');
+    const said = new Set(lines(run(['trouble'], reasons)));
     expect([...said].sort()).toEqual([
       'Check the password',
       'Joining again',

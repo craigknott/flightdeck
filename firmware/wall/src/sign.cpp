@@ -8,7 +8,7 @@ bool hmac(const uint8_t key[KEY_BYTES], const uint8_t* text, size_t n, uint8_t o
   memset(inner, 0x36, 64);
   memset(outer, 0x5c, 64);
   for (size_t i = 0; i < KEY_BYTES; i++) { inner[i] ^= key[i]; outer[i] ^= key[i]; }
-  memcpy(inner + 64, text, n);
+  if (n) memcpy(inner + 64, text, n);
   return sha256(inner, 64 + n, outer + 64) && sha256(outer, sizeof outer, out);
 }
 

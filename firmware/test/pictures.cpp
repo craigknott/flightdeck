@@ -22,27 +22,25 @@ static bool fromHex(const char* text, unsigned char* out, size_t n) {
 }
 #endif
 
-int main(int count, char** words) {
-  if (count != 3 && count != 5) return 2;
-  FILE* out = std::fopen(words[1], "wb");
-  if (!out) return 2;
-  std::srand(std::atoi(words[2]));
+static void runOnce(const std::vector<std::vector<unsigned char>>& streams, FILE* out, int seed, bool keyed,
+                    const unsigned char proof[32], const unsigned char session[32], long failAt) {
+  std::srand(seed);
   Feed feed(canvas);
   canvas.clear();
 #ifndef LEGACY
-  unsigned char proof[32], session[32];
-  bool keyed = count == 5;
-  if (keyed && (!fromHex(words[3], proof, 32) || !fromHex(words[4], session, 32))) return 2;
   int keys = 0, forgets = 0, offers = 0, proven = 0;
-  if (std::getenv("SHA_FAIL_AT")) shaFailAt = std::atol(std::getenv("SHA_FAIL_AT"));
+  shaOps = 0;
+  shaFailAt = failAt;
+#else
+  (void)keyed;
+  (void)proof;
+  (void)session;
+  (void)failAt;
 #endif
-  unsigned char size[4];
   int sessions = 0, broken = 0;
   std::string each;
-  while (std::fread(size, 1, sizeof size, stdin) == sizeof size) {
-    size_t length = size[0] | size[1] << 8 | size[2] << 16 | static_cast<size_t>(size[3]) << 24;
-    std::vector<unsigned char> stream(length);
-    if (std::fread(stream.data(), 1, length, stdin) != length) return 2;
+  for (const auto& stream : streams) {
+    size_t length = stream.size();
     feed.restart();
 #ifndef LEGACY
     if (keyed) feed.expect(proof, session);
@@ -78,7 +76,6 @@ int main(int count, char** words) {
 #endif
     each += (each.empty() ? "" : ",") + std::to_string(feed.pictures - start);
   }
-  std::fclose(out);
   std::string version, sha;
   uint32_t bytes = 0;
   bool offer = readOffer(feed.offer, version, sha, bytes);
@@ -92,9 +89,43 @@ int main(int count, char** words) {
   toHex(feed.key, 32, key);
   std::printf(",\"style\":%d,\"keys\":%d,\"forgets\":%d,\"offers\":%d,\"proven\":%d,\"key\":\"%s\"", feed.style, keys, forgets, offers, proven,
               keys ? key : "");
-#endif
-#ifndef LEGACY
   std::printf(",\"shaOps\":%ld", shaOps);
 #endif
   std::printf(",\"each\":[%s]}\n", each.c_str());
+}
+
+int main(int count, char** words) {
+  if (count != 3 && count != 5) return 2;
+  FILE* out = std::fopen(words[1], "wb");
+  if (!out) return 2;
+  int seed = std::atoi(words[2]);
+  unsigned char proof[32] = {0}, session[32] = {0};
+  bool keyed = count == 5;
+#ifndef LEGACY
+  if (keyed && (!fromHex(words[3], proof, 32) || !fromHex(words[4], session, 32))) return 2;
+#endif
+  std::vector<std::vector<unsigned char>> streams;
+  unsigned char size[4];
+  while (std::fread(size, 1, sizeof size, stdin) == sizeof size) {
+    size_t length = size[0] | size[1] << 8 | size[2] << 16 | static_cast<size_t>(size[3]) << 24;
+    std::vector<unsigned char> stream(length);
+    if (length && std::fread(stream.data(), 1, length, stdin) != length) return 2;
+    streams.push_back(stream);
+  }
+#ifndef LEGACY
+  const char* range = std::getenv("SHA_FAIL_RANGE");
+  if (range) {
+    long start = 0, end = -1;
+    char extra = 0;
+    if (std::sscanf(range, "%ld:%ld%c", &start, &end, &extra) != 2 || start < 0 || end < start) return 2;
+    for (long fail = start; fail <= end; fail++) runOnce(streams, out, seed, keyed, proof, session, fail);
+    std::fclose(out);
+    return 0;
+  }
+  long failAt = std::getenv("SHA_FAIL_AT") ? std::atol(std::getenv("SHA_FAIL_AT")) : -1;
+#else
+  long failAt = -1;
+#endif
+  runOnce(streams, out, seed, keyed, proof, session, failAt);
+  std::fclose(out);
 }

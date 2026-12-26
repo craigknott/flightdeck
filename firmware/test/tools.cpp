@@ -205,6 +205,11 @@ int main(int count, char** words) {
     std::printf("%d\n", canvas.width(words[3], fontOf(words[2])));
     return 0;
   }
+  if (what == "trouble" && count == 2) {
+    int reason;
+    while (std::scanf("%d", &reason) == 1) std::puts(wifiTrouble(reason));
+    return 0;
+  }
   if (what == "trouble" && count == 3) {
     std::puts(wifiTrouble(std::atoi(words[2])));
     return 0;
