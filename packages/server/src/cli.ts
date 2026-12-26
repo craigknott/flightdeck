@@ -126,6 +126,15 @@ async function main(): Promise<void> {
     discovery,
   });
 
+  let closing = false;
+  const shutdown = () => {
+    if (closing) return;
+    closing = true;
+    void running.close().finally(() => process.exit(0));
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+
   const displayHost = formatUrlHost(apiHost);
   const wallDisplayHost = formatUrlHost(wallHost);
   process.stdout.write(`Flightdeck is running.\n`);
@@ -141,15 +150,6 @@ async function main(): Promise<void> {
   if (running.setupCode !== undefined) {
     process.stdout.write(`\nOne-time setup code: ${running.setupCode}\n`);
   }
-
-  let closing = false;
-  const shutdown = () => {
-    if (closing) return;
-    closing = true;
-    void running.close().finally(() => process.exit(0));
-  };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
 }
 
 main().catch((cause: unknown) => {
