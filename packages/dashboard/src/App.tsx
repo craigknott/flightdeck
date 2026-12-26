@@ -16,6 +16,7 @@ import {
 } from './api.ts';
 import { AuthGate } from './components/AuthGate.tsx';
 import { Icon, type IconName } from './components/Icon.tsx';
+import { revisionAfter } from './revision.ts';
 import type {
   AuthStatus,
   DisplaySettings,
@@ -167,8 +168,8 @@ export function App() {
         if (extra.walls) setWalls(extra.walls);
       },
       onWalls: (nextWalls) => setWalls(nextWalls),
-      onDisplay: (nextRevision, display) => {
-        setRevision(nextRevision);
+      onDisplay: (previous, nextRevision, display) => {
+        setRevision((current) => revisionAfter(current, previous, nextRevision));
         setSettings((prev) => (prev ? { ...prev, display } : prev));
       },
       onLog: (entry) =>

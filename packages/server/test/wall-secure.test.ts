@@ -602,6 +602,43 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     await waits.close();
   }, 30_000);
 
+  it('keeps an update that the owner asked for when the wall is approved again, so that firmware which cannot use its key can be replaced', async () => {
+    running = await start();
+    const { deck } = running;
+    const wall = new SimWall(running.wallPort, id, '0.2.0');
+    const first = await wall.open(caps);
+    await first.until(() => first.of('F').length + first.of('R').length === 1);
+    deck.approveWall(id, 'Office');
+    await first.until(() => first.of('K').length === 1);
+    wall.key = first.of('K')[0];
+    await first.close();
+    const signed = await wall.open(caps);
+    await signed.until(() => signed.heard.length > 0);
+    putFirmware(deck.folder.firmware, '0.3.0', image(0x31));
+    deck.updateWall(id, { update: '0.3.0' });
+    await signed.until(() => wall.unsealed(signed).length === 1);
+    await signed.close();
+    await pause(30);
+
+    wall.key = undefined;
+    const paired = await wall.open(caps);
+    await paired.until(() => paired.of('C').length === 1);
+    expect(deck.hub.list()[0]).toMatchObject({ approved: false, lostKey: true, update: '0.3.0' });
+    deck.approveWall(id, 'Office');
+    await paired.until(() => paired.of('U').length === 1);
+    await pause(50);
+    expect(paired.of('K')).toEqual([]);
+    expect(deck.access.wall(id)).toMatchObject({ update: '0.3.0', secured: false });
+    await paired.close();
+    await pause(30);
+    expect((await rawGet(running.wallPort, '/firmware.bin')).body.equals(image(0x31))).toBe(true);
+
+    wall.version = '0.3.0';
+    const repaired = await wall.open(caps);
+    await repaired.until(() => repaired.of('K').length === 1);
+    await repaired.close();
+  }, 30_000);
+
   it('gives no key to a wall approved for any address until the owner approves the address it connects from', async () => {
     running = await start();
     const { deck } = running;
@@ -626,15 +663,18 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
   it('tells the dashboard the new display settings and their revision when the button changes the power', async () => {
     running = await start();
     const { deck } = running;
-    const told: { revision: string; on: boolean }[] = [];
-    deck.on('display', ({ revision, display }) => told.push({ revision, on: display.on }));
+    const told: { previous: string; revision: string; on: boolean }[] = [];
+    deck.on('display', ({ previous, revision, display }) =>
+      told.push({ previous, revision, on: display.on }),
+    );
     const before = deck.vault.revision;
     deck.hub.emit('button', id, 2);
     await vi.waitFor(() => expect(told).toHaveLength(1));
-    expect(told[0]).toEqual({ revision: deck.vault.revision, on: false });
+    expect(told[0]).toEqual({ previous: before, revision: deck.vault.revision, on: false });
     expect(told[0]?.revision).not.toBe(before);
     await deck.updateDisplay({ brightness: 35 }, told[0]?.revision);
     expect(told).toHaveLength(2);
+    expect(told[1]?.previous).toBe(told[0]?.revision);
     expect(deck.vault.settings.display).toMatchObject({ on: false, brightness: 35 });
     await expect(deck.updateDisplay({ brightness: 40 }, before)).rejects.toThrow();
   }, 30_000);

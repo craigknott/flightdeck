@@ -162,7 +162,8 @@ flash. Neither side ever logs it, and the API never returns it.
 
 A wall gets its key with the message `K` when the owner has approved it at the address it connects from, and no update
 that the owner asked for is waiting for it. An update goes first: the server holds the key back until the wall runs
-that firmware or the owner takes the update back, and a wall that hears an offer and a key together acts on the offer.
+that firmware or the owner takes the update back, and a wall that hears an offer and a key together acts on the offer. Only the word to forget its key comes before
+an offer. Approving a wall again keeps the update you asked for.
 So firmware that cannot use its key can be replaced: ask for the update, pair the wall again, and approve it. Each time
 the server sends `K` it is a new key, and the one before is worth nothing. The key itself crosses the network unprotected
 that one time (trust on first use); a key exchange that hides it would need public-key code that this firmware does
@@ -170,7 +171,10 @@ not carry. From
 its first signed request on, the server trusts that wall only by its signature. A wall that then connects without one,
 for example after its flash was erased, is a stranger again and shows a pairing number; approving it again makes a new
 key. A wall whose server lost the key shows "Not paired": hold its button for three seconds, and choose **Pair with the
-server again** on the setup page. Removing a wall in the dashboard tells it to forget its key.
+server again** on the setup page. The page ticks that box by itself only when the server said that it holds no key for
+the wall, or when another server answered that has none. After a refused signature or a proof that did not come, you
+tick it yourself, so that a passing fault cannot cost a key that still works. The wall forgets its key only once the
+server you gave it has answered. Removing a wall in the dashboard tells it to forget its key.
 
 Firmware on trial does not ask for a key. The trial starts with an update. The new firmware stays once the wall has heard
 the server for five minutes; if it does not hear the server for six minutes, or crashes, the chip starts the old
@@ -191,7 +195,8 @@ its builder: whoever holds the server can give the wall any firmware. Signed ima
 
 **The button.** A hold of three seconds opens setup, as before. A wall with a key also reports one press and two quick
 presses. When the display is off, any press turns it on. Otherwise one press skips to the next screen, which also ends
-an alert, and two presses turn the display off. The server ignores presses from a wall without a key, because without
+an alert, and two presses turn the display off. An automation that keeps the display dark wins over the button: a
+press then changes nothing, and the log says so. The server ignores presses from a wall without a key, because without
 a signature anybody on the network could send them.
 
 **What the wall reports.** Every five minutes: signal strength, free memory, the least free memory since start, the

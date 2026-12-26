@@ -1075,7 +1075,11 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
   const onLog = (entry: unknown) => {
     for (const ws of clients.keys()) sendJson(ws, { type: 'log', entry });
   };
-  const onDisplay = (change: { readonly revision: string; readonly display: unknown }) => {
+  const onDisplay = (change: {
+    readonly previous: string;
+    readonly revision: string;
+    readonly display: unknown;
+  }) => {
     for (const ws of clients.keys()) sendJson(ws, { type: 'display', ...change });
   };
   const onRevoked = (revoked: { readonly kind: 'session' | 'token' | 'wall'; readonly id: string }) => {

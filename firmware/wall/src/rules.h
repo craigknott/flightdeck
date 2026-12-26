@@ -87,6 +87,18 @@ inline bool namesAddress(bool keyed, bool atSaved) { return keyed && !atSaved; }
 
 inline bool pairHint(Trouble trouble, bool strangerFound) { return trouble == UNPAIRED || (strangerFound && trouble == UNREACHABLE); }
 
+inline bool pairAgain(Trouble trouble, bool disowned, bool strangerFound) { return (trouble == UNPAIRED && disowned) || (strangerFound && trouble == UNREACHABLE); }
+
+inline bool heardWell(bool signedIn, bool proven, bool bytes) { return bytes && (!signedIn || proven); }
+
+enum Command { NO_COMMAND, FORGET_KEY, TAKE_UPDATE, TAKE_KEY };
+
+inline Command nextCommand(bool gotKey, bool forget, bool gotOffer) {
+  if (gotKey && forget) return FORGET_KEY;
+  if (gotOffer) return TAKE_UPDATE;
+  return gotKey ? TAKE_KEY : NO_COMMAND;
+}
+
 inline Found foundNeeds(bool keyed) { return keyed ? NEEDS_PROOF : NEEDS_CONSENT; }
 
 inline bool serverKnowsUs(bool signedIn, bool proven, bool styled, bool pending, bool pictured, bool atSaved) {

@@ -792,6 +792,34 @@ describe('what the wall decides by itself', () => {
     ]);
   });
 
+  it('offers to pair again by itself only when its server said it holds no key, or another server answered that has none', () => {
+    const ticked = rows('ticked');
+    expect(ticked).toHaveLength(20);
+    expect(ticked.filter((line) => line.endsWith(' 1'))).toEqual([
+      'unreachable 01 1',
+      'unreachable 11 1',
+      'unpaired 10 1',
+      'unpaired 11 1',
+    ]);
+  });
+
+  it('counts a link as heard only when its bytes can be trusted: any on a link without a key, none before the proof on one with', () => {
+    expect(rows('well')).toEqual(['000 0', '001 1', '010 0', '011 1', '100 0', '101 0', '110 0', '111 1']);
+  });
+
+  it('forgets its key before anything else, then takes an update, and a new key last', () => {
+    expect(rows('command')).toEqual([
+      '000 none',
+      '001 update',
+      '010 none',
+      '011 update',
+      '100 key',
+      '101 update',
+      '110 forget',
+      '111 forget',
+    ]);
+  });
+
   it('names the address it dialled inside what it signs only at a server it has not saved', () => {
     expect(rows('names')).toEqual(['00 0', '01 0', '10 1', '11 0']);
   });

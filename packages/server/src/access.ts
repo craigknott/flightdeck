@@ -252,7 +252,8 @@ export class Access extends EventEmitter<{ revoked: [Revocation]; changed: [] }>
   }
 
   approveWall(id: string, name: string, address: string | null, secured = false): void {
-    const wall: Wall = { id, name, approved: this.now(), address, update: null, secured };
+    const update = this.wall(id)?.update ?? null;
+    const wall: Wall = { id, name, approved: this.now(), address, update, secured };
     this.write({ ...this.file, walls: [...this.file.walls.filter((other) => other.id !== id), wall] });
     this.emit('changed');
   }

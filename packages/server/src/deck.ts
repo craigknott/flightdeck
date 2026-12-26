@@ -77,7 +77,9 @@ export interface DeckEvents {
   state: [state: EngineState];
   walls: [walls: WallInfo[]];
   log: [entry: LogEntry];
-  display: [change: { readonly revision: string; readonly display: DisplaySettings }];
+  display: [
+    change: { readonly previous: string; readonly revision: string; readonly display: DisplaySettings },
+  ];
 }
 
 export interface DeckOptions {
@@ -433,14 +435,17 @@ export class Deck extends EventEmitter<DeckEvents> {
   }
 
   async updateDisplay(patch: Partial<DisplaySettings>, revision?: string): Promise<void> {
-    await this.serialize(async () => {
+    const change = await this.serialize(async () => {
+      const previous = this.vault.revision;
       this.vault.save((settings) => ({ ...settings, display: { ...settings.display, ...patch } }), {
         revision,
       });
+      const saved = { previous, revision: this.vault.revision, display: this.vault.settings.display };
       await this.host.configure(this.vault.resolved);
       await this.refreshSnapshots();
+      return saved;
     });
-    this.emit('display', { revision: this.vault.revision, display: this.vault.settings.display });
+    this.emit('display', change);
   }
 
   async savePluginConfig(
@@ -661,7 +666,7 @@ export class Deck extends EventEmitter<DeckEvents> {
     this.emit('state', this.lastState);
   }
 
-  private serialize(task: () => Promise<void>): Promise<void> {
+  private serialize<T>(task: () => Promise<T>): Promise<T> {
     if (this.stopping) {
       return Promise.reject(new RestartError('Flightdeck is stopping.'));
     }
@@ -669,7 +674,10 @@ export class Deck extends EventEmitter<DeckEvents> {
       if (this.stopping) throw new RestartError('Flightdeck is stopping.');
       return task();
     });
-    this.queue = next.catch(() => undefined);
+    this.queue = next.then(
+      () => undefined,
+      () => undefined,
+    );
     return next;
   }
 

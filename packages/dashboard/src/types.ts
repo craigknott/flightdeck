@@ -344,7 +344,7 @@ export interface LiveHandlers {
     },
   ) => void;
   readonly onWalls?: (walls: readonly WallInfo[]) => void;
-  readonly onDisplay?: (revision: string, display: DisplaySettings) => void;
+  readonly onDisplay?: (previous: string, revision: string, display: DisplaySettings) => void;
   readonly onLog?: (entry: LogEntry) => void;
   readonly onConnection?: (status: LiveConnection) => void;
   readonly onRevoked?: () => void;

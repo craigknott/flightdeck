@@ -101,6 +101,14 @@ int main(int count, char** words) {
       for (int found = 0; found < 2; found++) std::printf("hint %s %d %d\n", troubles[trouble], found, pairHint(static_cast<Trouble>(trouble), found));
     }
     for (int bits = 0; bits < 4; bits++) std::printf("names %d%d %d\n", bits >> 1 & 1, bits & 1, namesAddress(bits >> 1 & 1, bits & 1));
+    for (int trouble = 0; trouble < 5; trouble++) {
+      for (int bits = 0; bits < 4; bits++) std::printf("ticked %s %d%d %d\n", troubles[trouble], bits >> 1 & 1, bits & 1, pairAgain(static_cast<Trouble>(trouble), bits >> 1 & 1, bits & 1));
+    }
+    static const char* commands[] = {"none", "forget", "update", "key"};
+    for (int bits = 0; bits < 8; bits++) {
+      std::printf("well %d%d%d %d\n", bits >> 2 & 1, bits >> 1 & 1, bits & 1, heardWell(bits >> 2 & 1, bits >> 1 & 1, bits & 1));
+      std::printf("command %d%d%d %s\n", bits >> 2 & 1, bits >> 1 & 1, bits & 1, commands[nextCommand(bits >> 2 & 1, bits >> 1 & 1, bits & 1)]);
+    }
     static const int codes[] = {-1, 0, 200, 204, 301, 401, 403, 404, 500, 503};
     for (int code : codes) std::printf("code %d %s\n", code, troubles[troubleFor(code)]);
     static const int counts[] = {0, 5, 6, 999, 1000};
