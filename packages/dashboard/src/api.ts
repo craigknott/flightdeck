@@ -1,0 +1,370 @@
+import type {
+  AuthStatus,
+  Choice,
+  ConfigIssue,
+  DisplaySettings,
+  EngineState,
+  FirmwareStatus,
+  LiveConnection,
+  LiveHandlers,
+  LogEntry,
+  MediaInfo,
+  PanelSize,
+  PluginConfigEntry,
+  PluginInfo,
+  PluginsResponse,
+  SessionInfo,
+  Settings,
+  SettingsResponse,
+  StateResponse,
+  TokenInfo,
+  WallInfo,
+} from './types.ts';
+
+export class ApiError extends Error {
+  override readonly name = 'ApiError';
+  readonly status: number;
+  readonly issues: readonly ConfigIssue[];
+  readonly retryAfter: number | undefined;
+
+  constructor(status: number, message: string, issues: readonly ConfigIssue[] = [], retryAfter?: number) {
+    super(message);
+    this.status = status;
+    this.issues = issues;
+    this.retryAfter = retryAfter;
+  }
+}
+
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+const skipUnauthorizedPaths = new Set(['/api/auth/login', '/api/auth/setup', '/api/auth/status']);
+
+async function request<T>(
+  path: string,
+  init: {
+    readonly method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+    readonly body?: unknown;
+    readonly formData?: FormData;
+  } = {},
+): Promise<T> {
+  const headers: Record<string, string> = {};
+  let body: BodyInit | undefined;
+  if (init.formData) {
+    body = init.formData;
+  } else if (init.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify(init.body);
+  }
+  const response = await fetch(path, {
+    method: init.method ?? 'GET',
+    credentials: 'same-origin',
+    headers,
+    body,
+  });
+  if (response.status === 401 && !skipUnauthorizedPaths.has(path)) {
+    unauthorizedHandler?.();
+  }
+  const text = await response.text();
+  let parsed: unknown = null;
+  if (text.length > 0) {
+    try {
+      parsed = JSON.parse(text) as unknown;
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!response.ok) {
+    const obj =
+      typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
+    const message =
+      typeof obj['error'] === 'string' && obj['error'].length > 0
+        ? obj['error']
+        : `Request failed (${response.status}).`;
+    const issues = Array.isArray(obj['issues']) ? (obj['issues'] as ConfigIssue[]) : [];
+    const retryRaw = response.headers.get('retry-after');
+    const retryAfter = retryRaw && /^\d+$/.test(retryRaw) ? Number(retryRaw) : undefined;
+    throw new ApiError(response.status, message, issues, retryAfter);
+  }
+  return parsed as T;
+}
+
+export const getAuthStatus = (): Promise<AuthStatus> => request<AuthStatus>('/api/auth/status');
+
+export const setupAccount = (
+  code: string,
+  password: string,
+  label?: string,
+): Promise<{ readonly ok: true }> =>
+  request('/api/auth/setup', { method: 'POST', body: { code, password, label } });
+
+export const signIn = (password: string, label?: string): Promise<{ readonly ok: true }> =>
+  request('/api/auth/login', { method: 'POST', body: { password, label } });
+
+export const signOut = (): Promise<{ readonly ok: true }> => request('/api/auth/logout', { method: 'POST' });
+
+export const changePassword = (before: string, after: string): Promise<{ readonly ok: true }> =>
+  request('/api/auth/password', { method: 'POST', body: { before, after } });
+
+export const listSessions = (): Promise<{ readonly sessions: readonly SessionInfo[] }> =>
+  request('/api/auth/sessions');
+
+export const revokeSession = (id: string): Promise<{ readonly ok: true }> =>
+  request(`/api/auth/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+
+export const revokeOtherSessions = (): Promise<{ readonly ok: true }> =>
+  request('/api/auth/sessions/others/revoke', { method: 'POST' });
+
+export const listTokens = (): Promise<{ readonly tokens: readonly TokenInfo[] }> =>
+  request('/api/auth/tokens');
+
+export const createToken = (payload: {
+  readonly name: string;
+  readonly scope: string;
+  readonly input: Readonly<Record<string, unknown>>;
+  readonly inUrl: boolean;
+  readonly expires: number | null;
+}): Promise<{ readonly secret: string; readonly token: TokenInfo }> =>
+  request('/api/auth/tokens', { method: 'POST', body: payload });
+
+export const revokeToken = (id: string): Promise<{ readonly ok: true }> =>
+  request(`/api/auth/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' });
+
+export const getState = (): Promise<StateResponse> => request('/api/state');
+
+export const getLogs = (limit = 200): Promise<{ readonly logs: readonly LogEntry[] }> =>
+  request(`/api/logs?limit=${limit}`);
+
+export const updateDisplay = (
+  patch: Partial<DisplaySettings> & { readonly revision?: string },
+): Promise<{ readonly ok: true; readonly revision: string; readonly display: DisplaySettings }> =>
+  request('/api/display', { method: 'POST', body: patch });
+
+export const showNow = (payload: {
+  readonly screen: string;
+  readonly sample?: number;
+  readonly item?: string;
+  readonly seconds?: number;
+}): Promise<{ readonly ok: true }> => request('/api/show', { method: 'POST', body: payload });
+
+export const skipScreen = (): Promise<{ readonly ok: true }> => request('/api/skip', { method: 'POST' });
+
+export const getSettings = (): Promise<SettingsResponse> => request('/api/settings');
+
+export const patchSettings = (
+  patch: Partial<Pick<Settings, 'place' | 'display' | 'panel' | 'playlist' | 'automations'>> & {
+    readonly revision?: string;
+  },
+): Promise<{
+  readonly ok: true;
+  readonly revision: string;
+  readonly settings: Settings;
+  readonly lostSecrets: Readonly<Record<string, readonly string[]>>;
+}> => request('/api/settings', { method: 'PATCH', body: patch });
+
+export const getPlugins = (): Promise<PluginsResponse> => request('/api/plugins');
+
+export const savePlugin = (
+  id: string,
+  payload: {
+    readonly on: boolean;
+    readonly config: Readonly<Record<string, unknown>>;
+    readonly revision?: string;
+  },
+): Promise<{
+  readonly ok: true;
+  readonly revision: string;
+  readonly plugin: PluginInfo | null;
+  readonly config: PluginConfigEntry | null;
+  readonly lostSecrets: readonly string[];
+}> => request(`/api/plugins/${encodeURIComponent(id)}`, { method: 'PUT', body: payload });
+
+export const refreshPlugin = (id: string, job?: string): Promise<{ readonly ok: true }> =>
+  request(`/api/plugins/${encodeURIComponent(id)}/refresh`, {
+    method: 'POST',
+    body: job ? { job } : {},
+  });
+
+export const releasePlugin = (
+  id: string,
+): Promise<{ readonly ok: true; readonly plugins: readonly PluginInfo[] }> =>
+  request(`/api/plugins/${encodeURIComponent(id)}/release`, { method: 'POST' });
+
+export const forgetPluginData = (id: string): Promise<{ readonly ok: true }> =>
+  request(`/api/plugins/${encodeURIComponent(id)}/data`, { method: 'DELETE' });
+
+export const reloadPlugins = (): Promise<{ readonly ok: true; readonly plugins: readonly PluginInfo[] }> =>
+  request('/api/plugins/reload', { method: 'POST' });
+
+export const searchPluginOptions = (
+  id: string,
+  list: string,
+  query: string,
+): Promise<{ readonly options: readonly Choice[] }> =>
+  request(
+    `/api/plugins/${encodeURIComponent(id)}/options/${encodeURIComponent(list)}?q=${encodeURIComponent(query)}`,
+  );
+
+export const runPluginAction = (
+  plugin: string,
+  action: string,
+  input: Readonly<Record<string, unknown>>,
+): Promise<{ readonly ok: true; readonly result: unknown }> =>
+  request(`/api/actions/${encodeURIComponent(plugin)}/${encodeURIComponent(action)}`, {
+    method: 'POST',
+    body: input,
+  });
+
+export const getWalls = (): Promise<{
+  readonly walls: readonly WallInfo[];
+  readonly firmware: FirmwareStatus;
+}> => request('/api/walls');
+
+export const approveWall = (
+  id: string,
+  name: string,
+  address?: string | null,
+): Promise<{ readonly ok: true; readonly walls: readonly WallInfo[] }> =>
+  request(`/api/walls/${encodeURIComponent(id)}/approve`, {
+    method: 'POST',
+    body: address === undefined ? { name } : { name, address },
+  });
+
+export const updateWall = (
+  id: string,
+  change: { readonly name?: string; readonly update?: string | null },
+): Promise<{ readonly ok: true; readonly walls: readonly WallInfo[] }> =>
+  request(`/api/walls/${encodeURIComponent(id)}`, { method: 'PATCH', body: change });
+
+export const removeWall = (id: string): Promise<{ readonly ok: true; readonly walls: readonly WallInfo[] }> =>
+  request(`/api/walls/${encodeURIComponent(id)}`, { method: 'DELETE' });
+
+export const listMedia = (): Promise<{ readonly media: readonly MediaInfo[] }> => request('/api/media');
+
+export const uploadMedia = (file: File): Promise<{ readonly media: MediaInfo }> => {
+  const formData = new FormData();
+  formData.append('file', file);
+  return request('/api/media', { method: 'POST', formData });
+};
+
+export const deleteMedia = (id: string): Promise<{ readonly ok: true }> =>
+  request(`/api/media/${encodeURIComponent(id)}`, { method: 'DELETE' });
+
+type FrameListener = (frame: Uint8Array) => void;
+
+export class LiveSocket {
+  private readonly handlers: LiveHandlers;
+  private readonly frameListeners = new Set<FrameListener>();
+  private socket: WebSocket | null = null;
+  private timer: number | null = null;
+  private attempt = 0;
+  private disposed = false;
+  lastFrame: Uint8Array | null = null;
+  status: LiveConnection = 'connecting';
+
+  constructor(handlers: LiveHandlers) {
+    this.handlers = handlers;
+  }
+
+  connect(): void {
+    if (this.disposed) return;
+    this.setStatus(this.attempt === 0 ? 'connecting' : 'reconnecting');
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${protocol}//${window.location.host}/api/live`);
+    ws.binaryType = 'arraybuffer';
+    this.socket = ws;
+
+    ws.addEventListener('open', () => {
+      if (this.disposed) {
+        ws.close();
+        return;
+      }
+      this.attempt = 0;
+      this.setStatus('live');
+    });
+
+    ws.addEventListener('message', (event: MessageEvent) => {
+      if (event.data instanceof ArrayBuffer) {
+        const frame = new Uint8Array(event.data);
+        this.lastFrame = frame;
+        for (const listener of this.frameListeners) listener(frame);
+        return;
+      }
+      if (typeof event.data !== 'string') return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(event.data) as unknown;
+      } catch {
+        return;
+      }
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return;
+      const msg = parsed as Record<string, unknown>;
+      if (msg['type'] === 'state' && msg['state']) {
+        this.handlers.onState?.(msg['state'] as EngineState, {
+          walls: Array.isArray(msg['walls']) ? (msg['walls'] as WallInfo[]) : undefined,
+          panel:
+            typeof msg['panel'] === 'object' && msg['panel'] !== null
+              ? (msg['panel'] as PanelSize)
+              : undefined,
+          revision: typeof msg['revision'] === 'string' ? msg['revision'] : undefined,
+        });
+      } else if (msg['type'] === 'walls' && Array.isArray(msg['walls'])) {
+        this.handlers.onWalls?.(msg['walls'] as WallInfo[]);
+      } else if (msg['type'] === 'log' && msg['entry']) {
+        this.handlers.onLog?.(msg['entry'] as LogEntry);
+      }
+    });
+
+    ws.addEventListener('close', (event: CloseEvent) => {
+      if (this.socket === ws) this.socket = null;
+      if (this.disposed) return;
+      if (event.code === 4001) {
+        this.disposed = true;
+        this.setStatus('closed');
+        this.handlers.onRevoked?.();
+        return;
+      }
+      this.setStatus('reconnecting');
+      const delay = Math.min(10_000, 1000 * 2 ** Math.min(this.attempt, 4));
+      this.attempt += 1;
+      this.timer = window.setTimeout(() => {
+        this.timer = null;
+        this.connect();
+      }, delay);
+    });
+
+    ws.addEventListener('error', () => {
+      ws.close();
+    });
+  }
+
+  subscribeFrame(listener: FrameListener): () => void {
+    this.frameListeners.add(listener);
+    return () => {
+      this.frameListeners.delete(listener);
+    };
+  }
+
+  close(): void {
+    this.disposed = true;
+    if (this.timer !== null) {
+      window.clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (this.socket) {
+      this.socket.close();
+      this.socket = null;
+    }
+    this.setStatus('closed');
+  }
+
+  private setStatus(next: LiveConnection): void {
+    this.status = next;
+    this.handlers.onConnection?.(next);
+  }
+}

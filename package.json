@@ -21,6 +21,7 @@
     "@flightdeck/canvas": "workspace:*",
     "@flightdeck/engine": "workspace:*",
     "@flightdeck/sdk": "workspace:*",
+    "@playwright/test": "^1.66.1",
     "@types/node": "^26.6.12",
     "eslint": "^10.17.0",
     "globals": "^17.15.1",

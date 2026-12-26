@@ -1,0 +1,410 @@
+import { type ChildProcess, spawn } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { connect as tcpConnect, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { expect, type Page, test } from '@playwright/test';
+
+interface SpawnedServer {
+  readonly apiPort: number;
+  readonly wallPort: number;
+  readonly setupCode: string;
+  readonly dataDir: string;
+  readonly close: () => Promise<void>;
+}
+
+interface SimulatedWall {
+  readonly socket: Socket;
+  readonly headers: () => Record<string, string>;
+  readonly frameCount: () => number;
+  readonly waitForHeaders: (timeoutMs?: number) => Promise<Record<string, string>>;
+  readonly waitForFrames: (minCount: number, timeoutMs?: number) => Promise<void>;
+  readonly close: () => void;
+}
+
+const repoRoot = resolve(import.meta.dirname, '..');
+const cliPath = join(repoRoot, 'packages', 'server', 'src', 'cli.ts');
+const pluginsDir = join(repoRoot, 'plugins');
+const dashboardDir = join(repoRoot, 'packages', 'dashboard', 'dist');
+
+async function startFlightdeck(): Promise<SpawnedServer> {
+  const dataDir = mkdtempSync(join(tmpdir(), 'flightdeck-e2e-'));
+  const child: ChildProcess = spawn(
+    process.execPath,
+    [
+      cliPath,
+      'start',
+      '--data',
+      dataDir,
+      '--host',
+      '127.0.0.1',
+      '--port',
+      '0',
+      '--wall-host',
+      '127.0.0.1',
+      '--wall-port',
+      '0',
+      '--dashboard',
+      dashboardDir,
+      '--plugins',
+      pluginsDir,
+    ],
+    {
+      cwd: repoRoot,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+
+  let stdout = '';
+  let stderr = '';
+  const started = await new Promise<{ apiPort: number; wallPort: number; setupCode: string }>(
+    (resolveStart, rejectStart) => {
+      const timer = setTimeout(() => {
+        rejectStart(new Error(`Timed out starting Flightdeck.\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+      }, 20_000);
+
+      const check = () => {
+        const apiMatch = /Dashboard:\s+http:\/\/127\.0\.0\.1:(\d+)/.exec(stdout);
+        const wallMatch = /Wall feed:\s+http:\/\/127\.0\.0\.1:(\d+)/.exec(stdout);
+        const codeMatch = /One-time setup code:\s+(\S+)/.exec(stdout);
+        if (apiMatch?.[1] && wallMatch?.[1] && codeMatch?.[1]) {
+          clearTimeout(timer);
+          resolveStart({
+            apiPort: Number(apiMatch[1]),
+            wallPort: Number(wallMatch[1]),
+            setupCode: codeMatch[1],
+          });
+        }
+      };
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+        check();
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+      child.once('exit', (code, signal) => {
+        clearTimeout(timer);
+        rejectStart(
+          new Error(`Flightdeck exited early (${code ?? signal}).\nstdout:\n${stdout}\nstderr:\n${stderr}`),
+        );
+      });
+      child.once('error', (cause) => {
+        clearTimeout(timer);
+        rejectStart(cause);
+      });
+    },
+  );
+
+  const close = async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      await new Promise<void>((resolveExit) => {
+        const fallback = setTimeout(() => {
+          child.kill('SIGKILL');
+        }, 5000);
+        child.once('exit', () => {
+          clearTimeout(fallback);
+          resolveExit();
+        });
+        child.kill('SIGTERM');
+      });
+    }
+    rmSync(dataDir, { recursive: true, force: true });
+  };
+
+  return { ...started, dataDir, close };
+}
+
+function connectWall(port: number, id: string): SimulatedWall {
+  const socket = tcpConnect(port, '127.0.0.1');
+  let buffer: Buffer = Buffer.alloc(0);
+  let headerMap: Record<string, string> | null = null;
+  let fCount = 0;
+  const waiters: Array<() => void> = [];
+
+  const notify = () => {
+    for (const wake of waiters.splice(0)) wake();
+  };
+
+  const drainStream = () => {
+    while (buffer.length >= 3) {
+      const kind = buffer.subarray(0, 1).toString('latin1');
+      const len = buffer.readUInt16LE(1);
+      if (buffer.length < 3 + len) break;
+      if (kind === 'F') fCount += 1;
+      buffer = buffer.subarray(3 + len);
+    }
+  };
+
+  socket.on('connect', () => {
+    socket.write(
+      `GET /wall?id=${id}&v=0.1.7&rssi=-52&heap=140000 HTTP/1.0\r\nHost: 127.0.0.1:${port}\r\n\r\n`,
+    );
+  });
+
+  socket.on('data', (chunk) => {
+    buffer = Buffer.concat([buffer, Buffer.from(chunk)]);
+    if (!headerMap) {
+      const split = buffer.indexOf('\r\n\r\n');
+      if (split >= 0) {
+        const lines = buffer.subarray(0, split).toString('latin1').split('\r\n');
+        const map: Record<string, string> = {};
+        for (const line of lines.slice(1)) {
+          const colon = line.indexOf(':');
+          if (colon >= 0) {
+            map[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
+          }
+        }
+        headerMap = map;
+        buffer = buffer.subarray(split + 4);
+      }
+    }
+    if (headerMap) drainStream();
+    notify();
+  });
+
+  const waitUntil = (check: () => boolean, timeoutMs = 10_000) =>
+    new Promise<void>((resolveWait, rejectWait) => {
+      if (check()) {
+        resolveWait();
+        return;
+      }
+      const timer = setTimeout(() => rejectWait(new Error('Timed out waiting for wall stream.')), timeoutMs);
+      const poll = () => {
+        if (check()) {
+          clearTimeout(timer);
+          resolveWait();
+          return;
+        }
+        waiters.push(poll);
+      };
+      waiters.push(poll);
+    });
+
+  return {
+    socket,
+    headers: () => headerMap ?? {},
+    frameCount: () => fCount,
+    waitForHeaders: async (timeoutMs) => {
+      await waitUntil(() => headerMap !== null, timeoutMs);
+      return headerMap ?? {};
+    },
+    waitForFrames: async (minCount, timeoutMs) => {
+      await waitUntil(() => fCount >= minCount, timeoutMs);
+    },
+    close: () => {
+      if (!socket.destroyed) socket.destroy();
+    },
+  };
+}
+
+interface BrowserGlobal {
+  readonly innerWidth: number;
+  readonly document: {
+    readonly documentElement: { readonly scrollWidth: number };
+    querySelector(selector: string): unknown;
+  };
+}
+
+interface CanvasLike {
+  readonly width: number;
+  readonly height: number;
+  getContext(kind: '2d'): {
+    getImageData(x: number, y: number, w: number, h: number): { readonly data: Uint8ClampedArray };
+  } | null;
+}
+
+async function assertNoHorizontalOverflow(page: Page): Promise<void> {
+  const overflow = await page.evaluate(() => {
+    const win = globalThis as unknown as BrowserGlobal;
+    return {
+      scrollWidth: win.document.documentElement.scrollWidth,
+      innerWidth: win.innerWidth,
+    };
+  });
+  expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.innerWidth);
+}
+
+test('full dashboard flow: setup, live matrix, presence hook privacy, and wall pairing', async ({
+  page,
+}, testInfo) => {
+  const server = await startFlightdeck();
+  let wall: SimulatedWall | null = null;
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+
+  page.on('pageerror', (error) => {
+    pageErrors.push(error.message);
+  });
+  page.on('console', (message) => {
+    if (message.type() === 'error') consoleErrors.push(message.text());
+  });
+
+  try {
+    const baseUrl = `http://127.0.0.1:${server.apiPort}`;
+    const isMobile = testInfo.project.name === 'mobile';
+    const nav = page.locator(
+      isMobile ? 'nav[aria-label="Mobile navigation"]' : 'aside[aria-label="Main navigation"]',
+    );
+
+    await page.goto(baseUrl);
+    await expect(page.getByRole('heading', { name: 'Set up Flightdeck' })).toBeVisible();
+    await page.getByLabel('Setup code').fill(server.setupCode);
+    await page.getByLabel('New password').fill('flightdeck-test-pass-123');
+    await page.getByLabel('Confirm password').fill('flightdeck-test-pass-123');
+    await page.getByRole('button', { name: 'Finish setup' }).click();
+
+    await expect(page.getByRole('heading', { name: 'Live console' })).toBeVisible();
+    const canvas = page.getByLabel('Live FlightWall LED preview');
+    await expect(canvas).toHaveAttribute('data-connection', 'live');
+
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const win = globalThis as unknown as BrowserGlobal;
+          const el = win.document.querySelector(
+            'canvas[aria-label="Live FlightWall LED preview"]',
+          ) as CanvasLike | null;
+          if (!el) return 0;
+          const ctx = el.getContext('2d');
+          if (!ctx) return 0;
+          const pixels = ctx.getImageData(0, 0, el.width, el.height).data;
+          let lit = 0;
+          for (let i = 0; i < pixels.length; i += 4) {
+            const r = pixels[i] ?? 0;
+            const g = pixels[i + 1] ?? 0;
+            const b = pixels[i + 2] ?? 0;
+            if (r > 60 || g > 60 || b > 60) lit += 1;
+          }
+          return lit;
+        }),
+      )
+      .toBeGreaterThan(50);
+
+    await assertNoHorizontalOverflow(page);
+    await page.screenshot({ path: join(repoRoot, 'test-results', `e2e-${testInfo.project.name}-live.png`) });
+
+    await nav.getByRole('button', { name: 'Settings' }).click();
+    await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();
+    await page.getByLabel('Latitude').fill('30.2672');
+    await page.getByLabel('Longitude').fill('-97.7431');
+    await page.getByRole('button', { name: 'Save place' }).click();
+    await expect(page.getByText('Place settings saved.')).toBeVisible();
+    await assertNoHorizontalOverflow(page);
+
+    await nav.getByRole('button', { name: 'Plugins' }).click();
+    await expect(page.getByRole('heading', { name: 'Plugins' })).toBeVisible();
+    await page.getByRole('button', { name: /Presence/i }).click();
+    await expect(page.getByRole('heading', { name: 'Presence' })).toBeVisible();
+
+    await page.getByRole('switch', { name: 'Enable Presence' }).click();
+    await page.getByRole('button', { name: 'Add Person' }).click();
+    const personCard = page.locator('.schema-list-item').first();
+    await personCard.getByLabel('Key').fill('alex');
+    await personCard.getByLabel('Name').fill('Alex');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(page.getByText('Saved Presence.')).toBeVisible();
+    await expect(page.locator('.plugin-head .badge')).toHaveText('Running');
+
+    await assertNoHorizontalOverflow(page);
+    await page.screenshot({
+      path: join(repoRoot, 'test-results', `e2e-${testInfo.project.name}-plugins.png`),
+    });
+
+    await page.getByRole('button', { name: 'Create hook token' }).click();
+    await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();
+    await page.getByLabel('Token name').fill('Alex Phone');
+    await page
+      .getByLabel('Pinned JSON input (always overrides caller body)')
+      .fill(JSON.stringify({ person: 'alex' }));
+    await page.getByRole('button', { name: 'Create token' }).click();
+
+    const secretEl = page.getByTestId('revealed-token-secret');
+    await expect(secretEl).toBeVisible();
+    const hookSecret = (await secretEl.innerText()).trim();
+    expect(hookSecret.length).toBeGreaterThan(10);
+
+    const hookResponse = await fetch(`${baseUrl}/hooks/presence/update`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${hookSecret}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ person: 'spoofed', latitude: 30.2672, longitude: -97.7431 }),
+    });
+    expect(hookResponse.status).toBe(200);
+    const hookBody = (await hookResponse.json()) as {
+      readonly ok: boolean;
+      readonly result: { readonly person: string; readonly status: string; readonly changed: boolean };
+    };
+    expect(hookBody).toEqual({
+      ok: true,
+      result: { person: 'alex', status: 'home', changed: true },
+    });
+
+    const db = new DatabaseSync(join(server.dataDir, 'flightdeck.db'), { readOnly: true });
+    try {
+      const rows = db.prepare("SELECT key, value FROM saved WHERE plugin = 'presence'").all() as Array<{
+        key: string;
+        value: string;
+      }>;
+      expect(rows.length).toBeGreaterThan(0);
+      const blob = JSON.stringify(rows);
+      expect(blob).not.toContain('30.2672');
+      expect(blob).not.toContain('-97.7431');
+      expect(blob).not.toContain('latitude');
+      expect(blob).not.toContain('longitude');
+    } finally {
+      db.close();
+    }
+
+    const settingsRaw = readFileSync(join(server.dataDir, 'settings.json'), 'utf8');
+    const settingsParsed = JSON.parse(settingsRaw) as { plugins?: { presence?: unknown } };
+    const presenceConfigBlob = JSON.stringify(settingsParsed.plugins?.presence ?? {});
+    expect(presenceConfigBlob).not.toContain('30.2672');
+    expect(presenceConfigBlob).not.toContain('-97.7431');
+
+    await nav.getByRole('button', { name: 'Live' }).click();
+    await expect(page.locator('[data-signal-key="presence/anyone-home"]')).toContainText('Yes');
+    await expect(page.locator('[data-signal-key="presence/home-count"]')).toContainText('1');
+
+    wall = connectWall(server.wallPort, 'ab12cd');
+    const wallHeaders = await wall.waitForHeaders();
+    expect(wallHeaders['connection']).toBe('close');
+    expect(wallHeaders['transfer-encoding']).toBeUndefined();
+    await wall.waitForFrames(1);
+
+    await nav.getByRole('button', { name: 'Walls' }).click();
+    await expect(page.getByRole('heading', { name: 'Walls', exact: true })).toBeVisible();
+    const pendingRow = page.locator('[data-wall-id="ab12cd"]');
+    await expect(pendingRow).toBeVisible();
+    await expect(pendingRow.locator('.pairing-code')).toHaveText(/^\d{3} \d{3}$/);
+
+    await assertNoHorizontalOverflow(page);
+    await page.screenshot({
+      path: join(repoRoot, 'test-results', `e2e-${testInfo.project.name}-walls-pending.png`),
+    });
+
+    const framesBeforeApprove = wall.frameCount();
+    await page.getByLabel('Wall name for ab12cd').fill('Office Wall');
+    await pendingRow.getByRole('button', { name: 'Approve' }).click();
+
+    const approvedRow = page.locator('[data-wall-id="ab12cd"]');
+    await expect(approvedRow).toContainText('Office Wall');
+    await expect(approvedRow).toContainText('Connected');
+    await wall.waitForFrames(framesBeforeApprove + 1);
+
+    await assertNoHorizontalOverflow(page);
+    await page.screenshot({
+      path: join(repoRoot, 'test-results', `e2e-${testInfo.project.name}-walls-approved.png`),
+    });
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  } finally {
+    wall?.close();
+    await server.close();
+  }
+});

@@ -1,0 +1,432 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ApiError,
+  getAuthStatus,
+  getLogs,
+  getPlugins,
+  getSettings,
+  getState,
+  getWalls,
+  listMedia,
+  LiveSocket,
+  patchSettings,
+  setUnauthorizedHandler,
+  signOut,
+  uploadMedia,
+} from './api.ts';
+import { AuthGate } from './components/AuthGate.tsx';
+import { Icon, type IconName } from './components/Icon.tsx';
+import type {
+  AuthStatus,
+  DisplaySettings,
+  EngineState,
+  FirmwareStatus,
+  LiveConnection,
+  LogEntry,
+  MediaInfo,
+  NavTab,
+  PluginConfigEntry,
+  PluginInfo,
+  Settings,
+  SettingsResponse,
+  SettingsSubTab,
+  WallInfo,
+} from './types.ts';
+import { AutomationsView } from './views/AutomationsView.tsx';
+import { LiveView } from './views/LiveView.tsx';
+import { PlaylistView } from './views/PlaylistView.tsx';
+import { PluginsView } from './views/PluginsView.tsx';
+import { SettingsView } from './views/SettingsView.tsx';
+import { WallsView } from './views/WallsView.tsx';
+
+const navItems: readonly { readonly id: NavTab; readonly label: string; readonly icon: IconName }[] = [
+  { id: 'live', label: 'Live', icon: 'live' },
+  { id: 'playlist', label: 'Playlist', icon: 'playlist' },
+  { id: 'plugins', label: 'Plugins', icon: 'plugins' },
+  { id: 'automations', label: 'Automations', icon: 'automations' },
+  { id: 'walls', label: 'Walls', icon: 'walls' },
+  { id: 'settings', label: 'Settings', icon: 'settings' },
+];
+
+export function App() {
+  const [auth, setAuth] = useState<AuthStatus | null>(null);
+  const [tab, setTab] = useState<NavTab>('live');
+  const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('general');
+  const [prefillToken, setPrefillToken] = useState<{
+    readonly scope: string;
+    readonly input: unknown;
+  } | null>(null);
+  const [connection, setConnection] = useState<LiveConnection>('connecting');
+  const [engineState, setEngineState] = useState<EngineState | null>(null);
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [revision, setRevision] = useState('');
+  const [plugins, setPlugins] = useState<readonly PluginInfo[]>([]);
+  const [configs, setConfigs] = useState<Readonly<Record<string, PluginConfigEntry>>>({});
+  const [lostSecrets, setLostSecrets] = useState<Readonly<Record<string, readonly string[]>>>({});
+  const [walls, setWalls] = useState<readonly WallInfo[]>([]);
+  const [firmware, setFirmware] = useState<FirmwareStatus>({ available: null, error: null });
+  const [media, setMedia] = useState<readonly MediaInfo[]>([]);
+  const [logs, setLogs] = useState<readonly LogEntry[]>([]);
+  const [banner, setBanner] = useState<{ readonly message: string; readonly conflict: boolean } | null>(null);
+  const socketRef = useRef<LiveSocket | null>(null);
+
+  const reportError = useCallback((message: string, status?: number) => {
+    setBanner({ message, conflict: status === 409 });
+  }, []);
+
+  const clearPrefill = useCallback(() => {
+    setPrefillToken(null);
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    const [stateRes, logsRes, settingsRes, pluginsRes, wallsRes, mediaRes] = await Promise.all([
+      getState(),
+      getLogs(200),
+      getSettings(),
+      getPlugins(),
+      getWalls(),
+      listMedia(),
+    ]);
+    setEngineState(stateRes);
+    setLogs(logsRes.logs);
+    setSettings(settingsRes.settings);
+    setRevision(settingsRes.revision);
+    setLostSecrets(settingsRes.lostSecrets);
+    setPlugins(pluginsRes.plugins);
+    if (pluginsRes.configs) setConfigs(pluginsRes.configs);
+    setWalls(wallsRes.walls);
+    setFirmware(wallsRes.firmware);
+    setMedia(mediaRes.media);
+    setBanner(null);
+  }, []);
+
+  const checkAuth = useCallback(async () => {
+    try {
+      const status = await getAuthStatus();
+      setAuth(status);
+    } catch {
+      setAuth({ setupRequired: false, authenticated: false, role: null, sessionId: null });
+    }
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      socketRef.current?.close();
+      socketRef.current = null;
+      void checkAuth();
+    });
+    void checkAuth();
+    return () => setUnauthorizedHandler(null);
+  }, [checkAuth]);
+
+  useEffect(() => {
+    if (!auth?.authenticated) {
+      socketRef.current?.close();
+      socketRef.current = null;
+      return;
+    }
+
+    void loadAll().catch((cause: unknown) => {
+      if (cause instanceof ApiError) reportError(cause.message, cause.status);
+      else reportError('Could not load Flightdeck data.');
+    });
+
+    const live = new LiveSocket({
+      onState: (nextState, extra) => {
+        setEngineState(nextState);
+        if (extra.walls) setWalls(extra.walls);
+        if (extra.revision) setRevision(extra.revision);
+      },
+      onWalls: (nextWalls) => setWalls(nextWalls),
+      onLog: (entry) =>
+        setLogs((prev) => {
+          const next = [...prev, entry];
+          return next.length > 500 ? next.slice(-500) : next;
+        }),
+      onConnection: (status) => setConnection(status),
+      onRevoked: () => {
+        void checkAuth();
+      },
+    });
+    socketRef.current = live;
+    live.connect();
+
+    return () => {
+      live.close();
+      if (socketRef.current === live) socketRef.current = null;
+    };
+  }, [auth?.authenticated, loadAll, checkAuth, reportError]);
+
+  const handleSettingsSaved = useCallback((res: SettingsResponse) => {
+    setSettings(res.settings);
+    setRevision(res.revision);
+    setLostSecrets(res.lostSecrets);
+  }, []);
+
+  const handleDisplayUpdated = useCallback((nextRevision: string, display: DisplaySettings) => {
+    setRevision(nextRevision);
+    setSettings((prev) => (prev ? { ...prev, display } : prev));
+  }, []);
+
+  const handleUploadMedia = useCallback(async (file: File): Promise<MediaInfo> => {
+    const res = await uploadMedia(file);
+    setMedia((prev) => [res.media, ...prev]);
+    return res.media;
+  }, []);
+
+  const handleAddToPlaylist = useCallback(
+    async (screenKey: string) => {
+      if (!settings) return;
+      try {
+        const entry = {
+          id: `item-${Date.now().toString(36)}`,
+          screen: screenKey,
+          on: true,
+          seconds: null,
+          most: null,
+          when: [],
+        };
+        const res = await patchSettings({ revision, playlist: [...settings.playlist, entry] });
+        handleSettingsSaved({ revision: res.revision, settings: res.settings, lostSecrets: res.lostSecrets });
+        setTab('playlist');
+      } catch (cause) {
+        if (cause instanceof ApiError) reportError(cause.message, cause.status);
+        else reportError('Could not add screen to playlist.');
+      }
+    },
+    [settings, revision, handleSettingsSaved, reportError],
+  );
+
+  const handleCreateHookToken = useCallback((scope: string, input: unknown) => {
+    setPrefillToken({ scope, input });
+    setSettingsSubTab('tokens');
+    setTab('settings');
+  }, []);
+
+  const handleSignOut = async () => {
+    try {
+      await signOut();
+    } catch {
+      void 0;
+    }
+    socketRef.current?.close();
+    socketRef.current = null;
+    setEngineState(null);
+    setSettings(null);
+    await checkAuth();
+  };
+
+  if (auth === null) {
+    return (
+      <div className="auth-page">
+        <p className="field-desc">Loading Flightdeck...</p>
+      </div>
+    );
+  }
+
+  if (!auth.authenticated) {
+    return <AuthGate setupRequired={auth.setupRequired} onAuthenticated={() => void checkAuth()} />;
+  }
+
+  const pendingWalls = walls.filter((wall) => !wall.approved).length;
+  const connDot = connection === 'live' ? 'green' : connection === 'closed' ? 'red' : 'amber';
+  const connText =
+    connection === 'live' ? 'Connected' : connection === 'reconnecting' ? 'Reconnecting' : 'Connecting';
+
+  return (
+    <div className="shell">
+      <aside className="rail" aria-label="Main navigation">
+        <div className="brand">
+          <span className="brand-mark" aria-hidden="true">
+            <span className="brand-dot lit" />
+            <span className="brand-dot" />
+            <span className="brand-dot" />
+            <span className="brand-dot lit" />
+          </span>
+          <span>Flightdeck</span>
+        </div>
+
+        <nav className="rail-nav">
+          {navItems.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={`nav-item${tab === item.id ? ' active' : ''}`}
+              aria-current={tab === item.id ? 'page' : undefined}
+              onClick={() => {
+                setBanner(null);
+                setTab(item.id);
+              }}
+            >
+              <Icon name={item.icon} size={16} />
+              <span>{item.label}</span>
+              {item.id === 'walls' && pendingWalls > 0 && <span className="nav-badge">{pendingWalls}</span>}
+            </button>
+          ))}
+        </nav>
+
+        <div className="rail-footer">
+          <div className="conn-pill">
+            <span className={`dot ${connDot}`} />
+            <span>{connText}</span>
+          </div>
+          <button type="button" className="nav-item" onClick={() => void handleSignOut()}>
+            <Icon name="logout" size={16} />
+            <span>Sign out</span>
+          </button>
+        </div>
+      </aside>
+
+      <div className="main">
+        <header className="mobile-bar">
+          <div className="brand">
+            <span className="brand-mark" aria-hidden="true">
+              <span className="brand-dot lit" />
+              <span className="brand-dot" />
+              <span className="brand-dot" />
+              <span className="brand-dot lit" />
+            </span>
+            <span>Flightdeck</span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span className={`dot ${connDot}`} title={connText} />
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost btn-icon"
+              aria-label="Sign out"
+              onClick={() => void handleSignOut()}
+            >
+              <Icon name="logout" size={15} />
+            </button>
+          </div>
+        </header>
+
+        {banner && (
+          <div style={{ padding: '14px 20px 0', maxWidth: 1120, width: '100%', margin: '0 auto' }}>
+            <div className={`alert-banner ${banner.conflict ? 'warn' : 'error'}`} role="alert">
+              <span>{banner.message}</span>
+              <div className="row-controls">
+                {banner.conflict && (
+                  <button type="button" className="btn btn-sm" onClick={() => void loadAll()}>
+                    Reload latest
+                  </button>
+                )}
+                <button type="button" className="btn btn-sm btn-ghost" onClick={() => setBanner(null)}>
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {!engineState || !settings ? (
+          <div className="view-wrap">
+            <p className="field-desc">Loading console...</p>
+          </div>
+        ) : (
+          <>
+            {tab === 'live' && (
+              <LiveView
+                socket={socketRef.current}
+                connection={connection}
+                state={engineState}
+                displaySettings={settings.display}
+                plugins={plugins}
+                logs={logs}
+                onDisplayUpdated={handleDisplayUpdated}
+                onError={reportError}
+              />
+            )}
+            {tab === 'playlist' && (
+              <PlaylistView
+                settings={settings}
+                revision={revision}
+                plugins={plugins}
+                onSaved={handleSettingsSaved}
+                onError={reportError}
+              />
+            )}
+            {tab === 'plugins' && (
+              <PluginsView
+                plugins={plugins}
+                configs={configs}
+                lostSecrets={lostSecrets}
+                revision={revision}
+                state={engineState}
+                media={media}
+                onUploadMedia={handleUploadMedia}
+                onPluginSaved={({ revision: nextRev, pluginId, plugin, config, lostSecrets: nextLost }) => {
+                  setRevision(nextRev);
+                  if (plugin) {
+                    setPlugins((prev) => prev.map((item) => (item.id === pluginId ? plugin : item)));
+                  }
+                  if (config) {
+                    setConfigs((prev) => ({ ...prev, [pluginId]: config }));
+                  }
+                  setLostSecrets((prev) => {
+                    const copy = { ...prev };
+                    if (nextLost.length === 0) delete copy[pluginId];
+                    else copy[pluginId] = nextLost;
+                    return copy;
+                  });
+                }}
+                onPluginsReplaced={(nextPlugins) => setPlugins(nextPlugins)}
+                onAddToPlaylist={handleAddToPlaylist}
+                onCreateHookToken={handleCreateHookToken}
+                onError={reportError}
+              />
+            )}
+            {tab === 'automations' && (
+              <AutomationsView
+                settings={settings}
+                revision={revision}
+                activeIds={engineState.automations}
+                plugins={plugins}
+                onSaved={handleSettingsSaved}
+                onError={reportError}
+              />
+            )}
+            {tab === 'walls' && (
+              <WallsView walls={walls} firmware={firmware} onWallsChanged={setWalls} onError={reportError} />
+            )}
+            {tab === 'settings' && (
+              <SettingsView
+                settings={settings}
+                revision={revision}
+                plugins={plugins}
+                media={media}
+                initialSubTab={settingsSubTab}
+                prefillToken={prefillToken}
+                onClearPrefill={clearPrefill}
+                onSaved={handleSettingsSaved}
+                onDisplayUpdated={handleDisplayUpdated}
+                onUploadMedia={handleUploadMedia}
+                onMediaChanged={setMedia}
+                onError={reportError}
+              />
+            )}
+          </>
+        )}
+      </div>
+
+      <nav className="bottom-nav" aria-label="Mobile navigation">
+        {navItems.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            className={`bottom-tab${tab === item.id ? ' active' : ''}`}
+            aria-current={tab === item.id ? 'page' : undefined}
+            onClick={() => {
+              setBanner(null);
+              setTab(item.id);
+            }}
+          >
+            <Icon name={item.icon} size={18} />
+            <span>{item.label}</span>
+            {item.id === 'walls' && pendingWalls > 0 && <span className="nav-badge">{pendingWalls}</span>}
+          </button>
+        ))}
+      </nav>
+    </div>
+  );
+}
