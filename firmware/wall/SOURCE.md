@@ -16,13 +16,13 @@ and `version.py`.
 | File | Change |
 |---|---|
 | `feed.*` | Packed pictures (`R`), clock style (`C`), server proof (`A`), key (`K`), sealed commands (`S`), a checked tag after every message of a signed stream (`M`); all state starts again with each connection |
-| `sign.*`, `sha.cpp` | New. HMAC-SHA256 over mbedTLS's SHA-256, also piece by piece for the stream tags; request signing, connection keys |
-| `rules.h` | New. What the wall decides about keys, updates, and found servers, apart from the chip so that it can be tested |
+| `sign.*`, `sha.cpp` | New. HMAC-SHA256 over mbedTLS's SHA-256, also piece by piece for the stream tags; request signing, connection keys, and the hash of a downloaded update, which fails as a whole when any step of it fails |
+| `rules.h` | New. What the wall decides about keys, updates, found servers, and when to close a link or report on it, apart from the chip so that it can be tested |
 | `discovery.*`, `net.*` | New. One mDNS question and its answer, and small HTTP requests next to the stream. Not named `mdns.h`, which the chip's own software already has |
 | `button.h` | New. Short, double, and long presses |
 | `main.cpp` | Discovery, the signed connection, button reports, more in `/alive`, clearer words for what is wrong |
 | `store.*` | The wall's key in NVS |
-| `ota.*` | Upstream's `update.*`, renamed because `update.h` hides Arduino's `Update.h` on disks that ignore case (macOS, Windows). The download host, port, and path are passed in, so that the request can be signed and reaches the wall port; the trial reports when it has passed; the chip's answer and its update record are both read, firmware marked new or pending is on trial, and a trial state that cannot be read blocks keys and updates |
+| `ota.*` | Upstream's `update.*`, renamed because `update.h` hides Arduino's `Update.h` on disks that ignore case (macOS, Windows). The download host, port, and path are passed in, so that the request can be signed and reaches the wall port; the trial reports when it has passed; the chip's answer and its update record are both read, firmware marked new or pending is on trial, and a trial state that cannot be read blocks keys and updates; the download is hashed through `sign.*` |
 | `portal.*`, `page.html` | `Flightdeck-Setup`, server address optional, a found server to confirm, "Pair with the server again" |
 | `screens.*`, `words.*` | Date and 24-hour clock, status lines, the reason for a Wi-Fi drop in words |
 | `test/host.cpp` | Follows the new screen functions |

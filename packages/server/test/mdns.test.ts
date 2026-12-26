@@ -273,16 +273,16 @@ describe('buildReply for a legacy unicast query', () => {
     expect(buildReply(query, service, [], { legacy: true, from: '192.168.1.2' })).toBeUndefined();
   });
 
-  it('omits the A record of a multicast reply when there are no addresses', () => {
+  it('builds no multicast reply for a querier on another subnet or when there is no interface', () => {
     const query = parseQuery(encodeQuery(serviceName, typePtr)) as MdnsQuery;
-    const packet = buildReply(query, service, [], { legacy: false, from: '192.168.1.2' });
-    expect(readReply(packet as Buffer).records.map((record) => record.type)).toEqual([
-      typePtr,
-      typeSrv,
-      typeTxt,
-    ]);
     const hostQuery = parseQuery(encodeQuery(hostName, typeA)) as MdnsQuery;
-    expect(buildReply(hostQuery, service, [], { legacy: false, from: '192.168.1.2' })).toBeUndefined();
+    for (const asked of [query, hostQuery]) {
+      expect(buildReply(asked, service, [lab, home], { legacy: false, from: '172.16.0.4' })).toBeUndefined();
+      expect(buildReply(asked, service, [lab], { legacy: false, from: '192.168.1.2' })).toBeUndefined();
+      expect(buildReply(asked, service, [], { legacy: false, from: '192.168.1.2' })).toBeUndefined();
+    }
+    const packet = buildReply(query, service, [lab, home], { legacy: false, from: '192.168.1.2' });
+    expect(addressIn(readReply(packet as Buffer))).toBe(home.address);
   });
 
   it('announces only on the address the wall server listens on', () => {
@@ -635,6 +635,43 @@ describe('MdnsAdvertiser', () => {
     const query = encodeQuery(serviceName, typePtr);
     socket.emit('message', query, { address: '8.8.8.8', port: 40_000 });
     socket.emit('message', query, { address: '8.8.8.8', port: mdnsPort });
+    socket.emit('message', query, { address: '192.168.1.50', port: mdnsPort });
+    await vi.waitFor(() => expect(events).toContain('sent'));
+    expect(events).toEqual([`via ${home.address}`, `send ${mdnsGroup}:${mdnsPort} ttl 120`, 'sent']);
+  });
+
+  it('sends nothing to the group for a querier whose subnet none of its interfaces is on', async () => {
+    const { events, join } = fakeMulticast();
+    const running = advertiser({ multicast: true, interfaces: () => [lab, home] });
+    await running.start();
+    const socket = join.mock.contexts[0] as Socket;
+    await vi.waitFor(() => expect(events).toHaveLength(burst(120).length));
+    events.length = 0;
+    const query = encodeQuery(serviceName, typePtr);
+    socket.emit('message', query, { address: '172.16.0.4', port: mdnsPort });
+    socket.emit('message', query, { address: '192.168.77.5', port: mdnsPort });
+    socket.emit('message', query, { address: '172.16.0.4', port: 40_000 });
+    socket.emit('message', query, { address: '10.1.200.4', port: mdnsPort });
+    await vi.waitFor(() => expect(events).toContain('sent'));
+    await new Promise((done) => setTimeout(done, 20));
+    expect(events).toEqual([`via ${lab.address}`, `send ${mdnsGroup}:${mdnsPort} ttl 120`, 'sent']);
+  });
+
+  it('sends nothing to the group while no interface is left', async () => {
+    const { events, join } = fakeMulticast();
+    const present: MdnsInterface[] = [home];
+    const running = advertiser({ multicast: true, interfaces: () => present });
+    await running.start();
+    const socket = join.mock.contexts[0] as Socket;
+    await vi.waitFor(() => expect(events).toContain('sent'));
+    events.length = 0;
+    const query = encodeQuery(serviceName, typePtr);
+    present.length = 0;
+    socket.emit('message', query, { address: '192.168.1.50', port: mdnsPort });
+    socket.emit('message', query, { address: '192.168.1.50', port: 40_000 });
+    await new Promise((done) => setTimeout(done, 20));
+    expect(events).toEqual([]);
+    present.push(home);
     socket.emit('message', query, { address: '192.168.1.50', port: mdnsPort });
     await vi.waitFor(() => expect(events).toContain('sent'));
     expect(events).toEqual([`via ${home.address}`, `send ${mdnsGroup}:${mdnsPort} ttl 120`, 'sent']);

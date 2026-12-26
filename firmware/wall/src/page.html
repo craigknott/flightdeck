@@ -52,9 +52,9 @@ summary{padding:12px 0;color:var(--soft);cursor:pointer}
 </main>
 <script>
 const $=id=>document.getElementById(id);
-let nets=[], scan=0, poll=0, seen=false;
+let nets=[], scan=0, poll=0, seen=false, kept=null;
 const say=(text,kind="")=>{$("said").textContent=text;$("said").className=kind};
-const picked=()=>{const r=document.querySelector("input[name=net]:checked");return r?r.value==="other"?{name:$("other").value.trim(),other:true}:nets[+r.value]:null};
+const picked=()=>{const r=document.querySelector("input[name=net]:checked");return r?r.value==="other"?{name:$("other").value.trim(),other:true}:nets[+r.value]:kept};
 function choose(){const p=picked();$("otherBox").hidden=!(p&&p.other);$("passBox").hidden=!!(p&&p.open)}
 function row(value,name,note){
   const l=document.createElement("label"),i=document.createElement("input"),s=document.createElement("span"),n=document.createElement("small");
@@ -71,12 +71,12 @@ async function look(again){
       nets=d.networks.sort((a,b)=>b.signal-a.signal);
       $("list").replaceChildren(...nets.map((n,i)=>row(i,n.name,(n.open?"No password, ":"")+(n.signal>-60?"strong":n.signal>-75?"good":"weak"))),row("other","Another network",""));
       if(was){const i=was.other?"other":nets.findIndex(n=>n.name===was.name),r=document.querySelector(`input[name=net][value="${i}"]`);if(r)r.checked=true}
-      choose();return;
+      kept=null;choose();return;
     }
   }catch(e){}
   scan=setTimeout(look,1500);
 }
-$("again").onclick=()=>{$("list").innerHTML='<p role="status">Looking for networks…</p>';look(true)};
+$("again").onclick=()=>{kept=picked();$("list").innerHTML='<p role="status">Looking for networks…</p>';look(true)};
 $("see").onchange=e=>$("pass").type=e.target.checked?"text":"password";
 async function watch(){
   try{

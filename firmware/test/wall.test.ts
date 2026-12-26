@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -26,7 +26,10 @@ import {
   buildUpstreamChecks,
   buildWallTools,
   checkDeviceSources,
-  shadowedChipHeaders,
+  chipHeaderList,
+  shadowedNames,
+  wallSource,
+  wallSourceNames,
   wallVersion,
 } from './build.ts';
 
@@ -428,7 +431,32 @@ describe('the rest of the firmware', () => {
   });
 
   it("names no file like a header of the chip's own software, whatever the case of its letters", () => {
-    expect(shadowedChipHeaders()).toEqual([]);
+    expect(shadowedNames(chipHeaderList(), wallSourceNames())).toEqual([]);
+    expect(shadowedNames(chipHeaderList(), ['update.h', 'MDNS.H', 'wifi.h', 'ota.h'])).toEqual([
+      'update.h',
+      'MDNS.H',
+      'wifi.h',
+    ]);
+  });
+
+  it('reads the list of chip headers the same with Windows line ends and stray spaces', () => {
+    const names = ['update.h', 'mdns.h', 'ota.h', 'Arduino.h'];
+    const found = ['update.h', 'mdns.h', 'Arduino.h'];
+    expect(shadowedNames('Update.h\nmdns.h\nArduino.h\n', names)).toEqual(found);
+    expect(shadowedNames('Update.h\r\nmdns.h\r\nArduino.h\r\n', names)).toEqual(found);
+    expect(shadowedNames(' Update.h \r\n\r\n\tmdns.h\r\nArduino.h', names)).toEqual(found);
+    expect(shadowedNames(chipHeaderList().replaceAll('\n', '\r\n'), ['update.h', 'mdns.h'])).toEqual([
+      'update.h',
+      'mdns.h',
+    ]);
+    expect(shadowedNames('\r\n', ['', 'ota.h'])).toEqual([]);
+  });
+
+  it('hashes only through the checked helpers, so no failed hash goes unnoticed', () => {
+    const direct = wallSourceNames()
+      .filter((name) => /\.(cpp|h)$/.test(name) && name !== 'sha.cpp')
+      .filter((name) => wallSource(name).includes('mbedtls_sha256'));
+    expect(direct).toEqual([]);
   });
 
   it('compiles every source file as C++11 against the Arduino interfaces that it uses', () => {
@@ -438,6 +466,39 @@ describe('the rest of the firmware', () => {
     );
     expect(checked.length).toBeGreaterThanOrEqual(13);
   }, 120_000);
+});
+
+describe('the hash of a downloaded update', () => {
+  const pieces = [randomBytes(1), randomBytes(200), randomBytes(64), Buffer.alloc(0), randomBytes(33)];
+  const words = pieces.map((piece) => piece.toString('hex'));
+  const right = createHash('sha256').update(Buffer.concat(pieces)).digest('hex');
+  const digest = (failAt: number, expected: string, data: readonly string[] = words) =>
+    run(['digest', String(failAt), expected, ...data]);
+  const steps = 2 + pieces.length;
+
+  it('matches only the right hash, written as the offer writes it', () => {
+    expect(digest(-1, right)).toBe(`1 ${pieces.length} 1 ${steps}`);
+    expect(digest(-1, right.toUpperCase()).split(' ')[2]).toBe('0');
+    expect(digest(-1, right.slice(0, 62)).split(' ')[2]).toBe('0');
+    expect(digest(-1, `${right}00`).split(' ')[2]).toBe('0');
+    expect(digest(-1, '0'.repeat(64)).split(' ')[2]).toBe('0');
+    expect(digest(-1, right, words.slice(1)).split(' ')[2]).toBe('0');
+    const empty = createHash('sha256').update('').digest('hex');
+    expect(digest(-1, empty, [])).toBe('1 0 1 2');
+  });
+
+  it('matches nothing when the hash fails at its start, at any piece, or at its end', () => {
+    const zero = '0'.repeat(64);
+    const ofZero = createHash('sha256').update(Buffer.alloc(32)).digest('hex');
+    for (let failAt = 0; failAt < steps; failAt++) {
+      const [started, added, matches] = digest(failAt, right).split(' ');
+      expect(started).toBe(failAt === 0 ? '0' : '1');
+      expect(added).toBe(String(Math.max(0, Math.min(failAt - 1, pieces.length))));
+      expect(matches).toBe('0');
+      for (const forged of [zero, ofZero]) expect(digest(failAt, forged).split(' ')[2]).toBe('0');
+    }
+    expect(digest(steps, right).split(' ')[2]).toBe('1');
+  });
 });
 
 describe('what the wall decides by itself', () => {
@@ -546,6 +607,42 @@ describe('what the wall decides by itself', () => {
 
   it('looks for another server by itself only with a key, and without one asks the owner before it takes a found server', () => {
     expect(rows('found')).toEqual(['0 look=0 consent', '1 look=1 proof']);
+  });
+
+  it('closes a quiet or unproven link and reports only on a link that stays', () => {
+    const reports = rows('report');
+    expect(reports).toHaveLength(80);
+    for (const line of reports) {
+      const [bits = '', quiet = '', link, told] = line.split(' ');
+      const [signedIn, proven, idle, due] = [...bits].map((bit) => bit === '1');
+      const silent = Number(quiet) > 15_000;
+      const unproven = !silent && signedIn === true && proven !== true && Number(quiet) > 6000;
+      const expected = silent ? 'silent' : unproven ? 'unproven' : 'stays';
+      const tells =
+        expected === 'stays' && idle === true && due === true && (signedIn !== true || proven === true);
+      expect(`${bits} ${quiet} ${link ?? ''} ${told ?? ''}`).toBe(
+        `${bits} ${quiet} ${expected} ${tells ? 1 : 0}`,
+      );
+    }
+    expect(reports).toContain('1011 6001 unproven 0');
+    expect(reports).toContain('1011 6000 stays 0');
+    expect(reports).toContain('1111 6001 stays 1');
+    expect(reports).toContain('1111 15001 silent 0');
+    expect(reports).toContain('0011 15000 stays 1');
+    expect(reports).toContain('0011 15001 silent 0');
+    expect(reports).toContain('0001 0 stays 0');
+    expect(reports).toContain('0010 0 stays 0');
+  });
+
+  it('never reports on a link that it closes, whatever else is true', () => {
+    const after = rows('after');
+    expect(after).toHaveLength(48);
+    for (const line of after.filter((row) => !row.startsWith('stays ')))
+      expect(line.endsWith(' 0')).toBe(true);
+    expect(after).toContain('silent 0011 0');
+    expect(after).toContain('unproven 0011 0');
+    expect(after).toContain('unproven 1111 0');
+    expect(after).toContain('stays 0011 1');
   });
 
   it('keeps a server only on its proof, and without a key never one it did not save', () => {

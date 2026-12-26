@@ -3,10 +3,10 @@
 #include <Update.h>
 #include <esp_ota_ops.h>
 #include <esp_task_wdt.h>
-#include <mbedtls/sha256.h>
 #include <esp_partition.h>
 #include "panel.h"
 #include "screens.h"
+#include "sign.h"
 #include "store.h"
 #include "rules.h"
 #include "trial.h"
@@ -76,9 +76,8 @@ static bool install(const std::string& sha, uint32_t size, Canvas& c, const Stri
   if (!http.begin(net, host.c_str(), port, path) || http.GET() != 200 || http.getSize() != (int)size) { http.end(); return false; }
   if (!Update.begin(size)) { http.end(); return false; }
   static uint8_t buf[4096];
-  mbedtls_sha256_context h;
-  mbedtls_sha256_init(&h);
-  mbedtls_sha256_starts_ret(&h, 0);
+  Digest digest;
+  if (!digest.start()) { http.end(); Update.abort(); return false; }
   uint32_t got = 0, last = millis();
   int shown = -1;
   while (got < size && millis() - last < 15000) {
@@ -87,20 +86,15 @@ static bool install(const std::string& sha, uint32_t size, Canvas& c, const Stri
     if (!n) { if (!net.connected()) break; delay(2); continue; }
     int r = net.read(buf, min({n, sizeof buf, (size_t)(size - got)}));
     if (r <= 0) continue;
-    if (Update.write(buf, r) != (size_t)r) break;
-    mbedtls_sha256_update_ret(&h, buf, r);
+    if (!digest.add(buf, r) || Update.write(buf, r) != (size_t)r) break;
     got += r;
     last = millis();
     int percent = got * 100ull / size;
     if (percent != shown) { shown = percent; screenUpdate(c, percent); panelShow(c); }
   }
   http.end();
-  uint8_t sum[32];
-  char hex[65];
-  mbedtls_sha256_finish_ret(&h, sum);
-  mbedtls_sha256_free(&h);
-  for (int i = 0; i < 32; i++) sprintf(hex + i * 2, "%02x", sum[i]);
-  if (got != size || sha != hex) { Update.abort(); return false; }
+  bool right = digest.matches(sha.c_str());
+  if (got != size || !right) { Update.abort(); return false; }
   return Update.end();
 }
 

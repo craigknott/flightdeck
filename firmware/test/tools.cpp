@@ -10,6 +10,8 @@
 #include "sign.h"
 #include "words.h"
 
+extern long shaFailAt, shaOps;
+
 static Canvas canvas;
 
 static bool fromHex(const char* text, unsigned char* out, size_t n) {
@@ -105,10 +107,40 @@ int main(int count, char** words) {
     for (int keyed = 0; keyed < 2; keyed++) {
       std::printf("found %d look=%d %s\n", keyed, mayLook(keyed), foundNeeds(keyed) == NEEDS_PROOF ? "proof" : "consent");
     }
+    static const uint32_t quiets[] = {0, 6000, 6001, 15000, 15001};
+    static const char* links[] = {"stays", "silent", "unproven"};
+    for (int bits = 0; bits < 16; bits++) {
+      for (uint32_t quiet : quiets) {
+        bool signedIn = bits >> 3 & 1, proven = bits >> 2 & 1, idle = bits >> 1 & 1, due = bits & 1;
+        Link link = linkStep(signedIn, proven, quiet);
+        std::printf("report %d%d%d%d %u %s %d\n", signedIn, proven, idle, due, static_cast<unsigned>(quiet), links[link], mayReport(link, signedIn, proven, idle, due));
+      }
+    }
+    for (int link = 0; link < 3; link++) {
+      for (int bits = 0; bits < 16; bits++) {
+        std::printf("after %s %d%d%d%d %d\n", links[link], bits >> 3 & 1, bits >> 2 & 1, bits >> 1 & 1, bits & 1,
+                    mayReport(static_cast<Link>(link), bits >> 3 & 1, bits >> 2 & 1, bits >> 1 & 1, bits & 1));
+      }
+    }
     for (int bits = 0; bits < 64; bits++) {
       std::printf("knows %d%d%d%d%d%d %d\n", bits >> 5 & 1, bits >> 4 & 1, bits >> 3 & 1, bits >> 2 & 1, bits >> 1 & 1, bits & 1,
                   serverKnowsUs(bits >> 5 & 1, bits >> 4 & 1, bits >> 3 & 1, bits >> 2 & 1, bits >> 1 & 1, bits & 1));
     }
+    return 0;
+  }
+  if (what == "digest" && count >= 4) {
+    shaOps = 0;
+    shaFailAt = std::atol(words[2]);
+    Digest digest;
+    int started = digest.start(), added = 0;
+    for (int i = 4; i < count; i++) {
+      std::vector<unsigned char> piece(std::strlen(words[i]) / 2);
+      if (!fromHex(words[i], piece.data(), piece.size())) return 2;
+      std::vector<unsigned char> exact(piece);
+      added += digest.add(exact.data(), exact.size());
+    }
+    int matches = digest.matches(words[3]);
+    std::printf("%d %d %d %ld\n", started, added, matches, shaOps);
     return 0;
   }
   if (what == "sign" && count == 5 && fromHex(words[2], key, 32)) {

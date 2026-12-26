@@ -142,7 +142,7 @@ Type `RESTORE` when prompted. A matching `.sha256` sidecar file is required for 
 
 ## Tests without the board
 
-`pnpm test` compiles the parts of the firmware that do not need the chip (`feed`, `sign`, `mdns`, `button.h`,
+`pnpm test` compiles the parts of the firmware that do not need the chip (`feed`, `sign`, `discovery`, `rules.h`, `button.h`,
 `words`, `screens`, `canvas`) for your computer with address and undefined-behaviour checks, and runs them against the
 server's own code. A frozen copy of the 0.1.7 parser in `test/legacy-0.1.7/` proves that old walls still understand
 the stream. Every source file is also compiled as C++11 against small stand-ins for the Arduino headers in

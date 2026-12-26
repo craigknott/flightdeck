@@ -4,6 +4,7 @@
 enum Boot { SETTLED, TRYING, UNSURE };
 enum Lookup { ANSWERED, NO_ENTRY, NOT_OTA, FAILED };
 enum Found { NEEDS_PROOF, NEEDS_CONSENT };
+enum Link { LINK_STAYS, LINK_SILENT, LINK_UNPROVEN };
 enum Step { USE_ADDRESS, PROVE_LATER, ASK_OWNER, NO_SERVER_FOUND };
 
 constexpr uint32_t RECORD_BYTES = 32, RECORD_BLANK = 0xFFFFFFFFu, IMAGE_NEW = 0, IMAGE_PENDING = 1;
@@ -56,4 +57,16 @@ inline bool serverKnowsUs(bool signedIn, bool proven, bool styled, bool pending,
   if (signedIn) return proven;
   if (!atSaved) return false;
   return styled ? !pending : pictured;
+}
+
+constexpr uint32_t QUIET_MOST = 15000, PROOF_MOST = 6000;
+
+inline Link linkStep(bool signedIn, bool proven, uint32_t quiet) {
+  if (quiet > QUIET_MOST) return LINK_SILENT;
+  if (signedIn && !proven && quiet > PROOF_MOST) return LINK_UNPROVEN;
+  return LINK_STAYS;
+}
+
+inline bool mayReport(Link link, bool signedIn, bool proven, bool idle, bool due) {
+  return link == LINK_STAYS && idle && due && (!signedIn || proven);
 }

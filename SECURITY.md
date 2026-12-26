@@ -51,7 +51,7 @@ Flightdeck is designed to run on a trusted home network (optionally reached away
     Someone on the same LAN who spoofs such a wall's ID and IP could still observe its frames.
   - Signing gives authenticity, not secrecy: a LAN observer can still read frames in transit.
 - **Network discovery:** The server announces `_flightdeck._tcp` and its wall port by mDNS on private interfaces only,
-  and answers direct queries only from its own subnets. Turn it off with `--no-mdns` or `FLIGHTDECK_MDNS=0`. An mDNS
+  and answers queries only from its own subnets, on the interface of that subnet and no other. Turn it off with `--no-mdns` or `FLIGHTDECK_MDNS=0`. An mDNS
   answer proves nothing, so setup never writes a found address over a typed one. A wall with a key saves a found
   address only after the server proved the key. A wall without a key looks only during setup and saves a found
   address only after the owner confirmed it on the setup page; it takes a key and firmware only from its saved

@@ -351,9 +351,10 @@ static void runLive() {
       }
     }
     if (pressed != NO_PRESS) { tellButton(pressed); pressed = NO_PRESS; }
-    if (now - lastData > 15000) dropFeed();
-    else if (signedIn && !feed.proven && now - lastData > 6000) { if (serving == saved.server) trouble = UNPAIRED; dropFeed(); }
-    if (!n && (signedIn ? feed.proven : true) && (lastTold ? now - lastTold > 5 * MINUTE : now - opened > 3000)) { lastTold = now ? now : 1; tellServer(); }
+    Link link = linkStep(signedIn, feed.proven, now - lastData);
+    if (link != LINK_STAYS) { if (link == LINK_UNPROVEN && serving == saved.server) trouble = UNPAIRED; dropFeed(); return; }
+    bool due = lastTold ? now - lastTold > 5 * MINUTE : now - opened > 3000;
+    if (mayReport(link, signedIn, feed.proven, !n, due)) { lastTold = now ? now : 1; tellServer(); }
     if (!n) delay(2);
     return;
   }

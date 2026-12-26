@@ -17,6 +17,12 @@ function part(): Part {
   made.replaceChildren = (...parts: Part[]) => {
     made.children = parts;
   };
+  Object.defineProperty(made, 'innerHTML', {
+    get: () => '',
+    set: () => {
+      made.children = [];
+    },
+  });
   return made;
 }
 
@@ -167,6 +173,71 @@ describe('the setup page', () => {
     expect(page.byId('go').disabled).toBe(false);
     expect(page.byId('go').textContent).toBe('Use this server');
     expect(page.byId('server').value).toBe('192.168.1.20:8772');
+    expect(page.radios().map((radio) => radio.checked === true)).toEqual([true, false]);
+    await page.press('form', 'onsubmit');
+    expect(page.joins()[1]).toEqual({
+      ssid: 'Home',
+      pass: 'secret',
+      server: '192.168.1.20:8772',
+      fresh: '0',
+    });
+  });
+
+  it('keeps the chosen network while the list is empty for a new look', async () => {
+    let state: Reply = { body: { state: 'joining', text: '' } };
+    let scan = networks();
+    const page = await joining(
+      () => state,
+      () => scan,
+    );
+    await page.press('form', 'onsubmit');
+    scan = networks({ ready: false, networks: [] });
+    await page.press('again', 'onclick');
+    expect(page.radios()).toEqual([]);
+    state = { body: { state: 'found', text: '192.168.1.20:8772' } };
+    await page.later();
+    expect(page.radios()).toEqual([]);
+    expect(page.byId('go').textContent).toBe('Use this server');
+    await page.press('again', 'onclick');
+    await page.press('form', 'onsubmit');
+    expect(page.byId('said').textContent).not.toBe('Choose a network first.');
+    expect(page.joins()[1]).toEqual({
+      ssid: 'Home',
+      pass: 'secret',
+      server: '192.168.1.20:8772',
+      fresh: '0',
+    });
+  });
+
+  it('keeps a typed network name through a new look and drops a network that is gone', async () => {
+    let scan = networks();
+    const page = await joining(
+      () => ({ body: { state: 'joining', text: '' } }),
+      () => scan,
+    );
+    const [, other] = page.radios();
+    const [first] = page.radios();
+    if (!first || !other) throw new Error('The page listed no network.');
+    first.checked = false;
+    other.checked = true;
+    page.byId('other').value = ' Hidden ';
+    scan = networks({ ready: false, networks: [] });
+    await page.press('again', 'onclick');
+    await page.press('form', 'onsubmit');
+    expect(page.joins()[0]).toMatchObject({ ssid: 'Hidden' });
+    scan = networks();
+    await page.press('again', 'onclick');
+    expect(page.radios().map((radio) => radio.checked === true)).toEqual([false, true]);
+    const [home] = page.radios();
+    const [, typed] = page.radios();
+    if (!home || !typed) throw new Error('The page listed no network.');
+    typed.checked = false;
+    home.checked = true;
+    scan = networks({ networks: [{ name: 'Elsewhere', signal: -40, open: true }] });
+    await page.press('again', 'onclick');
+    expect(page.radios().map((radio) => radio.checked === true)).toEqual([false, false]);
+    await page.press('form', 'onsubmit');
+    expect(page.byId('said').textContent).toBe('Choose a network first.');
   });
 
   it('stops asking for networks once the owner joins', async () => {

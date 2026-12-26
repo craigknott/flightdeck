@@ -59,14 +59,26 @@ export function wallVersion(): string {
   return readFileSync(wall('VERSION'), 'utf8').trim();
 }
 
-export function shadowedChipHeaders(): string[] {
+export function chipHeaderList(): string {
+  return readFileSync(ours('chip-headers.txt'), 'utf8');
+}
+
+export function shadowedNames(list: string, names: readonly string[]): string[] {
   const taken = new Set(
-    readFileSync(ours('chip-headers.txt'), 'utf8')
-      .split('\n')
-      .filter(Boolean)
-      .map((name) => name.toLowerCase()),
+    list
+      .split(/\r?\n/)
+      .map((name) => name.trim().toLowerCase())
+      .filter(Boolean),
   );
-  return readdirSync(wall('src')).filter((name) => taken.has(name.toLowerCase()));
+  return names.filter((name) => taken.has(name.toLowerCase()));
+}
+
+export function wallSourceNames(): string[] {
+  return readdirSync(wall('src'));
+}
+
+export function wallSource(name: string): string {
+  return readFileSync(wall('src', name), 'utf8');
 }
 
 export function checkDeviceSources(folder: string): string[] {

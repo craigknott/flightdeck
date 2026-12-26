@@ -299,9 +299,6 @@ function interfaceOnLink(interfaces: readonly MdnsInterface[], from: string): Md
   });
 }
 
-const interfaceFor = (interfaces: readonly MdnsInterface[], from: string): MdnsInterface | undefined =>
-  interfaceOnLink(interfaces, from) ?? interfaces[0];
-
 export function buildReply(
   query: MdnsQuery,
   service: MdnsService,
@@ -314,9 +311,9 @@ export function buildReply(
   const additionalKinds = new Set(
     wanted.flatMap((entry) => entry.additionals).filter((kind) => !answerKinds.has(kind)),
   );
-  const via = legacy ? interfaceOnLink(interfaces, from) : interfaceFor(interfaces, from);
-  if (legacy && !via) return undefined;
-  const records = recordsFor(service, via?.address);
+  const via = interfaceOnLink(interfaces, from);
+  if (!via) return undefined;
+  const records = recordsFor(service, via.address);
   const pick = (kinds: ReadonlySet<RecordKind>) => [...kinds].flatMap((kind) => records[kind] ?? []);
   const answers = pick(answerKinds);
   if (answers.length === 0) return undefined;
@@ -505,7 +502,7 @@ export class MdnsAdvertiser {
     }
   }
 
-  #multicast(packet: Buffer, via: string | undefined): void {
+  #multicast(packet: Buffer, via: string): void {
     this.#outbox = this.#outbox.then(
       () =>
         new Promise<void>((resolve) => {
@@ -520,7 +517,7 @@ export class MdnsAdvertiser {
           };
           socket.once('close', done);
           try {
-            if (via !== undefined) socket.setMulticastInterface(via);
+            socket.setMulticastInterface(via);
             socket.send(packet, mdnsPort, mdnsGroup, done);
           } catch {
             done();
@@ -535,10 +532,12 @@ export class MdnsAdvertiser {
     if (!query) return;
     const interfaces = this.#interfaces();
     const legacy = from.port !== mdnsPort;
-    const reply = buildReply(query, this.#options.service, interfaces, { legacy, from: from.address });
+    const via = interfaceOnLink(interfaces, from.address);
+    if (!via) return;
+    const reply = buildReply(query, this.#options.service, [via], { legacy, from: from.address });
     if (!reply || !this.#allowReply()) return;
     if (!legacy) {
-      this.#multicast(reply, interfaceFor(interfaces, from.address)?.address);
+      this.#multicast(reply, via.address);
       return;
     }
     try {

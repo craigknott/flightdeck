@@ -63,3 +63,13 @@ bool sessionKeys(const uint8_t key[KEY_BYTES], const char* id, const char* nonce
   n = snprintf(text, sizeof text, "session\n%s\n%s\n%s", id, nonce, wallNonce);
   return hmac(key, (const uint8_t*)text, n, session);
 }
+
+bool Digest::matches(const char* hex) {
+  uint8_t sum[32];
+  char text[65];
+  bool ended = shaEnd(sum);
+  toHex(sum, 32, text);
+  bool right = good && ended && strlen(hex) == 64 && memcmp(text, hex, 64) == 0;
+  good = false;
+  return right;
+}
