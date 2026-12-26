@@ -586,8 +586,18 @@ describe('secrets, revisions, hooks, and previews', () => {
     expect(running.deck.access.trustsWall('0a1b2c', '192.168.1.236')).toBe(true);
     expect(running.deck.access.trustsWall('0a1b2c', '192.168.1.99')).toBe(false);
 
+    const dismissed = await customRequest(
+      running.apiPort,
+      'POST',
+      '/api/walls/0a1b2c/dismiss',
+      sameOriginHeaders(),
+    );
+    expect(dismissed.status).toBe(200);
+    expect(running.deck.access.trustsWall('0a1b2c', '192.168.1.236')).toBe(true);
+
     const removed = await customRequest(running.apiPort, 'DELETE', '/api/walls/0a1b2c', sameOriginHeaders());
     expect(removed.status).toBe(200);
+    expect(running.deck.access.wall('0a1b2c')).toBeUndefined();
 
     const samplePng = await sharp({
       create: { width: 16, height: 16, channels: 4, background: { r: 255, g: 0, b: 0, alpha: 1 } },

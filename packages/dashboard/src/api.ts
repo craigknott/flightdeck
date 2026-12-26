@@ -250,6 +250,11 @@ export const updateWall = (
 ): Promise<{ readonly ok: true; readonly walls: readonly WallInfo[] }> =>
   request(`/api/walls/${encodeURIComponent(id)}`, { method: 'PATCH', body: change });
 
+export const dismissWall = (
+  id: string,
+): Promise<{ readonly ok: true; readonly walls: readonly WallInfo[] }> =>
+  request(`/api/walls/${encodeURIComponent(id)}/dismiss`, { method: 'POST' });
+
 export const removeWall = (id: string): Promise<{ readonly ok: true; readonly walls: readonly WallInfo[] }> =>
   request(`/api/walls/${encodeURIComponent(id)}`, { method: 'DELETE' });
 

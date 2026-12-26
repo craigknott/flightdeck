@@ -488,7 +488,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     await erased.close();
   }, 30_000);
 
-  it('keeps the record and the key of a wall when the owner dismisses a connection that came without that key', async () => {
+  it('keeps the record and the key of a wall when the owner dismisses a connection that came without that key, and still removes the wall when asked to', async () => {
     running = await start();
     const { deck } = running;
     const keys = () => JSON.parse(readFileSync(join(dataDir, 'secrets.json'), 'utf8')) as unknown;
@@ -509,7 +509,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     const unsigned = await copy.open();
     await unsigned.until(() => unsigned.of('F').length === 1);
     expect(deck.hub.list()[0]).toMatchObject({ approved: false, lostKey: true });
-    deck.removeWall(id);
+    deck.dismissWall(id);
     await unsigned.until(() => unsigned.ended);
     expect(deck.access.wall(id)).toMatchObject({ name: 'Office', secured: true });
     expect(keys()).toEqual(held);
@@ -519,9 +519,17 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     await back.until(() => back.heard.length > 0);
     expect(back.heard[0]?.body.equals(wall.proof ?? Buffer.alloc(0))).toBe(true);
     expect(deck.hub.list()[0]).toMatchObject({ approved: true, secured: true, connected: true });
+    deck.dismissWall(id);
+    await pause(30);
+    expect(back.ended).toBe(false);
+    expect(deck.hub.list()[0]).toMatchObject({ approved: true, secured: true, connected: true });
     await back.close();
     await pause(30);
+    const waiting = await copy.open();
+    await waiting.until(() => waiting.of('F').length === 1);
+    expect(deck.hub.list()[0]).toMatchObject({ approved: false, lostKey: true });
     deck.removeWall(id);
+    await waiting.until(() => waiting.ended);
     expect(deck.access.wall(id)).toBeUndefined();
     expect(keys()).toEqual({});
   }, 30_000);

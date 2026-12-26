@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ApiError, approveWall, removeWall, updateWall } from '../api.ts';
+import { ApiError, approveWall, dismissWall, removeWall, updateWall } from '../api.ts';
 import { Icon } from '../components/Icon.tsx';
 import type { FirmwareStatus, WallInfo } from '../types.ts';
 
@@ -102,6 +102,19 @@ export function WallsView({ walls, firmware, onWallsChanged, onRefresh, onError 
     }
   };
 
+  const handleDismiss = async (wall: WallInfo) => {
+    setBusyId(wall.id);
+    try {
+      const res = await dismissWall(wall.id);
+      onWallsChanged(res.walls);
+    } catch (cause) {
+      if (cause instanceof ApiError) onError(cause.message, cause.status);
+      else onError('Could not dismiss wall.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleRemove = async (wall: WallInfo) => {
     setBusyId(wall.id);
     try {
@@ -185,12 +198,22 @@ export function WallsView({ walls, firmware, onWallsChanged, onRefresh, onError 
                     </button>
                     <button
                       type="button"
-                      className="btn btn-danger"
+                      className="btn"
                       disabled={busyId === wall.id}
-                      onClick={() => void handleRemove(wall)}
+                      onClick={() => void handleDismiss(wall)}
                     >
                       Dismiss
                     </button>
+                    {wall.moved && (
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        disabled={busyId === wall.id}
+                        onClick={() => void handleRemove(wall)}
+                      >
+                        Remove wall
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>

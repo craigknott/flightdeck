@@ -360,7 +360,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
 
   dismiss(id: string): void {
     const known = this.known.get(id);
-    if (!known || known.verified) return;
+    if (!known || known.approved) return;
     known.link?.close();
     this.known.delete(id);
     this.emit('changed');

@@ -178,10 +178,11 @@ key. A wall whose server lost the key shows "Not paired": hold its button for th
 server again** on the setup page. The page ticks that box by itself only when the server said that it holds no key for
 the wall, or when its server is silent and another one said so. After a refused signature or a proof that did not come, you
 tick it yourself, so that a passing fault cannot cost a key that still works. The wall forgets its key only once the
-server you gave it has answered. Removing a wall in the dashboard tells it to forget its key. While a connection
-without a signature waits for approval under the ID of a wall that has a key, **Dismiss** only ends that connection:
-the wall's record and key stay, so the real wall signs in again, and you remove the wall from the list of approved
-walls once that connection is gone.
+server you gave it has answered. Removing a wall in the dashboard tells it to forget its key. A connection that
+waits for approval has two buttons when it came under the ID of a wall you approved before: **Dismiss** only ends
+that connection, so the wall's record and key stay and the real wall signs in again; **Remove wall** deletes the record
+and the key. They are two requests (`POST /api/walls/<id>/dismiss` and `DELETE /api/walls/<id>`), so a connection
+without a signature can neither cost a wall its key nor keep you from removing it.
 
 A Flightdeck server from before this version does not know these keys. Started once on the same data folder, it
 deletes them from `secrets.json` and drops the mark that a wall has signed. Each wall with a key then shows "Not

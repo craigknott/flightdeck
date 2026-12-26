@@ -929,6 +929,13 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
     return c.json({ ok: true, walls: deck.hub.list() });
   });
 
+  app.post('/api/walls/:id/dismiss', (c) => {
+    requireCaller(c, 'owner');
+    const id = wallId.parse(c.req.param('id'));
+    deck.dismissWall(id);
+    return c.json({ ok: true, walls: deck.hub.list() });
+  });
+
   app.delete('/api/walls/:id', (c) => {
     requireCaller(c, 'owner');
     const id = wallId.parse(c.req.param('id'));
