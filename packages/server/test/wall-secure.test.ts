@@ -440,6 +440,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     });
     await erased.close();
   }, 30_000);
+
   it('keeps the key it just gave when the owner approves the same wall again, before and after the wall went away', async () => {
     running = await start();
     const { deck } = running;
@@ -488,6 +489,36 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     await again.until(() => again.of('K').length === 1);
     expect(again.of('K')[0]?.equals(first.of('K')[0] ?? Buffer.alloc(0))).toBe(false);
     await again.close();
+  }, 30_000);
+
+  it('gives no key to whoever sits at the old address when the owner approves a wall that lost its key at another address', async () => {
+    running = await start();
+    const { deck } = running;
+    const keys = () => JSON.parse(readFileSync(join(dataDir, 'secrets.json'), 'utf8')) as unknown;
+    const wall = new SimWall(running.wallPort, id, '0.2.0');
+    const first = await wall.open(caps);
+    await first.until(() => first.of('F').length + first.of('R').length === 1);
+    deck.approveWall(id, 'Office');
+    await first.until(() => first.of('K').length === 1);
+    wall.key = first.of('K')[0];
+    await first.close();
+    const signed = await wall.open(caps);
+    await signed.until(() => signed.heard.length > 0);
+    await signed.close();
+    await pause(30);
+    expect(deck.access.wall(id)).toMatchObject({ secured: true, address: '127.0.0.1' });
+
+    const stranger = new SimWall(running.wallPort, id, '0.2.0');
+    const waiting = await stranger.open(caps);
+    await waiting.until(() => waiting.of('C').length === 1);
+    expect(deck.hub.list()[0]).toMatchObject({ approved: false, lostKey: true });
+    deck.approveWall(id, 'Office', '192.168.7.99');
+    await pause(60);
+    expect(waiting.of('K')).toEqual([]);
+    expect(deck.hub.list()[0]).toMatchObject({ approved: false, moved: true });
+    expect(keys()).toEqual({});
+    expect(deck.access.wall(id)).toMatchObject({ secured: false, address: '192.168.7.99' });
+    expect((await rawGet(running.wallPort, `/challenge?id=${id}`)).status).toBe(404);
   }, 30_000);
 
   it('gives no key to a wall approved for any address until the owner approves the address it connects from', async () => {

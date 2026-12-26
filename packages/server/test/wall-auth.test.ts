@@ -518,13 +518,18 @@ describe('a wall that can hold a key', () => {
   });
 
   it('loses its connection at once when its key is reset while it is connected', () => {
-    const { enrol, signIn, hub, access } = setUp();
+    const { enrol, signIn, hub, access, book } = setUp();
     enrol();
-    const { wall } = signIn();
+    const { wall, keys } = signIn();
+    const alive = (count: number) => signTarget(keys.session, `/alive?id=0a1b2c&c=${count}`);
+    expect(hub.signedBy(id, alive(1))).toBe('/alive?id=0a1b2c&c=1');
     hub.resetKey(id);
     expect(wall.closed).toBe(1);
-    expect(access.wall(id)?.secured).toBe(false);
-    expect(hub.signedBy(id, '/alive?id=0a1b2c&c=1&sig=' + '0'.repeat(64))).toBeUndefined();
+    expect(hub.signedBy(id, alive(2))).toBeUndefined();
+    expect(book.has(id)).toBe(false);
+    expect(hub.challenge(id)).toBeUndefined();
+    expect(access.wall(id)?.secured).toBe(true);
+    expect(hub.secures(id)).toBe(true);
   });
 
   it('is told to forget its key when the owner removes it, and the server forgets it too', () => {

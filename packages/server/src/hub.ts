@@ -341,7 +341,6 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (known) known.keyed = false;
     this.sessions.delete(id);
     this.options.keys?.set(id, undefined);
-    this.options.access.secureWall(id, false);
   }
 
   private forget(id: string): boolean {
