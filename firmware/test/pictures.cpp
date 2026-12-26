@@ -85,10 +85,10 @@ static void runOnce(const std::vector<std::vector<unsigned char>>& streams, FILE
       sessions, broken, feed.pictures, feed.epoch, static_cast<int>(feed.zone), feed.light,
       offer ? "true" : "false", version.c_str(), sha.c_str(), bytes);
 #ifndef LEGACY
-  char key[65];
-  toHex(feed.key, 32, key);
+  char key[65] = "";
+  if (keys) toHex(feed.key, 32, key);
   std::printf(",\"style\":%d,\"keys\":%d,\"forgets\":%d,\"offers\":%d,\"proven\":%d,\"key\":\"%s\"", feed.style, keys, forgets, offers, proven,
-              keys ? key : "");
+              key);
   std::printf(",\"shaOps\":%ld", shaOps);
 #endif
   std::printf(",\"each\":[%s]}\n", each.c_str());
@@ -118,7 +118,10 @@ int main(int count, char** words) {
     long start = 0, end = -1;
     char extra = 0;
     if (std::sscanf(range, "%ld:%ld%c", &start, &end, &extra) != 2 || start < 0 || end < start) return 2;
-    for (long fail = start; fail <= end; fail++) runOnce(streams, out, seed, keyed, proof, session, fail);
+    for (long fail = start;; fail++) {
+      runOnce(streams, out, seed, keyed, proof, session, fail);
+      if (fail == end) break;
+    }
     std::fclose(out);
     return 0;
   }
