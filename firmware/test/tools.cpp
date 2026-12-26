@@ -1,0 +1,144 @@
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include "button.h"
+#include "mdns.h"
+#include "screens.h"
+#include "sign.h"
+#include "words.h"
+
+static Canvas canvas;
+
+static bool fromHex(const char* text, unsigned char* out, size_t n) {
+  if (std::strlen(text) != n * 2) return false;
+  for (size_t i = 0; i < n; i++) {
+    unsigned value = 0;
+    if (std::sscanf(text + i * 2, "%2x", &value) != 1) return false;
+    out[i] = static_cast<unsigned char>(value);
+  }
+  return true;
+}
+
+static std::vector<unsigned char> input() {
+  std::vector<unsigned char> all;
+  unsigned char part[4096];
+  for (size_t got; (got = std::fread(part, 1, sizeof part, stdin)) > 0;) all.insert(all.end(), part, part + got);
+  return all;
+}
+
+static void save(const std::string& folder, const char* name) {
+  FILE* out = std::fopen((folder + "/" + name + ".raw").c_str(), "wb");
+  if (!out) std::exit(2);
+  std::fwrite(canvas.px, 1, sizeof canvas.px, out);
+  std::fclose(out);
+}
+
+static const Font& fontOf(const std::string& name) { return name == "light" ? LIGHT : name == "semi" ? SEMI : name == "clock" ? CLOCK : SMALL; }
+
+int main(int count, char** words) {
+  std::string what = count > 1 ? words[1] : "";
+  unsigned char key[32], sum[32];
+  char hex[65];
+  if (what == "hmac" && count == 3 && fromHex(words[2], key, 32)) {
+    std::vector<unsigned char> text = input();
+    std::vector<unsigned char> exact(text);
+    if (!hmac(key, exact.data(), exact.size(), sum)) { std::puts("long"); return 0; }
+    toHex(sum, 32, hex);
+    std::puts(hex);
+    return 0;
+  }
+  if (what == "sign" && count == 5 && fromHex(words[2], key, 32)) {
+    size_t room = std::atoi(words[4]);
+    std::vector<char> target(room);
+    if (std::strlen(words[3]) >= room) return 2;
+    std::strcpy(target.data(), words[3]);
+    std::puts(signTarget(key, target.data(), room) ? target.data() : "long");
+    return 0;
+  }
+  if (what == "keys" && count == 6 && fromHex(words[2], key, 32)) {
+    unsigned char session[32];
+    char other[65];
+    if (!sessionKeys(key, words[3], words[4], words[5], sum, session)) { std::puts("bad"); return 0; }
+    toHex(sum, 32, hex);
+    toHex(session, 32, other);
+    std::printf("%s %s\n", hex, other);
+    return 0;
+  }
+  if (what == "question") {
+    unsigned char packet[MDNS_QUESTION_BYTES];
+    unsigned char tight[MDNS_QUESTION_BYTES - 1];
+    if (mdnsQuestion(tight, sizeof tight) != 0) return 3;
+    std::fwrite(packet, 1, mdnsQuestion(packet, sizeof packet), stdout);
+    return 0;
+  }
+  if (what == "answers") {
+    std::vector<unsigned char> all = input();
+    for (size_t at = 0; at + 2 <= all.size();) {
+      size_t length = all[at] | all[at + 1] << 8;
+      at += 2;
+      if (at + length > all.size()) return 2;
+      std::vector<unsigned char> exact(all.begin() + at, all.begin() + at + length);
+      at += length;
+      uint16_t port = 0;
+      std::printf("%d\n", mdnsAnswer(exact.data(), exact.size(), port) ? port : 0);
+    }
+    return 0;
+  }
+  if (what == "button") {
+    Button button;
+    unsigned at, down;
+    while (std::scanf("%u %u", &at, &down) == 2) {
+      Press press = button.step(down != 0, at);
+      if (press != NO_PRESS) std::printf("%u %s\n", at, press == SHORT_PRESS ? "short" : press == DOUBLE_PRESS ? "double" : "long");
+    }
+    return 0;
+  }
+  if (what == "dates") {
+    long long seconds;
+    char clock12[16], clock24[16], dayFirst[24], monthFirst[24];
+    while (std::scanf("%lld", &seconds) == 1) {
+      clockText(seconds, false, clock12, sizeof clock12);
+      clockText(seconds, true, clock24, sizeof clock24);
+      dateText(seconds, true, dayFirst, sizeof dayFirst);
+      dateText(seconds, false, monthFirst, sizeof monthFirst);
+      std::printf("%s|%s|%s|%s\n", clock12, clock24, dayFirst, monthFirst);
+    }
+    return 0;
+  }
+  if (what == "width" && count == 4) {
+    std::printf("%d\n", canvas.width(words[3], fontOf(words[2])));
+    return 0;
+  }
+  if (what == "trouble" && count == 3) {
+    std::puts(wifiTrouble(std::atoi(words[2])));
+    return 0;
+  }
+  if (what == "network" && count == 5) {
+    unsigned char a[4], b[4], mask[4];
+    if (!fromHex(words[2], a, 4) || !fromHex(words[3], b, 4) || !fromHex(words[4], mask, 4)) return 2;
+    std::puts(sameNetwork(a, b, mask) ? "same" : "other");
+    return 0;
+  }
+  if (what == "screens" && count == 3) {
+    std::string folder = words[2];
+    long long evening = 1798308300LL - 6 * 3600;
+    screenSetup(canvas, "Flightdeck-Setup", "48213907", "New here"); save(folder, "setup");
+    screenSetup(canvas, "Flightdeck-Setup", "00000000", "Scan again"); save(folder, "setup-again");
+    screenPhone(canvas, "192.168.4.1", false); save(folder, "phone");
+    screenPhone(canvas, "192.168.4.1", true); save(folder, "reading");
+    screenNote(canvas, "Looking", "for Flightdeck", "on Home Wi-Fi", AMBER); save(folder, "looking");
+    screenAway(canvas, evening, true, STYLE_24H | STYLE_DAY_FIRST, "Server unreachable", "", ""); save(folder, "away-24");
+    screenAway(canvas, evening, true, 0, "Wi-Fi down", "", ""); save(folder, "away-12");
+    screenAway(canvas, evening, true, STYLE_24H, "Waiting for approval", "", ""); save(folder, "away-approval");
+    screenAway(canvas, evening, true, 0, "Not paired: hold button", "", ""); save(folder, "away-unpaired");
+    screenAway(canvas, 0, false, 0, "Wi-Fi down", "Home Wi-Fi", wifiTrouble(201)); save(folder, "wifi");
+    screenAway(canvas, 0, false, 0, "No server", "192.168.1.20:8772", "Looking for Flightdeck"); save(folder, "server");
+    screenAway(canvas, 0, false, 0, "Not approved", "Approve this wall", "in Flightdeck"); save(folder, "approval");
+    screenAway(canvas, 0, false, 0, "Not paired", "Hold the button 3 s", "to pair it again"); save(folder, "unpaired");
+    screenUpdate(canvas, 62); save(folder, "update");
+    return 0;
+  }
+  return 2;
+}

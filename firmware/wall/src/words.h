@@ -11,3 +11,7 @@ std::string tidyHost(std::string s);                                      // " h
 // Answers a phone that asks for the address behind any name: ours. `out` needs 540 bytes. 0: nothing to say.
 size_t nameReply(const uint8_t* question, size_t n, uint8_t* out, const uint8_t ip[4]);
 bool readOffer(const char* s, std::string& version, std::string& sha, uint32_t& size);
+void clockText(int64_t localSeconds, bool hours24, char* out, size_t room);
+void dateText(int64_t localSeconds, bool dayFirst, char* out, size_t room);
+const char* wifiTrouble(int reason);
+bool sameNetwork(const uint8_t a[4], const uint8_t b[4], const uint8_t mask[4]);

@@ -3,18 +3,36 @@
 #include <cstring>
 #include <string>
 #include <vector>
-#include "../wall/src/feed.h"
-#include "../wall/src/words.h"
+#include "feed.h"
+#include "words.h"
 
 static Canvas canvas;
 
+#ifndef LEGACY
+static bool fromHex(const char* text, unsigned char* out, size_t n) {
+  if (std::strlen(text) != n * 2) return false;
+  for (size_t i = 0; i < n; i++) {
+    unsigned value = 0;
+    if (std::sscanf(text + i * 2, "%2x", &value) != 1) return false;
+    out[i] = static_cast<unsigned char>(value);
+  }
+  return true;
+}
+#endif
+
 int main(int count, char** words) {
-  if (count != 3) return 2;
+  if (count != 3 && count != 5) return 2;
   FILE* out = std::fopen(words[1], "wb");
   if (!out) return 2;
   std::srand(std::atoi(words[2]));
   Feed feed(canvas);
   canvas.clear();
+#ifndef LEGACY
+  unsigned char proof[32], session[32];
+  bool keyed = count == 5;
+  if (keyed && (!fromHex(words[3], proof, 32) || !fromHex(words[4], session, 32))) return 2;
+  int keys = 0, forgets = 0, offers = 0, proven = 0;
+#endif
   unsigned char size[4];
   int sessions = 0, broken = 0;
   while (std::fread(size, 1, sizeof size, stdin) == sizeof size) {
@@ -22,6 +40,9 @@ int main(int count, char** words) {
     std::vector<unsigned char> stream(length);
     if (std::fread(stream.data(), 1, length, stdin) != length) return 2;
     feed.restart();
+#ifndef LEGACY
+    if (keyed) feed.expect(proof, session);
+#endif
     sessions++;
     for (size_t begin = 0; begin < length;) {
       size_t piece = 1 + std::rand() % (std::rand() % 2 ? 2048 : 7);
@@ -38,8 +59,18 @@ int main(int count, char** words) {
         }
         at += used;
         if (feed.pictures != before) std::fwrite(canvas.px, 1, sizeof canvas.px, out);
+#ifndef LEGACY
+        if (feed.gotKey) {
+          feed.gotKey = false;
+          if (feed.forget) forgets++; else keys++;
+        }
+        if (feed.gotOffer) { feed.gotOffer = false; offers++; }
+#endif
       }
     }
+#ifndef LEGACY
+    if (feed.proven) proven++;
+#endif
   }
   std::fclose(out);
   std::string version, sha;
@@ -47,7 +78,14 @@ int main(int count, char** words) {
   bool offer = readOffer(feed.offer, version, sha, bytes);
   std::printf(
       "{\"sessions\":%d,\"broken\":%d,\"pictures\":%u,\"epoch\":%u,\"zone\":%d,\"light\":%d,"
-      "\"offer\":%s,\"version\":\"%s\",\"sha\":\"%s\",\"size\":%u}\n",
+      "\"offer\":%s,\"version\":\"%s\",\"sha\":\"%s\",\"size\":%u",
       sessions, broken, feed.pictures, feed.epoch, static_cast<int>(feed.zone), feed.light,
       offer ? "true" : "false", version.c_str(), sha.c_str(), bytes);
+#ifndef LEGACY
+  char key[65];
+  toHex(feed.key, 32, key);
+  std::printf(",\"style\":%d,\"keys\":%d,\"forgets\":%d,\"offers\":%d,\"proven\":%d,\"key\":\"%s\"", feed.style, keys, forgets, offers, proven,
+              keys ? key : "");
+#endif
+  std::printf("}\n");
 }

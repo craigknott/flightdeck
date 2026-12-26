@@ -1,11 +1,34 @@
 # Where this folder comes from
 
-This is the firmware of [pbarcio/flightwall-mini](https://github.com/pbarcio/flightwall-mini), folder `firmware/`, at
-commit `77c84918fee6963b0755daa3b843c3cb548d8776` (25 December 2026, version 0.1.7). It is under the MIT License in
-[LICENSE](LICENSE). `lib/qrcodegen` is the QR code generator of Project Nayuki, also MIT.
+This started as the firmware of [pbarcio/flightwall-mini](https://github.com/pbarcio/flightwall-mini), folder
+`firmware/`, at commit `77c84918fee6963b0755daa3b843c3cb548d8776` (25 December 2026, version 0.1.7). It is under the MIT
+License in [LICENSE](LICENSE), with the copyright of its author. `lib/qrcodegen` is the QR code generator of Project
+Nayuki, also MIT.
 
-The files are unchanged. Left out: `builder/`, `build.sh`, and `usb.sh`, because they need Linux and Docker. The
-scripts in [`..`](..) replace them.
+Left out from upstream: `builder/`, `build.sh`, and `usb.sh`, because they need Linux and Docker. The scripts in
+[`..`](..) replace them.
 
-To take a newer version: copy the same files again, change the commit above, and run `pnpm test`. The tests in
-`../test` compile this code and check that it shows exactly what our server sends.
+## What Flightdeck changed (version 0.2.0)
+
+Unchanged: `panel.cpp`, `panel.h` (pinout and HUB75 timing), `canvas.*`, `font.h`, `trial.h`, `lib/`, `platformio.ini`,
+and `version.py`.
+
+| File | Change |
+|---|---|
+| `feed.*` | Packed pictures (`R`), clock style (`C`), server proof (`A`), key (`K`), sealed commands (`S`); all state starts again with each connection |
+| `sign.*`, `sha.cpp` | New. HMAC-SHA256 over mbedTLS's SHA-256, request signing, connection keys |
+| `mdns.*`, `net.*` | New. One mDNS question and its answer, and small HTTP requests next to the stream |
+| `button.h` | New. Short, double, and long presses |
+| `main.cpp` | Discovery, the signed connection, button reports, more in `/alive`, clearer words for what is wrong |
+| `store.*` | The wall's key in NVS |
+| `update.*` | The download address is passed in, so that it can be signed; the trial reports when it has passed |
+| `portal.*`, `page.html` | `Flightdeck-Setup`, server address optional, "Pair with the server again" |
+| `screens.*`, `words.*` | Date and 24-hour clock, status lines, the reason for a Wi-Fi drop in words |
+| `test/host.cpp` | Follows the new screen functions |
+
+`../test/legacy-0.1.7/` holds the upstream `feed.*` and `words.*` unchanged. The tests build them to prove that a wall
+with upstream 0.1.7 still understands everything the server sends it.
+
+To take a newer upstream version: merge its changes into these files, update the copies in `../test/legacy-0.1.7/` only
+if Flightdeck should then promise compatibility with that version instead, change the commit above, and run
+`pnpm test`.

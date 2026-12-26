@@ -14,13 +14,14 @@ flash_size_bytes=8388608
 
 usage() {
   cat <<'EOF'
-Usage: ./firmware/flash.sh --server <host[:port]> [options]
+Usage: ./firmware/flash.sh [--server <host[:port]>] [options]
 
 Builds and optionally flashes firmware/wall to the FlightWall Mini (ESP32-S3).
 Refuses to run unless a verified 8 MB stock backup exists first.
 
 Options:
-  --server <addr>     Flightdeck wall server host[:port], e.g. 192.168.1.5:8770 (env: WALL_SERVER)
+  --server <addr>     Flightdeck wall server host[:port], e.g. 192.168.1.5:8770 (env: WALL_SERVER).
+                      Without it the wall finds the server on its network by itself.
   --port <device>     USB serial device for flashing (env: FLIGHTDECK_USB_PORT)
   --backup-dir <dir>  Folder containing verified backups (default: firmware/backups)
   --backup <file>     Specific backup file to verify
@@ -78,11 +79,6 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$server" ]]; then
-  echo "Error: --server <host[:port]> is required (for example: 192.168.1.5:8770)." >&2
-  exit 2
-fi
-
 validate_server() {
   local s="$1"
   local host="$s"
@@ -113,10 +109,12 @@ validate_server() {
   return 0
 }
 
-if ! validate_server "$server"; then
+if [[ -n "$server" ]] && ! validate_server "$server"; then
   echo "Error: --server must match host[:port] (1-64 chars of A-Z, a-z, 0-9, ., - and optional port 1-65535)." >&2
   exit 2
 fi
+
+server_label="${server:-found by the wall on its network}"
 
 sha256_file() {
   local target="$1"
@@ -249,7 +247,7 @@ if [[ "$build_only" == "false" ]]; then
   if [[ "$assume_yes" == "false" ]]; then
     echo ""
     echo "Ready to flash FlightWall Mini:"
-    echo "  Server: ${server}"
+    echo "  Server: ${server_label}"
     echo "  Port:   ${port}"
     echo "  Backup: ${verified_backup}"
     read -r -p "Type FLASH to continue: " confirm
@@ -261,10 +259,10 @@ if [[ "$build_only" == "false" ]]; then
 fi
 
 if [[ "$build_only" == "true" ]]; then
-  echo "Building firmware for server ${server}..."
+  echo "Building firmware for server ${server_label}..."
   WALL_SERVER="$server" pio run -d "$wall_dir" -e wall
 else
-  echo "Building and flashing firmware for server ${server} on ${port}..."
+  echo "Building and flashing firmware for server ${server_label} on ${port}..."
   WALL_SERVER="$server" pio run -d "$wall_dir" -e wall -t upload --upload-port "$port"
 fi
 

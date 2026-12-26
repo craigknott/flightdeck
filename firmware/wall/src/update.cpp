@@ -23,24 +23,27 @@ void updateBoot() {
   if (trying.length() && !trial.on) storeNote("trying", "");
 }
 
-void updateWorks() {
-  if (!trial.passed(millis())) return;
+bool updateWorks() {
+  if (!trial.passed(millis())) return false;
+  if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) return false;
   trial.on = false;
-  esp_ota_mark_app_valid_cancel_rollback();
   storeNote("trying", "");
   storeNote("bad", "");
+  return true;
 }
+
+bool updateOnTrial() { return trial.on; }
 
 void updateMind() {
   if (trial.failed(millis())) esp_ota_mark_app_invalid_rollback_and_reboot();
 }
 
-static bool install(const std::string& sha, uint32_t size, Canvas& c) {
+static bool install(const std::string& sha, uint32_t size, Canvas& c, const String& url) {
   WiFiClient net;
   HTTPClient http;
   http.useHTTP10(true);
   http.setTimeout(10000);
-  if (!http.begin(net, "http://" + saved.server + "/firmware.bin") || http.GET() != 200 || http.getSize() != (int)size) { http.end(); return false; }
+  if (!http.begin(net, url) || http.GET() != 200 || http.getSize() != (int)size) { http.end(); return false; }
   if (!Update.begin(size)) { http.end(); return false; }
   static uint8_t buf[4096];
   mbedtls_sha256_context h;
@@ -79,13 +82,13 @@ bool updateWanted(const char* offer) {
   return !trial.on && tries < 3 && readOffer(offer, version, sha, size) && version != FW_VERSION && storeNote("bad") != version.c_str();
 }
 
-void updateInstall(const char* offer, Canvas& c) {
+void updateInstall(const char* offer, Canvas& c, const String& url) {
   std::string version, sha;
   uint32_t size;
   if (!readOffer(offer, version, sha, size)) return;
   tries++;
   Serial.printf("update: %s to %s\n", FW_VERSION, version.c_str());
-  if (!install(sha, size, c)) { Serial.printf("update failed: %s\n", Update.errorString()); return; }
+  if (!install(sha, size, c, url)) { Serial.printf("update failed: %s\n", Update.errorString()); return; }
   storeNote("trying", version.c_str());   // only now: a power cut during the download is not the new firmware's fault
   delay(300);
   ESP.restart();

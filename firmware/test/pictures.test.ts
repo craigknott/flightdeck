@@ -9,22 +9,33 @@ import {
   minFirmwareOfferBytes,
 } from '../../packages/server/src/firmware.ts';
 import { PictureLink } from '../../packages/server/src/link.ts';
+import { seal, sessionKeys } from '../../packages/server/src/wall-auth.ts';
 import {
+  keyMessage,
   lightMessage,
   offerMessage,
+  offerText,
+  packedPictureMessage,
   pictureBytes,
   pictureMessage,
+  proofMessage,
+  sealedMessage,
+  smallestPictureMessage,
+  styleMessage,
   timeMessage,
 } from '../../packages/server/src/wire.ts';
-import { buildPictureReader } from './build.ts';
+import { buildLegacyPictureReader, buildPictureReader } from './build.ts';
 
 let folder = '';
-let program = '';
+const programs = { current: '', legacy: '' };
+type Program = keyof typeof programs;
+const both: Program[] = ['legacy', 'current'];
 
 beforeAll(() => {
   folder = mkdtempSync(join(tmpdir(), 'flightdeck-wall-'));
-  program = buildPictureReader(folder);
-}, 60_000);
+  programs.current = buildPictureReader(folder);
+  programs.legacy = buildLegacyPictureReader(folder);
+}, 120_000);
 afterAll(() => {
   rmSync(folder, { recursive: true, force: true });
 });
@@ -40,21 +51,54 @@ interface Told {
   version: string;
   sha: string;
   size: number;
+  style?: number;
+  keys?: number;
+  forgets?: number;
+  offers?: number;
+  proven?: number;
+  key?: string;
 }
 
-function readByTheWall(sessions: Buffer[], seed: number): { told: Told; shown: Buffer[] } {
-  const out = join(folder, `shown-${seed}.raw`);
+interface Locked {
+  readonly proof: Uint8Array;
+  readonly session: Uint8Array;
+}
+
+let runs = 0;
+
+function readByTheWall(
+  sessions: Buffer[],
+  seed: number,
+  program: Program = 'current',
+  locked?: Locked,
+): { told: Told; shown: Buffer[] } {
+  runs += 1;
+  const out = join(folder, `shown-${runs}.raw`);
   const input = sessions.flatMap((session) => {
     const size = Buffer.alloc(4);
     size.writeUInt32LE(session.length);
     return [size, session];
   });
-  const text = execFileSync(program, [out, String(seed)], { input: Buffer.concat(input), encoding: 'utf8' });
+  const keys = locked
+    ? [locked.proof, locked.session].map((bytes) => Buffer.from(bytes).toString('hex'))
+    : [];
+  const text = execFileSync(programs[program], [out, String(seed), ...keys], {
+    input: Buffer.concat(input),
+    encoding: 'utf8',
+  });
   const raw = readFileSync(out);
+  rmSync(out);
   const shown = Array.from({ length: raw.length / pictureBytes }, (_, index) =>
-    raw.subarray(index * pictureBytes, (index + 1) * pictureBytes),
+    Buffer.from(raw.subarray(index * pictureBytes, (index + 1) * pictureBytes)),
   );
   return { told: JSON.parse(text) as Told, shown };
+}
+
+function raw(letter: string, body: Uint8Array | readonly number[]): Buffer {
+  const head = Buffer.alloc(3);
+  head.write(letter, 0, 'latin1');
+  head.writeUInt16LE(body.length, 1);
+  return Buffer.concat([head, Uint8Array.from(body)]);
 }
 
 function randomNumbers(seed: number) {
@@ -85,10 +129,33 @@ function changedPictures(seed: number, count: number): Buffer[] {
   return pictures;
 }
 
-function streamOf(pictures: readonly Uint8Array[], between: (index: number, link: PictureLink) => void) {
+function drawnPictures(seed: number, count: number): Buffer[] {
+  const random = randomNumbers(seed);
+  const picture = Buffer.alloc(pictureBytes);
+  const pictures: Buffer[] = [];
+  while (pictures.length < count) {
+    for (let box = 0; box < 1 + random(4); box += 1) {
+      const [left, top] = [random(128), random(64)];
+      const [wide, high] = [1 + random(128 - left), 1 + random(Math.min(12, 64 - top))];
+      const color = random(4) === 0 ? 0 : random(65_536);
+      for (let y = top; y < top + high; y += 1) {
+        for (let x = left; x < left + wide; x += 1) picture.writeUInt16LE(color, (y * 128 + x) * 2);
+      }
+    }
+    for (let dot = 0; dot < random(40); dot += 1) picture.writeUInt16LE(random(65_536), random(8192) * 2);
+    pictures.push(Buffer.from(picture));
+  }
+  return pictures;
+}
+
+function streamOf(
+  pictures: readonly Uint8Array[],
+  between: (index: number, link: PictureLink) => void,
+  packed = false,
+) {
   const parts: Buffer[] = [];
   const pipe = { write: (data: Uint8Array) => parts.push(Buffer.from(data)) > 0, close: () => undefined };
-  const link = new PictureLink(pipe, { gap: 0 });
+  const link = new PictureLink(pipe, { gap: 0, packed });
   pictures.forEach((picture, index) => {
     between(index, link);
     link.show(picture);
@@ -97,17 +164,20 @@ function streamOf(pictures: readonly Uint8Array[], between: (index: number, link
   return Buffer.concat(parts);
 }
 
+const seeds = Array.from({ length: 12 }, (_, seed) => seed);
+const cases = both.flatMap((program) => seeds.map((seed) => [program, seed] as const));
+
 describe("the wall's own program", () => {
-  it.each(Array.from({ length: 12 }, (_, seed) => seed))(
-    'shows every picture that the server sends, however the network cuts the stream (seed %i)',
-    (seed) => {
+  it.each(cases)(
+    'shows every picture that the server sends, however the network cuts the stream (%s, seed %i)',
+    (program, seed) => {
       const pictures = changedPictures(seed, 25);
       const now = Date.parse('2026-12-25T18:00:00Z');
       const stream = streamOf(pictures, (index, link) => {
         if (index % 3 === 0) link.tell('light', lightMessage(index * 4));
         if (index % 4 === 0) link.tell('time', timeMessage(now + index * 1000, 'America/Chicago'));
       });
-      const { told, shown } = readByTheWall([stream], seed);
+      const { told, shown } = readByTheWall([stream], seed, program);
       expect(told).toMatchObject({
         broken: 0,
         pictures: 25,
@@ -120,27 +190,27 @@ describe("the wall's own program", () => {
     },
   );
 
-  it.each(Array.from({ length: 12 }, (_, seed) => seed))(
-    'shows whole pictures again after a connection that broke in the middle of a row (seed %i)',
-    (seed) => {
+  it.each(cases)(
+    'shows whole pictures again after a connection that broke in the middle of a row (%s, seed %i)',
+    (program, seed) => {
       const quiet = () => undefined;
       const before = streamOf(changedPictures(seed, 6), quiet);
       const cut = before.subarray(0, 1 + (randomNumbers(seed + 99)(before.length - 2) || 1));
       const pictures = changedPictures(seed + 1000, 6);
-      const { told, shown } = readByTheWall([cut, streamOf(pictures, quiet)], seed);
+      const { told, shown } = readByTheWall([cut, streamOf(pictures, quiet)], seed, program);
       expect(told).toMatchObject({ sessions: 2, broken: 0 });
       const after = shown.slice(-pictures.length);
       expect(after.every((picture, index) => picture.equals(pictures[index] ?? Buffer.alloc(0)))).toBe(true);
     },
   );
 
-  it('understands an offer of new firmware', () => {
+  it.each(both)('understands an offer of new firmware (%s)', (program) => {
     const offer = { version: '0.2.0', sha256: 'ab'.repeat(32), size: 987_654 };
-    const { told } = readByTheWall([offerMessage(offer)], 1);
+    const { told } = readByTheWall([offerMessage(offer)], 1, program);
     expect(told).toMatchObject({ offer: true, version: '0.2.0', sha: offer.sha256, size: 987_654 });
   });
 
-  it('matches FirmwareStore boundaries against the wall readOffer parser', () => {
+  it.each(both)('matches FirmwareStore boundaries against the wall readOffer parser (%s)', (program) => {
     const fwDir = mkdtempSync(join(tmpdir(), 'flightdeck-offer-'));
     try {
       const store = new FirmwareStore(fwDir);
@@ -152,7 +222,7 @@ describe("the wall's own program", () => {
       const minOffer = store.current();
       expect(minOffer).toBeDefined();
       if (minOffer) {
-        const { told } = readByTheWall([offerMessage(minOffer)], 3);
+        const { told } = readByTheWall([offerMessage(minOffer)], 3, program);
         expect(told).toMatchObject({
           offer: true,
           version: maxVersion,
@@ -167,7 +237,7 @@ describe("the wall's own program", () => {
       const maxOffer = store.current();
       expect(maxOffer).toBeDefined();
       if (maxOffer) {
-        const { told } = readByTheWall([offerMessage(maxOffer)], 4);
+        const { told } = readByTheWall([offerMessage(maxOffer)], 4, program);
         expect(told).toMatchObject({
           offer: true,
           version: maxVersion,
@@ -186,15 +256,264 @@ describe("the wall's own program", () => {
     }
   });
 
-  it('skips messages that only a newer program knows', () => {
+  it.each(both)('skips messages that only a newer program knows (%s)', (program) => {
     const picture = changedPictures(5, 1)[0] ?? Buffer.alloc(0);
     const newer = Buffer.concat([
       Buffer.from('Z\u0005\u0000hello', 'latin1'),
       Buffer.from('Y\0\0', 'latin1'),
     ]);
     const stream = Buffer.concat([newer, pictureMessage(undefined, picture) ?? newer, newer]);
-    const { told, shown } = readByTheWall([stream], 2);
+    const { told, shown } = readByTheWall([stream], 2, program);
     expect(told).toMatchObject({ broken: 0, pictures: 1 });
     expect(shown[0]?.equals(picture)).toBe(true);
+  });
+});
+
+const quiet = () => undefined;
+const letter = (text: string) => text.charCodeAt(0);
+const withoutRepeats = (pictures: readonly Buffer[]) =>
+  pictures.filter((picture, index) => index === 0 || !picture.equals(pictures[index - 1] ?? Buffer.alloc(0)));
+const [keep, plain, same] = [0x00, 0x40, 0x80];
+const flat = (color: number) => [same | 63, color & 255, color >> 8, same | 63, color & 255, color >> 8];
+const everyRow = (1n << 64n) - 1n;
+
+function packedOf(mask: bigint, rowsOf: readonly (readonly number[])[]): Buffer {
+  const head = Buffer.alloc(8);
+  head.writeBigUInt64LE(mask);
+  return raw('R', [...head, ...rowsOf.flat()]);
+}
+
+const flatPicture = (color: number) =>
+  packedOf(
+    everyRow,
+    Array.from({ length: 64 }, () => flat(color)),
+  );
+
+function pictureOf(color: number): Buffer {
+  const picture = Buffer.alloc(pictureBytes);
+  for (let at = 0; at < pictureBytes; at += 2) picture.writeUInt16LE(color, at);
+  return picture;
+}
+
+describe('packed pictures for a wall that asks for them', () => {
+  it.each(seeds)('show exactly what the plain stream shows (seed %i)', (seed) => {
+    const pictures = withoutRepeats([...drawnPictures(seed, 20), ...changedPictures(seed, 10)]);
+    const packed = streamOf(pictures, quiet, true);
+    const { told, shown } = readByTheWall([packed], seed);
+    expect(told).toMatchObject({ broken: 0, pictures: pictures.length });
+    expect(shown.every((picture, index) => picture.equals(pictures[index] ?? Buffer.alloc(0)))).toBe(true);
+    expect(packed.length).toBeLessThanOrEqual(streamOf(pictures, quiet).length);
+  });
+
+  it('take less than a third of the plain stream for drawn pictures', () => {
+    const pictures = withoutRepeats(drawnPictures(7, 60));
+    expect(streamOf(pictures, quiet, true).length * 3).toBeLessThan(streamOf(pictures, quiet).length);
+  });
+
+  it('fall back to the plain message when packing would make it larger', () => {
+    const noise = changedPictures(3, 1)[0] ?? Buffer.alloc(0);
+    expect(smallestPictureMessage(undefined, noise)?.[0]).toBe(letter('F'));
+    expect(smallestPictureMessage(undefined, pictureOf(0x07e0))?.[0]).toBe(letter('R'));
+    expect(smallestPictureMessage(noise, noise)).toBeUndefined();
+    expect(packedPictureMessage(noise, noise)).toBeUndefined();
+  });
+
+  it('never reach a wall that did not ask: its stream is the plain messages, byte for byte', () => {
+    const pictures = withoutRepeats(drawnPictures(11, 12));
+    const expected = pictures.map((picture, index) => pictureMessage(pictures[index - 1], picture));
+    expect(
+      streamOf(pictures, quiet).equals(Buffer.concat(expected.filter((part) => part !== undefined))),
+    ).toBe(true);
+  });
+
+  it('are skipped by the 0.1.7 program, like every letter it does not know', () => {
+    const picture = pictureOf(0x1234);
+    const stream = Buffer.concat([
+      styleMessage({ hour24: true, dayFirst: true }, false),
+      proofMessage(Buffer.alloc(32, 1)),
+      keyMessage(Buffer.alloc(32, 2)),
+      sealedMessage(seal(Buffer.alloc(32, 3), 'U', Buffer.from('0.2.0'))),
+      raw('F', [...Buffer.alloc(8, 0xff), ...picture]),
+      flatPicture(0xffff),
+    ]);
+    const { told, shown } = readByTheWall([stream], 4, 'legacy');
+    expect(told).toMatchObject({ broken: 0, pictures: 1, offer: false });
+    expect(shown[0]?.equals(picture)).toBe(true);
+  });
+
+  it('draw literal dots, repeated dots, and kept dots', () => {
+    const second = Array.from({ length: 128 }, (_, index) => index * 257);
+    const literal = (dots: readonly number[]) => [
+      plain | (dots.length - 1),
+      ...dots.flatMap((dot) => [dot & 255, dot >> 8]),
+    ];
+    const rowsOf = [
+      [...literal(second.slice(0, 64)), ...literal(second.slice(64))],
+      [keep | 9, same | 0, 0xcd, 0xab, keep | 63, keep | 52],
+    ];
+    const stream = Buffer.concat([flatPicture(0x0421), packedOf((1n << 5n) | (1n << 63n), rowsOf)]);
+    const { told, shown } = readByTheWall([stream], 6);
+    expect(told).toMatchObject({ broken: 0, pictures: 2 });
+    const expected = pictureOf(0x0421);
+    second.forEach((dot, x) => expected.writeUInt16LE(dot, (5 * 128 + x) * 2));
+    expected.writeUInt16LE(0xabcd, (63 * 128 + 10) * 2);
+    expect(shown[1]?.equals(expected)).toBe(true);
+  });
+
+  const good = Array.from({ length: 64 }, () => flat(0x0f0f));
+  const oneRow = (row: readonly number[]) => [...good.slice(0, 63), row];
+  const broken: [string, Buffer][] = [
+    ['a command that does not exist', packedOf(everyRow, oneRow([0xc0, 0, 0, ...flat(1).slice(3)]))],
+    [
+      'a run past the end of the row',
+      packedOf(everyRow, oneRow([same | 63, 1, 0, same | 62, 1, 0, same | 1, 1, 0])),
+    ],
+    ['dots after the last row', packedOf(everyRow, oneRow([...flat(1), same | 0, 1, 0]))],
+    ['a row that ends too early', packedOf(everyRow, oneRow([same | 63, 1, 0, same | 62, 1, 0]))],
+    ['a message that ends inside a dot', packedOf(everyRow, oneRow([same | 63, 1, 0, same | 63, 1]))],
+    ['kept dots before any whole picture', packedOf(everyRow, oneRow([keep | 63, same | 63, 1, 0]))],
+    ['some rows before any whole picture', packedOf(1n, [flat(1)])],
+    ['no rows, but dots', packedOf(0n, [flat(1)])],
+    ['fewer rows than it says', packedOf(everyRow, good.slice(0, 63))],
+    ['less than its own start', raw('R', [1, 2, 3])],
+  ];
+
+  it.each(broken)('are refused with %s, and the next connection works again', (_, bad) => {
+    const picture = pictureOf(0x8001);
+    const next = pictureMessage(undefined, picture) ?? bad;
+    const { told, shown } = readByTheWall([bad, next], 8);
+    expect(told).toMatchObject({ sessions: 2, broken: 1 });
+    expect(shown.at(-1)?.equals(picture)).toBe(true);
+  });
+
+  it('accept a whole picture, then one with no rows', () => {
+    const { told } = readByTheWall([Buffer.concat([flatPicture(5), packedOf(0n, [])])], 9);
+    expect(told).toMatchObject({ broken: 0, pictures: 2 });
+  });
+
+  it.each(seeds)(
+    'survive any damage to the stream without reading or writing out of bounds (seed %i)',
+    (seed) => {
+      const random = randomNumbers(seed + 500);
+      const pictures = withoutRepeats(drawnPictures(seed + 40, 6));
+      const whole = [streamOf(pictures, quiet, true), streamOf(pictures, quiet)];
+      const damaged = Array.from({ length: 80 }, (_, index) => {
+        const stream = Buffer.from(whole[index % 2] ?? Buffer.alloc(0));
+        const kind = random(4);
+        if (kind === 0) return stream.subarray(0, random(stream.length));
+        for (let change = 0; change <= random(kind === 1 ? 1 : 12); change += 1) {
+          const at = kind === 3 ? random(Math.min(stream.length, 64)) : random(stream.length);
+          stream.writeUInt8(random(256), at);
+        }
+        return stream;
+      });
+      const last = pictures.at(-1) ?? Buffer.alloc(0);
+      const { told, shown } = readByTheWall([...damaged, streamOf([last], quiet, true)], seed);
+      expect(told.sessions).toBe(81);
+      expect(told.broken).toBeLessThanOrEqual(80);
+      expect(shown.at(-1)?.equals(last)).toBe(true);
+    },
+  );
+});
+
+describe('a wall that holds a key', () => {
+  const key = Buffer.alloc(32, 7);
+  const locked = sessionKeys(key, 'a1b2c3', '0123456789abcdef'.repeat(2), 'fedcba9876543210');
+  const picture = pictureOf(0x7bef);
+  const pictureNow = pictureMessage(undefined, picture) ?? Buffer.alloc(0);
+  const offer = { version: '0.3.0', sha256: 'cd'.repeat(32), size: 1_234_567 };
+  const proof = proofMessage(locked.proof);
+
+  it('shows pictures once the server has proved that it holds the key too', () => {
+    const stream = Buffer.concat([proof, lightMessage(30), pictureNow]);
+    const { told, shown } = readByTheWall([stream], 1, 'current', locked);
+    expect(told).toMatchObject({ broken: 0, proven: 1, pictures: 1, light: 30 });
+    expect(shown[0]?.equals(picture)).toBe(true);
+  });
+
+  it.each([
+    ['says nothing about the key', Buffer.concat([lightMessage(30), pictureNow])],
+    ['proves another key', Buffer.concat([proofMessage(Buffer.alloc(32, 9)), pictureNow])],
+    ['sends a proof of the wrong size', Buffer.concat([raw('A', Buffer.alloc(31, 1)), pictureNow])],
+    [
+      'sends a command before its proof',
+      Buffer.concat([sealedMessage(seal(locked.session, 'K', Buffer.alloc(0))), proof]),
+    ],
+  ])('shows nothing from a server that %s', (_, stream) => {
+    const { told, shown } = readByTheWall([stream], 2, 'current', locked);
+    expect(told).toMatchObject({ broken: 1, proven: 0, pictures: 0, forgets: 0, light: 70 });
+    expect(shown).toHaveLength(0);
+  });
+
+  it('takes an offer or the word to forget its key only when sealed with the key of this connection', () => {
+    const sealedOffer = sealedMessage(seal(locked.session, 'U', offerText(offer)));
+    const forget = sealedMessage(seal(locked.session, 'K', Buffer.alloc(0)));
+    const taken = readByTheWall([Buffer.concat([proof, sealedOffer, forget])], 3, 'current', locked).told;
+    expect(taken).toMatchObject({
+      broken: 0,
+      offers: 1,
+      forgets: 1,
+      keys: 0,
+      version: '0.3.0',
+      size: 1_234_567,
+    });
+    const bare = Buffer.concat([proof, offerMessage(offer), keyMessage(Buffer.alloc(32, 5)), pictureNow]);
+    expect(readByTheWall([bare], 3, 'current', locked).told).toMatchObject({
+      broken: 0,
+      offers: 0,
+      keys: 0,
+      forgets: 0,
+      offer: false,
+      pictures: 1,
+    });
+  });
+
+  it.each([
+    ['another key', sealedMessage(seal(Buffer.alloc(32, 8), 'U', offerText(offer)))],
+    ['the long key instead of the one of this connection', sealedMessage(seal(key, 'U', offerText(offer)))],
+    [
+      'a changed offer',
+      sealedMessage(
+        Buffer.concat([seal(locked.session, 'U', offerText(offer)).subarray(0, 40), Buffer.from('9')]),
+      ),
+    ],
+  ])('ends the connection on a command sealed with %s', (_, bad) => {
+    const { told } = readByTheWall([Buffer.concat([proof, bad, pictureNow])], 4, 'current', locked);
+    expect(told).toMatchObject({ broken: 1, proven: 1, offers: 0, pictures: 0, offer: false });
+  });
+
+  it('skips a sealed command that is too long to hold, and reads on', () => {
+    const long = raw('S', Buffer.alloc(300, 0x41));
+    const { told } = readByTheWall([Buffer.concat([proof, long, pictureNow])], 5, 'current', locked);
+    expect(told).toMatchObject({ broken: 0, offers: 0, pictures: 1 });
+  });
+});
+
+describe('a wall without a key', () => {
+  const picture = pictureMessage(undefined, pictureOf(0x0660)) ?? Buffer.alloc(0);
+
+  it('takes a key of 32 bytes, and nothing else as one', () => {
+    const key = Buffer.from(Array.from({ length: 32 }, (_, index) => index * 7 + 1));
+    const { told } = readByTheWall([Buffer.concat([keyMessage(key), picture])], 1);
+    expect(told).toMatchObject({ broken: 0, keys: 1, forgets: 0, key: key.toString('hex'), pictures: 1 });
+    for (const size of [0, 31, 33, 64]) {
+      const wrong = readByTheWall([Buffer.concat([raw('K', Buffer.alloc(size, 1)), picture])], 1).told;
+      expect(wrong).toMatchObject({ broken: 0, keys: 0, pictures: 1 });
+    }
+  });
+
+  it('ignores proofs and sealed commands, which mean nothing without a key', () => {
+    const sealed = sealedMessage(seal(Buffer.alloc(32, 1), 'K', Buffer.alloc(0)));
+    const stream = Buffer.concat([proofMessage(Buffer.alloc(32, 1)), sealed, picture]);
+    expect(readByTheWall([stream], 2).told).toMatchObject({ broken: 0, forgets: 0, offers: 0, pictures: 1 });
+  });
+
+  it.each([
+    [{ hour24: false, dayFirst: false }, false, 0],
+    [{ hour24: true, dayFirst: false }, false, 1],
+    [{ hour24: false, dayFirst: true }, false, 2],
+    [{ hour24: true, dayFirst: true }, true, 7],
+  ])('learns how to write the time from %o (not approved yet: %s)', (style, pending, expected) => {
+    expect(readByTheWall([styleMessage(style, pending)], 3).told.style).toBe(expected);
   });
 });

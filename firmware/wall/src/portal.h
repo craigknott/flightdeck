@@ -2,13 +2,13 @@
 #pragma once
 #include <Arduino.h>
 
-constexpr const char* PORTAL_NAME = "Wall-Setup";
+constexpr const char* PORTAL_NAME = "Flightdeck-Setup";
 constexpr const char* PORTAL_PAGE = "192.168.4.1";
 
-struct Wish { String ssid, pass, server; };
+struct Wish { String ssid, pass, server; bool fresh; };
 enum Phone { NOBODY, JOINED, READING };   // READING: the page is really open there
 
-void portalStart();                    // takes about two seconds: looks for networks first
+void portalStart(bool again = false);  // takes about two seconds: looks for networks first
 void portalStop();
 bool portalOpen();
 void portalRun();                      // call often

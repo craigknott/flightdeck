@@ -1,0 +1,409 @@
+import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  buildAnnouncement,
+  buildReply,
+  encodeQuery,
+  flightdeckServiceType,
+  type MdnsQuery,
+  type MdnsService,
+  parseQuery,
+} from '../../packages/server/src/mdns.ts';
+import { counterOf, mac, sessionKeys, signedPart, signTarget } from '../../packages/server/src/wall-auth.ts';
+import { pictureBytes } from '../../packages/server/src/wire.ts';
+import { buildUpstreamChecks, buildWallTools, checkDeviceSources, wallVersion } from './build.ts';
+
+let folder = '';
+let tools = '';
+let upstream = '';
+
+beforeAll(() => {
+  folder = mkdtempSync(join(tmpdir(), 'flightdeck-tools-'));
+  tools = buildWallTools(folder);
+  upstream = buildUpstreamChecks(folder);
+}, 120_000);
+afterAll(() => {
+  rmSync(folder, { recursive: true, force: true });
+});
+
+const run = (words: readonly string[], input: Uint8Array | string = '') =>
+  execFileSync(tools, words, { input, encoding: 'utf8' }).trimEnd();
+const lines = (text: string) => (text === '' ? [] : text.split('\n'));
+
+function randomNumbers(seed: number) {
+  let state = seed + 1;
+  return (below: number) => {
+    state = (state * 48_271) % 2_147_483_647;
+    return state % below;
+  };
+}
+
+describe('what the wall signs', () => {
+  const key = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 37 + 11) & 255));
+  const hex = key.toString('hex');
+
+  it.each([0, 1, 31, 55, 56, 63, 64, 65, 119, 120, 200, 319, 320])(
+    'has the same HMAC-SHA256 as Node for a text of %i bytes',
+    (size) => {
+      const text = randomBytes(size);
+      expect(run(['hmac', hex], text)).toBe(mac(key, text).toString('hex'));
+    },
+  );
+
+  it('matches the published test of RFC 4231 for a key of the same size', () => {
+    const published = Buffer.from('4a656665'.padEnd(64, '0'), 'hex');
+    const sum = run(['hmac', published.toString('hex')], 'what do ya want for nothing?');
+    expect(sum).toBe('5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843');
+  });
+
+  it('refuses to sign more than it has room for', () => {
+    expect(run(['hmac', hex], Buffer.alloc(321, 65))).toBe('long');
+    const target = `/alive?id=a1b2c3&x=${'9'.repeat(200)}`;
+    expect(run(['sign', hex, target, String(target.length + 69)])).toBe('long');
+    expect(run(['sign', hex, target, String(target.length + 70)])).toBe(signTarget(key, target));
+  });
+
+  it.each([
+    '/wall?id=a1b2c3&v=0.2.0&rssi=-61&heap=41234&starts=13c&caps=rle,state,btn,hmac&n=00112233445566778899aabbccddeeff&wn=0123456789abcdef',
+    '/alive?id=a1b2c3&rssi=-70&heap=30000&low=21000&blk=18000&ch=11&rc=3&dr=200&up=86400&c=7',
+    '/button?id=a1b2c3&e=2&c=4294967295',
+    '/firmware.bin?id=a1b2c3&c=12',
+  ])('signs %s so that the server accepts it, and no changed copy of it', (target) => {
+    const signed = run(['sign', hex, target, '320']);
+    expect(signed).toBe(signTarget(key, target));
+    expect(signedPart(key, signed)).toBe(target);
+    expect(signedPart(Buffer.alloc(32, 1), signed)).toBeUndefined();
+    expect(signedPart(key, signed.replace('a1b2c3', 'a1b2c4'))).toBeUndefined();
+    expect(signedPart(key, `${signed}&e=1`)).toBeUndefined();
+    expect(signedPart(key, signed.slice(0, -1))).toBeUndefined();
+    expect(signedPart(key, signed.toUpperCase())).toBeUndefined();
+  });
+
+  it('numbers its requests where the server looks for the number', () => {
+    expect(counterOf('/button?id=a1b2c3&e=2&c=4294967295')).toBe(4_294_967_295);
+    expect(counterOf('/button?id=a1b2c3&c=5&e=2')).toBeUndefined();
+    expect(counterOf('/button?id=a1b2c3&e=2&c=0')).toBeUndefined();
+    expect(counterOf('/button?id=a1b2c3&e=2&c=-1')).toBeUndefined();
+  });
+
+  it('derives the same proof and connection key as the server', () => {
+    for (let round = 0; round < 8; round += 1) {
+      const [id, nonce, wallNonce] = [3, 16, 8].map((size) => randomBytes(size).toString('hex'));
+      const ours = sessionKeys(key, id ?? '', nonce ?? '', wallNonce ?? '');
+      expect(run(['keys', hex, id ?? '', nonce ?? '', wallNonce ?? ''])).toBe(
+        `${ours.proof.toString('hex')} ${ours.session.toString('hex')}`,
+      );
+      expect(ours.proof.equals(ours.session)).toBe(false);
+    }
+    expect(run(['keys', hex, 'a1b2c3', 'x'.repeat(32), '0'.repeat(16)])).toBe('bad');
+    expect(run(['keys', hex, 'a1b2c', '0'.repeat(32), '0'.repeat(16)])).toBe('bad');
+    expect(run(['keys', hex, 'a1b2c3', '0'.repeat(32), 'A'.repeat(16)])).toBe('bad');
+  });
+});
+
+describe('how the wall finds the server', () => {
+  const service: MdnsService = {
+    instance: 'Flightdeck',
+    host: 'flightdeck-1a2b3c',
+    port: 8772,
+    txt: { v: '1' },
+  };
+  const home = { address: '192.168.1.20', netmask: '255.255.255.0' };
+  const from = '192.168.1.77';
+  const question = () => execFileSync(tools, ['question']);
+  const framed = (packets: readonly Uint8Array[]) =>
+    Buffer.concat(
+      packets.flatMap((packet) => {
+        const size = Buffer.alloc(2);
+        size.writeUInt16LE(packet.length);
+        return [size, packet];
+      }),
+    );
+  const ports = (packets: readonly Uint8Array[]) => lines(run(['answers'], framed(packets))).map(Number);
+  const replyTo = (asked: MdnsQuery, with_: MdnsService) =>
+    buildReply(asked, with_, [home], { legacy: true, from }) ?? Buffer.alloc(0);
+
+  it('asks a question that the server understands', () => {
+    const asked = parseQuery(question());
+    expect(asked?.questions).toEqual([
+      { name: `${flightdeckServiceType}.local`, type: 12, unicast: false, klass: 1 },
+    ]);
+    expect(question().equals(encodeQuery(`${flightdeckServiceType}.local`, 12, asked?.id))).toBe(true);
+  });
+
+  it.each([1, 80, 8770, 8772, 65_535])('reads port %i from the answer of the server', (port) => {
+    const asked = parseQuery(question()) as MdnsQuery;
+    expect(ports([replyTo(asked, { ...service, port })])).toEqual([port]);
+    expect(ports([buildAnnouncement({ ...service, port }, home.address, 120)])).toEqual([port]);
+  });
+
+  it('reads the answer of a server with a long name', () => {
+    const asked = parseQuery(question()) as MdnsQuery;
+    const named = { ...service, instance: 'Wohnzimmer Flügel 2 '.padEnd(60, 'x'), host: 'h'.repeat(63) };
+    expect(ports([replyTo(asked, named)])).toEqual([8772]);
+  });
+
+  it('takes no port from a question, an empty packet, or an answer about something else', () => {
+    const other = encodeQuery('_airplay._tcp.local', 12, 7);
+    const reply = replyTo(parseQuery(question()) as MdnsQuery, service);
+    const renamed = Buffer.from(reply);
+    const at = renamed.indexOf('_flightdeck');
+    renamed.write('_flightdecx', at, 'latin1');
+    const everywhere = Buffer.from(reply);
+    for (let next = everywhere.indexOf('_flightdeck'); next >= 0; next = everywhere.indexOf('_flightdeck')) {
+      everywhere.write('_flightdecx', next, 'latin1');
+    }
+    expect(ports([question(), other, Buffer.alloc(0), Buffer.alloc(12), everywhere])).toEqual([
+      0, 0, 0, 0, 0,
+    ]);
+    expect(ports([reply])).toEqual([8772]);
+  });
+
+  it('follows a name that points back, but never one that points at itself or forward', () => {
+    const head = (answers: number) => Buffer.from([0, 0, 0x84, 0, 0, 0, 0, answers, 0, 0, 0, 0]);
+    const name = Buffer.concat([
+      Buffer.from([1]),
+      Buffer.from('x'),
+      Buffer.from([11]),
+      Buffer.from('_flightdeck'),
+      Buffer.from([4]),
+      Buffer.from('_tcp'),
+      Buffer.from([5]),
+      Buffer.from('local'),
+      Buffer.from([0]),
+    ]);
+    const srv = (owner: Uint8Array, port: number) =>
+      Buffer.concat([
+        owner,
+        Buffer.from([0, 33, 0, 1, 0, 0, 0, 10, 0, 7, 0, 0, 0, 0, port >> 8, port & 255, 0]),
+      ]);
+    const text = Buffer.concat([name, Buffer.from([0, 16, 0, 1, 0, 0, 0, 10, 0, 1, 0])]);
+    const back = Buffer.concat([head(2), text, srv(Buffer.from([0xc0, 12]), 8123)]);
+    const self = Buffer.concat([head(1), srv(Buffer.from([0xc0, 12]), 8123)]);
+    const forward = Buffer.concat([head(2), srv(Buffer.from([0xc0, 31]), 8123), text]);
+    const loop = Buffer.concat([
+      head(1),
+      Buffer.from([1, 0x78, 0xc0, 12]),
+      srv(Buffer.from([0xc0, 12]), 8123),
+    ]);
+    expect(ports([Buffer.concat([head(1), srv(name, 8123)]), back, self, forward, loop])).toEqual([
+      8123, 8123, 0, 0, 0,
+    ]);
+    expect(ports([Buffer.concat([head(1), srv(name, 0)])])).toEqual([0]);
+  });
+
+  it.each(Array.from({ length: 8 }, (_, seed) => seed))(
+    'reads cut and damaged answers without going out of bounds (seed %i)',
+    (seed) => {
+      const random = randomNumbers(seed + 900);
+      const reply = replyTo(parseQuery(question()) as MdnsQuery, service);
+      const cut = Array.from({ length: reply.length }, (_, size) => reply.subarray(0, size));
+      const damaged = Array.from({ length: 400 }, () => {
+        const packet = Buffer.from(reply);
+        for (let change = 0; change <= random(6); change += 1) {
+          packet.writeUInt8(random(4) === 0 ? 0xc0 | random(64) : random(256), random(packet.length));
+        }
+        return packet;
+      });
+      const noise = Array.from({ length: 100 }, () => randomBytes(random(300)));
+      const found = ports([...cut, ...damaged, ...noise]);
+      expect(found).toHaveLength(cut.length + 500);
+      expect(found.slice(0, 12).every((port) => port === 0)).toBe(true);
+      expect(found.every((port) => Number.isInteger(port) && port >= 0 && port <= 65_535)).toBe(true);
+    },
+  );
+
+  it.each([
+    ['c0a80114', 'c0a8014d', 'ffffff00', 'same'],
+    ['c0a80114', 'c0a8024d', 'ffffff00', 'other'],
+    ['0a000005', '0a00fe05', 'ffff0000', 'same'],
+    ['0a000005', '0a01fe05', 'ffff0000', 'other'],
+    ['c0a80114', 'c0a80114', '00000000', 'other'],
+  ])('knows that %s and %s under mask %s are on the %s network', (one, two, mask, expected) => {
+    expect(run(['network', one, two, mask])).toBe(expected);
+  });
+});
+
+describe('the button of the wall', () => {
+  function presses(downs: readonly (readonly [number, number])[], until: number, start = 0): string[] {
+    const samples = Array.from({ length: (until - start) / 5 + 1 }, (_, index) => {
+      const at = start + index * 5;
+      return `${at} ${downs.some(([from, to]) => at >= from && at < to) ? 1 : 0}`;
+    });
+    return lines(run(['button'], samples.join('\n')));
+  }
+
+  it('reports one short press once no second press followed', () => {
+    expect(presses([[100, 220]], 2000)).toEqual(['600 short']);
+  });
+
+  it('reports two quick presses as one double press, and nothing more', () => {
+    expect(
+      presses(
+        [
+          [100, 200],
+          [350, 450],
+        ],
+        3000,
+      ),
+    ).toEqual(['480 double']);
+  });
+
+  it('reports a hold of three seconds as a long press, while still held, and not again on release', () => {
+    expect(presses([[100, 5000]], 8000)).toEqual(['3130 long']);
+  });
+
+  it('does not take a press between one and three seconds for anything', () => {
+    expect(presses([[100, 1500]], 6000)).toEqual([]);
+    expect(presses([[100, 3100]], 6000)).toEqual([]);
+  });
+
+  it('ignores chatter shorter than 30 milliseconds', () => {
+    expect(
+      presses(
+        [
+          [100, 115],
+          [300, 320],
+        ],
+        3000,
+      ),
+    ).toEqual([]);
+    const bouncy: [number, number][] = [
+      [100, 105],
+      [110, 115],
+      [120, 300],
+      [305, 310],
+    ];
+    expect(presses(bouncy, 3000)).toEqual(['690 short']);
+  });
+
+  it('reports three quick presses as a double press and a short press', () => {
+    const three: [number, number][] = [
+      [100, 200],
+      [300, 400],
+      [500, 600],
+    ];
+    expect(presses(three, 3000)).toEqual(['430 double', '980 short']);
+  });
+
+  it('never reports a line that is down from the start, such as a board without the button', () => {
+    expect(presses([[0, 20_000]], 20_000)).toEqual([]);
+    expect(
+      presses(
+        [
+          [0, 4000],
+          [5000, 5100],
+        ],
+        8000,
+      ),
+    ).toEqual(['5480 short']);
+  });
+
+  it('keeps working when the clock of the chip starts again from zero', () => {
+    const late = 4_294_967_295 - 1000;
+    const samples = Array.from({ length: 600 }, (_, index) => {
+      const at = (late + index * 5) % 4_294_967_296;
+      return `${at} ${index >= 150 && index < 250 ? 1 : 0}`;
+    });
+    expect(lines(run(['button'], samples.join('\n')))).toEqual([
+      `${(late + 250 * 5 + 30 + 350) % 4_294_967_296} short`,
+    ]);
+  });
+});
+
+describe('what the wall writes by itself', () => {
+  it('writes the time and the date like the calendar does, in both styles', () => {
+    const random = randomNumbers(77);
+    const fixed = [
+      0, 43_200, 86_399, 951_782_400, 1_835_395_200, 1_798_308_300, 4_102_444_799, 253_402_300_799,
+    ];
+    const seconds = [...fixed, ...Array.from({ length: 300 }, () => random(2_147_483_647) * 3)];
+    const expected = seconds.map((second) => {
+      const when = Temporal.Instant.fromEpochMilliseconds(second * 1000).toZonedDateTimeISO('UTC');
+      const minute = String(when.minute).padStart(2, '0');
+      const day = when.toLocaleString('en-US', { weekday: 'short' });
+      const month = when.toLocaleString('en-US', { month: 'short' });
+      return [
+        `${when.hour % 12 === 0 ? 12 : when.hour % 12}:${minute}`,
+        `${String(when.hour).padStart(2, '0')}:${minute}`,
+        `${day} ${when.day} ${month}`,
+        `${day} ${month} ${when.day}`,
+      ].join('|');
+    });
+    expect(lines(run(['dates'], seconds.join('\n')))).toEqual(expected);
+    expect(run(['dates'], '-5')).toBe('12:00|00:00|Thu 1 Jan|Thu Jan 1');
+  });
+
+  it('says what is wrong with the Wi-Fi in words that fit', () => {
+    const said = new Set(Array.from({ length: 256 }, (_, reason) => run(['trouble', String(reason)])));
+    expect([...said].sort()).toEqual([
+      'Check the password',
+      'Joining again',
+      'Network not found',
+      'Signal lost',
+    ]);
+    expect(run(['trouble', '15'])).toBe('Check the password');
+    expect(run(['trouble', '201'])).toBe('Network not found');
+    expect(run(['trouble', '200'])).toBe('Signal lost');
+    expect(run(['trouble', '-3'])).toBe('Joining again');
+  });
+
+  it('fits every line it writes on the panel', () => {
+    const small = [
+      'Server unreachable',
+      'Waiting for approval',
+      'Not paired: hold button',
+      'Wi-Fi down',
+      'Server busy',
+      'Server refused',
+      'Sat 26 Dec',
+      'Wed Sep 30',
+      'Check the password',
+      'Network not found',
+      'Looking for Flightdeck',
+      'Hold the button 3 s',
+      'to pair it again',
+      'Approve this wall',
+      '255.255.255.255:65535',
+    ];
+    for (const text of small) expect(Number(run(['width', 'small', text]))).toBeLessThanOrEqual(128);
+    for (const text of ['Flightdeck', 'Setup'])
+      expect(Number(run(['width', 'small', text]))).toBeLessThanOrEqual(60);
+  });
+
+  it('draws all of its screens, each one different, the clock in both styles', () => {
+    const out = join(folder, 'screens');
+    execFileSync('mkdir', ['-p', out]);
+    run(['screens', out]);
+    const names = readdirSync(out).sort();
+    expect(names).toHaveLength(14);
+    const pictures = names.map((name) => readFileSync(join(out, name)));
+    expect(
+      pictures.every((picture) => picture.length === pictureBytes && picture.some((byte) => byte !== 0)),
+    ).toBe(true);
+    expect(new Set(pictures.map((picture) => picture.toString('hex'))).size).toBe(14);
+  });
+});
+
+describe('the rest of the firmware', () => {
+  it("passes the upstream project's own checks of the trial, addresses, forms and offers", () => {
+    expect(execFileSync(upstream, [], { encoding: 'utf8' }).trim()).toBe('ok');
+  });
+
+  it('has a version that a 0.1.7 wall accepts in an offer', () => {
+    expect(wallVersion()).toMatch(/^[0-9A-Za-z._-]{1,23}$/);
+    expect(wallVersion()).not.toBe('0.1.7');
+  });
+
+  it('compiles every source file as C++11 against the Arduino interfaces that it uses', () => {
+    const checked = checkDeviceSources(folder);
+    expect(checked).toEqual(
+      expect.arrayContaining(['main.cpp', 'net.cpp', 'portal.cpp', 'store.cpp', 'update.cpp']),
+    );
+    expect(checked.length).toBeGreaterThanOrEqual(13);
+  }, 120_000);
+});

@@ -198,6 +198,13 @@ fi
       expect(result.status, bad).not.toBe(0);
     }
 
+    const found = spawnSync(isolatedFlash, ['--backup-dir', backupDir, '--build-only'], {
+      env: { ...envWithStubs(), WALL_SERVER: '' },
+      encoding: 'utf8',
+    });
+    expect(found.status, found.stderr).toBe(0);
+    expect(found.stdout).toContain('found by the wall on its network');
+
     const repoBin = join(repoRoot, 'firmware', 'wall', '.pio', 'build', 'wall', 'firmware.bin');
     const beforeRepoBin = existsSync(repoBin) ? sha256(readFileSync(repoBin)) : null;
 

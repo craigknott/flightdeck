@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="dark">
-<title>Set up your wall</title>
+<title>Set up your Flightdeck wall</title>
 <style>
 :root{--bg:#101216;--card:#181b21;--line:#2a2f38;--ink:#eceff4;--soft:#a3abb8;--amber:#ffae1a;--red:#ff8175;--green:#46dd7c}
 *{box-sizing:border-box}[hidden]{display:none!important}
@@ -36,7 +36,7 @@ summary{padding:12px 0;color:var(--soft);cursor:pointer}
 </head>
 <body>
 <main>
-<h1>Set up your wall</h1>
+<h1>Set up your Flightdeck wall</h1>
 <p>Choose the Wi-Fi it should use.</p>
 <form id="form">
 <div id="list" role="radiogroup" aria-label="Wi-Fi networks"><p role="status">Looking for networks…</p></div>
@@ -44,14 +44,15 @@ summary{padding:12px 0;color:var(--soft);cursor:pointer}
 <label class="field" id="otherBox" hidden>Network name<input id="other" maxlength="32" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></label>
 <div id="passBox"><label class="field">Password<input id="pass" type="password" maxlength="63" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></label>
 <label class="show"><input type="checkbox" id="see">Show password</label></div>
-<details id="more"><summary>More</summary><label class="field">Server address<input id="server" maxlength="70" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" inputmode="url"></label></details>
+<details id="more"><summary>More</summary><label class="field">Server address<input id="server" maxlength="70" placeholder="Found by itself" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" inputmode="url"></label>
+<label class="show" id="freshBox" hidden><input type="checkbox" id="fresh">Pair with the server again</label></details>
 <button class="main" id="go">Connect</button>
 <p id="said" role="status"></p>
 </form>
 </main>
 <script>
 const $=id=>document.getElementById(id);
-let nets=[], timer=0;
+let nets=[], timer=0, seen=false;
 const say=(text,kind="")=>{$("said").textContent=text;$("said").className=kind};
 const picked=()=>{const r=document.querySelector("input[name=net]:checked");return r?r.value==="other"?{name:$("other").value.trim(),other:true}:nets[+r.value]:null};
 function choose(){const p=picked();$("otherBox").hidden=!(p&&p.other);$("passBox").hidden=!!(p&&p.open)}
@@ -63,7 +64,8 @@ async function look(again){
   clearTimeout(timer);
   try{
     const d=await(await fetch("/networks"+(again?"?again=1":""))).json();
-    if(!$("server").value)$("server").value=d.server;
+    if(!$("server").value&&!seen)$("server").value=d.server;
+    if(!seen){seen=true;$("freshBox").hidden=!d.paired;$("fresh").checked=!!d.again;if(d.again)$("more").open=true}
     if(d.ready){
       const was=picked();
       nets=d.networks.sort((a,b)=>b.signal-a.signal);
@@ -90,7 +92,7 @@ $("form").onsubmit=async e=>{
   if(!p||!p.name){say("Choose a network first.","error");return}
   clearTimeout(timer);$("go").disabled=true;say("Joining "+p.name+"… This takes up to half a minute.");
   try{
-    const r=await fetch("/join",{method:"POST",body:new URLSearchParams({ssid:p.name,pass:p.open?"":$("pass").value,server:$("server").value})}),d=await r.json();
+    const r=await fetch("/join",{method:"POST",body:new URLSearchParams({ssid:p.name,pass:p.open?"":$("pass").value,server:$("server").value,fresh:$("fresh").checked?"1":"0"})}),d=await r.json();
     if(!r.ok){say(d.text,"error");$("go").disabled=false;return}
   }catch(x){}
   watch();
