@@ -11,8 +11,8 @@ TypeScript directly across server, engine, and plugins; only `packages/dashboard
 - `packages/server/` — Access/scrypt/tokens/sessions, vault (`secrets.json`), firmware offer store, HTTP/1.0 wall hub & server (`8770`), Hono v5 API + `/api/live` WebSocket + static dashboard (`8771`), and CLI (`src/cli.ts`).
 - `packages/dashboard/` — Vite + React 19 + TypeScript responsive dark LED-console UI (`dist/` is gitignored).
 - `plugins/` — 18 built-in plugins plus `plugins/contract.test.ts`.
-- `firmware/wall/` — Unmodified MIT upstream ESP32-S3 firmware (v0.1.7 from `pbarcio/flightwall-mini`).
-- `firmware/test/` — C++ stream parser test harness compiling `firmware/wall` to verify protocol output.
+- `firmware/wall/` — MIT ESP32-S3 firmware 0.2.0, based on upstream v0.1.7 from `pbarcio/flightwall-mini` (changes listed in `firmware/wall/SOURCE.md`; arduino-esp32 2.0.17, so C++11 only).
+- `firmware/test/` — Host C++ harness (ASan/UBSan) that checks `firmware/wall` against the server's wire, auth, and mDNS code; `legacy-0.1.7/` is the frozen upstream parser, `arduino/` holds stand-in headers for a C++11 syntax check of every source file.
 - `firmware/{backup,flash,restore}.sh` — Safe USB backup-first flashing and rollback scripts.
 - `e2e/` — Playwright end-to-end tests against a real spawned Flightdeck server (`desktop` 1280×800 and `mobile` 390×844).
 - `scripts/` — Plugin tooling (`check.ts`, `sheet.ts`, `try.ts`, `fonts.ts`).
@@ -24,7 +24,10 @@ TypeScript directly across server, engine, and plugins; only `packages/dashboard
 - **TypeScript 6:** `erasableSyntaxOnly` (no `enum`, no constructor parameter properties), `verbatimModuleSyntax` (`import type`), `allowImportingTsExtensions` (`.ts` extensions), `noUncheckedIndexedAccess`.
 - **ESLint 10:** Pass `{ cause }` when throwing a new `Error` inside a `catch (cause)` block (`preserve-caught-error`).
 - **Plugin rules (`eslint/plugin-rules.js`):** Non-test files under `plugins/*/**` cannot use `Date.now()`, `new Date()`, `performance.now()`, `Temporal.Now`, `Math.random()`, `fetch`, `setInterval`, `setTimeout`, `console`, `process`, parent imports (`../*`), or `@flightdeck/*` other than `@flightdeck/sdk`. `setup()` must do no I/O; `render()` must be deterministic.
-- **Wall protocol:** The ESP32-S3 firmware reads raw HTTP/1.0 bytes without chunk decoding. Always keep `res.useChunkedEncodingByDefault = false` and `Connection: close` on `/wall`, `/healthz`, `/alive`, and `/firmware.bin`. Keep panel dimensions locked at `128×64` and firmware offer checks aligned with `firmware/wall/src/words.cpp` (`100,001..3,342,335` bytes, 1–23 char version, `0xE9` magic byte).
+- **Wall protocol:** The ESP32-S3 firmware reads raw HTTP/1.0 bytes without chunk decoding. Always keep `res.useChunkedEncodingByDefault = false` and `Connection: close` on `/wall`, `/healthz`, `/alive`, `/firmware.bin`, `/challenge`, and `/button`.
+- **Old walls:** A wall that sends no `caps` must get the 0.1.7 stream byte for byte (`F`, `T`, `L`, `U` only). New messages (`R`, `C`, `K`, `A`, `S`) go only to walls that asked; `docs/design.md` describes them. Never change `firmware/test/legacy-0.1.7/`.
+- **Wall keys:** Raw keys live only under `@walls` in `secrets.json` (`Vault.wallKey`/`setWallKey`) and in the wall's NVS. Never log them, return them, or store them in `access.json`. A wall whose record is `secured` is trusted only by signature. Preserve the 5-minute OTA trial and `esp_ota_mark_app_invalid_rollback_and_reboot`; firmware on trial must not enrol for a key.
+- **Firmware hardware constants:** Never change the HD-WF2 pinout or HUB75 timing in `firmware/wall/src/panel.cpp` (`HZ_16M`, `latch_blanking = 4`, `clkphase = false`, `double_buff = true`, `BRIGHTEST = 128`). Keep panel dimensions locked at `128×64` and firmware offer checks aligned with `firmware/wall/src/words.cpp` (`100,001..3,342,335` bytes, 1–23 char version, `0xE9` magic byte).
 - **Security & privacy:** Secrets live only in `secrets.json` and appear in API responses as `{ $secret: "<id>" }`. Pinned hook token `input` always overrides caller body fields. Cookie-authenticated mutating routes require same-origin checks and allowed `Host` headers. Wall endpoints reject non-private IPs, proxy headers, and CORS headers. `plugins/presence` must never store, log, render, or return coordinates.
 - **Untracked artifacts:** Never commit `data/`, `dist/`, `contact-sheets/`, `test-results/`, `playwright-report/`, or `firmware/backups/`.
 
@@ -48,5 +51,6 @@ pnpm verify
 
 Additional targeted checks:
 
+- ESP32-S3 cross-compile (not part of `pnpm verify`, needs PlatformIO): `./firmware/flash.sh --build-only`
 - Firmware shell syntax: `for s in firmware/backup.sh firmware/flash.sh firmware/restore.sh; do bash -n "$s"; done`
 - Single plugin check + contact sheet: `pnpm check:plugin <id>`

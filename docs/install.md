@@ -34,6 +34,7 @@ On first start, Flightdeck prints a **one-time setup code** in the terminal. Ope
 | `--host <addr>` | `FLIGHTDECK_HOST` | `0.0.0.0` |
 | `--wall-port <num>` | `FLIGHTDECK_WALL_PORT` | `8770` |
 | `--wall-host <addr>` | `FLIGHTDECK_WALL_HOST` | `0.0.0.0` |
+| `--no-mdns` | `FLIGHTDECK_MDNS=0` | Discovery on: the wall port is announced as `_flightdeck._tcp` |
 | `--allow-host <name>` | `FLIGHTDECK_ALLOW_HOSTS` | IP, local names, `*.ts.net` |
 | `--dashboard <dir>` | `FLIGHTDECK_DASHBOARD` | `packages/dashboard/dist` |
 | `--plugins <dir>` | `FLIGHTDECK_PLUGINS` | `plugins/` |
@@ -158,13 +159,24 @@ launchctl load -w ~/Library/LaunchAgents/local.flightdeck.server.plist
 
 ## Pairing your FlightWall Mini
 
-1. Back up and flash the thin firmware as described in [firmware/README.md](../firmware/README.md), passing
-   `--server <lan-ip>:8770`.
-2. Power the wall on your 2.4 GHz Wi-Fi network.
+1. Back up and flash the thin firmware as described in [firmware/README.md](../firmware/README.md). A wall that already
+   runs the upstream 0.1.7 firmware can instead update over Wi-Fi from the **Walls** tab.
+2. Power the wall. It opens the Wi-Fi network `Flightdeck-Setup`; join it with your phone and pick your 2.4 GHz
+   network. The wall finds the Flightdeck server by itself. If it does not (see below), type `<lan-ip>:<wall-port>`
+   under **More**.
 3. Open the Flightdeck dashboard **Walls** tab. The unapproved wall displays a 6-digit pairing number on both the LED
    panel and the dashboard.
-4. Enter a friendly name (for example `Living Room`) and click **Approve**. Approvals bind the wall ID to its LAN IP
-   address.
+4. Enter a friendly name (for example `Living Room`) and click **Approve**. The approval binds the wall ID to its LAN IP
+   address, and a wall with firmware 0.2.0 or newer then gets its own key and shows **Signed**.
+
+Discovery uses mDNS, which stays inside one network segment. It does not reach a server in a Docker container with
+bridge networking, on another VLAN, or behind a firewall that blocks UDP 5353; type the address in those cases, or run
+the container with host networking. On macOS, the system service `sharingd` may hold port `8770`; start Flightdeck with another
+`--wall-port` and walls with firmware 0.2.0 find it there.
+
+If a wall shows **Not paired**, its server no longer has its key (for example after `secrets.json` was lost). Hold the
+wall's button for three seconds, join `Flightdeck-Setup`, tick **Pair with the server again**, and approve the wall once
+more.
 
 ## Remote access with Tailscale
 

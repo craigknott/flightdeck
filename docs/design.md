@@ -22,9 +22,11 @@ It does not try to be a general home automation system, a multi-tenant service, 
 | Fork an existing server mod | Fast start | The best one is a single Python program with fixed screens, not a plugin host |
 | **A server draws, a thin wall shows** | New screens need no firmware. Plugins, live preview, and tests are easy | Needs a computer that stays on, and one flash of the wall |
 
-The last one is what we build. The wall runs the thin firmware from
-[pbarcio/flightwall-mini](https://github.com/pbarcio/flightwall-mini) (MIT), which other owners already use. We keep its
-network protocol exactly, so we do not need firmware of our own.
+The last one is what we build. The wall runs thin firmware that started as
+[pbarcio/flightwall-mini](https://github.com/pbarcio/flightwall-mini) 0.1.7 (MIT), which other owners already use. Our
+version in `firmware/wall` adds discovery, a key for each wall, button presses, packed pictures, and a better clock for
+when the server is away. The server still speaks the original protocol to a wall that asks for nothing more, so a wall
+with the unchanged upstream firmware works exactly as before. See [The wall protocol](#the-wall-protocol).
 
 ## Parts
 
@@ -98,6 +100,62 @@ Rules that keep plugins simple and safe to change:
 The engine draws up to 12 pictures a second, the rate the firmware was tested with, and sends only the rows that
 changed. When a wall is slow it gets the newest picture next, not every picture late.
 
+## The wall protocol
+
+The wall opens one plain HTTP/1.0 request, `GET /wall?id=<6 hex>&v=<version>&rssi=&heap=&starts=`, and the server
+answers with an endless stream of messages. Each message is one letter, a length of two bytes (low byte first), and
+that many bytes. A wall skips letters it does not know.
+
+| Letter | Meaning | Who gets it |
+|---|---|---|
+| `F` | Picture: 8 bytes that say which rows changed, then 256 bytes for each of those rows | Every wall |
+| `T` | Time: seconds since 1970 and the offset of the time zone | Every wall |
+| `L` | Brightness, 0 to 100 | Every wall |
+| `U` | Offer of new firmware: version, SHA-256, size | Every wall without a key |
+| `R` | Picture, packed: the same 8 bytes, then runs for each row (keep, literal dots, or one dot repeated) | Walls that sent `rle` |
+| `C` | How to write the clock (24 hours, day before month) and whether the wall still waits for approval | Walls that sent `state` |
+| `K` | A key of 32 bytes for a wall that has none | Walls that sent `hmac`, once approved at their address |
+| `A` | The server's proof that it holds the wall's key. Always the first message | Walls that signed their request |
+| `S` | A sealed command: 32 bytes of HMAC, then a letter and its bytes. Carries `U`, or `K` with no bytes for "forget your key" | Walls that signed their request |
+
+What the wall can do it says in `&caps=rle,state,btn,hmac`. A wall that sends no `caps` gets exactly the stream of
+0.1.7, byte for byte. The server sends `R` only when it is smaller than `F` for that picture.
+
+**Finding the server.** The server announces `_flightdeck._tcp` with its wall port over mDNS (`--no-mdns` turns that
+off). During setup the wall asks for it, so nobody has to type an address, and the port can be any port. When the saved
+address stops answering for about 20 seconds the wall asks again, which survives a new address from DHCP. The wall
+listens only to answers from its own subnet. A wall with a key saves a new address only after that server proved the
+key; a wall without one only after the server showed that it approved it.
+
+**The key.** Each wall gets its own random key of 32 bytes. The server keeps it in `secrets.json`, the wall in its
+flash. Neither side ever logs it, and the API never returns it.
+
+1. The wall asks `GET /challenge?id=` and gets 32 hex digits that are good once, for half a minute.
+2. It adds them and a random number of its own to its request and signs the whole request with HMAC-SHA256:
+   `/wall?...&n=<challenge>&wn=<its number>&sig=<hmac>`. A wrong signature gets `401`.
+3. The server answers with `A`: an HMAC over both numbers. The wall shows nothing until that is right, so nobody
+   else can feed it pictures. Both sides derive a key for this connection from the same two numbers.
+4. `/alive`, `/button`, and `/firmware.bin` carry a counter and a signature made with the key of the connection. The
+   counter must grow, so a copied request is worth nothing. Offers of firmware come sealed with that key.
+
+A wall gets its key with the message `K`, once, when the owner has approved it at the address it connects from. From
+its first signed request on, the server trusts that wall only by its signature. A wall that then connects without one,
+for example after its flash was erased, is a stranger again and shows a pairing number; approving it again makes a new
+key. A wall whose server lost the key shows "Not paired": hold its button for three seconds, and choose **Pair with the
+server again** on the setup page. Removing a wall in the dashboard tells it to forget its key.
+
+Firmware on trial does not ask for a key. The trial is the five minutes after an update in which the wall goes back to
+the old firmware if it cannot hear the server. Only when the new firmware stays does it connect again and enrol, so a
+wall that rolls back to 0.1.7 never holds a key that firmware cannot use.
+
+**The button.** A hold of three seconds opens setup, as before. A wall with a key also reports one press and two quick
+presses. When the display is off, any press turns it on. Otherwise one press skips to the next screen, which also ends
+an alert, and two presses turn the display off. The server ignores presses from a wall without a key, because without
+a signature anybody on the network could send them.
+
+**What the wall reports.** Every five minutes: signal strength, free memory, the least free memory since start, the
+largest free block, the Wi-Fi channel, how often it rejoined the Wi-Fi, why it last lost it, and how long it has run.
+
 ## Data
 
 Everything lives in one data folder, `~/.flightdeck` unless `FLIGHTDECK_DATA` says otherwise. It is never in the
@@ -106,8 +164,8 @@ repository.
 | File | Holds |
 |---|---|
 | `settings.json` | Place, playlist, automations, and plugin settings. Safe to read and edit |
-| `secrets.json` | Tokens and private links. Mode 0600. Settings refer to them by a random id |
-| `access.json` | The password hash, hashed tokens, and approved walls. Mode 0600 |
+| `secrets.json` | Tokens and private links, which settings refer to by a random id, and the key of each wall under `@walls`. Mode 0600 |
+| `access.json` | The password hash, hashed tokens, and approved walls (never their keys). Mode 0600 |
 | `flightdeck.db` | SQLite: saved plugin data and a cache of web answers |
 | `media/`, `plugins/`, `firmware/` | Your pictures, your plugins, and wall firmware to offer |
 
@@ -127,10 +185,14 @@ The dashboard can show where people are, so it is locked by default.
   hash.
 - A request that changes something must come from the same origin or carry a token. The `Host` header must be an IP
   address, a local name, a Tailscale name, or a name you allowed, which stops DNS rebinding.
-- The wall cannot sign in: its firmware sends only an id over plain HTTP. So the wall endpoints answer only to private
-  addresses, never to a request that came through a proxy or a tunnel, and a wall that you have not approved sees only
-  its pairing number. Someone on your own network who copies the id of an approved wall could still watch its
-  pictures. That is the limit of this firmware.
+- The wall endpoints answer only to private addresses, never to a request that came through a proxy or a tunnel, and
+  a wall that you have not approved sees only its pairing number.
+- A wall with our firmware signs its requests with its own key, and shows pictures only from a server that proved the
+  same key. See [The wall protocol](#the-wall-protocol). The pictures themselves still travel as plain HTTP: someone
+  who can read the traffic of your network can see them, but cannot pose as the wall or as the server.
+- A wall with the unchanged upstream firmware sends only an id. It is trusted by its address, so someone on your own
+  network who copies the id and the address of such a wall could still watch its pictures. The **Walls** page shows
+  which walls are signed.
 
 ## Privacy
 
@@ -160,7 +222,12 @@ One command, `pnpm verify`, runs everything that CI runs:
 - lint (which also rejects comments), typecheck, and unit tests;
 - a contract test over every plugin: valid manifest, config that parses from nothing, a settings form, and every sample
   drawn at several moments without errors, inside a time budget, and the same way twice;
-- a protocol test that feeds our stream to the wall firmware's own C++ parser and compares the picture it ends up with;
+- protocol tests that feed our stream to the wall firmware's own C++ code, built with address and undefined-behaviour
+  checks: the parser of the current firmware and a frozen copy of the 0.1.7 parser both show the same pictures; packed
+  pictures, damaged streams, signatures, mDNS packets, the button, and the clock are checked against the server's code;
+- a test that walks one wall from 0.1.7 through an update, its trial, its key, a signed update, and a roll back;
 - a browser test of the dashboard against a real server.
 
-What tests here cannot prove: how colours look on the real panel, and flashing on your exact board.
+What tests here cannot prove: how colours look on the real panel, flashing on your exact board, and anything that
+only the chip does, such as Wi-Fi, flash storage, and the size of the built firmware. CI does not build the firmware
+for the ESP32-S3; `./firmware/flash.sh --build-only` does, and needs PlatformIO.
