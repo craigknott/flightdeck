@@ -65,7 +65,9 @@ export class Wires {
       this.asked.push({
         at: request.socket.localPort ?? 0,
         target: request.url ?? '',
-        status: response.statusCode,
+        get status() {
+          return response.statusCode;
+        },
         response,
       });
     });

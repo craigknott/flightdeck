@@ -366,18 +366,15 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     expect(flash().kept).not.toHaveProperty('trying');
   });
 
-  it.fails(
-    'says that it is not paired when its saved server opens a stream and never proves the key',
-    async () => {
-      const fake = await pretender('0123456789abcdef0123456789abcdef', image(0x35), lightMessage(100));
-      paired(home, fake.address);
-      const wall = await boot(true);
-      await pass(wall, minute);
-      expect(wall.state.panel).toBe(
-        awayScreen(program(), 'Not paired', 'Hold the button 3 s', 'to pair it again'),
-      );
-    },
-  );
+  it('says that it is not paired when its saved server opens a stream and never proves the key', async () => {
+    const fake = await pretender('0123456789abcdef0123456789abcdef', image(0x35), lightMessage(100));
+    paired(home, fake.address);
+    const wall = await boot(true);
+    await pass(wall, minute);
+    expect(wall.state.panel).toBe(
+      awayScreen(program(), 'Not paired', 'Hold the button 3 s', 'to pair it again'),
+    );
+  });
 
   it('installs an update from its saved server, keeps it after five minutes of hearing that server, and takes a key only then', async () => {
     const bytes = await install();
