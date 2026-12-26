@@ -165,10 +165,12 @@ server again** on the setup page. Removing a wall in the dashboard tells it to f
 Firmware on trial does not ask for a key. The trial starts with an update. The new firmware stays once the wall has heard
 the server for five minutes; if it does not hear the server for six minutes, or crashes, the chip starts the old
 firmware again. Only when the new firmware stays does it connect again and enrol, so a
-wall that rolls back to 0.1.7 never holds a key that firmware cannot use. When the chip finds no entry for the
-running firmware, the wall reads both copies of the chip's update record itself; a fresh install over USB has none and
-counts as settled. When the state cannot be read at all, the wall takes no key and no update, asks again every ten
-seconds, and connects again to ask for its key once the state is settled.
+wall that rolls back to 0.1.7 never holds a key that firmware cannot use. The wall asks the chip for the state of the
+running firmware and also reads both copies of the chip's update record itself. It is on trial when either says the
+firmware is new or waiting to be confirmed. When the chip finds no entry for the running firmware, the record alone
+decides; a fresh install over USB has one entry whose state was never set, and counts as settled. When the state cannot
+be read at all, the wall takes no key and no update, asks again every ten seconds, and connects again to ask for its key
+once the state is settled.
 
 The image itself is checked against the SHA-256 in the offer, and the offer is sealed, but the image is not signed by
 its builder: whoever holds the server can give the wall any firmware. Signed images are future work.
@@ -252,8 +254,10 @@ One command, `pnpm verify`, runs everything that CI runs:
   checks: the parser of the current firmware and a frozen copy of the 0.1.7 parser both show the same pictures; packed
   pictures, damaged streams, signatures, mDNS packets, the button, and the clock are checked against the server's code;
 - a test that walks one wall from 0.1.7 through an update, its trial, its key, a signed update, and a roll back;
+- a test that runs the script of the wall's setup page against a stand-in page, network, and clock;
 - a browser test of the dashboard against a real server.
 
 What tests here cannot prove: how colours look on the real panel, flashing on your exact board, and anything that
-only the chip does, such as Wi-Fi, flash storage, and the size of the built firmware. CI does not build the firmware
-for the ESP32-S3; `./firmware/flash.sh --build-only` does, and needs PlatformIO.
+only the chip does, such as Wi-Fi and flash storage. `pnpm verify` does not build the firmware for the ESP32-S3;
+`./firmware/flash.sh --build-only` does, and needs PlatformIO. CI builds it in a separate `firmware` job and checks the
+size and first byte of the image.

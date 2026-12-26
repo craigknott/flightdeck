@@ -7,6 +7,7 @@ import {
   buildReply,
   interfacesFor,
   encodeQuery,
+  discoveryState,
   MdnsAdvertiser,
   mdnsGroup,
   mdnsHostLabel,
@@ -562,12 +563,16 @@ describe('MdnsAdvertiser', () => {
     const running = advertiser({ multicast: true, interfaces: () => present, note, recheckMs: 20 });
     expect(await running.start()).toBe(true);
     expect(running.announcing).toBe(false);
+    expect(discoveryState(true, running)).toBe('waiting');
+    expect(discoveryState(false, running)).toBe('off');
+    expect(discoveryState(true, undefined)).toBe('off');
     expect(note.mock.calls).toEqual([
       ['Network discovery is waiting: it could not join the multicast group on any network yet.'],
     ]);
     expect(join).not.toHaveBeenCalled();
     present.push(home);
     await vi.waitFor(() => expect(running.announcing).toBe(true));
+    expect(discoveryState(true, running)).toBe('on');
     expect(join.mock.calls[0]).toEqual([mdnsGroup, home.address]);
     expect(note.mock.calls.at(-1)).toEqual([
       'Network discovery is on: walls can find this server by themselves.',
@@ -646,5 +651,6 @@ describe('MdnsAdvertiser', () => {
     socket.emit('error', failure);
     expect(note.mock.calls).toEqual([['Network discovery stopped working (ENETDOWN).']]);
     expect(running.port).toBeUndefined();
+    expect(discoveryState(true, running)).toBe('off');
   });
 });

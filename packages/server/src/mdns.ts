@@ -354,6 +354,14 @@ export function interfacesFor(wallHost: string, all: readonly MdnsInterface[]): 
   return all.filter(({ address }) => address === wallHost);
 }
 
+export function discoveryState(
+  started: boolean,
+  advertiser: Pick<MdnsAdvertiser, 'port' | 'announcing'> | undefined,
+): 'off' | 'waiting' | 'on' {
+  if (!started || advertiser?.port === undefined) return 'off';
+  return advertiser.announcing ? 'on' : 'waiting';
+}
+
 export function mdnsHostLabel(seed: string): string {
   return `flightdeck-${createHash('sha256').update(seed).digest('hex').slice(0, 6)}`;
 }

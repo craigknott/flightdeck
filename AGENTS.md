@@ -12,7 +12,7 @@ TypeScript directly across server, engine, and plugins; only `packages/dashboard
 - `packages/dashboard/` — Vite + React 19 + TypeScript responsive dark LED-console UI (`dist/` is gitignored).
 - `plugins/` — 18 built-in plugins plus `plugins/contract.test.ts`.
 - `firmware/wall/` — MIT ESP32-S3 firmware 0.2.0, based on upstream v0.1.7 from `pbarcio/flightwall-mini` (changes listed in `firmware/wall/SOURCE.md`; arduino-esp32 2.0.17, so C++11 only).
-- `firmware/test/` — Host C++ harness (ASan/UBSan) that checks `firmware/wall` against the server's wire, auth, and mDNS code; `legacy-0.1.7/` is the frozen upstream parser, `arduino/` holds stand-in headers for a C++11 syntax check of every source file.
+- `firmware/test/` — Host C++ harness (ASan/UBSan) that checks `firmware/wall` against the server's wire, auth, and mDNS code; `legacy-0.1.7/` is the frozen upstream parser, `arduino/` holds stand-in headers for a C++11 syntax check of every source file; `page.test.ts` runs the setup page's script.
 - `firmware/{backup,flash,restore}.sh` — Safe USB backup-first flashing and rollback scripts.
 - `e2e/` — Playwright end-to-end tests against a real spawned Flightdeck server (`desktop` 1280×800 and `mobile` 390×844).
 - `scripts/` — Plugin tooling (`check.ts`, `sheet.ts`, `try.ts`, `fonts.ts`).

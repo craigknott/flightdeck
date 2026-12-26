@@ -82,9 +82,11 @@ Useful flags:
   Flightdeck can offer updates to approved walls.
 - `--yes` skips the interactive `FLASH` confirmation prompt.
 
-After flashing, join the wall's `Flightdeck-Setup` network with your phone and pick your Wi-Fi. Then open the
-Flightdeck dashboard **Walls** tab, verify the 6-digit pairing number shown on the LED panel, and click **Approve**.
-The wall then gets its key and the dashboard shows **Signed**.
+After flashing, join the wall's `Flightdeck-Setup` network with your phone and pick your Wi-Fi. When the wall has no
+server address that answers and finds Flightdeck on the network by itself, the setup page shows the address it found:
+check that it is your server and tap **Use this server**, or type the right address. Then open the Flightdeck dashboard
+**Walls** tab, verify the 6-digit pairing number shown on the LED panel, and click **Approve**. The wall then gets its
+key and the dashboard shows **Signed**.
 
 ## 3. Over-the-air (OTA) updates
 

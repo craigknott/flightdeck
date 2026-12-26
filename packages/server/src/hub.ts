@@ -251,21 +251,23 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
         seen: this.now(),
       });
     }
-    if (!before?.link) {
-      note?.(this.welcomeOf(hello.id, approved));
-    }
     try {
+      if (!before?.link) note?.(this.welcomeOf(hello.id, approved));
       this.greet(known);
+      this.emit('changed');
     } catch (cause) {
       link.close();
-      this.gone(hello.id, link);
+      this.release(hello.id, link);
       throw new Error('A wall could not be greeted.', { cause });
     }
-    this.emit('changed');
     return link;
   }
 
   gone(id: string, link: PictureLink): void {
+    if (this.release(id, link)) this.emit('changed');
+  }
+
+  private release(id: string, link: PictureLink): boolean {
     link.end();
     const session = this.sessions.get(id);
     if (session?.link === link) {
@@ -273,10 +275,10 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
       session.seen = this.now();
     }
     const known = this.known.get(id);
-    if (known?.link !== link) return;
+    if (known?.link !== link) return false;
     known.link = undefined;
     known.seen = this.now();
-    this.emit('changed');
+    return true;
   }
 
   report(id: string, report: WallReport): void {

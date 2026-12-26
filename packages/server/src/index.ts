@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { hostname } from 'node:os';
 import { createApi } from './api.ts';
 import { Deck } from './deck.ts';
-import { interfacesFor, MdnsAdvertiser, mdnsHostLabel, privateInterfaces } from './mdns.ts';
+import { discoveryState, interfacesFor, MdnsAdvertiser, mdnsHostLabel, privateInterfaces } from './mdns.ts';
 import { createWallServer } from './wall-server.ts';
 
 export { Access, AccessError, scope, ThrottledError, wallId } from './access.ts';
@@ -144,7 +144,7 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
       apiPort: boundApiPort,
       setupCode: deck.access.setupCode,
       get announcing() {
-        return !started ? 'off' : running?.announcing === true ? 'on' : 'waiting';
+        return discoveryState(started, running);
       },
       close,
     };

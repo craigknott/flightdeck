@@ -437,14 +437,15 @@ describe('what the wall decides by itself', () => {
       .filter((line) => line.startsWith(`${start} `))
       .map((line) => line.slice(start.length + 1));
 
-  it('believes the chip about the trial, reads the record itself when the chip finds no entry, and is unsure otherwise', () => {
+  it('is on trial when the chip or its record says new or pending, reads the record when the chip finds no entry, and is unsure otherwise', () => {
     const boots = rows('boot');
-    expect(boots).toHaveLength(24);
+    expect(boots).toHaveLength(72);
     for (const line of boots) {
-      const [lookup, pending, record, state] = line.split(' ');
+      const [lookup = '', image = '', record = ''] = line.split(' ');
+      const pending = image === 'new' || image === 'pending';
       const expected =
         lookup === 'answered'
-          ? pending === '1'
+          ? pending || record === 'trying'
             ? 'trying'
             : 'settled'
           : lookup === 'not-ota'
@@ -452,12 +453,16 @@ describe('what the wall decides by itself', () => {
             : lookup === 'no-entry'
               ? record
               : 'unsure';
-      expect(`${line}`).toBe(`${lookup ?? ''} ${pending ?? ''} ${record ?? ''} ${expected ?? ''}`);
-      expect(state).toBeDefined();
+      expect(line).toBe(`${lookup} ${image} ${record} ${expected}`);
     }
-    expect(boots).toContain('no-entry 0 trying trying');
-    expect(boots).toContain('no-entry 0 unsure unsure');
-    expect(boots).toContain('failed 0 settled unsure');
+    expect(boots).toContain('answered new settled trying');
+    expect(boots).toContain('answered pending unsure trying');
+    expect(boots).toContain('answered valid trying trying');
+    expect(boots).toContain('answered valid unsure settled');
+    expect(boots).toContain('answered undefined settled settled');
+    expect(boots).toContain('no-entry valid trying trying');
+    expect(boots).toContain('no-entry valid unsure unsure');
+    expect(boots).toContain('failed valid settled unsure');
   });
 
   const entry = (sequence: number, state: number) => {
@@ -480,6 +485,9 @@ describe('what the wall decides by itself', () => {
     expect(record(entry(1, 2), entry(2, 2), 1)).toBe('settled');
     expect(record(entry(3, 0xffffffff), entry(2, 2), 0)).toBe('settled');
     expect(record(entry(3, 1), entry(2, 2), 0)).toBe('trying');
+    expect(record(entry(1, 2), entry(3, 1), 0)).toBe('trying');
+    expect(record(entry(3, 2), entry(1, 0), 0)).toBe('trying');
+    expect(record(entry(1, 2), entry(3, 2), 0)).toBe('settled');
     expect(record(entry(7, 4), entry(8, 3), 1)).toBe('settled');
   });
 

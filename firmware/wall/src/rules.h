@@ -10,19 +10,21 @@ constexpr uint32_t RECORD_BYTES = 32, RECORD_BLANK = 0xFFFFFFFFu, IMAGE_NEW = 0,
 
 inline uint32_t recordWord(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 
+inline bool imagePending(uint32_t state) { return state == IMAGE_NEW || state == IMAGE_PENDING; }
+
 inline Boot bootFromRecord(bool read, const uint8_t* first, const uint8_t* second, uint32_t slot, uint32_t slots) {
   if (!read || !slots || slot >= slots) return UNSURE;
   const uint8_t* entries[2] = {first, second};
   for (int i = 0; i < 2; i++) {
     uint32_t sequence = recordWord(entries[i]), state = recordWord(entries[i] + 24);
     if (sequence == RECORD_BLANK || (sequence - 1) % slots != slot) continue;
-    if (state == IMAGE_NEW || state == IMAGE_PENDING) return TRYING;
+    if (imagePending(state)) return TRYING;
   }
   return SETTLED;
 }
 
-inline Boot bootState(Lookup lookup, bool pending, Boot record) {
-  if (lookup == ANSWERED) return pending ? TRYING : SETTLED;
+inline Boot bootState(Lookup lookup, uint32_t state, Boot record) {
+  if (lookup == ANSWERED) return imagePending(state) || record == TRYING ? TRYING : SETTLED;
   if (lookup == NOT_OTA) return SETTLED;
   if (lookup == NO_ENTRY) return record;
   return UNSURE;

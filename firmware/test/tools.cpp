@@ -77,10 +77,12 @@ int main(int count, char** words) {
     static const char* names[] = {"settled", "trying", "unsure"};
     static const char* lookups[] = {"answered", "no-entry", "not-ota", "failed"};
     static const char* steps[] = {"use", "prove", "ask", "none"};
+    static const uint32_t images[] = {0, 1, 2, 3, 4, 0xFFFFFFFFu};
+    static const char* imageNames[] = {"new", "pending", "valid", "invalid", "aborted", "undefined"};
     for (int lookup = 0; lookup < 4; lookup++) {
-      for (int pending = 0; pending < 2; pending++) {
+      for (int image = 0; image < 6; image++) {
         for (int record = 0; record < 3; record++) {
-          std::printf("boot %s %d %s %s\n", lookups[lookup], pending, names[record], names[bootState(static_cast<Lookup>(lookup), pending, static_cast<Boot>(record))]);
+          std::printf("boot %s %s %s %s\n", lookups[lookup], imageNames[image], names[record], names[bootState(static_cast<Lookup>(lookup), images[image], static_cast<Boot>(record))]);
         }
       }
     }

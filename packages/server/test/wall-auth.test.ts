@@ -348,6 +348,37 @@ describe('a wall that can hold a key', () => {
     expect(hub.list()[0]).toMatchObject({ connected: true });
   });
 
+  it('holds no place for walls whose arrival could not be noted or announced', () => {
+    const access = new Access({ file: '/a.json', codeFile: '/c.txt', disk: new CrashDisk() });
+    let failing = true;
+    const hub = new WallHub({
+      access,
+      timezone: () => 'America/Chicago',
+      note: () => {
+        if (failing) throw new Error('no log');
+      },
+    });
+    for (let wall = 0; wall < 12; wall += 1) {
+      const stranger = hello({ id: `00000${wall.toString(16)}`, address: `192.168.7.${30 + wall}` });
+      expect(() => hub.connect(stranger, new FakeWall())).toThrow('could not be greeted');
+    }
+    expect(hub.list().every(({ connected }) => !connected)).toBe(true);
+    failing = false;
+    hub.on('changed', () => {
+      if (failing) throw new Error('no listener');
+    });
+    expect(hub.connect(hello({ id: 'aaaaaa' }), new FakeWall())).toBeDefined();
+    failing = true;
+    const wall = new FakeWall();
+    expect(() => hub.connect(hello({ id: 'bbbbbb', address: '192.168.7.90' }), wall)).toThrow(
+      'could not be greeted',
+    );
+    expect(wall.closed).toBe(1);
+    failing = false;
+    expect(hub.list().find(({ id: listed }) => listed === 'bbbbbb')).toMatchObject({ connected: false });
+    expect(hub.connect(hello({ id: 'cccccc', address: '192.168.7.91' }), new FakeWall())).toBeDefined();
+  });
+
   it('sends no tags to a wall that did not sign', () => {
     const { access, join, hub } = setUp();
     access.approveWall(id, 'Office', address);

@@ -52,7 +52,7 @@ summary{padding:12px 0;color:var(--soft);cursor:pointer}
 </main>
 <script>
 const $=id=>document.getElementById(id);
-let nets=[], timer=0, seen=false;
+let nets=[], scan=0, poll=0, seen=false;
 const say=(text,kind="")=>{$("said").textContent=text;$("said").className=kind};
 const picked=()=>{const r=document.querySelector("input[name=net]:checked");return r?r.value==="other"?{name:$("other").value.trim(),other:true}:nets[+r.value]:null};
 function choose(){const p=picked();$("otherBox").hidden=!(p&&p.other);$("passBox").hidden=!!(p&&p.open)}
@@ -61,7 +61,7 @@ function row(value,name,note){
   i.type="radio";i.name="net";i.value=value;i.onchange=choose;s.textContent=name;n.textContent=note;l.append(i,s,n);return l;
 }
 async function look(again){
-  clearTimeout(timer);
+  clearTimeout(scan);
   try{
     const d=await(await fetch("/networks"+(again?"?again=1":""))).json();
     if(!$("server").value&&!seen)$("server").value=d.server;
@@ -74,7 +74,7 @@ async function look(again){
       choose();return;
     }
   }catch(e){}
-  timer=setTimeout(look,1500);
+  scan=setTimeout(look,1500);
 }
 $("again").onclick=()=>{$("list").innerHTML='<p role="status">Looking for networks…</p>';look(true)};
 $("see").onchange=e=>$("pass").type=e.target.checked?"text":"password";
@@ -85,13 +85,13 @@ async function watch(){
     if(d.state==="found"){$("server").value=d.text;$("more").open=true;$("go").disabled=false;$("go").textContent="Use this server";say("The wall found Flightdeck at "+d.text+". If that is your server, tap Use this server. If not, type the right address.");return}
     if(d.state==="error"){say(d.text,"error");$("go").disabled=false;if(d.text.includes("server"))$("more").open=true;return}
   }catch(e){say("The wall is changing networks. It shows there how it went.")}
-  timer=setTimeout(watch,1500);
+  poll=setTimeout(watch,1500);
 }
 $("form").onsubmit=async e=>{
   e.preventDefault();
   const p=picked();
   if(!p||!p.name){say("Choose a network first.","error");return}
-  clearTimeout(timer);$("go").disabled=true;say("Joining "+p.name+"… This takes up to half a minute.");
+  clearTimeout(scan);clearTimeout(poll);$("go").disabled=true;say("Joining "+p.name+"… This takes up to half a minute.");
   try{
     const r=await fetch("/join",{method:"POST",body:new URLSearchParams({ssid:p.name,pass:p.open?"":$("pass").value,server:$("server").value,fresh:$("fresh").checked?"1":"0"})}),d=await r.json();
     if(!r.ok){say(d.text,"error");$("go").disabled=false;return}

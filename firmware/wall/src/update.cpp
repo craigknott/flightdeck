@@ -30,7 +30,8 @@ static void look() {
   esp_ota_img_states_t s = ESP_OTA_IMG_UNDEFINED;
   esp_err_t e = esp_ota_get_state_partition(running, &s);
   Lookup lookup = e == ESP_OK ? ANSWERED : e == ESP_ERR_NOT_SUPPORTED ? NOT_OTA : e == ESP_ERR_NOT_FOUND ? NO_ENTRY : FAILED;
-  boot = bootState(lookup, s == ESP_OTA_IMG_PENDING_VERIFY, lookup == NO_ENTRY ? fromRecord(running) : UNSURE);
+  Boot record = lookup == ANSWERED || lookup == NO_ENTRY ? fromRecord(running) : UNSURE;
+  boot = bootState(lookup, (uint32_t)s, record);
   trial.on = boot == TRYING;
 }
 
