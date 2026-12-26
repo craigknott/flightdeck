@@ -45,6 +45,7 @@ interface Known {
   link: PictureLink | undefined;
   approved: boolean;
   seen: number;
+  offered: FirmwareOffer | undefined;
 }
 
 export interface Light {
@@ -108,7 +109,14 @@ export class WallHub extends EventEmitter<{ changed: [] }> {
     if (!approved && ((before?.link && before.approved) || !this.admits(hello.id))) return undefined;
     before?.link?.close();
     const link = new PictureLink(pipe);
-    const known: Known = { hello, report: undefined, link, approved, seen: this.now() };
+    const known: Known = {
+      hello,
+      report: undefined,
+      link,
+      approved,
+      seen: this.now(),
+      offered: undefined,
+    };
     this.known.set(hello.id, known);
     if (!before?.link) {
       note?.(this.welcomeOf(hello.id, approved));
@@ -149,15 +157,20 @@ export class WallHub extends EventEmitter<{ changed: [] }> {
     }
   }
 
-  mayFetchFirmware(address: string): boolean {
+  expectedFirmware(address: string): FirmwareOffer | undefined {
     const now = this.now();
-    return [...this.known.values()].some(
-      ({ hello, seen, link, approved }) =>
-        approved &&
-        hello.address === address &&
-        this.offerFor(hello) !== undefined &&
-        (link !== undefined || now - seen < fetchWindow),
-    );
+    for (const { hello, seen, link, approved, offered } of this.known.values()) {
+      if (!approved || hello.address !== address || !offered) continue;
+      if (link === undefined && now - seen >= fetchWindow) continue;
+      if (this.options.access.wall(hello.id)?.update !== offered.version) continue;
+      if (hello.version === offered.version) continue;
+      return offered;
+    }
+    return undefined;
+  }
+
+  mayFetchFirmware(address: string): boolean {
+    return this.expectedFirmware(address) !== undefined;
   }
 
   list(): WallInfo[] {
@@ -233,9 +246,11 @@ export class WallHub extends EventEmitter<{ changed: [] }> {
     if (approved) this.offer(known);
   }
 
-  private offer({ link, hello }: Known): void {
-    const offer = this.offerFor(hello);
-    if (offer) link?.tell('offer', offerMessage(offer));
+  private offer(known: Known): void {
+    if (!known.link) return;
+    const offer = this.offerFor(known.hello);
+    known.offered = offer;
+    if (offer) known.link.tell('offer', offerMessage(offer));
   }
 
   private offerFor({ id, version }: WallHello): FirmwareOffer | undefined {

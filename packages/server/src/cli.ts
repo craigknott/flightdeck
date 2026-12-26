@@ -1,0 +1,149 @@
+#!/usr/bin/env node
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { Access } from './access.ts';
+import { openDataFolder, realDisk } from './disk.ts';
+import { startServer } from './index.ts';
+import { lockFolder } from './lock.ts';
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+const defaultPluginsDir = join(repoRoot, 'plugins');
+const defaultDashboardDir = join(repoRoot, 'packages', 'dashboard', 'dist');
+
+const usage = `Usage: flightdeck [start|reset-password] [options]
+
+Commands:
+  start            Start the Flightdeck dashboard and wall servers (default)
+  reset-password   Clear the password and active sessions so setup can run again
+
+Options:
+  --data <dir>         Data folder (default: ~/.flightdeck, env: FLIGHTDECK_DATA)
+  --port <num>         Dashboard/API port (default: 8771, env: FLIGHTDECK_PORT)
+  --host <addr>        Dashboard/API bind address (default: 0.0.0.0, env: FLIGHTDECK_HOST)
+  --wall-port <num>    Wall stream port (default: 8770, env: FLIGHTDECK_WALL_PORT)
+  --wall-host <addr>   Wall stream bind address (default: 0.0.0.0, env: FLIGHTDECK_WALL_HOST)
+  --allow-host <name>  Extra allowed Host header (repeatable, env: FLIGHTDECK_ALLOW_HOSTS)
+  --dashboard <dir>    Built dashboard folder (env: FLIGHTDECK_DASHBOARD)
+  --plugins <dir>      Built-in plugins folder (env: FLIGHTDECK_PLUGINS)
+  -h, --help           Show this help
+`;
+
+function parsePort(raw: string, label: string): number {
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0 || value > 65535) {
+    throw new Error(`Invalid ${label}: "${raw}". Use a port between 0 and 65535.`);
+  }
+  return value;
+}
+
+function splitHosts(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+function formatUrlHost(host: string): string {
+  if (host === '0.0.0.0' || host === '::') return 'localhost';
+  if (host.includes(':') && !host.startsWith('[')) return `[${host}]`;
+  return host;
+}
+
+async function main(): Promise<void> {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      data: { type: 'string' },
+      port: { type: 'string' },
+      host: { type: 'string' },
+      'wall-port': { type: 'string' },
+      'wall-host': { type: 'string' },
+      'allow-host': { type: 'string', multiple: true },
+      dashboard: { type: 'string' },
+      plugins: { type: 'string' },
+      help: { type: 'boolean', short: 'h' },
+    },
+  });
+
+  if (values.help) {
+    process.stdout.write(usage);
+    return;
+  }
+
+  const command = positionals[0] ?? 'start';
+  const dataDir = resolve(values.data ?? process.env['FLIGHTDECK_DATA'] ?? join(homedir(), '.flightdeck'));
+
+  if (command === 'reset-password') {
+    const folder = openDataFolder(dataDir);
+    const unlock = lockFolder(folder.path, folder.lock);
+    try {
+      const access = new Access({ file: folder.access, codeFile: folder.setupCode, disk: realDisk });
+      access.forgetPassword();
+    } finally {
+      unlock();
+    }
+    process.stdout.write(
+      `Password and active sessions cleared in ${dataDir}.\nStart Flightdeck to get a new setup code.\n`,
+    );
+    return;
+  }
+
+  if (command !== 'start') {
+    throw new Error(`Unknown command "${command}". Run with --help for usage.`);
+  }
+
+  const apiPort = parsePort(values.port ?? process.env['FLIGHTDECK_PORT'] ?? '8771', 'dashboard port');
+  const apiHost = values.host ?? process.env['FLIGHTDECK_HOST'] ?? '0.0.0.0';
+  const wallPort = parsePort(
+    values['wall-port'] ?? process.env['FLIGHTDECK_WALL_PORT'] ?? '8770',
+    'wall port',
+  );
+  const wallHost = values['wall-host'] ?? process.env['FLIGHTDECK_WALL_HOST'] ?? '0.0.0.0';
+  const allowedHosts = [
+    ...splitHosts(process.env['FLIGHTDECK_ALLOW_HOSTS']),
+    ...(values['allow-host'] ?? []),
+  ];
+  const pluginsDir = resolve(values.plugins ?? process.env['FLIGHTDECK_PLUGINS'] ?? defaultPluginsDir);
+  const dashboardCandidate = values.dashboard ?? process.env['FLIGHTDECK_DASHBOARD'] ?? defaultDashboardDir;
+  const dashboardDir = existsSync(dashboardCandidate) ? resolve(dashboardCandidate) : undefined;
+
+  const running = await startServer({
+    dataDir,
+    pluginsDir,
+    dashboardDir,
+    apiPort,
+    apiHost,
+    wallPort,
+    wallHost,
+    allowedHosts,
+  });
+
+  const displayHost = formatUrlHost(apiHost);
+  const wallDisplayHost = formatUrlHost(wallHost);
+  process.stdout.write(`Flightdeck is running.\n`);
+  process.stdout.write(`Dashboard: http://${displayHost}:${running.apiPort}\n`);
+  process.stdout.write(`Wall feed: http://${wallDisplayHost}:${running.wallPort}\n`);
+  process.stdout.write(`Data dir:  ${dataDir}\n`);
+  if (running.setupCode !== undefined) {
+    process.stdout.write(`\nOne-time setup code: ${running.setupCode}\n`);
+  }
+
+  let closing = false;
+  const shutdown = () => {
+    if (closing) return;
+    closing = true;
+    void running.close().finally(() => process.exit(0));
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+main().catch((cause: unknown) => {
+  const message = cause instanceof Error ? cause.message : String(cause);
+  process.stderr.write(`${message}\n`);
+  process.exit(1);
+});

@@ -1,8 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  FirmwareStore,
+  maxFirmwareOfferBytes,
+  minFirmwareOfferBytes,
+} from '../../packages/server/src/firmware.ts';
 import { PictureLink } from '../../packages/server/src/link.ts';
 import {
   lightMessage,
@@ -133,6 +138,52 @@ describe("the wall's own program", () => {
     const offer = { version: '0.2.0', sha256: 'ab'.repeat(32), size: 987_654 };
     const { told } = readByTheWall([offerMessage(offer)], 1);
     expect(told).toMatchObject({ offer: true, version: '0.2.0', sha: offer.sha256, size: 987_654 });
+  });
+
+  it('matches FirmwareStore boundaries against the wall readOffer parser', () => {
+    const fwDir = mkdtempSync(join(tmpdir(), 'flightdeck-offer-'));
+    try {
+      const store = new FirmwareStore(fwDir);
+      const maxVersion = 'v'.repeat(23);
+      const minImage = Buffer.alloc(minFirmwareOfferBytes, 0x11);
+      minImage[0] = 0xe9;
+      writeFileSync(join(fwDir, 'VERSION'), `${maxVersion}\n`);
+      writeFileSync(join(fwDir, 'firmware.bin'), minImage);
+      const minOffer = store.current();
+      expect(minOffer).toBeDefined();
+      if (minOffer) {
+        const { told } = readByTheWall([offerMessage(minOffer)], 3);
+        expect(told).toMatchObject({
+          offer: true,
+          version: maxVersion,
+          sha: minOffer.sha256,
+          size: minFirmwareOfferBytes,
+        });
+      }
+
+      const maxImage = Buffer.alloc(maxFirmwareOfferBytes, 0x22);
+      maxImage[0] = 0xe9;
+      writeFileSync(join(fwDir, 'firmware.bin'), maxImage);
+      const maxOffer = store.current();
+      expect(maxOffer).toBeDefined();
+      if (maxOffer) {
+        const { told } = readByTheWall([offerMessage(maxOffer)], 4);
+        expect(told).toMatchObject({
+          offer: true,
+          version: maxVersion,
+          sha: maxOffer.sha256,
+          size: maxFirmwareOfferBytes,
+        });
+      }
+
+      writeFileSync(join(fwDir, 'firmware.bin'), Buffer.alloc(minFirmwareOfferBytes - 1, 0xe9));
+      expect(store.current()).toBeUndefined();
+      writeFileSync(join(fwDir, 'VERSION'), `${'v'.repeat(24)}\n`);
+      writeFileSync(join(fwDir, 'firmware.bin'), minImage);
+      expect(store.current()).toBeUndefined();
+    } finally {
+      rmSync(fwDir, { recursive: true, force: true });
+    }
   });
 
   it('skips messages that only a newer program knows', () => {

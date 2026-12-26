@@ -57,6 +57,9 @@ export class PluginHost extends EventEmitter<HostEvents> {
   private failures: number[] = [];
   private trouble = '';
   private stopped = false;
+  private generation = 0;
+  private sleepStopper = new AbortController();
+  private readonly terminating = new Set<Promise<unknown>>();
 
   constructor(options: HostOptions) {
     super();
@@ -92,17 +95,31 @@ export class PluginHost extends EventEmitter<HostEvents> {
   }
 
   async reload(): Promise<void> {
+    if (this.stopped) throw new RestartError('Flightdeck is stopping.');
+    const gen = this.bumpGeneration();
     for (const [id, { early }] of this.held) if (early) this.held.delete(id);
     this.failures = [];
     await this.end({ gently: true });
+    if (this.stopped || gen !== this.generation) {
+      throw new RestartError('The plugins restarted. Try again.');
+    }
     this.launch();
     await this.ready.promise;
   }
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.bumpGeneration();
+    this.ready.reject(new RestartError('Flightdeck is stopping.'));
     await this.end({ gently: true });
     this.ready.reject(new RestartError('Flightdeck is stopping.'));
+  }
+
+  private bumpGeneration(): number {
+    this.generation += 1;
+    this.sleepStopper.abort();
+    this.sleepStopper = new AbortController();
+    return this.generation;
   }
 
   private whole(configuration: HostConfiguration): Configuration {
@@ -121,6 +138,8 @@ export class PluginHost extends EventEmitter<HostEvents> {
   }
 
   private launch(): void {
+    if (this.stopped) return;
+    const gen = this.generation;
     const { folders, store, media, memoryMb = 768, checkMs = 1000, patience = 8 } = this.options;
     const memory = new SharedArrayBuffer(watchSize);
     const early = [...this.held]
@@ -136,18 +155,22 @@ export class PluginHost extends EventEmitter<HostEvents> {
     this.trouble = '';
     const watch = new SharedWatch(memory);
     worker.on('message', (message: FromWorker) => {
-      if (worker === this.worker) this.receive(message);
+      if (worker === this.worker && !this.stopped && gen === this.generation) this.receive(message);
     });
     worker.on('error', (cause: Error & { code?: string }) => {
+      if (worker !== this.worker || this.stopped || gen !== this.generation) return;
       this.trouble =
         cause.code === 'ERR_WORKER_OUT_OF_MEMORY' ? 'used too much memory' : `failed: ${messageOf(cause)}`;
     });
     worker.on('exit', () => {
-      if (worker === this.worker) void this.recover(watch.suspect, this.trouble || 'stopped the plugins');
+      if (worker === this.worker && !this.stopped && gen === this.generation) {
+        void this.recover(watch.suspect, this.trouble || 'stopped the plugins');
+      }
     });
     let beats = watch.beats;
     let missed = 0;
     this.checker = setInterval(() => {
+      if (worker !== this.worker || this.stopped || gen !== this.generation) return;
       missed = watch.beats === beats ? missed + 1 : 0;
       beats = watch.beats;
       if (missed < patience) return;
@@ -192,9 +215,11 @@ export class PluginHost extends EventEmitter<HostEvents> {
   }
 
   private async recover(suspect: string | undefined, reason: string): Promise<void> {
+    const gen = this.generation;
+    if (this.stopped || gen !== this.generation) return;
     const early = !this.isReady;
     await this.end({ gently: false });
-    if (this.isStopped()) return;
+    if (this.stopped || gen !== this.generation) return;
     const plugin = suspect === undefined || suspect === 'flightdeck' ? null : suspect;
     const now = Date.now();
     this.failures = this.failures.filter((at) => now - at < unexplainedWindow);
@@ -211,12 +236,14 @@ export class PluginHost extends EventEmitter<HostEvents> {
       }
     }
     this.emit('restart', { plugin, reason });
-    if (plugin === null) await sleep(Math.min(longestPause, 250 * 2 ** (this.failures.length - 1)));
-    if (!this.isStopped()) this.launch();
-  }
-
-  private isStopped(): boolean {
-    return this.stopped;
+    if (this.stopped || gen !== this.generation) return;
+    if (plugin === null) {
+      await sleep(Math.min(longestPause, 250 * 2 ** (this.failures.length - 1)), undefined, {
+        ref: false,
+        signal: this.sleepStopper.signal,
+      }).catch(() => undefined);
+    }
+    if (!this.stopped && gen === this.generation) this.launch();
   }
 
   private async end({ gently }: { gently: boolean }): Promise<void> {
@@ -228,11 +255,19 @@ export class PluginHost extends EventEmitter<HostEvents> {
     for (const call of this.calls.values())
       call.reject(new RestartError('The plugins restarted. Try again.'));
     this.calls.clear();
-    if (gently && isReady && worker) {
-      const gone = new Promise<void>((resolve) => worker.once('exit', () => resolve()));
-      worker.postMessage({ type: 'stop' } satisfies ToWorker);
-      await Promise.race([gone, sleep(stopPatience, undefined, { ref: false })]);
+    if (worker) {
+      const done = (async () => {
+        if (gently && isReady) {
+          const gone = new Promise<void>((resolve) => worker.once('exit', () => resolve()));
+          worker.postMessage({ type: 'stop' } satisfies ToWorker);
+          await Promise.race([gone, sleep(stopPatience, undefined, { ref: false })]);
+        }
+        await worker.terminate();
+      })().finally(() => {
+        this.terminating.delete(done);
+      });
+      this.terminating.add(done);
     }
-    await worker?.terminate();
+    await Promise.allSettled([...this.terminating]);
   }
 }

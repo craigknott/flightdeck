@@ -168,4 +168,48 @@ describe('plugins in their own thread', () => {
     await host.stop();
     await expect(host.call('state')).rejects.toThrow('stopping');
   });
+
+  it('prevents orphan workers when automatic recovery overlaps manual reload', async () => {
+    const workersBefore = () =>
+      process.getActiveResourcesInfo().filter((name) => name === 'Worker' || name === 'MessagePort').length;
+    const base = workersBefore();
+    const { host } = make({
+      crasher: source('crasher', word('x').replace("canvas.text('x', 2, 2);", 'process.exit(1);')),
+    });
+    await host.start(configured('crasher'));
+    await Promise.allSettled([host.reload(), host.reload()]);
+    await host.stop();
+    expect(workersBefore()).toBeLessThanOrEqual(base);
+  }, 15_000);
+
+  it('unblocks stop promptly when a plugin hangs during reload readiness', async () => {
+    const { host, folder } = make({ one: source('one', word('hello')) });
+    await host.start(configured('one'));
+    write(folder, 'one', source('one', word('hello'), 'await new Promise(() => undefined);'));
+    const reloading = host.reload();
+    const reloadCheck = expect(reloading).rejects.toThrow(/stopping|restarted/i);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const began = Date.now();
+    await host.stop();
+    await reloadCheck;
+    expect(Date.now() - began).toBeLessThan(3000);
+  }, 15_000);
+
+  it('cancels recovery cleanly when a restart listener calls stop synchronously', async () => {
+    const { host, restarts } = make({
+      crasher: source('crasher', word('x').replace("canvas.text('x', 2, 2);", 'process.exit(1);')),
+    });
+    let stopping: Promise<void> | undefined;
+    host.on('restart', () => {
+      stopping = host.stop();
+    });
+    try {
+      await host.start(configured('crasher'));
+    } catch (cause) {
+      expect(cause).toMatchObject({ name: 'RestartError' });
+    }
+    await vi.waitFor(() => expect(restarts).toHaveLength(1), { timeout: 10_000, interval: 25 });
+    await stopping;
+    await expect(host.call('state')).rejects.toThrow('stopping');
+  }, 15_000);
 });

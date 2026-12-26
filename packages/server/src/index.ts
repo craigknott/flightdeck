@@ -1,0 +1,130 @@
+import type { Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { createApi } from './api.ts';
+import { Deck } from './deck.ts';
+import { createWallServer } from './wall-server.ts';
+
+export { Access, AccessError, scope, ThrottledError, wallId } from './access.ts';
+export type { Caller, Revocation, Scope, Session, Token, Wall } from './access.ts';
+export { createApi } from './api.ts';
+export type { ApiHandle, ApiOptions } from './api.ts';
+export { ConfigValidationError, Deck, maxMediaBytes, rgb565ToPng } from './deck.ts';
+export type { DeckEvents, DeckOptions, LogEntry, MediaInfo, PngOptions, SettingsPatch } from './deck.ts';
+export { openDataFolder, realDisk, replaceFile } from './disk.ts';
+export type { DataFolder, Disk } from './disk.ts';
+export { FirmwareStore, maxFirmwareBytes, maxFirmwareOfferBytes, minFirmwareOfferBytes } from './firmware.ts';
+export type { FirmwareBundle, FirmwareStatus } from './firmware.ts';
+export {
+  hasCorsHeaders,
+  hasProxyHeaders,
+  isAllowedDashboardHost,
+  isAllowedWallHost,
+  isPrivateIp,
+  isSameOrigin,
+  normalizeAddress,
+  parseHostHeader,
+} from './hosts.ts';
+export { pairingPicture, WallHub } from './hub.ts';
+export type { HubOptions, Light, WallHello, WallInfo, WallReport } from './hub.ts';
+export { AlreadyRunningError, lockFolder } from './lock.ts';
+export { ConflictError, SecretUseError, Vault, VaultError } from './vault.ts';
+export { createWallServer } from './wall-server.ts';
+export type { WallServerOptions } from './wall-server.ts';
+
+export interface StartServerOptions {
+  readonly dataDir: string;
+  readonly pluginsDir: string;
+  readonly dashboardDir?: string;
+  readonly apiPort?: number;
+  readonly apiHost?: string;
+  readonly wallPort?: number;
+  readonly wallHost?: string;
+  readonly allowedHosts?: readonly string[];
+  readonly passwordCost?: number;
+  readonly now?: () => number;
+}
+
+export interface RunningServer {
+  readonly deck: Deck;
+  readonly wallServer: Server;
+  readonly apiServer: Server;
+  readonly wallPort: number;
+  readonly apiPort: number;
+  readonly setupCode: string | undefined;
+  readonly close: () => Promise<void>;
+}
+
+function listen(server: Server, port: number, host: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const onError = (cause: Error) => {
+      server.off('listening', onListening);
+      reject(cause);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      const address = server.address() as AddressInfo | null;
+      resolve(address?.port ?? port);
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, host);
+  });
+}
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise((resolve) => {
+    if (!server.listening) {
+      resolve();
+      return;
+    }
+    server.close(() => resolve());
+  });
+}
+
+export async function startServer(options: StartServerOptions): Promise<RunningServer> {
+  const {
+    dataDir,
+    pluginsDir,
+    dashboardDir,
+    apiPort = 8771,
+    apiHost = '0.0.0.0',
+    wallPort = 8770,
+    wallHost = '0.0.0.0',
+    allowedHosts,
+    passwordCost,
+    now,
+  } = options;
+  const deck = new Deck({ dataDir, pluginsDir, passwordCost, now });
+  const wallServer = createWallServer({ hub: deck.hub, firmware: deck.firmware, allowedHosts });
+  const api = createApi({ deck, allowedHosts, dashboardDir });
+  const close = async () => {
+    const wallClosed = closeServer(wallServer);
+    try {
+      await Promise.allSettled([api.close(), deck.beginStop()]);
+    } finally {
+      try {
+        await deck.stop();
+      } finally {
+        wallServer.closeAllConnections();
+        await wallClosed;
+      }
+    }
+  };
+  try {
+    await deck.start();
+    const boundWallPort = await listen(wallServer, wallPort, wallHost);
+    const boundApiPort = await listen(api.server, apiPort, apiHost);
+    return {
+      deck,
+      wallServer,
+      apiServer: api.server,
+      wallPort: boundWallPort,
+      apiPort: boundApiPort,
+      setupCode: deck.access.setupCode,
+      close,
+    };
+  } catch (cause) {
+    await close();
+    throw cause;
+  }
+}
