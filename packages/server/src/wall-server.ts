@@ -173,6 +173,23 @@ function handleStream(
   res.on('error', gone);
 }
 
+function onceStillThere(req: IncomingMessage, res: ServerResponse, open: () => void): void {
+  setImmediate(() =>
+    setImmediate(() => {
+      if (req.destroyed || req.socket.destroyed || req.socket.readableEnded) {
+        res.destroy();
+        return;
+      }
+      try {
+        open();
+      } catch {
+        if (res.headersSent || res.destroyed) res.destroy();
+        else reply(res, 500, 'server error');
+      }
+    }),
+  );
+}
+
 export function createWallServer(options: WallServerOptions): Server {
   return createServer((req, res) => {
     try {
@@ -271,7 +288,7 @@ function answer(
   }
 
   if (url.pathname === '/wall') {
-    handleStream(req, res, hub, address, target);
+    onceStillThere(req, res, () => handleStream(req, res, hub, address, target));
     return;
   }
 

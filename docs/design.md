@@ -104,7 +104,9 @@ changed. When a wall is slow it gets the newest picture next, not every picture 
 
 The wall opens one plain HTTP/1.0 request, `GET /wall?id=<6 hex>&v=<version>&rssi=&heap=&starts=`, and the server
 answers with an endless stream of messages. Each message is one letter, a length of two bytes (low byte first), and
-that many bytes. A wall skips letters it does not know.
+that many bytes. A wall skips letters it does not know. A new request from a wall replaces the stream that wall had.
+A request whose sender has already closed the connection is dropped instead: on a poor network it can arrive after the
+wall gave up on it and opened the stream it now uses.
 
 | Letter | Meaning | Who gets it |
 |---|---|---|

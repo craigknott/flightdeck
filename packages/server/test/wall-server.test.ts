@@ -283,6 +283,31 @@ describe('wall server HTTP/1.0 protocol', () => {
     expect(badHost.statusLine).toContain('403');
   });
 
+  it('keeps the stream a wall has when a request it already hung up on arrives late', async () => {
+    access.approveWall('aa01bb', 'Desk', '127.0.0.1');
+    hub.show(plainPicture(0x1f));
+    const live = openStream(port, '/wall?id=aa01bb&v=0.1.7&rssi=-50&heap=90000&starts=');
+    await live.waitUntil(() => live.stream.length >= pictureBytes);
+    const before = live.stream.length;
+    let ended = false;
+    live.socket.on('close', () => {
+      ended = true;
+    });
+
+    const late = tcpConnect(port, '127.0.0.1');
+    await new Promise<void>((resolve) => late.on('connect', resolve));
+    late.end(
+      `GET /wall?id=aa01bb&v=0.1.7&rssi=-50&heap=90000&starts= HTTP/1.0\r\nHost: 127.0.0.1:${port}\r\n\r\n`,
+    );
+    await new Promise<void>((resolve) => late.on('close', resolve));
+
+    hub.setLight({ on: true, brightness: 33, alert: false });
+    await live.waitUntil(() => live.stream.length > before);
+    expect(ended).toBe(false);
+    expect(hub.list().find((wall) => wall.id === 'aa01bb')?.connected).toBe(true);
+    live.close();
+  });
+
   it('returns 503 when the hub rejects a connection', async () => {
     access.approveWall('0a1b2c', 'Office', '192.168.1.50');
     hub.connect(
