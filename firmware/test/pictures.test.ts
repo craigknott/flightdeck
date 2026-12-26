@@ -8,8 +8,8 @@ import {
   maxFirmwareOfferBytes,
   minFirmwareOfferBytes,
 } from '../../packages/server/src/firmware.ts';
-import { PictureLink } from '../../packages/server/src/link.ts';
-import { seal, sessionKeys } from '../../packages/server/src/wall-auth.ts';
+import { PictureLink, taggedPipe } from '../../packages/server/src/link.ts';
+import { seal, sessionKeys, streamTag } from '../../packages/server/src/wall-auth.ts';
 import {
   keyMessage,
   lightMessage,
@@ -22,6 +22,7 @@ import {
   sealedMessage,
   smallestPictureMessage,
   styleMessage,
+  tagMessage,
   timeMessage,
 } from '../../packages/server/src/wire.ts';
 import { buildLegacyPictureReader, buildPictureReader } from './build.ts';
@@ -57,6 +58,7 @@ interface Told {
   offers?: number;
   proven?: number;
   key?: string;
+  each?: number[];
 }
 
 interface Locked {
@@ -152,10 +154,11 @@ function streamOf(
   pictures: readonly Uint8Array[],
   between: (index: number, link: PictureLink) => void,
   packed = false,
+  session?: Uint8Array,
 ) {
   const parts: Buffer[] = [];
   const pipe = { write: (data: Uint8Array) => parts.push(Buffer.from(data)) > 0, close: () => undefined };
-  const link = new PictureLink(pipe, { gap: 0, packed });
+  const link = new PictureLink(session ? taggedPipe(pipe, session) : pipe, { gap: 0, packed });
   pictures.forEach((picture, index) => {
     between(index, link);
     link.show(picture);
@@ -374,6 +377,7 @@ describe('packed pictures for a wall that asks for them', () => {
     ['kept dots before any whole picture', packedOf(everyRow, oneRow([keep | 63, same | 63, 1, 0]))],
     ['some rows before any whole picture', packedOf(1n, [flat(1)])],
     ['no rows, but dots', packedOf(0n, [flat(1)])],
+    ['no rows before any whole picture', packedOf(0n, [])],
     ['fewer rows than it says', packedOf(everyRow, good.slice(0, 63))],
     ['less than its own start', raw('R', [1, 2, 3])],
   ];
@@ -423,18 +427,23 @@ describe('a wall that holds a key', () => {
   const pictureNow = pictureMessage(undefined, picture) ?? Buffer.alloc(0);
   const offer = { version: '0.3.0', sha256: 'cd'.repeat(32), size: 1_234_567 };
   const proof = proofMessage(locked.proof);
+  const tagOf = (message: Uint8Array, number: number, session: Uint8Array = locked.session) =>
+    tagMessage(streamTag(session, number, message));
+  const tagged = (messages: readonly Uint8Array[], first = 0) =>
+    Buffer.concat(messages.flatMap((message, index) => [message, tagOf(message, first + index)]));
+  const light = lightMessage(30);
 
   it('shows pictures once the server has proved that it holds the key too', () => {
-    const stream = Buffer.concat([proof, lightMessage(30), pictureNow]);
+    const stream = Buffer.concat([proof, tagged([light, pictureNow])]);
     const { told, shown } = readByTheWall([stream], 1, 'current', locked);
     expect(told).toMatchObject({ broken: 0, proven: 1, pictures: 1, light: 30 });
     expect(shown[0]?.equals(picture)).toBe(true);
   });
 
   it.each([
-    ['says nothing about the key', Buffer.concat([lightMessage(30), pictureNow])],
-    ['proves another key', Buffer.concat([proofMessage(Buffer.alloc(32, 9)), pictureNow])],
-    ['sends a proof of the wrong size', Buffer.concat([raw('A', Buffer.alloc(31, 1)), pictureNow])],
+    ['says nothing about the key', Buffer.concat([light, pictureNow])],
+    ['proves another key', Buffer.concat([proofMessage(Buffer.alloc(32, 9)), tagged([pictureNow])])],
+    ['sends a proof of the wrong size', Buffer.concat([raw('A', Buffer.alloc(31, 1)), tagged([pictureNow])])],
     [
       'sends a command before its proof',
       Buffer.concat([sealedMessage(seal(locked.session, 'K', Buffer.alloc(0))), proof]),
@@ -445,10 +454,94 @@ describe('a wall that holds a key', () => {
     expect(shown).toHaveLength(0);
   });
 
+  const changed = Buffer.from(pictureNow);
+  changed.writeUInt8(changed.readUInt8(5000) ^ 1, 5000);
+  const flipped = tagOf(pictureNow, 1);
+  flipped.writeUInt8(flipped.readUInt8(18) ^ 0x80, 18);
+  const other = pictureMessage(undefined, pictureOf(0x1111)) ?? Buffer.alloc(0);
+  const unsigned: [string, Buffer, number][] = [
+    ['has no tag', Buffer.concat([light, tagOf(light, 0), pictureNow, light]), 30],
+    ['has a tag with one bit changed', Buffer.concat([tagged([light]), pictureNow, flipped]), 30],
+    ['was changed after it was tagged', Buffer.concat([tagged([light]), changed, tagOf(pictureNow, 1)]), 30],
+    [
+      'has the tag of another place in the stream',
+      Buffer.concat([tagged([light]), pictureNow, tagOf(pictureNow, 0)]),
+      30,
+    ],
+    ['has the tag of another message', Buffer.concat([tagged([light]), pictureNow, tagOf(other, 1)]), 30],
+    [
+      'has a tag made with the long key',
+      Buffer.concat([tagged([light]), pictureNow, tagOf(pictureNow, 1, key)]),
+      30,
+    ],
+    [
+      'has a tag that is one byte short',
+      Buffer.concat([
+        tagged([light]),
+        pictureNow,
+        raw('M', streamTag(locked.session, 1, pictureNow).subarray(0, 15)),
+      ]),
+      30,
+    ],
+    [
+      'has a tag that is one byte long',
+      Buffer.concat([
+        tagged([light]),
+        pictureNow,
+        raw('M', [...streamTag(locked.session, 1, pictureNow), 0]),
+      ]),
+      30,
+    ],
+    ['comes after a tag that tags nothing', Buffer.concat([tagOf(light, 0), tagged([pictureNow])]), 70],
+    [
+      'comes after two tags in a row',
+      Buffer.concat([tagged([light]), tagOf(light, 1), tagged([pictureNow], 1)]),
+      30,
+    ],
+    ['comes after a second proof', Buffer.concat([proof, tagOf(proof, 0), tagged([pictureNow], 1)]), 70],
+  ];
+
+  it.each(unsigned)('shows nothing of a picture that %s', (_, rest, lit) => {
+    const { told, shown } = readByTheWall([Buffer.concat([proof, rest])], 6, 'current', locked);
+    expect(told).toMatchObject({ broken: 1, proven: 1, pictures: 0, light: lit });
+    expect(shown).toHaveLength(0);
+  });
+
+  it('holds a picture back until its tag has come', () => {
+    const whole = Buffer.concat([proof, tagged([pictureNow])]);
+    for (const missing of [1, 8, 16, 19, 20]) {
+      const { told, shown } = readByTheWall(
+        [whole.subarray(0, whole.length - missing)],
+        7,
+        'current',
+        locked,
+      );
+      expect(told).toMatchObject({ broken: 0, proven: 1, pictures: 0 });
+      expect(shown).toHaveLength(0);
+    }
+    expect(readByTheWall([whole], 7, 'current', locked).shown).toHaveLength(1);
+  });
+
+  it('takes nothing that was sent again or moved to another place in the stream', () => {
+    const dim = lightMessage(10);
+    const again = Buffer.concat([proof, tagged([light, dim]), light, tagOf(light, 0)]);
+    expect(readByTheWall([again], 8, 'current', locked).told).toMatchObject({ broken: 1, light: 10 });
+    const swapped = Buffer.concat([proof, dim, tagOf(dim, 1), light, tagOf(light, 0)]);
+    expect(readByTheWall([swapped], 8, 'current', locked).told).toMatchObject({ broken: 1, light: 70 });
+    const fromBefore = sessionKeys(key, 'a1b2c3', 'f'.repeat(32), 'fedcba9876543210');
+    const replayed = Buffer.concat([proof, light, tagOf(light, 0, fromBefore.session)]);
+    expect(readByTheWall([replayed], 8, 'current', locked).told).toMatchObject({ broken: 1, light: 70 });
+  });
+
   it('takes an offer or the word to forget its key only when sealed with the key of this connection', () => {
     const sealedOffer = sealedMessage(seal(locked.session, 'U', offerText(offer)));
     const forget = sealedMessage(seal(locked.session, 'K', Buffer.alloc(0)));
-    const taken = readByTheWall([Buffer.concat([proof, sealedOffer, forget])], 3, 'current', locked).told;
+    const taken = readByTheWall(
+      [Buffer.concat([proof, tagged([sealedOffer, forget])])],
+      3,
+      'current',
+      locked,
+    ).told;
     expect(taken).toMatchObject({
       broken: 0,
       offers: 1,
@@ -457,7 +550,10 @@ describe('a wall that holds a key', () => {
       version: '0.3.0',
       size: 1_234_567,
     });
-    const bare = Buffer.concat([proof, offerMessage(offer), keyMessage(Buffer.alloc(32, 5)), pictureNow]);
+    const bare = Buffer.concat([
+      proof,
+      tagged([offerMessage(offer), keyMessage(Buffer.alloc(32, 5)), pictureNow]),
+    ]);
     expect(readByTheWall([bare], 3, 'current', locked).told).toMatchObject({
       broken: 0,
       offers: 0,
@@ -465,6 +561,13 @@ describe('a wall that holds a key', () => {
       forgets: 0,
       offer: false,
       pictures: 1,
+    });
+    const untagged = Buffer.concat([proof, sealedOffer, forget]);
+    expect(readByTheWall([untagged], 3, 'current', locked).told).toMatchObject({
+      broken: 1,
+      offers: 0,
+      forgets: 0,
+      offer: false,
     });
   });
 
@@ -478,15 +581,61 @@ describe('a wall that holds a key', () => {
       ),
     ],
   ])('ends the connection on a command sealed with %s', (_, bad) => {
-    const { told } = readByTheWall([Buffer.concat([proof, bad, pictureNow])], 4, 'current', locked);
+    const { told } = readByTheWall([Buffer.concat([proof, tagged([bad, pictureNow])])], 4, 'current', locked);
     expect(told).toMatchObject({ broken: 1, proven: 1, offers: 0, pictures: 0, offer: false });
   });
 
   it('skips a sealed command that is too long to hold, and reads on', () => {
     const long = raw('S', Buffer.alloc(300, 0x41));
-    const { told } = readByTheWall([Buffer.concat([proof, long, pictureNow])], 5, 'current', locked);
+    const { told } = readByTheWall(
+      [Buffer.concat([proof, tagged([long, pictureNow])])],
+      5,
+      'current',
+      locked,
+    );
     expect(told).toMatchObject({ broken: 0, offers: 0, pictures: 1 });
   });
+
+  it.each(seeds)(
+    'shows only pictures the server sent, in order, whatever happens to the stream (seed %i)',
+    (seed) => {
+      const random = randomNumbers(seed + 900);
+      const pictures = withoutRepeats(drawnPictures(seed + 70, 6));
+      const whole = [true, false].map((packed) =>
+        Buffer.concat([proof, streamOf(pictures, quiet, packed, locked.session)]),
+      );
+      const damaged = Array.from({ length: 80 }, (_, index) => {
+        const stream = Buffer.from(whole[index % 2] ?? Buffer.alloc(0));
+        const kind = random(5);
+        if (kind === 0) return stream.subarray(0, random(stream.length));
+        if (kind === 4) {
+          const from = 35 + random(stream.length - 35);
+          return Buffer.concat([stream.subarray(0, from), stream.subarray(from + 1 + random(40))]);
+        }
+        for (let change = 0; change <= random(kind === 1 ? 1 : 12); change += 1) {
+          const at = kind === 3 ? random(Math.min(stream.length, 96)) : random(stream.length);
+          stream.writeUInt8(stream.readUInt8(at) ^ (1 + random(255)), at);
+        }
+        return stream;
+      });
+      const { told, shown } = readByTheWall([...damaged, whole[0] ?? proof], seed, 'current', locked);
+      expect(told.sessions).toBe(81);
+      expect(told.each).toHaveLength(81);
+      expect(told.each?.at(-1)).toBe(pictures.length);
+      let at = 0;
+      let most = 0;
+      for (const count of told.each ?? []) {
+        for (let index = 0; index < count; index += 1) {
+          expect(shown[at + index]?.equals(pictures[index] ?? Buffer.alloc(0))).toBe(true);
+        }
+        at += count;
+        most = Math.max(most, count);
+      }
+      expect(at).toBe(shown.length);
+      expect(most).toBe(pictures.length);
+      expect(told.broken).toBeGreaterThan(40);
+    },
+  );
 });
 
 describe('a wall without a key', () => {

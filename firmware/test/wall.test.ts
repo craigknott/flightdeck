@@ -13,7 +13,14 @@ import {
   type MdnsService,
   parseQuery,
 } from '../../packages/server/src/mdns.ts';
-import { counterOf, mac, sessionKeys, signedPart, signTarget } from '../../packages/server/src/wall-auth.ts';
+import {
+  counterOf,
+  mac,
+  sessionKeys,
+  signedPart,
+  signTarget,
+  streamTag,
+} from '../../packages/server/src/wall-auth.ts';
 import { pictureBytes } from '../../packages/server/src/wire.ts';
 import { buildUpstreamChecks, buildWallTools, checkDeviceSources, wallVersion } from './build.ts';
 
@@ -51,6 +58,21 @@ describe('what the wall signs', () => {
     (size) => {
       const text = randomBytes(size);
       expect(run(['hmac', hex], text)).toBe(mac(key, text).toString('hex'));
+    },
+  );
+
+  it.each([0, 1, 3, 55, 56, 59, 60, 61, 64, 119, 120, 121, 300, 2056, 16_395])(
+    'makes the same tag as the server for a message of %i bytes that arrives in pieces',
+    (size) => {
+      const message = randomBytes(size);
+      for (const number of [0, 1, 255, 256, 65_536, 4_294_967_295]) {
+        const tag = run(['tag', hex, String(number), String(size + number)], message);
+        expect(tag.slice(0, 32)).toBe(streamTag(key, number, message).toString('hex'));
+        expect(tag).toHaveLength(64);
+      }
+      expect(run(['tag', hex, '7', '1'], message).slice(0, 32)).not.toBe(
+        streamTag(key, 8, message).toString('hex'),
+      );
     },
   );
 
@@ -406,4 +428,62 @@ describe('the rest of the firmware', () => {
     );
     expect(checked.length).toBeGreaterThanOrEqual(13);
   }, 120_000);
+});
+
+describe('what the wall decides by itself', () => {
+  const table = () => lines(run(['rules']));
+  const rows = (start: string) =>
+    table()
+      .filter((line) => line.startsWith(`${start} `))
+      .map((line) => line.slice(start.length + 1));
+
+  it('is on trial when the chip says so, settled when the chip says so or has no record, and unsure otherwise', () => {
+    expect(rows('boot')).toEqual([
+      '000 unsure',
+      '001 settled',
+      '010 unsure',
+      '011 settled',
+      '100 settled',
+      '101 settled',
+      '110 trying',
+      '111 trying',
+    ]);
+  });
+
+  it('asks for a key and takes one only when it has none and its firmware is settled', () => {
+    expect(rows('wall')).toEqual([
+      'settled 0 caps=rle,state,btn,hmac enrol=1',
+      'settled 1 caps=rle,state,btn,hmac enrol=0',
+      'trying 0 caps=rle,state enrol=0',
+      'trying 1 caps=rle,state,btn,hmac enrol=0',
+      'unsure 0 caps=rle,state enrol=0',
+      'unsure 1 caps=rle,state,btn,hmac enrol=0',
+    ]);
+  });
+
+  it('takes new firmware only when settled, from the server it saved, at most three times', () => {
+    const allowed = rows('update').filter((line) => line.endsWith(' 1'));
+    expect(allowed).toEqual(['settled 0 1 1', 'settled 1 1 1', 'settled 2 1 1']);
+    expect(rows('update')).toHaveLength(24);
+  });
+
+  it('looks for another server only with a key or before any server knew it, and takes a found one in setup only without a key and without a typed address', () => {
+    expect(rows('look')).toEqual(['00 1 adopt 1', '01 0 adopt 0', '10 1 adopt 0', '11 1 adopt 0']);
+  });
+
+  it('keeps a server only on its proof, on its word that the wall is approved, or as before for a server that says neither', () => {
+    const known = rows('knows');
+    expect(known).toHaveLength(64);
+    for (const line of known) {
+      const [bits = '', kept] = line.split(' ');
+      const [signedIn, proven, styled, pending, pictured, atSaved] = [...bits].map((bit) => bit === '1');
+      const expected = signedIn ? proven : styled ? !pending : pictured && atSaved;
+      expect(`${bits} ${kept ?? ''}`).toBe(`${bits} ${expected === true ? 1 : 0}`);
+    }
+    expect(known).toContain('001111 0');
+    expect(known).toContain('001000 1');
+    expect(known).toContain('100011 0');
+    expect(known).toContain('000010 0');
+    expect(known).toContain('000011 1');
+  });
 });

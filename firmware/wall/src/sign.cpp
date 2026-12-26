@@ -14,6 +14,26 @@ bool hmac(const uint8_t key[KEY_BYTES], const uint8_t* text, size_t n, uint8_t o
   return true;
 }
 
+void macStart(const uint8_t key[KEY_BYTES], uint32_t number) {
+  uint8_t inner[64];
+  const uint8_t count[4] = {(uint8_t)number, (uint8_t)(number >> 8), (uint8_t)(number >> 16), (uint8_t)(number >> 24)};
+  memset(inner, 0x36, sizeof inner);
+  for (size_t i = 0; i < KEY_BYTES; i++) inner[i] ^= key[i];
+  shaStart();
+  shaAdd(inner, sizeof inner);
+  shaAdd(count, sizeof count);
+}
+
+void macAdd(const uint8_t* data, size_t n) { shaAdd(data, n); }
+
+void macEnd(const uint8_t key[KEY_BYTES], uint8_t out[32]) {
+  uint8_t outer[64 + 32];
+  memset(outer, 0x5c, 64);
+  for (size_t i = 0; i < KEY_BYTES; i++) outer[i] ^= key[i];
+  shaEnd(outer + 64);
+  sha256(outer, sizeof outer, out);
+}
+
 bool sameBytes(const uint8_t* a, const uint8_t* b, size_t n) {
   uint8_t differ = 0;
   for (size_t i = 0; i < n; i++) differ |= a[i] ^ b[i];

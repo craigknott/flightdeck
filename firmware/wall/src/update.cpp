@@ -4,46 +4,72 @@
 #include <esp_ota_ops.h>
 #include <esp_task_wdt.h>
 #include <mbedtls/sha256.h>
+#include <esp_partition.h>
 #include "panel.h"
 #include "screens.h"
 #include "store.h"
+#include "rules.h"
 #include "trial.h"
 #include "words.h"
 
 extern "C" bool verifyRollbackLater() { return true; }
 
 static Trial trial;
+static Boot boot = UNSURE;
+
+static bool recordReadable() {
+  const esp_partition_t* record = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, nullptr);
+  uint8_t probe[32];
+  return record && esp_partition_read(record, 0, probe, sizeof probe) == ESP_OK;
+}
+
+static void look() {
+  esp_ota_img_states_t s = ESP_OTA_IMG_UNDEFINED;
+  esp_err_t e = esp_ota_get_state_partition(esp_ota_get_running_partition(), &s);
+  bool absent = e == ESP_ERR_NOT_SUPPORTED || (e == ESP_ERR_NOT_FOUND && recordReadable());
+  boot = bootState(e == ESP_OK, s == ESP_OTA_IMG_PENDING_VERIFY, absent);
+  trial.on = boot == TRYING;
+}
 
 void updateBoot() {
-  esp_ota_img_states_t s;
-  trial.on = esp_ota_get_state_partition(esp_ota_get_running_partition(), &s) == ESP_OK && s == ESP_OTA_IMG_PENDING_VERIFY;
+  look();
   String trying = storeNote("trying");
   // It didn't last: don't take it again. Unless somebody pulled the plug during its trial, that says nothing about it.
   if (trying.length() && trying != FW_VERSION && esp_reset_reason() != ESP_RST_POWERON) storeNote("bad", trying);
-  if (trying.length() && !trial.on) storeNote("trying", "");
+  if (trying.length() && boot == SETTLED) storeNote("trying", "");
 }
 
 bool updateWorks() {
   if (!trial.passed(millis())) return false;
   if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) return false;
   trial.on = false;
+  boot = SETTLED;
   storeNote("trying", "");
   storeNote("bad", "");
   return true;
 }
 
-bool updateOnTrial() { return trial.on; }
+Boot updateState() { return boot; }
 
 void updateMind() {
+  static uint32_t looked = 0;
+  if (boot == UNSURE && millis() - looked > 10000) {
+    looked = millis();
+    look();
+    if (boot == SETTLED) storeNote("trying", "");
+  }
   if (trial.failed(millis())) esp_ota_mark_app_invalid_rollback_and_reboot();
 }
 
-static bool install(const std::string& sha, uint32_t size, Canvas& c, const String& url) {
+static bool install(const std::string& sha, uint32_t size, Canvas& c, const String& address, const char* path) {
+  std::string host;
+  uint16_t port;
+  if (!splitHost(address.c_str(), host, port)) return false;
   WiFiClient net;
   HTTPClient http;
   http.useHTTP10(true);
   http.setTimeout(10000);
-  if (!http.begin(net, url) || http.GET() != 200 || http.getSize() != (int)size) { http.end(); return false; }
+  if (!http.begin(net, host.c_str(), port, path) || http.GET() != 200 || http.getSize() != (int)size) { http.end(); return false; }
   if (!Update.begin(size)) { http.end(); return false; }
   static uint8_t buf[4096];
   mbedtls_sha256_context h;
@@ -76,19 +102,19 @@ static bool install(const std::string& sha, uint32_t size, Canvas& c, const Stri
 
 static int tries = 0;
 
-bool updateWanted(const char* offer) {
+bool updateWanted(const char* offer, bool atSaved) {
   std::string version, sha;
   uint32_t size;
-  return !trial.on && tries < 3 && readOffer(offer, version, sha, size) && version != FW_VERSION && storeNote("bad") != version.c_str();
+  return mayUpdate(boot, tries, atSaved) && readOffer(offer, version, sha, size) && version != FW_VERSION && storeNote("bad") != version.c_str();
 }
 
-void updateInstall(const char* offer, Canvas& c, const String& url) {
+void updateInstall(const char* offer, Canvas& c, const String& address, const char* path) {
   std::string version, sha;
   uint32_t size;
   if (!readOffer(offer, version, sha, size)) return;
   tries++;
   Serial.printf("update: %s to %s\n", FW_VERSION, version.c_str());
-  if (!install(sha, size, c, url)) { Serial.printf("update failed: %s\n", Update.errorString()); return; }
+  if (!install(sha, size, c, address, path)) { Serial.printf("update failed: %s\n", Update.errorString()); return; }
   storeNote("trying", version.c_str());   // only now: a power cut during the download is not the new firmware's fault
   delay(300);
   ESP.restart();

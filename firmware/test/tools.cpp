@@ -5,6 +5,7 @@
 #include <vector>
 #include "button.h"
 #include "mdns.h"
+#include "rules.h"
 #include "screens.h"
 #include "sign.h"
 #include "words.h"
@@ -47,6 +48,44 @@ int main(int count, char** words) {
     if (!hmac(key, exact.data(), exact.size(), sum)) { std::puts("long"); return 0; }
     toHex(sum, 32, hex);
     std::puts(hex);
+    return 0;
+  }
+  if (what == "tag" && count == 5 && fromHex(words[2], key, 32)) {
+    std::vector<unsigned char> text = input();
+    std::srand(std::atoi(words[4]));
+    macStart(key, static_cast<uint32_t>(std::strtoul(words[3], nullptr, 10)));
+    for (size_t at = 0; at < text.size();) {
+      size_t piece = 1 + std::rand() % 97;
+      if (piece > text.size() - at) piece = text.size() - at;
+      std::vector<unsigned char> exact(text.begin() + at, text.begin() + at + piece);
+      macAdd(exact.data(), exact.size());
+      at += piece;
+    }
+    macEnd(key, sum);
+    toHex(sum, 32, hex);
+    std::puts(hex);
+    return 0;
+  }
+  if (what == "rules") {
+    static const char* names[] = {"settled", "trying", "unsure"};
+    for (int bits = 0; bits < 8; bits++) {
+      std::printf("boot %d%d%d %s\n", bits >> 2 & 1, bits >> 1 & 1, bits & 1, names[bootState(bits >> 2 & 1, bits >> 1 & 1, bits & 1)]);
+    }
+    for (int boot = 0; boot < 3; boot++) {
+      for (int keyed = 0; keyed < 2; keyed++) {
+        std::printf("wall %s %d caps=%s enrol=%d\n", names[boot], keyed, capsFor(keyed, static_cast<Boot>(boot)), mayEnrol(keyed, static_cast<Boot>(boot)));
+      }
+      for (int tries = 0; tries < 4; tries++) {
+        for (int saved = 0; saved < 2; saved++) std::printf("update %s %d %d %d\n", names[boot], tries, saved, mayUpdate(static_cast<Boot>(boot), tries, saved));
+      }
+    }
+    for (int bits = 0; bits < 4; bits++) {
+      std::printf("look %d%d %d adopt %d\n", bits >> 1 & 1, bits & 1, mayLook(bits >> 1 & 1, bits & 1), mayAdopt(bits >> 1 & 1, bits & 1));
+    }
+    for (int bits = 0; bits < 64; bits++) {
+      std::printf("knows %d%d%d%d%d%d %d\n", bits >> 5 & 1, bits >> 4 & 1, bits >> 3 & 1, bits >> 2 & 1, bits >> 1 & 1, bits & 1,
+                  serverKnowsUs(bits >> 5 & 1, bits >> 4 & 1, bits >> 3 & 1, bits >> 2 & 1, bits >> 1 & 1, bits & 1));
+    }
     return 0;
   }
   if (what == "sign" && count == 5 && fromHex(words[2], key, 32)) {
@@ -123,7 +162,7 @@ int main(int count, char** words) {
   }
   if (what == "screens" && count == 3) {
     std::string folder = words[2];
-    long long evening = 1798308300LL - 6 * 3600;
+    long long evening = 1798308300LL;
     screenSetup(canvas, "Flightdeck-Setup", "48213907", "New here"); save(folder, "setup");
     screenSetup(canvas, "Flightdeck-Setup", "00000000", "Scan again"); save(folder, "setup-again");
     screenPhone(canvas, "192.168.4.1", false); save(folder, "phone");

@@ -76,6 +76,8 @@ extern EspClass ESP;
 typedef enum { ESP_RST_UNKNOWN, ESP_RST_POWERON } esp_reset_reason_t;
 typedef int esp_err_t;
 #define ESP_OK 0
+#define ESP_ERR_NOT_FOUND 0x105
+#define ESP_ERR_NOT_SUPPORTED 0x106
 #define ESP_FAIL -1
 
 esp_reset_reason_t esp_reset_reason();

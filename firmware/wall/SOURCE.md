@@ -15,13 +15,14 @@ and `version.py`.
 
 | File | Change |
 |---|---|
-| `feed.*` | Packed pictures (`R`), clock style (`C`), server proof (`A`), key (`K`), sealed commands (`S`); all state starts again with each connection |
-| `sign.*`, `sha.cpp` | New. HMAC-SHA256 over mbedTLS's SHA-256, request signing, connection keys |
+| `feed.*` | Packed pictures (`R`), clock style (`C`), server proof (`A`), key (`K`), sealed commands (`S`), a checked tag after every message of a signed stream (`M`); all state starts again with each connection |
+| `sign.*`, `sha.cpp` | New. HMAC-SHA256 over mbedTLS's SHA-256, also piece by piece for the stream tags; request signing, connection keys |
+| `rules.h` | New. What the wall decides about keys, updates, and found servers, apart from the chip so that it can be tested |
 | `mdns.*`, `net.*` | New. One mDNS question and its answer, and small HTTP requests next to the stream |
 | `button.h` | New. Short, double, and long presses |
 | `main.cpp` | Discovery, the signed connection, button reports, more in `/alive`, clearer words for what is wrong |
 | `store.*` | The wall's key in NVS |
-| `update.*` | The download address is passed in, so that it can be signed; the trial reports when it has passed |
+| `update.*` | The download host, port, and path are passed in, so that the request can be signed and reaches the wall port; the trial reports when it has passed; a trial state the chip cannot read counts as on trial |
 | `portal.*`, `page.html` | `Flightdeck-Setup`, server address optional, "Pair with the server again" |
 | `screens.*`, `words.*` | Date and 24-hour clock, status lines, the reason for a Wi-Fi drop in words |
 | `test/host.cpp` | Follows the new screen functions |

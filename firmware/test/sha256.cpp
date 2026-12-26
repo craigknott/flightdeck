@@ -29,15 +29,56 @@ static void block(uint32_t state[8], const uint8_t* p) {
   for (int i = 0; i < 8; i++) state[i] += v[i];
 }
 
+struct Hash {
+  uint32_t state[8];
+  uint8_t part[64];
+  size_t held;
+  uint64_t total;
+
+  void start() {
+    static const uint32_t first[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    std::memcpy(state, first, sizeof state);
+    held = 0;
+    total = 0;
+  }
+
+  void add(const uint8_t* data, size_t n) {
+    total += n;
+    while (n) {
+      size_t some = 64 - held < n ? 64 - held : n;
+      std::memcpy(part + held, data, some);
+      held += some; data += some; n -= some;
+      if (held == 64) { block(state, part); held = 0; }
+    }
+  }
+
+  void end(uint8_t out[32]) {
+    uint64_t bits = total * 8;
+    uint8_t last[72] = {0x80};
+    size_t pad = (held < 56 ? 56 : 120) - held;
+    for (int i = 0; i < 8; i++) last[pad + i] = static_cast<uint8_t>(bits >> (8 * (7 - i)));
+    add(last, pad + 8);
+    for (int i = 0; i < 8; i++) for (int j = 0; j < 4; j++) out[i * 4 + j] = static_cast<uint8_t>(state[i] >> (24 - 8 * j));
+  }
+};
+
+static Hash running;
+static bool started = false;
+
 void sha256(const uint8_t* data, size_t n, uint8_t out[32]) {
-  uint32_t state[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-  uint8_t last[128] = {0};
-  size_t whole = n / 64 * 64, rest = n - whole, padded = rest < 56 ? 64 : 128;
-  for (size_t at = 0; at < whole; at += 64) block(state, data + at);
-  if (rest) std::memcpy(last, data + whole, rest);
-  last[rest] = 0x80;
-  uint64_t bits = static_cast<uint64_t>(n) * 8;
-  for (int i = 0; i < 8; i++) last[padded - 1 - i] = static_cast<uint8_t>(bits >> (8 * i));
-  for (size_t at = 0; at < padded; at += 64) block(state, last + at);
-  for (int i = 0; i < 8; i++) for (int j = 0; j < 4; j++) out[i * 4 + j] = static_cast<uint8_t>(state[i] >> (24 - 8 * j));
+  Hash once;
+  once.start();
+  once.add(data, n);
+  once.end(out);
+}
+
+void shaStart() { running.start(); started = true; }
+
+void shaAdd(const uint8_t* data, size_t n) { if (started && n) running.add(data, n); }
+
+void shaEnd(uint8_t out[32]) {
+  std::memset(out, 0, 32);
+  if (!started) return;
+  running.end(out);
+  started = false;
 }

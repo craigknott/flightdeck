@@ -7,10 +7,10 @@ flashing, and restoring your board. [wall/SOURCE.md](wall/SOURCE.md) lists what 
 ## What 0.2.0 adds to 0.1.7
 
 - **Finds the server by itself.** The server announces `_flightdeck._tcp` with its wall port. The wall asks for it
-  during setup and again when the saved address stops answering, so a new DHCP address or a custom `--wall-port` needs
-  no typing.
-- **A key for each wall.** After you approve it, the wall gets a 32-byte key, signs its requests with HMAC-SHA256, and
-  shows pictures only from the server that holds the same key.
+  during setup, so a custom `--wall-port` needs no typing. A wall with a key also asks again when the saved address
+  stops answering, so a new DHCP address needs no typing either. A typed address is never replaced.
+- **A key for each wall.** After you approve it, the wall gets a 32-byte key, signs its requests with HMAC-SHA256,
+  shows pictures only from the server that holds the same key, and checks a tag on every message of the stream.
 - **Button `S1` (GPIO 17).** Hold three seconds for setup, as before. One press skips to the next screen or ends an
   alert, two quick presses turn the display off, and any press turns it on again.
 - **A clock when the server is away.** Time in 12 or 24 hours and the date, following the server's settings, with one
@@ -108,6 +108,11 @@ Flightdeck only offers firmware from `<data>/firmware/` when:
 
 A wall with a key fetches later updates with a signed request, and takes offers only when they are sealed with its
 key.
+
+Upstream 0.1.7 downloads the update from the saved address exactly as typed. If that address has no port, as in
+`192.168.1.5`, it asks port 80 and the update fails, although the pictures arrive. Hold the button three seconds and
+save the address with its port, `192.168.1.5:8770`, before the first update. Firmware 0.2.0 uses the wall port for
+both.
 
 ### When the wall says "Not paired"
 

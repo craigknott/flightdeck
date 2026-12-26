@@ -35,6 +35,7 @@ int main(int count, char** words) {
 #endif
   unsigned char size[4];
   int sessions = 0, broken = 0;
+  std::string each;
   while (std::fread(size, 1, sizeof size, stdin) == sizeof size) {
     size_t length = size[0] | size[1] << 8 | size[2] << 16 | static_cast<size_t>(size[3]) << 24;
     std::vector<unsigned char> stream(length);
@@ -44,6 +45,7 @@ int main(int count, char** words) {
     if (keyed) feed.expect(proof, session);
 #endif
     sessions++;
+    uint32_t start = feed.pictures;
     for (size_t begin = 0; begin < length;) {
       size_t piece = 1 + std::rand() % (std::rand() % 2 ? 2048 : 7);
       if (piece > length - begin) piece = length - begin;
@@ -71,6 +73,7 @@ int main(int count, char** words) {
 #ifndef LEGACY
     if (feed.proven) proven++;
 #endif
+    each += (each.empty() ? "" : ",") + std::to_string(feed.pictures - start);
   }
   std::fclose(out);
   std::string version, sha;
@@ -87,5 +90,5 @@ int main(int count, char** words) {
   std::printf(",\"style\":%d,\"keys\":%d,\"forgets\":%d,\"offers\":%d,\"proven\":%d,\"key\":\"%s\"", feed.style, keys, forgets, offers, proven,
               keys ? key : "");
 #endif
-  std::printf("}\n");
+  std::printf(",\"each\":[%s]}\n", each.c_str());
 }

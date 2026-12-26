@@ -12,7 +12,7 @@ void storeLoad() {
   saved.pass = p.getString("pass", "");
   saved.server = p.getString("tower", SERVER_ADDRESS);     // the key keeps its first name, so that walls in use keep their address
   saved.proven = p.getBool("proven", false);
-  keyed = p.getBytesLength("key") == sizeof key && p.getBytes("key", key, sizeof key) == sizeof key;
+  keyed = p.isKey("key") && p.getBytesLength("key") == sizeof key && p.getBytes("key", key, sizeof key) == sizeof key;
 }
 
 void storeSave() {

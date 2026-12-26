@@ -10,6 +10,7 @@
 #include "net.h"
 #include "panel.h"
 #include "portal.h"
+#include "rules.h"
 #include "screens.h"
 #include "sign.h"
 #include "store.h"
@@ -140,26 +141,35 @@ static void tryWish(const Wish& w) {
     return;
   }
   String address = w.server;
-  bool ok = address.length() && serverAnswers(address);
-  if (!ok) {
-    say("Looking", "for Flightdeck", "on " + w.ssid, AMBER);
-    ok = findServer(address);
-  }
+  uint8_t unused[KEY_BYTES];
   if (w.fresh) storeKeyClear();
-  saved.ssid = w.ssid; saved.pass = w.pass; saved.proven = ok;
+  bool keyed = storeKey(unused);
+  bool typed = address.length() && address != saved.server;
+  bool ok = address.length() && serverAnswers(address);
+  bool found = false;
+  if (!ok && !typed) {
+    String other;
+    say("Looking", "for Flightdeck", "on " + w.ssid, AMBER);
+    ok = found = findServer(other);
+    if (found && mayAdopt(keyed, typed)) address = other;
+    else if (found) address = saved.server;
+  }
+  saved.ssid = w.ssid; saved.pass = w.pass; saved.proven = ok && (!found || keyed);
   if (address.length()) saved.server = address;
   storeSave();
   if (!ok) {
     String text = "The wall joined " + w.ssid;
-    if (w.server.length()) text += ", but the server didn't answer at " + w.server + " and no other was found. Check that address under More, and that this network is allowed to reach the server.";
+    if (w.server.length()) text += ", but the server didn't answer at " + w.server + ". Check that address under More, or clear it to let the wall look for the server, and check that this network is allowed to reach it.";
     else text += ", but found no Flightdeck server there. Start Flightdeck, or type its address under More.";
     portalSay("error", text);
     say("No server", w.server.length() ? w.server : w.ssid, "Check it on your phone", RED, 8000);
     why = NO_SERVER;
     return;
   }
-  portalSay("done", "The wall is on " + w.ssid + ". You can close this page.");
-  say("Connected", w.ssid, "", GREEN);
+  if (found && keyed) portalSay("done", "The wall is on " + w.ssid + " and is looking for the Flightdeck server it was paired with. You can close this page.");
+  else if (found) portalSay("done", "The wall is on " + w.ssid + " and found Flightdeck at " + address + ". Approve the wall there. If that is not your server, type the right address under More.");
+  else portalSay("done", "The wall is on " + w.ssid + " and uses Flightdeck at " + address + ". You can close this page.");
+  say("Connected", w.ssid, found && keyed ? String("Looking for Flightdeck") : address, GREEN);
   uint32_t t = millis();                    // leave the phone a moment to read it
   while (millis() - t < 5000) { portalRun(); esp_task_wdt_reset(); delay(5); }
   enterLive();
@@ -177,7 +187,12 @@ static void runSetup() {
     if (!portalFinds(saved.ssid)) return;     // trying to join takes the radio away from a phone for much longer
     begin(saved.ssid, saved.pass);
   }
-  if (waitForWifi(12000) && (saved.proven || serverAnswers(saved.server))) { enterLive(); return; }
+  if (waitForWifi(12000)) {
+    String address;
+    uint8_t unused[KEY_BYTES];
+    if (saved.proven || serverAnswers(saved.server)) { enterLive(); return; }
+    if (mayAdopt(storeKey(unused), false) && findServer(address)) { saved.server = address; storeSave(); enterLive(); return; }
+  }
   WiFi.disconnect();
   lastTry = millis();
 }
@@ -215,7 +230,7 @@ static Trouble openFeed(const String& address) {
   uint8_t key[KEY_BYTES], proof[32], session[KEY_BYTES];
   bool keyed = storeKey(key);
   snprintf(id, sizeof id, "%06x", wallId());
-  int n = snprintf(path, sizeof path, "/wall?id=%s&v=%s&rssi=%d&heap=%u&starts=%s&caps=%s", id, FW_VERSION, (int)WiFi.RSSI(), (unsigned)ESP.getFreeHeap(), storeNote("why").c_str(), keyed || !updateOnTrial() ? "rle,state,btn,hmac" : "rle,state");
+  int n = snprintf(path, sizeof path, "/wall?id=%s&v=%s&rssi=%d&heap=%u&starts=%s&caps=%s", id, FW_VERSION, (int)WiFi.RSSI(), (unsigned)ESP.getFreeHeap(), storeNote("why").c_str(), capsFor(keyed, updateState()));
   if (n < 0 || (size_t)n >= sizeof path) return UNREACHABLE;
   if (keyed) {
     String nonce;
@@ -250,7 +265,7 @@ static Trouble openFeed(const String& address) {
 }
 
 static void keepServer() {
-  if (serving == saved.server) return;
+  if (serving == saved.server && saved.proven) return;
   saved.server = serving; saved.proven = true;
   storeSave();
 }
@@ -261,9 +276,7 @@ static void seekServer() {
   for (int i = 0; i < n; i++) {
     if (found[i] == serving) continue;
     esp_task_wdt_reset();
-    Trouble t = openFeed(found[i]);
-    if (t == FINE) { serving = found[i]; trouble = FINE; misses = 0; return; }
-    if (t == UNPAIRED) trouble = UNPAIRED;
+    if (openFeed(found[i]) == FINE) { serving = found[i]; trouble = FINE; misses = 0; return; }
   }
 }
 
@@ -295,12 +308,13 @@ static void runLive() {
   if (server.connected() || server.available()) {
     int n = server.available() ? server.read(buf, sizeof buf) : 0;
     if (n > 0) lastData = now;
+    bool pictured = false;
     for (int at = 0; at < n;) {
       uint32_t before = feed.pictures;
       int used = feed.take(buf + at, n - at);
       if (used < 0) {
         Serial.println("the stream makes no sense, starting over");
-        if (signedIn && !feed.proven) trouble = UNPAIRED;
+        if (signedIn && !feed.proven && serving == saved.server) trouble = UNPAIRED;
         dropFeed();
         return;
       }
@@ -308,10 +322,10 @@ static void runLive() {
       if (feed.pictures == before) continue;
       if (!fromServer) { fromServer = true; panelLight(feed.light); }
       panelShow(canvas);
-      if (!saved.proven) { saved.proven = true; storeSave(); }
+      pictured = true;
     }
-    if (feed.proven) keepServer();
-    if (feed.gotStyle) { feed.gotStyle = false; if (!signedIn && !(feed.style & STYLE_PENDING)) keepServer(); }
+    feed.gotStyle = false;
+    if (serverKnowsUs(signedIn, feed.proven, feed.styled, feed.style & STYLE_PENDING, pictured, serving == saved.server)) keepServer();
     if (feed.gotTime) {      // comes every 5 seconds
       feed.gotTime = false; clockAt = now;
       if (fromServer && serving == saved.server && updateWorks()) { uint8_t unused[KEY_BYTES]; if (!storeKey(unused)) { dropFeed(); lastTry = 0; return; } }
@@ -321,24 +335,23 @@ static void runLive() {
       feed.gotKey = false;
       uint8_t unused[KEY_BYTES];
       if (feed.forget) { storeKeyClear(); dropFeed(); lastTry = 0; return; }
-      if (!storeKey(unused) && !updateOnTrial() && storeKeySet(feed.key)) { keepServer(); dropFeed(); lastTry = 0; return; }
+      if (mayEnrol(storeKey(unused), updateState()) && storeKeySet(feed.key)) { keepServer(); dropFeed(); lastTry = 0; return; }
     }
     if (feed.gotOffer) {
       feed.gotOffer = false;
-      if (updateWanted(feed.offer)) {
+      if (updateWanted(feed.offer, serving == saved.server)) {
         char path[SIGNED_MOST];
         if (signedIn) snprintf(path, sizeof path, "/firmware.bin?id=%06x", wallId()); else snprintf(path, sizeof path, "/firmware.bin");
         bool ok = sign(path, sizeof path);
-        String url = "http://" + serving + path;
         server.stop();
-        if (ok) updateInstall(feed.offer, canvas, url);
+        if (ok) updateInstall(feed.offer, canvas, serving, path);
         dropFeed(); lastTry = 0; fromServer = false;
         return;
       }
     }
     if (pressed != NO_PRESS) { tellButton(pressed); pressed = NO_PRESS; }
     if (now - lastData > 15000) dropFeed();
-    else if (signedIn && !feed.proven && now - lastData > 6000) { trouble = UNPAIRED; dropFeed(); }
+    else if (signedIn && !feed.proven && now - lastData > 6000) { if (serving == saved.server) trouble = UNPAIRED; dropFeed(); }
     if (!n && (signedIn ? feed.proven : true) && (lastTold ? now - lastTold > 5 * MINUTE : now - opened > 3000)) { lastTold = now ? now : 1; tellServer(); }
     if (!n) delay(2);
     return;
@@ -355,7 +368,8 @@ static void runLive() {
   if (WiFi.status() == WL_CONNECTED && (!lastTry || now - lastTry > 3000)) {
     trouble = serving.length() ? openFeed(serving) : UNREACHABLE;
     misses = trouble == FINE ? 0 : misses + 1;
-    if (trouble != FINE && (misses >= 6 || !serving.length()) && (!lastSeek || millis() - lastSeek > 30000)) { seekServer(); lastSeek = millis() ? millis() : 1; }
+    uint8_t unused[KEY_BYTES];
+    if (trouble != FINE && mayLook(storeKey(unused), saved.proven) && (misses >= 6 || !serving.length()) && (!lastSeek || millis() - lastSeek > 30000)) { seekServer(); lastSeek = millis() ? millis() : 1; }
     lastTry = millis();
   }
   delay(5);

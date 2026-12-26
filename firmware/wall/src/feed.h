@@ -20,7 +20,7 @@ struct Feed {
   uint8_t key[KEY_BYTES];
   bool forget = false;
   bool gotTime = false, gotLight = false, gotOffer = false, gotStyle = false, gotKey = false;  // the reader sets these back
-  bool proven = false;
+  bool proven = false, styled = false;
 
   explicit Feed(Canvas& c) : canvas(c) {}
   void restart();
@@ -34,8 +34,12 @@ struct Feed {
   uint64_t mask = 0;
   int row = 0, col = 0, left = 0;
   uint8_t run = 0, op = 0, half = 0, low = 0;
-  bool locked = false, covered = false;
+  bool locked = false, covered = false, awaiting = false;
   uint8_t wanted[32], session[KEY_BYTES];
+  uint8_t due[16], tag[16], heldKind = 0;
+  uint16_t heldLength = 0;
+  uint32_t number = 0;
   int packed(uint8_t b);
   int finish();
+  int apply(uint8_t k, uint16_t size);
 };
