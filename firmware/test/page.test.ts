@@ -240,6 +240,31 @@ describe('the setup page', () => {
     expect(page.byId('said').textContent).toBe('Choose a network first.');
   });
 
+  it('reads edits and clears of a manually entered network during a pending rescan', async () => {
+    let scan = networks();
+    const page = await joining(
+      () => ({ body: { state: 'joining', text: '' } }),
+      () => scan,
+    );
+    const [first, other] = page.radios();
+    if (!first || !other) throw new Error('The page listed no network.');
+    first.checked = false;
+    other.checked = true;
+    page.byId('other').value = 'Original';
+    scan = networks({ ready: false, networks: [] });
+    await page.press('again', 'onclick');
+    expect(page.radios()).toEqual([]);
+    page.byId('other').value = ' Updated ';
+    await page.press('form', 'onsubmit');
+    expect(page.joins()[0]).toMatchObject({ ssid: 'Updated' });
+    await page.press('again', 'onclick');
+    expect(page.radios()).toEqual([]);
+    page.byId('other').value = '   ';
+    await page.press('form', 'onsubmit');
+    expect(page.byId('said').textContent).toBe('Choose a network first.');
+    expect(page.joins()).toHaveLength(1);
+  });
+
   it('stops asking for networks once the owner joins', async () => {
     const waiting = open((url) =>
       url === '/state'

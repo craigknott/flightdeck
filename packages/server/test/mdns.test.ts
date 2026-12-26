@@ -285,6 +285,30 @@ describe('buildReply for a legacy unicast query', () => {
     expect(addressIn(readReply(packet as Buffer))).toBe(home.address);
   });
 
+  it('prefers the longest matching prefix and breaks ties deterministically regardless of order', () => {
+    const broad: MdnsInterface = { address: '10.1.2.3', netmask: '255.0.0.0' };
+    const narrow: MdnsInterface = { address: '10.20.30.1', netmask: '255.255.255.0' };
+    const high: MdnsInterface = { address: '10.20.30.9', netmask: '255.255.255.0' };
+    const low: MdnsInterface = { address: '10.20.30.2', netmask: '255.255.255.0' };
+    const query = parseQuery(encodeQuery(serviceName, typePtr)) as MdnsQuery;
+    for (const list of [
+      [broad, narrow],
+      [narrow, broad],
+    ]) {
+      const packet = buildReply(query, service, list, { legacy: false, from: '10.20.30.42' });
+      expect(addressIn(readReply(packet as Buffer))).toBe(narrow.address);
+    }
+    for (const list of [
+      [high, low],
+      [low, high],
+    ]) {
+      const packet = buildReply(query, service, list, { legacy: false, from: '10.20.30.42' });
+      expect(addressIn(readReply(packet as Buffer))).toBe(low.address);
+      const exactPacket = buildReply(query, service, list, { legacy: false, from: high.address });
+      expect(addressIn(readReply(exactPacket as Buffer))).toBe(high.address);
+    }
+  });
+
   it('announces only on the address the wall server listens on', () => {
     expect(interfacesFor('0.0.0.0', [lab, home])).toEqual([lab, home]);
     expect(interfacesFor(home.address, [lab, home])).toEqual([home]);
@@ -675,6 +699,26 @@ describe('MdnsAdvertiser', () => {
     socket.emit('message', query, { address: '192.168.1.50', port: mdnsPort });
     await vi.waitFor(() => expect(events).toContain('sent'));
     expect(events).toEqual([`via ${home.address}`, `send ${mdnsGroup}:${mdnsPort} ttl 120`, 'sent']);
+  });
+
+  it('selects the longest matching subnet for multicast replies regardless of interface order', async () => {
+    const broad: MdnsInterface = { address: '10.1.2.3', netmask: '255.0.0.0' };
+    const narrow: MdnsInterface = { address: '10.20.30.1', netmask: '255.255.255.0' };
+    for (const list of [
+      [broad, narrow],
+      [narrow, broad],
+    ]) {
+      const { events, join } = fakeMulticast();
+      const running = advertiser({ multicast: true, interfaces: () => list });
+      await running.start();
+      const socket = join.mock.contexts[0] as Socket;
+      await vi.waitFor(() => expect(events).toHaveLength(burst(120).length));
+      events.length = 0;
+      const query = encodeQuery(serviceName, typePtr);
+      socket.emit('message', query, { address: '10.20.30.42', port: mdnsPort });
+      await vi.waitFor(() => expect(events).toContain('sent'));
+      expect(events).toEqual([`via ${narrow.address}`, `send ${mdnsGroup}:${mdnsPort} ttl 120`, 'sent']);
+    }
   });
 
   it('notes once and closes on a socket error', async () => {

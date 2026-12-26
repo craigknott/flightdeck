@@ -54,7 +54,7 @@ summary{padding:12px 0;color:var(--soft);cursor:pointer}
 const $=id=>document.getElementById(id);
 let nets=[], scan=0, poll=0, seen=false, kept=null;
 const say=(text,kind="")=>{$("said").textContent=text;$("said").className=kind};
-const picked=()=>{const r=document.querySelector("input[name=net]:checked");return r?r.value==="other"?{name:$("other").value.trim(),other:true}:nets[+r.value]:kept};
+const picked=()=>{const r=document.querySelector("input[name=net]:checked");return r?r.value==="other"?{name:$("other").value.trim(),other:true}:nets[+r.value]:kept&&kept.other?{name:$("other").value.trim(),other:true}:kept};
 function choose(){const p=picked();$("otherBox").hidden=!(p&&p.other);$("passBox").hidden=!!(p&&p.open)}
 function row(value,name,note){
   const l=document.createElement("label"),i=document.createElement("input"),s=document.createElement("span"),n=document.createElement("small");

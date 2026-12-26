@@ -289,14 +289,39 @@ function ipv4Number(address: string): number | undefined {
   return address.split('.').reduce((total, part) => total * 256 + Number(part), 0);
 }
 
+function maskPrefixLength(mask: number): number | undefined {
+  const unsigned = mask >>> 0;
+  const inverted = ~unsigned >>> 0;
+  if (inverted !== 0xffffffff && (inverted & (inverted + 1)) !== 0) return undefined;
+  return inverted === 0 ? 32 : Math.clz32(inverted);
+}
+
 function interfaceOnLink(interfaces: readonly MdnsInterface[], from: string): MdnsInterface | undefined {
   const source = ipv4Number(from);
-  return interfaces.find(({ address, netmask }) => {
-    const own = ipv4Number(address);
-    const mask = ipv4Number(netmask);
-    if (source === undefined || own === undefined || mask === undefined) return false;
-    return (source & mask) === (own & mask);
-  });
+  if (source === undefined) return undefined;
+  let best: MdnsInterface | undefined;
+  let bestPrefix = -1;
+  let bestExact = false;
+  let bestOwn = 0;
+  for (const candidate of interfaces) {
+    const own = ipv4Number(candidate.address);
+    const mask = ipv4Number(candidate.netmask);
+    if (own === undefined || mask === undefined) continue;
+    const prefix = maskPrefixLength(mask);
+    if (prefix === undefined || (source & mask) >>> 0 !== (own & mask) >>> 0) continue;
+    const exact = own === source;
+    if (
+      prefix > bestPrefix ||
+      (prefix === bestPrefix && exact && !bestExact) ||
+      (prefix === bestPrefix && exact === bestExact && own < bestOwn)
+    ) {
+      best = candidate;
+      bestPrefix = prefix;
+      bestExact = exact;
+      bestOwn = own;
+    }
+  }
+  return best;
 }
 
 export function buildReply(
