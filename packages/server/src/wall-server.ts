@@ -169,7 +169,7 @@ export function createWallServer(options: WallServerOptions): Server {
     try {
       answer(req, res, options);
     } catch {
-      if (res.headersSent) res.destroy();
+      if (res.headersSent || res.destroyed) res.destroy();
       else reply(res, 500, 'server error');
     }
   });

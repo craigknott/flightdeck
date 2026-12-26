@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { type AddressInfo, connect as tcpConnect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -128,6 +128,29 @@ describe('the wall server and a wall with a key', () => {
     expect(feed.tags).toBeUndefined();
     expect(feed.of('M')).toEqual([]);
     expect(feed.of('A')).toEqual([]);
+  });
+
+  it('ends a stream that fails after it began, and keeps running', async () => {
+    access.approveWall(id, 'Office', '127.0.0.1');
+    const connect = vi.spyOn(hub, 'connect').mockImplementation((_, pipe) => {
+      pipe.write(Buffer.from([0x4c, 1, 0, 50]));
+      throw new Error('no settings');
+    });
+    const closed = await new Promise<boolean>((resolve) => {
+      const socket = tcpConnect(port, '127.0.0.1', () => {
+        socket.write(`GET /wall?id=${id}&v=0.2.0 HTTP/1.0\r\nHost: 127.0.0.1:${port}\r\n\r\n`);
+      });
+      socket.on('error', () => undefined);
+      socket.on('data', () => undefined);
+      socket.on('close', () => resolve(true));
+    });
+    expect(closed).toBe(true);
+    expect(connect).toHaveBeenCalledTimes(1);
+    connect.mockRestore();
+    expect((await rawGet(port, '/healthz')).status).toBe(200);
+    const next = await wall.open(undefined);
+    await next.until(() => next.heard.length >= 2);
+    expect(hub.list()[0]).toMatchObject({ connected: true });
   });
 
   it('answers 500 and keeps running when a request fails inside the server', async () => {

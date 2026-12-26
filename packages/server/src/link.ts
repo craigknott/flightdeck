@@ -7,10 +7,15 @@ export interface Pipe {
   finish?(): void;
 }
 
-export function taggedPipe(pipe: Pipe, session: Uint8Array): Pipe {
+export function taggedPipe(pipe: Pipe, session: Uint8Array, plainFirst = 0): Pipe {
   let number = 0;
+  let plain = plainFirst;
   const tagged: Pipe = {
     write: (data) => {
+      if (plain > 0) {
+        plain -= 1;
+        return pipe.write(data);
+      }
       const tag = tagMessage(streamTag(session, number, data));
       number += 1;
       return pipe.write(Buffer.concat([data, tag]));

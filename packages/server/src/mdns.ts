@@ -469,9 +469,13 @@ export class MdnsAdvertiser {
     for (const address of this.#joined) if (!present.has(address)) this.#joined.delete(address);
     const fresh: string[] = [];
     for (const { address } of interfaces) {
+      const known = this.#joined.has(address);
       try {
         socket.addMembership(mdnsGroup, address);
-      } catch {
+      } catch (cause) {
+        if (errorCode(cause) !== 'EADDRINUSE') continue;
+        this.#joined.add(address);
+        if (!known) fresh.push(address);
         continue;
       }
       this.#joined.add(address);

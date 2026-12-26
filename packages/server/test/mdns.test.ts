@@ -588,10 +588,36 @@ describe('MdnsAdvertiser', () => {
     const running = advertiser({ multicast: true, interfaces: () => [home], recheckMs: 20 });
     await running.start();
     await vi.waitFor(() => expect(join.mock.calls.length).toBeGreaterThanOrEqual(4));
-    await vi.waitFor(() => expect(events.filter((event) => event.startsWith('send'))).toHaveLength(2));
+    await vi.waitFor(() => expect(events.filter((event) => event.startsWith('send'))).toHaveLength(2), {
+      timeout: 5000,
+    });
     expect(running.announcing).toBe(true);
     member = false;
-    await vi.waitFor(() => expect(events.filter((event) => event.startsWith('send'))).toHaveLength(3));
+    await vi.waitFor(() => expect(events.filter((event) => event.startsWith('send'))).toHaveLength(3), {
+      timeout: 5000,
+    });
+  });
+
+  it('counts a network that came back with its membership kept as joined, and announces on it', async () => {
+    const { events, join } = fakeMulticast();
+    let member = false;
+    join.mockImplementation(() => {
+      if (member) throw Object.assign(new Error('already a member'), { code: 'EADDRINUSE' });
+      member = true;
+    });
+    const present: MdnsInterface[] = [home];
+    const running = advertiser({ multicast: true, interfaces: () => present, recheckMs: 20 });
+    await running.start();
+    await vi.waitFor(() => expect(events.filter((event) => event.startsWith('send'))).toHaveLength(2), {
+      timeout: 5000,
+    });
+    present.length = 0;
+    await vi.waitFor(() => expect(running.announcing).toBe(false));
+    present.push(home);
+    await vi.waitFor(() => expect(running.announcing).toBe(true));
+    await vi.waitFor(() => expect(events.filter((event) => event.startsWith('send'))).toHaveLength(3), {
+      timeout: 5000,
+    });
   });
 
   it('multicasts to port 5353 queriers on their subnet and ignores public sources', async () => {

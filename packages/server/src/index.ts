@@ -135,7 +135,7 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
       });
     }
     const started = (await advertiser?.start()) ?? false;
-    const announcing = !started ? 'off' : advertiser?.announcing === true ? 'on' : 'waiting';
+    const running = advertiser;
     return {
       deck,
       wallServer,
@@ -143,7 +143,9 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
       wallPort: boundWallPort,
       apiPort: boundApiPort,
       setupCode: deck.access.setupCode,
-      announcing,
+      get announcing() {
+        return !started ? 'off' : running?.announcing === true ? 'on' : 'waiting';
+      },
       close,
     };
   } catch (cause) {

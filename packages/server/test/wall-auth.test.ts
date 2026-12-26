@@ -307,6 +307,47 @@ describe('a wall that can hold a key', () => {
     expect(wall.check?.tagged).toBe(after.length / 2);
   });
 
+  it('sends nothing after its proof while the stream is held up, and everything in order once it is free', () => {
+    const { enrol, hub, target } = setUp();
+    enrol();
+    hub.show(plainPicture(9));
+    const entry = hub.enter(id, target());
+    if (!entry) throw new Error('The hub refused a right signature.');
+    const wall = new FakeWall();
+    wall.expect(entry.keys.session);
+    wall.slow = true;
+    const link = hub.connect(hello({ caps: allCaps, keys: entry.keys }), wall);
+    expect(wall.raw.map(({ kind }) => kind)).toEqual(['A']);
+    vi.advanceTimersByTime(3000);
+    expect(wall.raw.map(({ kind }) => kind)).toEqual(['A']);
+    wall.slow = false;
+    link?.drained();
+    expect(wall.raw.length).toBeGreaterThan(4);
+    expect(wall.check).toMatchObject({ wrong: 0, waiting: false });
+    expect(wall.of('F').length + wall.of('R').length).toBe(1);
+  });
+
+  it('is forgotten as connected when greeting it fails, and may come again', () => {
+    const { access, hub, join, style } = setUp();
+    access.approveWall(id, 'Office', address);
+    const working = style.now;
+    Object.defineProperty(style, 'now', {
+      configurable: true,
+      get: () => {
+        throw new Error('no settings');
+      },
+    });
+    const wall = new FakeWall();
+    expect(() => hub.connect(hello({ caps: allCaps }), wall)).toThrow('could not be greeted');
+    expect(wall.raw.length).toBeGreaterThan(0);
+    expect(wall.closed).toBe(1);
+    expect(hub.list()[0]).toMatchObject({ connected: false });
+    Object.defineProperty(style, 'now', { configurable: true, writable: true, value: working });
+    const next = join({ caps: allCaps });
+    expect(next.link).toBeDefined();
+    expect(hub.list()[0]).toMatchObject({ connected: true });
+  });
+
   it('sends no tags to a wall that did not sign', () => {
     const { access, join, hub } = setUp();
     access.approveWall(id, 'Office', address);

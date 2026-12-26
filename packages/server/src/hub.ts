@@ -225,10 +225,10 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (!approved && ((before?.link && before.approved) || !this.admits(hello.id))) return undefined;
     before?.link?.close();
     const proven = hello.keys !== undefined && verified;
-    if (proven) pipe.write(proofMessage(hello.keys.proof));
-    const link = new PictureLink(proven ? taggedPipe(pipe, hello.keys.session) : pipe, {
+    const link = new PictureLink(proven ? taggedPipe(pipe, hello.keys.session, 1) : pipe, {
       packed: hello.caps?.includes('rle') === true,
     });
+    if (proven) link.tell('proof', proofMessage(hello.keys.proof));
     const known: Known = {
       hello,
       report: undefined,
@@ -254,7 +254,13 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (!before?.link) {
       note?.(this.welcomeOf(hello.id, approved));
     }
-    this.greet(known);
+    try {
+      this.greet(known);
+    } catch (cause) {
+      link.close();
+      this.gone(hello.id, link);
+      throw new Error('A wall could not be greeted.', { cause });
+    }
     this.emit('changed');
     return link;
   }
