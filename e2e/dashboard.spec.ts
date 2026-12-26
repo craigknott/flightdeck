@@ -45,6 +45,7 @@ async function startFlightdeck(): Promise<SpawnedServer> {
       '127.0.0.1',
       '--wall-port',
       '0',
+      '--no-mdns',
       '--dashboard',
       dashboardDir,
       '--plugins',

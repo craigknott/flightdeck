@@ -25,6 +25,7 @@ Options:
   --host <addr>        Dashboard/API bind address (default: 0.0.0.0, env: FLIGHTDECK_HOST)
   --wall-port <num>    Wall stream port (default: 8770, env: FLIGHTDECK_WALL_PORT)
   --wall-host <addr>   Wall stream bind address (default: 0.0.0.0, env: FLIGHTDECK_WALL_HOST)
+  --no-mdns            Do not announce the wall port on the network (env: FLIGHTDECK_MDNS=0)
   --allow-host <name>  Extra allowed Host header (repeatable, env: FLIGHTDECK_ALLOW_HOSTS)
   --dashboard <dir>    Built dashboard folder (env: FLIGHTDECK_DASHBOARD)
   --plugins <dir>      Built-in plugins folder (env: FLIGHTDECK_PLUGINS)
@@ -62,6 +63,7 @@ async function main(): Promise<void> {
       host: { type: 'string' },
       'wall-port': { type: 'string' },
       'wall-host': { type: 'string' },
+      'no-mdns': { type: 'boolean' },
       'allow-host': { type: 'string', multiple: true },
       dashboard: { type: 'string' },
       plugins: { type: 'string' },
@@ -107,6 +109,7 @@ async function main(): Promise<void> {
     ...splitHosts(process.env['FLIGHTDECK_ALLOW_HOSTS']),
     ...(values['allow-host'] ?? []),
   ];
+  const discovery = values['no-mdns'] !== true && process.env['FLIGHTDECK_MDNS'] !== '0';
   const pluginsDir = resolve(values.plugins ?? process.env['FLIGHTDECK_PLUGINS'] ?? defaultPluginsDir);
   const dashboardCandidate = values.dashboard ?? process.env['FLIGHTDECK_DASHBOARD'] ?? defaultDashboardDir;
   const dashboardDir = existsSync(dashboardCandidate) ? resolve(dashboardCandidate) : undefined;
@@ -120,6 +123,7 @@ async function main(): Promise<void> {
     wallPort,
     wallHost,
     allowedHosts,
+    discovery,
   });
 
   const displayHost = formatUrlHost(apiHost);
@@ -127,6 +131,7 @@ async function main(): Promise<void> {
   process.stdout.write(`Flightdeck is running.\n`);
   process.stdout.write(`Dashboard: http://${displayHost}:${running.apiPort}\n`);
   process.stdout.write(`Wall feed: http://${wallDisplayHost}:${running.wallPort}\n`);
+  process.stdout.write(`Discovery: ${running.discovered ? 'walls find this server by themselves' : 'off'}\n`);
   process.stdout.write(`Data dir:  ${dataDir}\n`);
   if (running.setupCode !== undefined) {
     process.stdout.write(`\nOne-time setup code: ${running.setupCode}\n`);
