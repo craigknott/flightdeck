@@ -545,8 +545,10 @@ export class Deck extends EventEmitter<DeckEvents> {
     } else {
       address = seen?.address ?? this.access.wall(id)?.address ?? null;
     }
+    const record = this.access.wall(id);
     const lostKey = this.hub.lostKey(id);
-    if (lostKey) this.hub.resetKey(id);
+    const moved = record !== undefined && !record.secured && record.address !== address;
+    if (lostKey || moved) this.hub.resetKey(id);
     this.access.approveWall(id, name, address, !lostKey && this.access.wall(id)?.secured === true);
   }
 

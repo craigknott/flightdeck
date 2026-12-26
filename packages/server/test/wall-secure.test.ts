@@ -467,6 +467,29 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     await signed.close();
   }, 30_000);
 
+  it('drops a key that was given but never used when the owner approves the wall at another address', async () => {
+    running = await start();
+    const { deck } = running;
+    const keys = () => JSON.parse(readFileSync(join(dataDir, 'secrets.json'), 'utf8')) as unknown;
+    const wall = new SimWall(running.wallPort, id, '0.2.0');
+    const first = await wall.open(caps);
+    await first.until(() => first.of('F').length + first.of('R').length === 1);
+    deck.approveWall(id, 'Office');
+    await first.until(() => first.of('K').length === 1);
+    wall.key = first.of('K')[0];
+    expect(keys()).toEqual({ '@walls': { [id]: wall.key?.toString('hex') } });
+    deck.approveWall(id, 'Office', '192.168.7.99');
+    expect(keys()).toEqual({});
+    expect((await rawGet(running.wallPort, `/challenge?id=${id}`)).status).toBe(404);
+    await first.until(() => first.ended);
+    deck.approveWall(id, 'Office', '127.0.0.1');
+    wall.key = undefined;
+    const again = await wall.open(caps);
+    await again.until(() => again.of('K').length === 1);
+    expect(again.of('K')[0]?.equals(first.of('K')[0] ?? Buffer.alloc(0))).toBe(false);
+    await again.close();
+  }, 30_000);
+
   it('gives no key to a wall approved for any address until the owner approves the address it connects from', async () => {
     running = await start();
     const { deck } = running;

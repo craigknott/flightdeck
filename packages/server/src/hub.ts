@@ -338,6 +338,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   resetKey(id: string): void {
     const known = this.known.get(id);
     if (known?.verified) known.link?.close();
+    if (known) known.keyed = false;
     this.sessions.delete(id);
     this.options.keys?.set(id, undefined);
     this.options.access.secureWall(id, false);
