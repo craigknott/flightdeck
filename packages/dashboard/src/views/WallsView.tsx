@@ -13,10 +13,11 @@ export interface WallsViewProps {
   readonly walls: readonly WallInfo[];
   readonly firmware: FirmwareStatus;
   readonly onWallsChanged: (walls: readonly WallInfo[]) => void;
+  readonly onRefresh: () => void;
   readonly onError: (message: string, status?: number) => void;
 }
 
-export function WallsView({ walls, firmware, onWallsChanged, onError }: WallsViewProps) {
+export function WallsView({ walls, firmware, onWallsChanged, onRefresh, onError }: WallsViewProps) {
   const [nameDrafts, setNameDrafts] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -84,6 +85,12 @@ export function WallsView({ walls, firmware, onWallsChanged, onError }: WallsVie
         <div>
           <h1>Walls</h1>
           <p className="view-subtitle">Approve local FlightWall displays and manage firmware updates.</p>
+        </div>
+        <div className="header-actions">
+          <button type="button" className="btn" onClick={onRefresh}>
+            <Icon name="refresh" size={14} />
+            <span>Refresh</span>
+          </button>
         </div>
       </header>
 

@@ -1,3 +1,4 @@
+import { InputError } from '@flightdeck/engine';
 import { hostPlugin } from '@flightdeck/engine/testing';
 import { describe, expect, it } from 'vitest';
 import presence from './index.ts';
@@ -97,5 +98,92 @@ describe('presence plugin', () => {
     expect(host.signal('anyone-home')).toBe(false);
     expect(host.signal('home-count')).toBe(0);
     expect(host.alerts).toHaveLength(2);
+    expect(host.alerts[0]?.options.id).toBe('presence-alex-home');
+    expect(host.alerts[1]?.options.id).toBe('presence-alex-away');
+  });
+
+  it('rejects blank IDs, blank names, duplicate normalized slugs, and non-ASCII-only keys in config', () => {
+    expect(
+      presence.config.safeParse({
+        people: [{ id: '   ', name: 'Alex', color: '#4ea8ff' }],
+      }).success,
+    ).toBe(false);
+    expect(
+      presence.config.safeParse({
+        people: [{ id: 'alex', name: '   ', color: '#4ea8ff' }],
+      }).success,
+    ).toBe(false);
+    expect(
+      presence.config.safeParse({
+        people: [
+          { id: 'a.b', name: 'One', color: '#4ea8ff' },
+          { id: 'a-b', name: 'Two', color: '#3ce16e' },
+        ],
+      }).success,
+    ).toBe(false);
+    expect(
+      presence.config.safeParse({
+        people: [{ id: '🏠', name: 'Home', color: '#4ea8ff' }],
+      }).success,
+    ).toBe(false);
+  });
+
+  it('prefers exact IDs over names, exact names over slug normalization, rejects ambiguous names, and returns InputError on bad input', async () => {
+    const host = hostPlugin(presence, {
+      now: '2026-12-25T18:00:00Z',
+      place: homePlace,
+      config: {
+        people: [
+          { id: 'first', name: 'Sam', color: '#4ea8ff' },
+          { id: 'sam', name: 'Other', color: '#3ce16e' },
+          { id: 'mary-jane', name: 'MJ', color: '#c9a2ff' },
+          { id: 'second', name: 'Mary Jane', color: '#3ce16e' },
+          { id: 'pat-1', name: 'Pat', color: '#ffaa14' },
+          { id: 'pat-2', name: 'Pat', color: '#ff8cb2' },
+        ],
+        announce: true,
+      },
+    });
+
+    const hit = await host.act('update', { person: 'sam', state: 'home' });
+    expect(hit).toEqual({ person: 'sam', status: 'home', changed: true });
+    expect(host.signal('person-first')).toBeUndefined();
+    expect(host.signal('person-sam')).toBe(true);
+
+    const byName = await host.act('update', { person: 'Mary Jane', state: 'home' });
+    expect(byName).toEqual({ person: 'second', status: 'home', changed: true });
+    expect(host.signal('person-mary-jane')).toBeUndefined();
+    expect(host.signal('person-second')).toBe(true);
+
+    const byExactKey = await host.act('update', { person: 'mary-jane', state: 'home' });
+    expect(byExactKey).toEqual({ person: 'mary-jane', status: 'home', changed: true });
+    expect(host.signal('person-mary-jane')).toBe(true);
+
+    await expect(host.act('update', { person: 'Pat', state: 'home' })).rejects.toBeInstanceOf(InputError);
+    await expect(host.act('update', { person: 'missing', state: 'home' })).rejects.toBeInstanceOf(InputError);
+    await expect(
+      host.act('update', { person: 'sam', state: 'auto', latitude: 41.88 }),
+    ).rejects.toBeInstanceOf(InputError);
+  });
+
+  it('uses stable alert IDs for cooldown across boundary oscillation', async () => {
+    const host = hostPlugin(presence, {
+      now: '2026-12-25T18:00:00Z',
+      config: {
+        people: [{ id: 'alex', name: 'Alex', color: '#4ea8ff' }],
+        announce: true,
+      },
+    });
+
+    await host.act('update', { person: 'alex', state: 'home' });
+    host.setNow('2026-12-25T18:00:02Z');
+    await host.act('update', { person: 'alex', state: 'away' });
+    host.setNow('2026-12-25T18:00:04Z');
+    await host.act('update', { person: 'alex', state: 'home' });
+    expect(host.alerts.map((alert) => alert.options.id)).toEqual([
+      'presence-alex-home',
+      'presence-alex-away',
+      'presence-alex-home',
+    ]);
   });
 });

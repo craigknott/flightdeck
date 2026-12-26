@@ -79,43 +79,51 @@ function issuesUnderPath(issues: readonly ConfigIssue[], prefix: string): boolea
   });
 }
 
+let rowKeySequence = 0;
+
+function nextRowKey(): string {
+  rowKeySequence += 1;
+  return `row-${rowKeySequence}`;
+}
+
 interface SecretFieldProps {
   readonly label: string;
   readonly value: unknown;
   readonly isLost: boolean;
+  readonly resetKey: string;
   readonly placeholder?: string;
   readonly onChange: (next: string | SecretRef) => void;
 }
 
-function SecretField({ label, value, isLost, placeholder, onChange }: SecretFieldProps) {
+function SecretField({ label, value, isLost, resetKey, placeholder, onChange }: SecretFieldProps) {
   const [savedRef, setSavedRef] = useState<SecretRef | null>(() => (isSecretRef(value) ? value : null));
-  const [editing, setEditing] = useState<boolean>(() => !isSecretRef(value));
-  const [cleared, setCleared] = useState(false);
+  const [mode, setMode] = useState<'kept' | 'replacing' | 'cleared' | 'empty'>(() =>
+    isSecretRef(value) ? 'kept' : 'empty',
+  );
+  const [draftText, setDraftText] = useState<string>(() => (typeof value === 'string' ? value : ''));
 
   useEffect(() => {
-    if (isSecretRef(value)) {
-      setSavedRef(value);
-      setEditing(false);
-      setCleared(false);
-    }
-  }, [value]);
+    const ref = isSecretRef(value) ? value : null;
+    setSavedRef(ref);
+    setMode(ref ? 'kept' : 'empty');
+    setDraftText(typeof value === 'string' ? value : '');
+  }, [resetKey]);
 
-  if (!editing && isSecretRef(value)) {
+  if (mode === 'kept' && savedRef) {
     return (
       <div className="secret-box">
         <div className="secret-status">
           <span className={`badge ${isLost ? 'broken' : 'ok'}`}>
             <Icon name="lock" size={12} />
-            <span>{isLost ? 'Saved secret missing' : 'Saved secret kept'}</span>
+            <span>{isLost ? 'Saved secret missing — replace or clear' : 'Saved secret kept'}</span>
           </span>
           <div className="row-controls">
             <button
               type="button"
               className="btn btn-sm"
               onClick={() => {
-                setEditing(true);
-                setCleared(false);
-                onChange('');
+                setMode('replacing');
+                setDraftText('');
               }}
             >
               Replace
@@ -124,8 +132,8 @@ function SecretField({ label, value, isLost, placeholder, onChange }: SecretFiel
               type="button"
               className="btn btn-sm btn-danger"
               onClick={() => {
-                setEditing(false);
-                setCleared(true);
+                setMode('cleared');
+                setDraftText('');
                 onChange('');
               }}
             >
@@ -137,7 +145,7 @@ function SecretField({ label, value, isLost, placeholder, onChange }: SecretFiel
     );
   }
 
-  if (cleared) {
+  if (mode === 'cleared') {
     return (
       <div className="secret-status">
         <span className="badge amber">Will clear when saved</span>
@@ -147,8 +155,8 @@ function SecretField({ label, value, isLost, placeholder, onChange }: SecretFiel
               type="button"
               className="btn btn-sm"
               onClick={() => {
-                setCleared(false);
-                setEditing(false);
+                setMode('kept');
+                setDraftText('');
                 onChange(savedRef);
               }}
             >
@@ -159,8 +167,9 @@ function SecretField({ label, value, isLost, placeholder, onChange }: SecretFiel
             type="button"
             className="btn btn-sm"
             onClick={() => {
-              setCleared(false);
-              setEditing(true);
+              setMode(savedRef ? 'replacing' : 'empty');
+              setDraftText('');
+              if (savedRef) onChange(savedRef);
             }}
           >
             Enter new
@@ -178,17 +187,29 @@ function SecretField({ label, value, isLost, placeholder, onChange }: SecretFiel
           aria-label={label}
           type="password"
           autoComplete="new-password"
-          value={typeof value === 'string' ? value : ''}
-          placeholder={placeholder ?? (savedRef ? 'Enter replacement secret' : 'Enter secret value')}
-          onChange={(event) => onChange(event.target.value)}
+          value={draftText}
+          placeholder={
+            placeholder ?? (mode === 'replacing' ? 'Leave empty to keep saved secret' : 'Enter secret value')
+          }
+          onChange={(event) => {
+            const raw = event.target.value;
+            setDraftText(raw);
+            if (raw.length > 0) {
+              onChange(raw);
+            } else if (savedRef) {
+              onChange(savedRef);
+            } else {
+              onChange('');
+            }
+          }}
         />
         {savedRef && (
           <button
             type="button"
             className="btn btn-sm"
             onClick={() => {
-              setEditing(false);
-              setCleared(false);
+              setMode('kept');
+              setDraftText('');
               onChange(savedRef);
             }}
           >
@@ -196,6 +217,9 @@ function SecretField({ label, value, isLost, placeholder, onChange }: SecretFiel
           </button>
         )}
       </div>
+      {mode === 'replacing' && draftText.length === 0 && savedRef && (
+        <p className="field-desc">Existing secret stays saved until you type a replacement or click Clear.</p>
+      )}
     </div>
   );
 }
@@ -428,6 +452,184 @@ function MediaField({ label, value, media, onUploadMedia, onChange }: MediaField
   );
 }
 
+interface ArrayListFieldProps {
+  readonly label: string;
+  readonly node: JsonSchemaNode;
+  readonly items: unknown[];
+  readonly path: string;
+  readonly resetKey: string;
+  readonly pluginId?: string;
+  readonly media: readonly MediaInfo[];
+  readonly onUploadMedia?: (file: File) => Promise<MediaInfo>;
+  readonly issues: readonly ConfigIssue[];
+  readonly lostSecrets: readonly string[];
+  readonly fieldIssues: readonly string[];
+  readonly onChange: (next: unknown[]) => void;
+}
+
+function ArrayListField({
+  label,
+  node,
+  items,
+  path,
+  resetKey,
+  pluginId,
+  media,
+  onUploadMedia,
+  issues,
+  lostSecrets,
+  fieldIssues,
+  onChange,
+}: ArrayListFieldProps) {
+  const [rowKeys, setRowKeys] = useState<string[]>(() => items.map(() => nextRowKey()));
+
+  useEffect(() => {
+    setRowKeys(items.map(() => nextRowKey()));
+  }, [resetKey]);
+
+  const effectiveKeys =
+    rowKeys.length === items.length ? rowKeys : items.map((_, idx) => rowKeys[idx] ?? `fallback-${idx}`);
+
+  const itemSchema = node.items;
+  if (!itemSchema) return null;
+  const itemName = node.itemName ?? 'Item';
+  const canAdd = node.maxItems === undefined || items.length < node.maxItems;
+  const itemIsObject = schemaTypeOf(itemSchema) === 'object' && itemSchema.properties !== undefined;
+
+  return (
+    <div className="field">
+      <div className="field-row">
+        <div>
+          <div className="field-label">{label}</div>
+          {node.description && <p className="field-desc">{node.description}</p>}
+        </div>
+        <button
+          type="button"
+          className="btn btn-sm"
+          disabled={!canAdd}
+          onClick={() => {
+            const seed = defaultForSchema(itemSchema) ?? (itemIsObject ? {} : '');
+            setRowKeys([...effectiveKeys, nextRowKey()]);
+            onChange([...items, seed]);
+          }}
+        >
+          <Icon name="plus" size={14} />
+          <span>Add {itemName}</span>
+        </button>
+      </div>
+
+      <div className="schema-list">
+        {items.map((item, idx) => {
+          const rowKey = effectiveKeys[idx] ?? `row-idx-${idx}`;
+          return (
+            <div key={rowKey} className="schema-list-item">
+              <div className="schema-list-head">
+                <span className="field-label" style={{ fontSize: 12, color: 'var(--text-soft)' }}>
+                  {itemName} {idx + 1}
+                </span>
+                <div className="row-controls">
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost btn-icon"
+                    aria-label={`Move ${itemName} ${idx + 1} up`}
+                    disabled={idx === 0}
+                    onClick={() => {
+                      const copy = [...items];
+                      const prev = copy[idx - 1];
+                      copy[idx - 1] = copy[idx];
+                      copy[idx] = prev;
+                      const keyCopy = [...effectiveKeys];
+                      const prevKey = keyCopy[idx - 1] ?? rowKey;
+                      keyCopy[idx - 1] = keyCopy[idx] ?? rowKey;
+                      keyCopy[idx] = prevKey;
+                      setRowKeys(keyCopy);
+                      onChange(copy);
+                    }}
+                  >
+                    <Icon name="up" size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost btn-icon"
+                    aria-label={`Move ${itemName} ${idx + 1} down`}
+                    disabled={idx === items.length - 1}
+                    onClick={() => {
+                      const copy = [...items];
+                      const next = copy[idx + 1];
+                      copy[idx + 1] = copy[idx];
+                      copy[idx] = next;
+                      const keyCopy = [...effectiveKeys];
+                      const nextKey = keyCopy[idx + 1] ?? rowKey;
+                      keyCopy[idx + 1] = keyCopy[idx] ?? rowKey;
+                      keyCopy[idx] = nextKey;
+                      setRowKeys(keyCopy);
+                      onChange(copy);
+                    }}
+                  >
+                    <Icon name="down" size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-danger btn-icon"
+                    aria-label={`Remove ${itemName} ${idx + 1}`}
+                    onClick={() => {
+                      setRowKeys(effectiveKeys.filter((_, i) => i !== idx));
+                      onChange(items.filter((_, i) => i !== idx));
+                    }}
+                  >
+                    <Icon name="trash" size={14} />
+                  </button>
+                </div>
+              </div>
+              {itemIsObject ? (
+                <SchemaForm
+                  schema={itemSchema}
+                  value={isObjectRecord(item) ? item : {}}
+                  onChange={(nextObj) => {
+                    onChange(items.map((entry, i) => (i === idx ? nextObj : entry)));
+                  }}
+                  pluginId={pluginId}
+                  media={media}
+                  onUploadMedia={onUploadMedia}
+                  issues={issues}
+                  lostSecrets={lostSecrets}
+                  pathPrefix={`${path}.${idx}`}
+                  resetKey={`${resetKey}:${rowKey}`}
+                  splitAdvanced={false}
+                />
+              ) : (
+                <input
+                  className="input"
+                  type={
+                    schemaTypeOf(itemSchema) === 'number' || schemaTypeOf(itemSchema) === 'integer'
+                      ? 'number'
+                      : 'text'
+                  }
+                  value={typeof item === 'string' || typeof item === 'number' ? String(item) : ''}
+                  onChange={(event) => {
+                    const raw = event.target.value;
+                    const nextVal =
+                      schemaTypeOf(itemSchema) === 'number' || schemaTypeOf(itemSchema) === 'integer'
+                        ? Number(raw)
+                        : raw;
+                    onChange(items.map((entry, i) => (i === idx ? nextVal : entry)));
+                  }}
+                />
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {fieldIssues.map((msg, idx) => (
+        <p key={idx} className="field-error">
+          {msg}
+        </p>
+      ))}
+    </div>
+  );
+}
+
 export interface SchemaFormProps {
   readonly schema: JsonSchemaNode;
   readonly value: Readonly<Record<string, unknown>>;
@@ -438,6 +640,7 @@ export interface SchemaFormProps {
   readonly issues?: readonly ConfigIssue[];
   readonly lostSecrets?: readonly string[];
   readonly pathPrefix?: string;
+  readonly resetKey?: string;
   readonly splitAdvanced?: boolean;
 }
 
@@ -451,6 +654,7 @@ export function SchemaForm({
   issues = [],
   lostSecrets = [],
   pathPrefix = '',
+  resetKey = '',
   splitAdvanced = true,
 }: SchemaFormProps) {
   const properties = schema.properties ?? {};
@@ -486,7 +690,8 @@ export function SchemaForm({
     const rawValue = key in value ? value[key] : defaultForSchema(node);
     const fieldIssues = issuesAtPath(issues, path);
     const kind = schemaTypeOf(node);
-    const isLost = lostSecrets.includes(path);
+    const rawEntry = key in value ? value[key] : undefined;
+    const isLost = isSecretRef(rawEntry) && lostSecrets.includes(rawEntry.$secret);
 
     if (node.secret) {
       return (
@@ -497,6 +702,7 @@ export function SchemaForm({
             label={label}
             value={key in value ? value[key] : ''}
             isLost={isLost}
+            resetKey={resetKey}
             placeholder={node.placeholder}
             onChange={(next) => setKey(key, next)}
           />
@@ -836,6 +1042,7 @@ export function SchemaForm({
               issues={issues}
               lostSecrets={lostSecrets}
               pathPrefix={path}
+              resetKey={resetKey}
               splitAdvanced={false}
             />
           </div>
@@ -845,135 +1052,22 @@ export function SchemaForm({
 
     if (kind === 'array' && node.items) {
       const items: unknown[] = Array.isArray(rawValue) ? (rawValue as unknown[]) : [];
-      const itemSchema = node.items;
-      const itemName = node.itemName ?? 'Item';
-      const canAdd = node.maxItems === undefined || items.length < node.maxItems;
-      const itemIsObject = schemaTypeOf(itemSchema) === 'object' && itemSchema.properties !== undefined;
-
       return (
-        <div key={key} className="field">
-          <div className="field-row">
-            <div>
-              <div className="field-label">{label}</div>
-              {node.description && <p className="field-desc">{node.description}</p>}
-            </div>
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={!canAdd}
-              onClick={() => {
-                const seed = defaultForSchema(itemSchema) ?? (itemIsObject ? {} : '');
-                setKey(key, [...items, seed]);
-              }}
-            >
-              <Icon name="plus" size={14} />
-              <span>Add {itemName}</span>
-            </button>
-          </div>
-
-          <div className="schema-list">
-            {items.map((item, idx) => (
-              <div key={idx} className="schema-list-item">
-                <div className="schema-list-head">
-                  <span className="field-label" style={{ fontSize: 12, color: 'var(--text-soft)' }}>
-                    {itemName} {idx + 1}
-                  </span>
-                  <div className="row-controls">
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost btn-icon"
-                      aria-label={`Move ${itemName} ${idx + 1} up`}
-                      disabled={idx === 0}
-                      onClick={() => {
-                        const copy = [...items];
-                        const prev = copy[idx - 1];
-                        copy[idx - 1] = copy[idx];
-                        copy[idx] = prev;
-                        setKey(key, copy);
-                      }}
-                    >
-                      <Icon name="up" size={14} />
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost btn-icon"
-                      aria-label={`Move ${itemName} ${idx + 1} down`}
-                      disabled={idx === items.length - 1}
-                      onClick={() => {
-                        const copy = [...items];
-                        const next = copy[idx + 1];
-                        copy[idx + 1] = copy[idx];
-                        copy[idx] = next;
-                        setKey(key, copy);
-                      }}
-                    >
-                      <Icon name="down" size={14} />
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-danger btn-icon"
-                      aria-label={`Remove ${itemName} ${idx + 1}`}
-                      onClick={() =>
-                        setKey(
-                          key,
-                          items.filter((_, i) => i !== idx),
-                        )
-                      }
-                    >
-                      <Icon name="trash" size={14} />
-                    </button>
-                  </div>
-                </div>
-                {itemIsObject ? (
-                  <SchemaForm
-                    schema={itemSchema}
-                    value={isObjectRecord(item) ? item : {}}
-                    onChange={(nextObj) => {
-                      setKey(
-                        key,
-                        items.map((entry, i) => (i === idx ? nextObj : entry)),
-                      );
-                    }}
-                    pluginId={pluginId}
-                    media={media}
-                    onUploadMedia={onUploadMedia}
-                    issues={issues}
-                    lostSecrets={lostSecrets}
-                    pathPrefix={`${path}.${idx}`}
-                    splitAdvanced={false}
-                  />
-                ) : (
-                  <input
-                    className="input"
-                    type={
-                      schemaTypeOf(itemSchema) === 'number' || schemaTypeOf(itemSchema) === 'integer'
-                        ? 'number'
-                        : 'text'
-                    }
-                    value={typeof item === 'string' || typeof item === 'number' ? String(item) : ''}
-                    onChange={(event) => {
-                      const raw = event.target.value;
-                      const nextVal =
-                        schemaTypeOf(itemSchema) === 'number' || schemaTypeOf(itemSchema) === 'integer'
-                          ? Number(raw)
-                          : raw;
-                      setKey(
-                        key,
-                        items.map((entry, i) => (i === idx ? nextVal : entry)),
-                      );
-                    }}
-                  />
-                )}
-              </div>
-            ))}
-          </div>
-
-          {fieldIssues.map((msg, idx) => (
-            <p key={idx} className="field-error">
-              {msg}
-            </p>
-          ))}
-        </div>
+        <ArrayListField
+          key={key}
+          label={label}
+          node={node}
+          items={items}
+          path={path}
+          resetKey={resetKey}
+          pluginId={pluginId}
+          media={media}
+          onUploadMedia={onUploadMedia}
+          issues={issues}
+          lostSecrets={lostSecrets}
+          fieldIssues={fieldIssues}
+          onChange={(next) => setKey(key, next)}
+        />
       );
     }
 

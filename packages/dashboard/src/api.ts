@@ -41,7 +41,12 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler;
 }
 
-const skipUnauthorizedPaths = new Set(['/api/auth/login', '/api/auth/setup', '/api/auth/status']);
+const skipUnauthorizedPaths = new Set([
+  '/api/auth/login',
+  '/api/auth/setup',
+  '/api/auth/status',
+  '/api/auth/password',
+]);
 
 async function request<T>(
   path: string,

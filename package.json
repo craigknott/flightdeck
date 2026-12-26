@@ -9,9 +9,14 @@
     "node": ">=26"
   },
   "scripts": {
+    "format:check": "prettier --check --ignore-unknown .",
     "typecheck": "tsc -p tsconfig.json",
+    "typecheck:dashboard": "pnpm --filter @flightdeck/dashboard typecheck",
+    "build:dashboard": "pnpm --filter @flightdeck/dashboard build",
     "lint": "eslint .",
     "test": "vitest run",
+    "test:e2e": "playwright test",
+    "verify": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm typecheck:dashboard && pnpm build:dashboard && pnpm test && pnpm test:e2e",
     "sheet": "node scripts/sheet.ts",
     "try": "node scripts/try.ts",
     "check:plugin": "node scripts/check.ts"

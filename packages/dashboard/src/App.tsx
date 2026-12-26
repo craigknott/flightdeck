@@ -55,7 +55,10 @@ export function App() {
   const [prefillToken, setPrefillToken] = useState<{
     readonly scope: string;
     readonly input: unknown;
+    readonly example?: unknown;
   } | null>(null);
+  const [wsEpoch, setWsEpoch] = useState(0);
+  const [snapshotVersion, setSnapshotVersion] = useState(0);
   const [connection, setConnection] = useState<LiveConnection>('connecting');
   const [engineState, setEngineState] = useState<EngineState | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -93,12 +96,24 @@ export function App() {
     setRevision(settingsRes.revision);
     setLostSecrets(settingsRes.lostSecrets);
     setPlugins(pluginsRes.plugins);
-    if (pluginsRes.configs) setConfigs(pluginsRes.configs);
+    setConfigs(settingsRes.settings.plugins);
     setWalls(wallsRes.walls);
     setFirmware(wallsRes.firmware);
     setMedia(mediaRes.media);
+    setSnapshotVersion((prev) => prev + 1);
     setBanner(null);
   }, []);
+
+  const refreshWalls = useCallback(async () => {
+    try {
+      const res = await getWalls();
+      setWalls(res.walls);
+      setFirmware(res.firmware);
+    } catch (cause) {
+      if (cause instanceof ApiError) reportError(cause.message, cause.status);
+      else reportError('Could not refresh walls.');
+    }
+  }, [reportError]);
 
   const checkAuth = useCallback(async () => {
     try {
@@ -111,13 +126,33 @@ export function App() {
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
-      socketRef.current?.close();
-      socketRef.current = null;
-      void checkAuth();
+      void getAuthStatus()
+        .then((status) => {
+          setAuth(status);
+          if (!status.authenticated) {
+            socketRef.current?.close();
+            socketRef.current = null;
+          } else if (!socketRef.current) {
+            setWsEpoch((prev) => prev + 1);
+          }
+        })
+        .catch(() => {
+          socketRef.current?.close();
+          socketRef.current = null;
+          setAuth({ setupRequired: false, authenticated: false, role: null, sessionId: null });
+        });
     });
     void checkAuth();
     return () => setUnauthorizedHandler(null);
   }, [checkAuth]);
+
+  useEffect(() => {
+    if (!auth?.authenticated) return;
+    void loadAll().catch((cause: unknown) => {
+      if (cause instanceof ApiError) reportError(cause.message, cause.status);
+      else reportError('Could not load Flightdeck data.');
+    });
+  }, [auth?.authenticated, loadAll, reportError]);
 
   useEffect(() => {
     if (!auth?.authenticated) {
@@ -126,16 +161,10 @@ export function App() {
       return;
     }
 
-    void loadAll().catch((cause: unknown) => {
-      if (cause instanceof ApiError) reportError(cause.message, cause.status);
-      else reportError('Could not load Flightdeck data.');
-    });
-
     const live = new LiveSocket({
       onState: (nextState, extra) => {
         setEngineState(nextState);
         if (extra.walls) setWalls(extra.walls);
-        if (extra.revision) setRevision(extra.revision);
       },
       onWalls: (nextWalls) => setWalls(nextWalls),
       onLog: (entry) =>
@@ -145,7 +174,17 @@ export function App() {
         }),
       onConnection: (status) => setConnection(status),
       onRevoked: () => {
-        void checkAuth();
+        socketRef.current = null;
+        void getAuthStatus()
+          .then((status) => {
+            setAuth(status);
+            if (status.authenticated) {
+              setWsEpoch((prev) => prev + 1);
+            }
+          })
+          .catch(() => {
+            setAuth({ setupRequired: false, authenticated: false, role: null, sessionId: null });
+          });
       },
     });
     socketRef.current = live;
@@ -155,7 +194,13 @@ export function App() {
       live.close();
       if (socketRef.current === live) socketRef.current = null;
     };
-  }, [auth?.authenticated, loadAll, checkAuth, reportError]);
+  }, [auth?.authenticated, wsEpoch]);
+
+  useEffect(() => {
+    if (auth?.authenticated && tab === 'walls') {
+      void refreshWalls();
+    }
+  }, [auth?.authenticated, tab, refreshWalls]);
 
   const handleSettingsSaved = useCallback((res: SettingsResponse) => {
     setSettings(res.settings);
@@ -197,8 +242,8 @@ export function App() {
     [settings, revision, handleSettingsSaved, reportError],
   );
 
-  const handleCreateHookToken = useCallback((scope: string, input: unknown) => {
-    setPrefillToken({ scope, input });
+  const handleCreateHookToken = useCallback((scope: string, input: unknown, example?: unknown) => {
+    setPrefillToken({ scope, input, example });
     setSettingsSubTab('tokens');
     setTab('settings');
   }, []);
@@ -331,6 +376,7 @@ export function App() {
                 connection={connection}
                 state={engineState}
                 displaySettings={settings.display}
+                revision={revision}
                 plugins={plugins}
                 logs={logs}
                 onDisplayUpdated={handleDisplayUpdated}
@@ -341,6 +387,7 @@ export function App() {
               <PlaylistView
                 settings={settings}
                 revision={revision}
+                snapshotVersion={snapshotVersion}
                 plugins={plugins}
                 onSaved={handleSettingsSaved}
                 onError={reportError}
@@ -352,6 +399,7 @@ export function App() {
                 configs={configs}
                 lostSecrets={lostSecrets}
                 revision={revision}
+                snapshotVersion={snapshotVersion}
                 state={engineState}
                 media={media}
                 onUploadMedia={handleUploadMedia}
@@ -380,6 +428,7 @@ export function App() {
               <AutomationsView
                 settings={settings}
                 revision={revision}
+                snapshotVersion={snapshotVersion}
                 activeIds={engineState.automations}
                 plugins={plugins}
                 onSaved={handleSettingsSaved}
@@ -387,12 +436,19 @@ export function App() {
               />
             )}
             {tab === 'walls' && (
-              <WallsView walls={walls} firmware={firmware} onWallsChanged={setWalls} onError={reportError} />
+              <WallsView
+                walls={walls}
+                firmware={firmware}
+                onWallsChanged={setWalls}
+                onRefresh={() => void refreshWalls()}
+                onError={reportError}
+              />
             )}
             {tab === 'settings' && (
               <SettingsView
                 settings={settings}
                 revision={revision}
+                snapshotVersion={snapshotVersion}
                 plugins={plugins}
                 media={media}
                 initialSubTab={settingsSubTab}

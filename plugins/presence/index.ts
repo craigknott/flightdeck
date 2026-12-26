@@ -17,8 +17,49 @@ const personConfig = z.object({
   color: field.color('Colour', { fallback: '#4ea8ff' }),
 });
 
+type PersonConfig = z.output<typeof personConfig>;
+
 const config = z.object({
-  people: field.list('People', personConfig, { itemName: 'Person', max: 8 }),
+  people: field.list('People', personConfig, { itemName: 'Person', max: 8 }).superRefine((people, ctx) => {
+    const seen = new Map<string, number>();
+    people.forEach((person, index) => {
+      const rawId = person.id.trim();
+      const rawName = person.name.trim();
+      if (rawId === '') {
+        ctx.addIssue({
+          code: 'custom',
+          path: [index, 'id'],
+          message: 'Enter a key for this person.',
+        });
+      }
+      if (rawName === '') {
+        ctx.addIssue({
+          code: 'custom',
+          path: [index, 'name'],
+          message: 'Enter a name for this person.',
+        });
+      }
+      if (rawId === '') return;
+      const slug = safeSlug(rawId);
+      if (slug === '') {
+        ctx.addIssue({
+          code: 'custom',
+          path: [index, 'id'],
+          message: 'Use letters or digits in the key.',
+        });
+        return;
+      }
+      if (seen.has(slug)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [index, 'id'],
+          message: `Two people cannot share the key "${slug}".`,
+        });
+        return;
+      }
+      seen.set(slug, index);
+    });
+  }),
   radiusMeters: field.number('Home radius', { fallback: 150, min: 30, max: 2000, unit: 'm' }),
   announce: field.toggle('Announce arrivals and departures', { fallback: true }),
 });
@@ -77,6 +118,30 @@ function safeSlug(raw: string): string {
     .toLowerCase()
     .replaceAll(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
+}
+
+function ownRecord(records: Readonly<Record<string, StatusRecord>>, slug: string): StatusRecord | undefined {
+  return Object.hasOwn(records, slug) ? records[slug] : undefined;
+}
+
+function resolvePerson(
+  people: readonly PersonConfig[],
+  raw: string,
+): { readonly person?: PersonConfig; readonly error?: string } {
+  const needle = raw.trim().toLowerCase();
+  const exactId = people.find((entry) => entry.id.trim().toLowerCase() === needle);
+  if (exactId) return { person: exactId };
+  const nameMatches = people.filter((entry) => entry.name.trim().toLowerCase() === needle);
+  if (nameMatches.length === 1) return { person: nameMatches[0] };
+  if (nameMatches.length > 1) {
+    return { error: `Ambiguous name "${raw}". Use the person's key instead.` };
+  }
+  const slugNeedle = safeSlug(raw);
+  if (slugNeedle !== '') {
+    const slugMatch = people.find((entry) => safeSlug(entry.id) === slugNeedle);
+    if (slugMatch) return { person: slugMatch };
+  }
+  return { error: `Unknown person "${raw}". Check your Presence settings.` };
 }
 
 function fitAside(value: string, title: string): string | null {
@@ -140,7 +205,15 @@ export default definePlugin({
   config,
   setup: (wall) => {
     const { people, radiusMeters, announce } = wall.config;
-    const configured = people.filter((person) => person.id.trim() !== '' && person.name.trim() !== '');
+    const configured: PersonConfig[] = [];
+    const seenSlugs = new Set<string>();
+    for (const person of people) {
+      if (person.id.trim() === '' || person.name.trim() === '') continue;
+      const slug = safeSlug(person.id);
+      if (slug === '' || seenSlugs.has(slug)) continue;
+      seenSlugs.add(slug);
+      configured.push(person);
+    }
     if (configured.length === 0) wall.needs('Add at least one person in the settings.');
 
     const anyoneHome = wall.signal('anyone-home', { name: 'Someone is home', type: 'boolean' });
@@ -148,11 +221,8 @@ export default definePlugin({
     const homeCount = wall.signal('home-count', { name: 'People home', type: 'number' });
 
     const personSignals = new Map<string, ReturnType<typeof wall.signal<'boolean'>>>();
-    const usedSlugs = new Set<string>();
     for (const person of configured) {
       const slug = safeSlug(person.id);
-      if (slug === '' || usedSlugs.has(slug)) continue;
-      usedSlugs.add(slug);
       personSignals.set(
         slug,
         wall.signal(`person-${slug}`, { name: `${person.name} is home`, type: 'boolean' }),
@@ -162,7 +232,7 @@ export default definePlugin({
     const readRecords = (): Record<string, StatusRecord> => wall.storage.get('statuses', storeSchema) ?? {};
 
     const syncSignals = (records: Readonly<Record<string, StatusRecord>>) => {
-      const known = configured.map((person) => records[safeSlug(person.id)]);
+      const known = configured.map((person) => ownRecord(records, safeSlug(person.id)));
       const reported = known.filter((entry): entry is StatusRecord => entry !== undefined);
       const count = reported.filter((entry) => entry.status === 'home').length;
       if (reported.length === 0) {
@@ -178,7 +248,7 @@ export default definePlugin({
         const slug = safeSlug(person.id);
         const signal = personSignals.get(slug);
         if (!signal) continue;
-        const entry = records[slug];
+        const entry = ownRecord(records, slug);
         signal.set(entry === undefined ? undefined : entry.status === 'home');
       }
     };
@@ -251,7 +321,7 @@ export default definePlugin({
       items: () => {
         const records = readRecords();
         const rows: PersonRow[] = configured.flatMap((person) => {
-          const entry = records[safeSlug(person.id)];
+          const entry = ownRecord(records, safeSlug(person.id));
           if (!entry) return [];
           return [
             {
@@ -301,36 +371,60 @@ export default definePlugin({
 
     wall.action('update', {
       name: 'Update presence',
-      input: z.object({
-        person: field.text('Person', { placeholder: 'alex', max: 40 }),
-        state: field.choice(
-          'State',
-          { auto: 'Use coordinates', home: 'Home', away: 'Away' },
-          { fallback: 'auto' },
-        ),
-        latitude: z.number().min(-90).max(90).optional().meta({ title: 'Latitude' }),
-        longitude: z.number().min(-180).max(180).optional().meta({ title: 'Longitude' }),
-      }),
+      input: z
+        .object({
+          person: field.text('Person', { placeholder: 'alex', max: 40 }),
+          state: field.choice(
+            'State',
+            { auto: 'Use coordinates', home: 'Home', away: 'Away' },
+            { fallback: 'auto' },
+          ),
+          latitude: z.number().min(-90).max(90).optional().meta({ title: 'Latitude' }),
+          longitude: z.number().min(-180).max(180).optional().meta({ title: 'Longitude' }),
+        })
+        .superRefine((value, ctx) => {
+          if (configured.length > 0) {
+            const resolved = resolvePerson(configured, value.person);
+            if (resolved.error) {
+              ctx.addIssue({ code: 'custom', path: ['person'], message: resolved.error });
+            }
+          }
+          if (value.state === 'auto') {
+            if (!wall.place.located) {
+              ctx.addIssue({
+                code: 'custom',
+                path: ['state'],
+                message: 'Set your home location under Settings before using coordinates.',
+              });
+            } else if (
+              value.latitude === undefined ||
+              value.longitude === undefined ||
+              !Number.isFinite(value.latitude) ||
+              !Number.isFinite(value.longitude)
+            ) {
+              ctx.addIssue({
+                code: 'custom',
+                path: ['latitude'],
+                message: 'Provide either state ("home" or "away") or both latitude and longitude.',
+              });
+            }
+          }
+        }),
       hook: {
         guide:
           'Send state ("home" or "away") or phone coordinates from an iOS Shortcut. Coordinates are checked once and discarded.',
         example: { person: 'alex', state: 'home' },
       },
       run: ({ person, state, latitude, longitude }) => {
-        const needle = person.trim().toLowerCase();
-        const match = configured.find(
-          (entry) => entry.id.trim().toLowerCase() === needle || entry.name.trim().toLowerCase() === needle,
-        );
+        const match = resolvePerson(configured, person).person;
         if (!match) throw new Error(`Unknown person "${person}". Check your Presence settings.`);
 
         let nextStatus: 'home' | 'away';
         if (state === 'home' || state === 'away') {
           nextStatus = state;
         } else {
-          if (!wall.place.located) {
-            throw new Error('Set your home location under Settings before using coordinates.');
-          }
           if (
+            !wall.place.located ||
             latitude === undefined ||
             longitude === undefined ||
             !Number.isFinite(latitude) ||
@@ -345,7 +439,7 @@ export default definePlugin({
         const slug = safeSlug(match.id);
         const now = wall.now().getTime();
         const existing = readRecords();
-        const previous = existing[slug];
+        const previous = ownRecord(existing, slug);
         const changed = previous?.status !== nextStatus;
         const nextRecords: Record<string, StatusRecord> = {
           ...existing,
@@ -361,7 +455,7 @@ export default definePlugin({
         if (announce && changed) {
           eventScreen.alert(
             { name: match.name, color: match.color || '#4ea8ff', status: nextStatus, at: now },
-            { id: `presence-${slug}-${nextStatus}-${now}`, seconds: 12, cooldown: '1m' },
+            { id: `presence-${slug}-${nextStatus}`, seconds: 12, cooldown: '1m' },
           );
         }
 

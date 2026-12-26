@@ -2,15 +2,62 @@ import { useEffect, useState } from 'react';
 import { ApiError, patchSettings } from '../api.ts';
 import { ConditionEditor } from '../components/ConditionEditor.tsx';
 import { Icon } from '../components/Icon.tsx';
-import type { Automation, Effect, PluginInfo, Settings, SettingsResponse } from '../types.ts';
+import type { Automation, Condition, Effect, PluginInfo, Settings, SettingsResponse } from '../types.ts';
 
-function newId(): string {
-  return `rule-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+let keyCounter = 0;
+
+function nextKey(prefix: string): string {
+  keyCounter += 1;
+  return `${prefix}-${Date.now().toString(36)}-${keyCounter}`;
+}
+
+interface DraftEffect {
+  readonly key: string;
+  readonly effect: Effect;
+  readonly rawJson: string;
+  readonly jsonError: string | null;
+}
+
+interface DraftRule {
+  readonly id: string;
+  readonly name: string;
+  readonly on: boolean;
+  readonly match: 'all' | 'any';
+  readonly when: readonly Condition[];
+  readonly then: readonly DraftEffect[];
+}
+
+function toDraftRules(rules: readonly Automation[]): DraftRule[] {
+  return rules.map((rule) => ({
+    id: rule.id,
+    name: rule.name,
+    on: rule.on,
+    match: rule.match,
+    when: structuredClone([...rule.when]),
+    then: rule.then.map((effect) => ({
+      key: nextKey('eff'),
+      effect: structuredClone(effect),
+      rawJson: effect.type === 'action' ? JSON.stringify(effect.input) : '{}',
+      jsonError: null,
+    })),
+  }));
+}
+
+function fromDraftRules(rules: readonly DraftRule[]): Automation[] {
+  return rules.map((rule) => ({
+    id: rule.id,
+    name: rule.name,
+    on: rule.on,
+    match: rule.match,
+    when: rule.when,
+    then: rule.then.map((entry) => entry.effect),
+  }));
 }
 
 export interface AutomationsViewProps {
   readonly settings: Settings;
   readonly revision: string;
+  readonly snapshotVersion: number;
   readonly activeIds: readonly string[];
   readonly plugins: readonly PluginInfo[];
   readonly onSaved: (res: SettingsResponse) => void;
@@ -20,20 +67,31 @@ export interface AutomationsViewProps {
 export function AutomationsView({
   settings,
   revision,
+  snapshotVersion,
   activeIds,
   plugins,
   onSaved,
   onError,
 }: AutomationsViewProps) {
-  const [draft, setDraft] = useState<Automation[]>(() => structuredClone([...settings.automations]));
+  const [draft, setDraft] = useState<DraftRule[]>(() => toDraftRules(settings.automations));
+  const [baseRevision, setBaseRevision] = useState(revision);
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
-  const [actionText, setActionText] = useState<Record<string, string>>({});
 
   useEffect(() => {
-    if (!dirty) setDraft(structuredClone([...settings.automations]));
-  }, [settings.automations, dirty]);
+    setDraft(toDraftRules(settings.automations));
+    setBaseRevision(revision);
+    setDirty(false);
+    setNotice(null);
+  }, [snapshotVersion]);
+
+  useEffect(() => {
+    if (!dirty) {
+      setDraft(toDraftRules(settings.automations));
+      setBaseRevision(revision);
+    }
+  }, [settings.automations, revision, dirty]);
 
   const themeOptions = plugins.flatMap((plugin) =>
     plugin.themes.map((theme) => ({ key: theme.key, label: `${plugin.name}: ${theme.name}` })),
@@ -45,7 +103,9 @@ export function AutomationsView({
     plugin.actions.map((action) => ({ key: action.key, label: `${plugin.name}: ${action.name}` })),
   );
 
-  const update = (next: Automation[]) => {
+  const hasJsonErrors = draft.some((rule) => rule.then.some((entry) => entry.jsonError !== null));
+
+  const update = (next: DraftRule[]) => {
     setDraft(next);
     setDirty(true);
     setNotice(null);
@@ -55,12 +115,19 @@ export function AutomationsView({
     update([
       ...draft,
       {
-        id: newId(),
+        id: nextKey('rule'),
         name: 'New automation',
         on: true,
         match: 'all',
         when: [{ type: 'time', from: '22:00', to: '07:00' }],
-        then: [{ type: 'brightness', percent: 25 }],
+        then: [
+          {
+            key: nextKey('eff'),
+            effect: { type: 'brightness', percent: 25 },
+            rawJson: '{}',
+            jsonError: null,
+          },
+        ],
       },
     ]);
   };
@@ -77,9 +144,20 @@ export function AutomationsView({
     update(copy);
   };
 
-  const switchEffect = (ruleIdx: number, effIdx: number, type: Effect['type']) => {
-    const rule = draft[ruleIdx];
-    if (!rule) return;
+  const updateEffect = (ruleIdx: number, effKey: string, updater: (prev: DraftEffect) => DraftEffect) => {
+    update(
+      draft.map((rule, i) =>
+        i === ruleIdx
+          ? {
+              ...rule,
+              then: rule.then.map((entry) => (entry.key === effKey ? updater(entry) : entry)),
+            }
+          : rule,
+      ),
+    );
+  };
+
+  const switchEffect = (ruleIdx: number, effKey: string, type: Effect['type']) => {
     let nextEffect: Effect;
     if (type === 'power') nextEffect = { type: 'power', on: false };
     else if (type === 'brightness') nextEffect = { type: 'brightness', percent: 40 };
@@ -89,20 +167,24 @@ export function AutomationsView({
     } else {
       nextEffect = { type: 'action', action: actionOptions[0]?.key ?? 'messages/say', input: {} };
     }
-    update(
-      draft.map((item, i) =>
-        i === ruleIdx
-          ? { ...item, then: item.then.map((eff, j) => (j === effIdx ? nextEffect : eff)) }
-          : item,
-      ),
-    );
+    updateEffect(ruleIdx, effKey, (prev) => ({
+      ...prev,
+      effect: nextEffect,
+      rawJson: '{}',
+      jsonError: null,
+    }));
   };
 
   const save = async () => {
+    if (hasJsonErrors) {
+      onError('Fix invalid action JSON before saving.');
+      return;
+    }
     setBusy(true);
     setNotice(null);
     try {
-      const res = await patchSettings({ revision, automations: draft });
+      const res = await patchSettings({ revision: baseRevision, automations: fromDraftRules(draft) });
+      setBaseRevision(res.revision);
       setDirty(false);
       setNotice('Automations saved.');
       onSaved({ revision: res.revision, settings: res.settings, lostSecrets: res.lostSecrets });
@@ -130,7 +212,7 @@ export function AutomationsView({
           <button
             type="button"
             className="btn btn-primary"
-            disabled={busy || !dirty}
+            disabled={busy || !dirty || hasJsonErrors}
             onClick={() => void save()}
           >
             {busy ? 'Saving...' : 'Save'}
@@ -239,262 +321,219 @@ export function AutomationsView({
 
                   <div className="field">
                     <span className="field-label">Then</span>
-                    {rule.then.map((eff, eIdx) => {
-                      const jsonKey = `${rule.id}:${eIdx}`;
+                    {rule.then.map((entry) => {
+                      const eff = entry.effect;
                       return (
-                        <div key={eIdx} className="cond-row">
-                          <select
-                            className="select"
-                            aria-label="Effect type"
-                            style={{ width: 130, flex: 'none' }}
-                            value={eff.type}
-                            onChange={(event) =>
-                              switchEffect(rIdx, eIdx, event.target.value as Effect['type'])
-                            }
-                          >
-                            <option value="power">Power</option>
-                            <option value="brightness">Brightness</option>
-                            <option value="theme">Theme</option>
-                            <option value="show">Show screen</option>
-                            <option value="action">Run action</option>
-                          </select>
-
-                          {eff.type === 'power' && (
+                        <div key={entry.key} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          <div className="cond-row">
                             <select
                               className="select"
-                              style={{ width: 110, flex: 'none' }}
-                              value={eff.on ? 'on' : 'off'}
+                              aria-label="Effect type"
+                              style={{ width: 130, flex: 'none' }}
+                              value={eff.type}
                               onChange={(event) =>
-                                update(
-                                  draft.map((item, i) =>
-                                    i === rIdx
-                                      ? {
-                                          ...item,
-                                          then: item.then.map((entry, j) =>
-                                            j === eIdx
-                                              ? { type: 'power', on: event.target.value === 'on' }
-                                              : entry,
-                                          ),
-                                        }
-                                      : item,
-                                  ),
-                                )
+                                switchEffect(rIdx, entry.key, event.target.value as Effect['type'])
                               }
                             >
-                              <option value="on">Allow on</option>
-                              <option value="off">Turn off</option>
+                              <option value="power">Power</option>
+                              <option value="brightness">Brightness</option>
+                              <option value="theme">Theme</option>
+                              <option value="show">Show screen</option>
+                              <option value="action">Run action</option>
                             </select>
-                          )}
 
-                          {eff.type === 'brightness' && (
-                            <div className="unit-row">
-                              <input
-                                className="input mono"
-                                type="number"
-                                min={0}
-                                max={100}
-                                style={{ width: 88 }}
-                                value={eff.percent}
-                                onChange={(event) => {
-                                  const percent = Math.max(0, Math.min(100, Number(event.target.value) || 0));
-                                  update(
-                                    draft.map((item, i) =>
-                                      i === rIdx
-                                        ? {
-                                            ...item,
-                                            then: item.then.map((entry, j) =>
-                                              j === eIdx ? { type: 'brightness', percent } : entry,
-                                            ),
-                                          }
-                                        : item,
-                                    ),
-                                  );
-                                }}
-                              />
-                              <span className="unit-tag">%</span>
-                            </div>
-                          )}
+                            {eff.type === 'power' && (
+                              <select
+                                className="select"
+                                style={{ width: 110, flex: 'none' }}
+                                value={eff.on ? 'on' : 'off'}
+                                onChange={(event) =>
+                                  updateEffect(rIdx, entry.key, (prev) => ({
+                                    ...prev,
+                                    effect: { type: 'power', on: event.target.value === 'on' },
+                                  }))
+                                }
+                              >
+                                <option value="on">Allow on</option>
+                                <option value="off">Turn off</option>
+                              </select>
+                            )}
 
-                          {eff.type === 'theme' && (
-                            <select
-                              className="select"
-                              style={{ flex: '1 1 180px' }}
-                              value={eff.theme}
-                              onChange={(event) =>
-                                update(
-                                  draft.map((item, i) =>
-                                    i === rIdx
-                                      ? {
-                                          ...item,
-                                          then: item.then.map((entry, j) =>
-                                            j === eIdx ? { type: 'theme', theme: event.target.value } : entry,
-                                          ),
-                                        }
-                                      : item,
-                                  ),
-                                )
-                              }
-                            >
-                              <option value="auto">Automatic</option>
-                              <option value="none">None</option>
-                              {themeOptions.map((opt) => (
-                                <option key={opt.key} value={opt.key}>
-                                  {opt.label}
-                                </option>
-                              ))}
-                            </select>
-                          )}
+                            {eff.type === 'brightness' && (
+                              <div className="unit-row">
+                                <input
+                                  className="input mono"
+                                  type="number"
+                                  min={0}
+                                  max={100}
+                                  style={{ width: 88 }}
+                                  value={eff.percent}
+                                  onChange={(event) => {
+                                    const percent = Math.max(
+                                      0,
+                                      Math.min(100, Number(event.target.value) || 0),
+                                    );
+                                    updateEffect(rIdx, entry.key, (prev) => ({
+                                      ...prev,
+                                      effect: { type: 'brightness', percent },
+                                    }));
+                                  }}
+                                />
+                                <span className="unit-tag">%</span>
+                              </div>
+                            )}
 
-                          {eff.type === 'show' && (
-                            <>
+                            {eff.type === 'theme' && (
                               <select
                                 className="select"
                                 style={{ flex: '1 1 180px' }}
-                                value={eff.screen}
+                                value={eff.theme}
                                 onChange={(event) =>
-                                  update(
-                                    draft.map((item, i) =>
-                                      i === rIdx
-                                        ? {
-                                            ...item,
-                                            then: item.then.map((entry, j) =>
-                                              j === eIdx ? { ...eff, screen: event.target.value } : entry,
-                                            ),
-                                          }
-                                        : item,
-                                    ),
-                                  )
+                                  updateEffect(rIdx, entry.key, (prev) => ({
+                                    ...prev,
+                                    effect: { type: 'theme', theme: event.target.value },
+                                  }))
                                 }
                               >
-                                {!screenOptions.some((opt) => opt.key === eff.screen) && (
-                                  <option value={eff.screen}>{eff.screen}</option>
-                                )}
-                                {screenOptions.map((opt) => (
+                                <option value="auto">Automatic</option>
+                                <option value="none">None</option>
+                                {themeOptions.map((opt) => (
                                   <option key={opt.key} value={opt.key}>
                                     {opt.label}
                                   </option>
                                 ))}
                               </select>
-                              <input
-                                className="input mono"
-                                type="number"
-                                min={3}
-                                max={3600}
-                                style={{ width: 82, flex: 'none' }}
-                                value={eff.seconds}
-                                onChange={(event) => {
-                                  const seconds = Math.max(
-                                    3,
-                                    Math.min(3600, Number(event.target.value) || 20),
-                                  );
-                                  update(
-                                    draft.map((item, i) =>
-                                      i === rIdx
-                                        ? {
-                                            ...item,
-                                            then: item.then.map((entry, j) =>
-                                              j === eIdx ? { ...eff, seconds } : entry,
-                                            ),
-                                          }
-                                        : item,
-                                    ),
-                                  );
-                                }}
-                              />
-                              <span className="unit-tag">s</span>
-                            </>
-                          )}
+                            )}
 
-                          {eff.type === 'action' && (
-                            <>
-                              <select
-                                className="select"
-                                style={{ flex: '1 1 180px' }}
-                                value={eff.action}
-                                onChange={(event) =>
-                                  update(
-                                    draft.map((item, i) =>
-                                      i === rIdx
-                                        ? {
-                                            ...item,
-                                            then: item.then.map((entry, j) =>
-                                              j === eIdx ? { ...eff, action: event.target.value } : entry,
-                                            ),
-                                          }
-                                        : item,
-                                    ),
-                                  )
-                                }
-                              >
-                                {!actionOptions.some((opt) => opt.key === eff.action) && (
-                                  <option value={eff.action}>{eff.action}</option>
-                                )}
-                                {actionOptions.map((opt) => (
-                                  <option key={opt.key} value={opt.key}>
-                                    {opt.label}
-                                  </option>
-                                ))}
-                              </select>
-                              <input
-                                className="input mono"
-                                aria-label="Action JSON input"
-                                style={{ flex: '1 1 160px' }}
-                                value={actionText[jsonKey] ?? JSON.stringify(eff.input)}
-                                onChange={(event) => {
-                                  const raw = event.target.value;
-                                  setActionText((prev) => ({ ...prev, [jsonKey]: raw }));
-                                  try {
-                                    const parsed = JSON.parse(raw) as unknown;
-                                    if (
-                                      typeof parsed === 'object' &&
-                                      parsed !== null &&
-                                      !Array.isArray(parsed)
-                                    ) {
-                                      update(
-                                        draft.map((item, i) =>
-                                          i === rIdx
-                                            ? {
-                                                ...item,
-                                                then: item.then.map((entry, j) =>
-                                                  j === eIdx
-                                                    ? {
-                                                        ...eff,
-                                                        input: parsed as Record<string, unknown>,
-                                                      }
-                                                    : entry,
-                                                ),
-                                              }
-                                            : item,
-                                        ),
-                                      );
-                                    }
-                                  } catch {
-                                    return;
+                            {eff.type === 'show' && (
+                              <>
+                                <select
+                                  className="select"
+                                  style={{ flex: '1 1 180px' }}
+                                  value={eff.screen}
+                                  onChange={(event) =>
+                                    updateEffect(rIdx, entry.key, (prev) => ({
+                                      ...prev,
+                                      effect: { ...eff, screen: event.target.value },
+                                    }))
                                   }
-                                }}
-                              />
-                            </>
-                          )}
+                                >
+                                  {!screenOptions.some((opt) => opt.key === eff.screen) && (
+                                    <option value={eff.screen}>{eff.screen}</option>
+                                  )}
+                                  {screenOptions.map((opt) => (
+                                    <option key={opt.key} value={opt.key}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                                <input
+                                  className="input mono"
+                                  type="number"
+                                  min={3}
+                                  max={3600}
+                                  style={{ width: 82, flex: 'none' }}
+                                  value={eff.seconds}
+                                  onChange={(event) => {
+                                    const seconds = Math.max(
+                                      3,
+                                      Math.min(3600, Number(event.target.value) || 20),
+                                    );
+                                    updateEffect(rIdx, entry.key, (prev) => ({
+                                      ...prev,
+                                      effect: { ...eff, seconds },
+                                    }));
+                                  }}
+                                />
+                                <span className="unit-tag">s</span>
+                              </>
+                            )}
 
-                          {rule.then.length > 1 && (
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-ghost btn-icon"
-                              aria-label="Remove effect"
-                              style={{ marginLeft: 'auto' }}
-                              onClick={() =>
-                                update(
-                                  draft.map((item, i) =>
-                                    i === rIdx
-                                      ? { ...item, then: item.then.filter((_, j) => j !== eIdx) }
-                                      : item,
-                                  ),
-                                )
-                              }
-                            >
-                              <Icon name="trash" size={14} />
-                            </button>
-                          )}
+                            {eff.type === 'action' && (
+                              <>
+                                <select
+                                  className="select"
+                                  style={{ flex: '1 1 180px' }}
+                                  value={eff.action}
+                                  onChange={(event) =>
+                                    updateEffect(rIdx, entry.key, (prev) => ({
+                                      ...prev,
+                                      effect: { ...eff, action: event.target.value },
+                                    }))
+                                  }
+                                >
+                                  {!actionOptions.some((opt) => opt.key === eff.action) && (
+                                    <option value={eff.action}>{eff.action}</option>
+                                  )}
+                                  {actionOptions.map((opt) => (
+                                    <option key={opt.key} value={opt.key}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                                <input
+                                  className="input mono"
+                                  aria-label="Action JSON input"
+                                  style={{ flex: '1 1 160px' }}
+                                  value={entry.rawJson}
+                                  onChange={(event) => {
+                                    const raw = event.target.value;
+                                    try {
+                                      const parsed = JSON.parse(raw) as unknown;
+                                      if (
+                                        typeof parsed === 'object' &&
+                                        parsed !== null &&
+                                        !Array.isArray(parsed)
+                                      ) {
+                                        updateEffect(rIdx, entry.key, (prev) => ({
+                                          ...prev,
+                                          rawJson: raw,
+                                          jsonError: null,
+                                          effect: { ...eff, input: parsed as Record<string, unknown> },
+                                        }));
+                                      } else {
+                                        updateEffect(rIdx, entry.key, (prev) => ({
+                                          ...prev,
+                                          rawJson: raw,
+                                          jsonError: 'Action input must be a JSON object.',
+                                        }));
+                                      }
+                                    } catch {
+                                      updateEffect(rIdx, entry.key, (prev) => ({
+                                        ...prev,
+                                        rawJson: raw,
+                                        jsonError: 'Enter valid JSON.',
+                                      }));
+                                    }
+                                  }}
+                                />
+                              </>
+                            )}
+
+                            {rule.then.length > 1 && (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost btn-icon"
+                                aria-label="Remove effect"
+                                style={{ marginLeft: 'auto' }}
+                                onClick={() =>
+                                  update(
+                                    draft.map((item, i) =>
+                                      i === rIdx
+                                        ? {
+                                            ...item,
+                                            then: item.then.filter((cand) => cand.key !== entry.key),
+                                          }
+                                        : item,
+                                    ),
+                                  )
+                                }
+                              >
+                                <Icon name="trash" size={14} />
+                              </button>
+                            )}
+                          </div>
+                          {entry.jsonError && <p className="field-error">{entry.jsonError}</p>}
                         </div>
                       );
                     })}
@@ -506,7 +545,18 @@ export function AutomationsView({
                           update(
                             draft.map((item, i) =>
                               i === rIdx
-                                ? { ...item, then: [...item.then, { type: 'brightness', percent: 50 }] }
+                                ? {
+                                    ...item,
+                                    then: [
+                                      ...item.then,
+                                      {
+                                        key: nextKey('eff'),
+                                        effect: { type: 'brightness', percent: 50 },
+                                        rawJson: '{}',
+                                        jsonError: null,
+                                      },
+                                    ],
+                                  }
                                 : item,
                             ),
                           )

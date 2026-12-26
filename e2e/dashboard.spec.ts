@@ -315,16 +315,27 @@ test('full dashboard flow: setup, live matrix, presence hook privacy, and wall p
 
     await page.getByRole('button', { name: 'Create hook token' }).click();
     await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();
+    const pinnedField = page.getByLabel('Pinned JSON input (always overrides caller body)');
+    await expect(pinnedField).toHaveValue(/"person":\s*"alex"/);
+    const prefilled = JSON.parse(await pinnedField.inputValue()) as Record<string, unknown>;
+    expect(prefilled).toEqual({ person: 'alex' });
     await page.getByLabel('Token name').fill('Alex Phone');
-    await page
-      .getByLabel('Pinned JSON input (always overrides caller body)')
-      .fill(JSON.stringify({ person: 'alex' }));
     await page.getByRole('button', { name: 'Create token' }).click();
 
     const secretEl = page.getByTestId('revealed-token-secret');
     await expect(secretEl).toBeVisible();
     const hookSecret = (await secretEl.innerText()).trim();
     expect(hookSecret.length).toBeGreaterThan(10);
+
+    const invalidHookResponse = await fetch(`${baseUrl}/hooks/presence/update`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${hookSecret}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ state: 'auto' }),
+    });
+    expect(invalidHookResponse.status).toBe(400);
 
     const hookResponse = await fetch(`${baseUrl}/hooks/presence/update`, {
       method: 'POST',
@@ -405,6 +416,69 @@ test('full dashboard flow: setup, live matrix, presence hook privacy, and wall p
     expect(consoleErrors).toEqual([]);
   } finally {
     wall?.close();
+    await server.close();
+  }
+});
+
+test('secret replace/clear safety and revision conflict recovery', async ({ page }, testInfo) => {
+  const server = await startFlightdeck();
+  try {
+    const baseUrl = `http://127.0.0.1:${server.apiPort}`;
+    const isMobile = testInfo.project.name === 'mobile';
+    const nav = page.locator(
+      isMobile ? 'nav[aria-label="Mobile navigation"]' : 'aside[aria-label="Main navigation"]',
+    );
+
+    await page.goto(baseUrl);
+    await page.getByLabel('Setup code').fill(server.setupCode);
+    await page.getByLabel('New password').fill('flightdeck-test-pass-123');
+    await page.getByLabel('Confirm password').fill('flightdeck-test-pass-123');
+    await page.getByRole('button', { name: 'Finish setup' }).click();
+    await expect(page.getByRole('heading', { name: 'Live console' })).toBeVisible();
+
+    await nav.getByRole('button', { name: 'Plugins' }).click();
+    await page.getByRole('button', { name: /GitHub/i }).click();
+    await expect(page.getByRole('heading', { name: 'GitHub' })).toBeVisible();
+
+    await page.getByLabel('Access token', { exact: true }).fill('ghp_example_secret_123456');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(page.getByText('Saved secret kept')).toBeVisible();
+    expect(readFileSync(join(server.dataDir, 'secrets.json'), 'utf8')).toContain('ghp_example_secret_123456');
+
+    await page.getByRole('button', { name: 'Replace' }).click();
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(page.getByText('Saved secret kept')).toBeVisible();
+    expect(readFileSync(join(server.dataDir, 'secrets.json'), 'utf8')).toContain('ghp_example_secret_123456');
+
+    await page.getByRole('button', { name: 'Clear', exact: true }).click();
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(page.getByLabel('Access token', { exact: true })).toBeVisible();
+    expect(readFileSync(join(server.dataDir, 'secrets.json'), 'utf8')).not.toContain(
+      'ghp_example_secret_123456',
+    );
+
+    await nav.getByRole('button', { name: 'Playlist' }).click();
+    await expect(page.getByRole('heading', { name: 'Playlist' })).toBeVisible();
+    await page.getByRole('button', { name: 'Add screen' }).click();
+    await expect(page.getByText('Unsaved changes')).toBeVisible();
+
+    await page.evaluate(async () => {
+      const current = (await (await fetch('/api/settings')).json()) as { revision: string };
+      const res = await fetch('/api/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ revision: current.revision, playlist: [] }),
+      });
+      if (!res.ok) throw new Error(`Concurrent update failed: ${res.status}`);
+    });
+
+    await page.getByRole('button', { name: 'Save playlist' }).click();
+    await expect(page.getByRole('button', { name: 'Reload latest' })).toBeVisible();
+    await page.getByRole('button', { name: 'Reload latest' }).click();
+    await expect(
+      page.getByText('Your playlist is empty. Add a screen above to start rotating.'),
+    ).toBeVisible();
+  } finally {
     await server.close();
   }
 });

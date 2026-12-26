@@ -38,10 +38,15 @@ function formatDate(ms: number): string {
 export interface SettingsViewProps {
   readonly settings: Settings;
   readonly revision: string;
+  readonly snapshotVersion: number;
   readonly plugins: readonly PluginInfo[];
   readonly media: readonly MediaInfo[];
   readonly initialSubTab: SettingsSubTab;
-  readonly prefillToken: { readonly scope: string; readonly input: unknown } | null;
+  readonly prefillToken: {
+    readonly scope: string;
+    readonly input: unknown;
+    readonly example?: unknown;
+  } | null;
   readonly onClearPrefill: () => void;
   readonly onSaved: (res: SettingsResponse) => void;
   readonly onDisplayUpdated: (revision: string, display: DisplaySettings) => void;
@@ -53,6 +58,7 @@ export interface SettingsViewProps {
 export function SettingsView({
   settings,
   revision,
+  snapshotVersion,
   plugins,
   media,
   initialSubTab,
@@ -66,14 +72,25 @@ export function SettingsView({
 }: SettingsViewProps) {
   const [tab, setTab] = useState<SettingsSubTab>(initialSubTab);
   const [place, setPlace] = useState<PlaceSettings>(settings.place);
+  const [placeBaseRevision, setPlaceBaseRevision] = useState(revision);
+  const [placeDirty, setPlaceDirty] = useState(false);
   const [display, setDisplay] = useState<DisplaySettings>(settings.display);
+  const [displayBaseRevision, setDisplayBaseRevision] = useState(revision);
+  const [displayDirty, setDisplayDirty] = useState(false);
   const [generalBusy, setGeneralBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
   const [tokens, setTokens] = useState<readonly TokenInfo[]>([]);
-  const [tokName, setTokName] = useState('');
-  const [tokScope, setTokScope] = useState('hooks');
-  const [tokInput, setTokInput] = useState('{}');
+  const [tokName, setTokName] = useState(() =>
+    prefillToken ? prefillToken.scope.replace(/^hook:/, '') : '',
+  );
+  const [tokScope, setTokScope] = useState(() => prefillToken?.scope ?? 'hooks');
+  const [tokInput, setTokInput] = useState(() =>
+    prefillToken ? JSON.stringify(prefillToken.input ?? {}, null, 2) : '{}',
+  );
+  const [tokExampleHint, setTokExampleHint] = useState<string | null>(() =>
+    prefillToken?.example !== undefined ? JSON.stringify(prefillToken.example, null, 2) : null,
+  );
   const [tokInUrl, setTokInUrl] = useState(false);
   const [tokBusy, setTokBusy] = useState(false);
   const [revealedSecret, setRevealedSecret] = useState<string | null>(null);
@@ -89,11 +106,26 @@ export function SettingsView({
 
   useEffect(() => {
     setPlace(settings.place);
-  }, [settings.place]);
+    setPlaceBaseRevision(revision);
+    setPlaceDirty(false);
+    setDisplay(settings.display);
+    setDisplayBaseRevision(revision);
+    setDisplayDirty(false);
+  }, [snapshotVersion]);
 
   useEffect(() => {
-    setDisplay(settings.display);
-  }, [settings.display]);
+    if (!placeDirty) {
+      setPlace(settings.place);
+      setPlaceBaseRevision(revision);
+    }
+  }, [settings.place, revision, placeDirty]);
+
+  useEffect(() => {
+    if (!displayDirty) {
+      setDisplay(settings.display);
+      setDisplayBaseRevision(revision);
+    }
+  }, [settings.display, revision, displayDirty]);
 
   useEffect(() => {
     setTab(initialSubTab);
@@ -104,6 +136,9 @@ export function SettingsView({
     setTab('tokens');
     setTokScope(prefillToken.scope);
     setTokInput(JSON.stringify(prefillToken.input ?? {}, null, 2));
+    setTokExampleHint(
+      prefillToken.example !== undefined ? JSON.stringify(prefillToken.example, null, 2) : null,
+    );
     setTokName(prefillToken.scope.replace(/^hook:/, ''));
     onClearPrefill();
   }, [prefillToken, onClearPrefill]);
@@ -145,7 +180,11 @@ export function SettingsView({
     setGeneralBusy(true);
     setNotice(null);
     try {
-      const res = await patchSettings({ revision, place });
+      const res = await patchSettings({ revision: placeBaseRevision, place });
+      const prevPlaceRev = placeBaseRevision;
+      setPlaceBaseRevision(res.revision);
+      if (displayBaseRevision === prevPlaceRev) setDisplayBaseRevision(res.revision);
+      setPlaceDirty(false);
       onSaved({ revision: res.revision, settings: res.settings, lostSecrets: res.lostSecrets });
       setNotice('Place settings saved.');
     } catch (cause) {
@@ -162,12 +201,17 @@ export function SettingsView({
     setNotice(null);
     try {
       const res = await updateDisplay({
+        revision: displayBaseRevision,
         themeStrength: display.themeStrength,
         transition: display.transition,
         clock: display.clock,
         seconds: display.seconds,
         frameRate: display.frameRate,
       });
+      const prevDisplayRev = displayBaseRevision;
+      setDisplayBaseRevision(res.revision);
+      if (placeBaseRevision === prevDisplayRev) setPlaceBaseRevision(res.revision);
+      setDisplayDirty(false);
       onDisplayUpdated(res.revision, res.display);
       setNotice('Display defaults saved.');
     } catch (cause) {
@@ -205,6 +249,7 @@ export function SettingsView({
       setTokens((prev) => [res.token, ...prev]);
       setTokName('');
       setTokInput('{}');
+      setTokExampleHint(null);
       setTokInUrl(false);
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);
@@ -324,7 +369,10 @@ export function SettingsView({
                 <input
                   className="input"
                   value={place.name}
-                  onChange={(event) => setPlace({ ...place, name: event.target.value })}
+                  onChange={(event) => {
+                    setPlace({ ...place, name: event.target.value });
+                    setPlaceDirty(true);
+                  }}
                 />
               </label>
               <label className="field">
@@ -332,7 +380,10 @@ export function SettingsView({
                 <input
                   className="input mono"
                   value={place.timezone}
-                  onChange={(event) => setPlace({ ...place, timezone: event.target.value })}
+                  onChange={(event) => {
+                    setPlace({ ...place, timezone: event.target.value });
+                    setPlaceDirty(true);
+                  }}
                 />
               </label>
               <label className="field">
@@ -346,6 +397,7 @@ export function SettingsView({
                   onChange={(event) => {
                     const raw = event.target.value;
                     setPlace({ ...place, latitude: raw === '' ? null : Number(raw) });
+                    setPlaceDirty(true);
                   }}
                 />
               </label>
@@ -360,6 +412,7 @@ export function SettingsView({
                   onChange={(event) => {
                     const raw = event.target.value;
                     setPlace({ ...place, longitude: raw === '' ? null : Number(raw) });
+                    setPlaceDirty(true);
                   }}
                 />
               </label>
@@ -368,9 +421,10 @@ export function SettingsView({
                 <select
                   className="select"
                   value={place.units}
-                  onChange={(event) =>
-                    setPlace({ ...place, units: event.target.value as 'imperial' | 'metric' })
-                  }
+                  onChange={(event) => {
+                    setPlace({ ...place, units: event.target.value as 'imperial' | 'metric' });
+                    setPlaceDirty(true);
+                  }}
                 >
                   <option value="imperial">Imperial (°F, mi)</option>
                   <option value="metric">Metric (°C, km)</option>
@@ -381,7 +435,10 @@ export function SettingsView({
                 <input
                   className="input mono"
                   value={place.locale}
-                  onChange={(event) => setPlace({ ...place, locale: event.target.value })}
+                  onChange={(event) => {
+                    setPlace({ ...place, locale: event.target.value });
+                    setPlaceDirty(true);
+                  }}
                 />
               </label>
             </div>
@@ -396,7 +453,10 @@ export function SettingsView({
                 aria-checked={place.hour12}
                 aria-label="12-hour clock"
                 className={`toggle${place.hour12 ? ' on' : ''}`}
-                onClick={() => setPlace({ ...place, hour12: !place.hour12 })}
+                onClick={() => {
+                  setPlace({ ...place, hour12: !place.hour12 });
+                  setPlaceDirty(true);
+                }}
               >
                 <span className="toggle-thumb" />
               </button>
@@ -422,7 +482,10 @@ export function SettingsView({
                   max={1}
                   step={0.05}
                   value={display.themeStrength}
-                  onChange={(event) => setDisplay({ ...display, themeStrength: Number(event.target.value) })}
+                  onChange={(event) => {
+                    setDisplay({ ...display, themeStrength: Number(event.target.value) });
+                    setDisplayDirty(true);
+                  }}
                 />
               </label>
               <label className="field">
@@ -430,7 +493,10 @@ export function SettingsView({
                 <select
                   className="select"
                   value={display.transition}
-                  onChange={(event) => setDisplay({ ...display, transition: event.target.value })}
+                  onChange={(event) => {
+                    setDisplay({ ...display, transition: event.target.value });
+                    setDisplayDirty(true);
+                  }}
                 >
                   <option value="auto">Automatic</option>
                   <option value="none">None</option>
@@ -449,12 +515,13 @@ export function SettingsView({
                   min={3}
                   max={300}
                   value={display.seconds}
-                  onChange={(event) =>
+                  onChange={(event) => {
                     setDisplay({
                       ...display,
                       seconds: Math.max(3, Math.min(300, Number(event.target.value) || 10)),
-                    })
-                  }
+                    });
+                    setDisplayDirty(true);
+                  }}
                 />
               </label>
               <label className="field">
@@ -465,12 +532,13 @@ export function SettingsView({
                   min={4}
                   max={20}
                   value={display.frameRate}
-                  onChange={(event) =>
+                  onChange={(event) => {
                     setDisplay({
                       ...display,
                       frameRate: Math.max(4, Math.min(20, Number(event.target.value) || 12)),
-                    })
-                  }
+                    });
+                    setDisplayDirty(true);
+                  }}
                 />
               </label>
             </div>
@@ -485,7 +553,10 @@ export function SettingsView({
                 aria-checked={display.clock}
                 aria-label="Show clock corner"
                 className={`toggle${display.clock ? ' on' : ''}`}
-                onClick={() => setDisplay({ ...display, clock: !display.clock })}
+                onClick={() => {
+                  setDisplay({ ...display, clock: !display.clock });
+                  setDisplayDirty(true);
+                }}
               >
                 <span className="toggle-thumb" />
               </button>
@@ -555,7 +626,11 @@ export function SettingsView({
                 <select
                   className="select"
                   value={tokScope}
-                  onChange={(event) => setTokScope(event.target.value)}
+                  onChange={(event) => {
+                    setTokScope(event.target.value);
+                    setTokInput('{}');
+                    setTokExampleHint(null);
+                  }}
                 >
                   <option value="hooks">All hooks</option>
                   <option value="control">Control dashboard</option>
@@ -570,11 +645,23 @@ export function SettingsView({
             </div>
             <label className="field">
               <span className="field-label">Pinned JSON input (always overrides caller body)</span>
+              <p className="field-desc">
+                Stored with this token and forced on every request. Leave {'{}'} so callers supply all fields;
+                for Presence, pin only {'{"person":"..."}'}.
+              </p>
               <textarea
                 className="textarea mono"
                 value={tokInput}
                 onChange={(event) => setTokInput(event.target.value)}
               />
+              {tokExampleHint && (
+                <div style={{ marginTop: 4 }}>
+                  <span className="field-desc">Example caller request body (not pinned):</span>
+                  <pre className="code-block" style={{ marginTop: 4 }}>
+                    {tokExampleHint}
+                  </pre>
+                </div>
+              )}
             </label>
             <div className="field-row">
               <div>

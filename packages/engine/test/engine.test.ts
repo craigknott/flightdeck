@@ -474,6 +474,13 @@ describe('changing settings', () => {
     expect(showing(1)).toBe('idle');
     expect(engine.catalogue()[0]).toMatchObject({ status: 'held', message: 'It froze.' });
   });
+
+  it('leaves idle immediately when configure enables a playable screen', () => {
+    const { engine, showing } = build([words('one', ['a'])], {});
+    expect(showing(0)).toBe('idle');
+    engine.configure(configurationOf({ plugins: on('one'), playlist: [entry('one/word')] }));
+    expect(showing(0.1)).toBe('turn one/word a');
+  });
 });
 
 describe('secrets', () => {

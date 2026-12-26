@@ -11,13 +11,22 @@ function newEntryId(): string {
 export interface PlaylistViewProps {
   readonly settings: Settings;
   readonly revision: string;
+  readonly snapshotVersion: number;
   readonly plugins: readonly PluginInfo[];
   readonly onSaved: (res: SettingsResponse) => void;
   readonly onError: (message: string, status?: number) => void;
 }
 
-export function PlaylistView({ settings, revision, plugins, onSaved, onError }: PlaylistViewProps) {
+export function PlaylistView({
+  settings,
+  revision,
+  snapshotVersion,
+  plugins,
+  onSaved,
+  onError,
+}: PlaylistViewProps) {
   const [draft, setDraft] = useState<PlaylistEntry[]>(() => [...settings.playlist]);
+  const [baseRevision, setBaseRevision] = useState(revision);
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -25,8 +34,18 @@ export function PlaylistView({ settings, revision, plugins, onSaved, onError }: 
   const [pickScreen, setPickScreen] = useState('');
 
   useEffect(() => {
-    if (!dirty) setDraft([...settings.playlist]);
-  }, [settings.playlist, dirty]);
+    setDraft([...settings.playlist]);
+    setBaseRevision(revision);
+    setDirty(false);
+    setNotice(null);
+  }, [snapshotVersion]);
+
+  useEffect(() => {
+    if (!dirty) {
+      setDraft([...settings.playlist]);
+      setBaseRevision(revision);
+    }
+  }, [settings.playlist, revision, dirty]);
 
   const screenList = plugins.flatMap((plugin) =>
     plugin.screens.map((screen) => ({
@@ -72,7 +91,8 @@ export function PlaylistView({ settings, revision, plugins, onSaved, onError }: 
     setBusy(true);
     setNotice(null);
     try {
-      const res = await patchSettings({ revision, playlist: draft });
+      const res = await patchSettings({ revision: baseRevision, playlist: draft });
+      setBaseRevision(res.revision);
       setDirty(false);
       setNotice('Playlist saved.');
       onSaved({ revision: res.revision, settings: res.settings, lostSecrets: res.lostSecrets });

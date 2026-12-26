@@ -951,7 +951,7 @@ describe('live WebSocket', () => {
       partialSocket.once('error', reject);
     });
     partialSocket.write(
-      `POST /api/skip HTTP/1.1\r\nHost: ${hostHeader}\r\nOrigin: ${baseUrl}\r\nCookie: ${cookieHeader}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{"partial":`,
+      `POST /api/display HTTP/1.1\r\nHost: ${hostHeader}\r\nOrigin: ${baseUrl}\r\nCookie: ${cookieHeader}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{"partial":`,
     );
 
     writeFileSync(

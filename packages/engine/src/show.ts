@@ -100,6 +100,7 @@ export class Show {
   update(context: ShowContext): void {
     this.context = context;
     this.themeCache = undefined;
+    if (this.current?.kind === 'idle') this.current.until = 0;
   }
 
   get showing(): ShowingState {

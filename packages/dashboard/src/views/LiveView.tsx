@@ -30,6 +30,7 @@ export interface LiveViewProps {
   readonly connection: LiveConnection;
   readonly state: EngineState;
   readonly displaySettings: DisplaySettings;
+  readonly revision: string;
   readonly plugins: readonly PluginInfo[];
   readonly logs: readonly LogEntry[];
   readonly onDisplayUpdated: (revision: string, display: DisplaySettings) => void;
@@ -41,6 +42,7 @@ export function LiveView({
   connection,
   state,
   displaySettings,
+  revision,
   plugins,
   logs,
   onDisplayUpdated,
@@ -84,7 +86,7 @@ export function LiveView({
   const applyDisplay = async (patch: Partial<DisplaySettings>) => {
     setBusy(true);
     try {
-      const result = await updateDisplay(patch);
+      const result = await updateDisplay({ ...patch, revision });
       onDisplayUpdated(result.revision, result.display);
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);

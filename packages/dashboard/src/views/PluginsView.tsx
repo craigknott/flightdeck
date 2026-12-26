@@ -44,14 +44,48 @@ function formatStatus(status: PluginInfo['status']): string {
   }
 }
 
+function shellSingleQuote(raw: string): string {
+  return `'${raw.replaceAll("'", "'\\''")}'`;
+}
+
+function defaultPinnedInput(
+  pluginId: string,
+  actionKey: string,
+  pluginConfig: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  if (pluginId === 'presence' && actionKey === 'presence/update') {
+    const people = pluginConfig['people'];
+    if (Array.isArray(people)) {
+      for (const entry of people) {
+        if (typeof entry === 'object' && entry !== null && !Array.isArray(entry)) {
+          const obj = entry as Record<string, unknown>;
+          const id = obj['id'];
+          const name = obj['name'];
+          if (
+            typeof id === 'string' &&
+            typeof name === 'string' &&
+            id.trim() !== '' &&
+            name.trim() !== '' &&
+            /[a-z0-9]/i.test(id)
+          ) {
+            return { person: id.trim() };
+          }
+        }
+      }
+    }
+  }
+  return {};
+}
+
 interface ActionRunnerProps {
   readonly pluginId: string;
+  readonly pluginConfig: Readonly<Record<string, unknown>>;
   readonly action: PluginActionInfo;
-  readonly onCreateHookToken: (scope: string, example: unknown) => void;
+  readonly onCreateHookToken: (scope: string, input: unknown, example?: unknown) => void;
   readonly onError: (message: string, status?: number) => void;
 }
 
-function ActionRunner({ pluginId, action, onCreateHookToken, onError }: ActionRunnerProps) {
+function ActionRunner({ pluginId, pluginConfig, action, onCreateHookToken, onError }: ActionRunnerProps) {
   const actionName = action.key.split('/')[1] ?? action.key;
   const [input, setInput] = useState<Record<string, unknown>>(() => {
     const seed = action.input ? defaultForSchema(action.input) : {};
@@ -64,7 +98,7 @@ function ActionRunner({ pluginId, action, onCreateHookToken, onError }: ActionRu
   const [copied, setCopied] = useState(false);
 
   const hookUrl = `${window.location.origin}/hooks/${action.key}`;
-  const curlSnippet = `curl -X POST "${hookUrl}" \\\n  -H "Authorization: Bearer YOUR_HOOK_TOKEN" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(action.hook?.example ?? {})}'`;
+  const curlSnippet = `curl -X POST ${shellSingleQuote(hookUrl)} \\\n  -H "Authorization: Bearer YOUR_HOOK_TOKEN" \\\n  -H "Content-Type: application/json" \\\n  -d ${shellSingleQuote(JSON.stringify(action.hook?.example ?? {}))}`;
 
   const run = async () => {
     setBusy(true);
@@ -109,7 +143,13 @@ function ActionRunner({ pluginId, action, onCreateHookToken, onError }: ActionRu
           <button
             type="button"
             className="btn btn-sm btn-primary"
-            onClick={() => onCreateHookToken(`hook:${action.key}`, action.hook?.example ?? {})}
+            onClick={() =>
+              onCreateHookToken(
+                `hook:${action.key}`,
+                defaultPinnedInput(pluginId, action.key, pluginConfig),
+                action.hook?.example,
+              )
+            }
           >
             <Icon name="key" size={13} />
             <span>Create hook token</span>
@@ -150,6 +190,7 @@ export interface PluginsViewProps {
   readonly configs: Readonly<Record<string, PluginConfigEntry>>;
   readonly lostSecrets: Readonly<Record<string, readonly string[]>>;
   readonly revision: string;
+  readonly snapshotVersion: number;
   readonly state: EngineState;
   readonly media: readonly MediaInfo[];
   readonly onUploadMedia: (file: File) => Promise<MediaInfo>;
@@ -162,7 +203,7 @@ export interface PluginsViewProps {
   }) => void;
   readonly onPluginsReplaced: (plugins: readonly PluginInfo[]) => void;
   readonly onAddToPlaylist: (screenKey: string) => Promise<void>;
-  readonly onCreateHookToken: (scope: string, example: unknown) => void;
+  readonly onCreateHookToken: (scope: string, input: unknown, example?: unknown) => void;
   readonly onError: (message: string, status?: number) => void;
 }
 
@@ -171,6 +212,7 @@ export function PluginsView({
   configs,
   lostSecrets,
   revision,
+  snapshotVersion,
   state,
   media,
   onUploadMedia,
@@ -186,6 +228,8 @@ export function PluginsView({
   const [mobileDetail, setMobileDetail] = useState(false);
   const [draftOn, setDraftOn] = useState(false);
   const [draftConfig, setDraftConfig] = useState<Record<string, unknown>>({});
+  const [baseRevision, setBaseRevision] = useState(revision);
+  const [formEpoch, setFormEpoch] = useState(0);
   const [dirty, setDirty] = useState(false);
   const [issues, setIssues] = useState<readonly ConfigIssue[]>([]);
   const [busy, setBusy] = useState(false);
@@ -219,9 +263,11 @@ export function PluginsView({
     const saved = configs[activePlugin.id];
     setDraftOn(saved?.on ?? false);
     setDraftConfig(saved ? structuredClone(saved.config) : {});
+    setBaseRevision(revision);
+    setFormEpoch((prev) => prev + 1);
     setDirty(false);
     setIssues([]);
-  }, [activePlugin?.id, configs]);
+  }, [activePlugin?.id, configs, snapshotVersion]);
 
   useEffect(() => {
     setNotice(null);
@@ -242,8 +288,9 @@ export function PluginsView({
       const res = await savePlugin(activePlugin.id, {
         on: draftOn,
         config: draftConfig,
-        revision,
+        revision: baseRevision,
       });
+      setBaseRevision(res.revision);
       setDirty(false);
       setNotice(`Saved ${activePlugin.name}.`);
       onPluginSaved({
@@ -579,6 +626,7 @@ export function PluginsView({
                   onUploadMedia={onUploadMedia}
                   issues={issues}
                   lostSecrets={activeLost}
+                  resetKey={`${activePlugin.id}:${formEpoch}`}
                 />
               ) : (
                 <p className="field-desc">Settings are unavailable while this plugin is broken.</p>
@@ -592,6 +640,7 @@ export function PluginsView({
                   <ActionRunner
                     key={action.key}
                     pluginId={activePlugin.id}
+                    pluginConfig={configs[activePlugin.id]?.config ?? draftConfig}
                     action={action}
                     onCreateHookToken={onCreateHookToken}
                     onError={onError}
