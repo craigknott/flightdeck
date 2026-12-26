@@ -730,17 +730,77 @@ describe('MdnsAdvertiser', () => {
     expect(events).toEqual(['via 10.20.30.1', `send ${mdnsGroup}:${mdnsPort} ttl 120`, 'sent']);
   });
 
-  it('notes once and closes on a socket error', async () => {
+  it('notes once and closes on a socket error, then opens again by itself and says so', async () => {
     const { join } = fakeMulticast();
     const note = vi.fn();
-    const running = advertiser({ multicast: true, note });
+    const running = advertiser({ multicast: true, note, recheckMs: 20 });
     await running.start();
     const socket = join.mock.contexts[0] as Socket;
     const failure = Object.assign(new Error('boom'), { code: 'ENETDOWN' });
     socket.emit('error', failure);
     socket.emit('error', failure);
-    expect(note.mock.calls).toEqual([['Network discovery stopped working (ENETDOWN).']]);
+    expect(note.mock.calls).toEqual([
+      ['Network discovery stopped working (ENETDOWN). It tries again by itself.'],
+    ]);
     expect(running.port).toBeUndefined();
     expect(discoveryState(true, running)).toBe('off');
+    await vi.waitFor(() => expect(running.port).toBeDefined());
+    expect(note.mock.calls.at(-1)).toEqual(['Network discovery is working again.']);
+    expect(join.mock.contexts.at(-1)).not.toBe(socket);
+    expect(running.announcing).toBe(true);
+    expect(discoveryState(true, running)).toBe('on');
+  });
+
+  it('keeps trying quietly while the socket cannot be opened again', async () => {
+    const { join } = fakeMulticast();
+    const note = vi.fn();
+    const running = advertiser({ multicast: true, note, recheckMs: 10 });
+    await running.start();
+    const socket = join.mock.contexts[0] as Socket;
+    let refusals = 3;
+    const bind = vi.spyOn(Socket.prototype, 'bind').mockImplementation(function (
+      this: Socket,
+      ...args: unknown[]
+    ) {
+      if (refusals === 0) {
+        bind.mockRestore();
+        const real = Reflect.get(Socket.prototype, 'bind') as (...given: unknown[]) => Socket;
+        return Reflect.apply(real, this, args);
+      }
+      refusals -= 1;
+      setImmediate(() => this.emit('error', Object.assign(new Error('down'), { code: 'EADDRNOTAVAIL' })));
+      return this;
+    });
+    socket.emit('error', Object.assign(new Error('boom'), { code: 'ENETDOWN' }));
+    await vi.waitFor(() => expect(running.port).toBeDefined());
+    expect(refusals).toBe(0);
+    expect(note.mock.calls.map(([text]) => text as string)).toEqual([
+      'Network discovery stopped working (ENETDOWN). It tries again by itself.',
+      'Network discovery is working again.',
+    ]);
+  });
+
+  it('does not open again after it was stopped', async () => {
+    const { join } = fakeMulticast();
+    const note = vi.fn();
+    const running = advertiser({ multicast: true, note, recheckMs: 10 });
+    await running.start();
+    const socket = join.mock.contexts[0] as Socket;
+    socket.emit('error', Object.assign(new Error('boom'), { code: 'ENETDOWN' }));
+    await running.stop();
+    await new Promise((done) => setTimeout(done, 60));
+    expect(running.port).toBeUndefined();
+    expect(join.mock.contexts).toHaveLength(1);
+    expect(note).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens at once when it is started again after a socket error', async () => {
+    const { join } = fakeMulticast();
+    const running = advertiser({ multicast: true, recheckMs: 60_000 });
+    await running.start();
+    (join.mock.contexts[0] as Socket).emit('error', Object.assign(new Error('boom'), { code: 'ENETDOWN' }));
+    expect(running.port).toBeUndefined();
+    expect(await running.start()).toBe(true);
+    expect(running.port).toBeDefined();
   });
 });

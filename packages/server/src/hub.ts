@@ -76,6 +76,7 @@ export interface WallInfo {
   readonly caps: readonly WallCap[];
   readonly secured: boolean;
   readonly lostKey: boolean;
+  readonly bound: boolean;
 }
 
 export interface WallKeys {
@@ -144,6 +145,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   private light: Light = { on: true, brightness: 70, alert: false };
   private ticker: NodeJS.Timeout | undefined;
   private timeAt = 0;
+  private securing = false;
 
   constructor(options: HubOptions) {
     super();
@@ -158,7 +160,9 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
       this.known.delete(id);
       this.emit('changed');
     });
-    options.access.on('changed', () => this.refresh());
+    options.access.on('changed', () => {
+      if (!this.securing) this.refresh();
+    });
   }
 
   start(): void {
@@ -213,11 +217,14 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     const { access, note } = this.options;
     const verified = hello.keys !== undefined && access.wall(hello.id) !== undefined;
     if (verified) {
+      this.securing = true;
       try {
         access.secureWall(hello.id, true);
       } catch {
         note?.('A wall could not connect: its record could not be saved in access.json.');
         return undefined;
+      } finally {
+        this.securing = false;
       }
     }
     const approved = verified || this.trusts(hello, false);
@@ -352,7 +359,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
 
   lostKey(id: string): boolean {
     const known = this.known.get(id);
-    return known !== undefined && !known.verified;
+    return this.options.access.wall(id)?.secured === true && known !== undefined && !known.verified;
   }
 
   list(): WallInfo[] {
@@ -389,7 +396,8 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
         bytes: known?.link?.bytes ?? 0,
         caps: known?.hello.caps ?? [],
         secured: known ? known.verified : wall?.secured === true,
-        lostKey: wall?.secured === true && known !== undefined && !known.verified,
+        lostKey: this.lostKey(id),
+        bound: wall !== undefined && known !== undefined && wall.address === known.hello.address,
       };
     });
   }

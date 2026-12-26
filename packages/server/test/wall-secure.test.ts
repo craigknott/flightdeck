@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Access } from '../src/access.ts';
 import { FirmwareStore, minFirmwareOfferBytes } from '../src/firmware.ts';
 import { WallHub } from '../src/hub.ts';
+import { buttonStep } from '../src/deck.ts';
 import { type RunningServer, startServer } from '../src/index.ts';
 import { newWallKey, signTarget } from '../src/wall-auth.ts';
 import { createWallServer } from '../src/wall-server.ts';
@@ -439,4 +440,117 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     });
     await erased.close();
   }, 30_000);
+  it('keeps the key it just gave when the owner approves the same wall again, before and after the wall went away', async () => {
+    running = await start();
+    const { deck } = running;
+    const keys = () => JSON.parse(readFileSync(join(dataDir, 'secrets.json'), 'utf8')) as unknown;
+    const wall = new SimWall(running.wallPort, id, '0.2.0');
+    const first = await wall.open(caps);
+    await first.until(() => first.of('F').length + first.of('R').length === 1);
+    deck.approveWall(id, 'Office');
+    await first.until(() => first.of('K').length === 1);
+    wall.key = first.of('K')[0];
+    const given = { '@walls': { [id]: wall.key?.toString('hex') } };
+    expect(keys()).toEqual(given);
+    deck.approveWall(id, 'Office');
+    await pause(30);
+    expect(first.of('K')).toHaveLength(1);
+    expect(keys()).toEqual(given);
+    await first.close();
+    await pause(30);
+    deck.approveWall(id, 'Office');
+    expect(keys()).toEqual(given);
+    expect((await rawGet(running.wallPort, `/challenge?id=${id}`)).status).toBe(200);
+    const signed = await wall.open(caps);
+    await signed.until(() => signed.heard.length > 0);
+    expect(deck.hub.list()[0]).toMatchObject({ approved: true, secured: true, lostKey: false });
+    await signed.close();
+  }, 30_000);
+
+  it('gives no key to a wall approved for any address until the owner approves the address it connects from', async () => {
+    running = await start();
+    const { deck } = running;
+    deck.approveWall(id, 'Office', null);
+    const wall = new SimWall(running.wallPort, id, '0.2.0');
+    const feed = await wall.open(caps);
+    await feed.until(() => feed.of('C').length === 1 && feed.of('T').length === 1);
+    await pause(50);
+    expect(feed.of('K')).toEqual([]);
+    expect(deck.hub.list()[0]).toMatchObject({
+      approved: true,
+      secured: false,
+      bound: false,
+      connected: true,
+    });
+    deck.approveWall(id, 'Office', deck.hub.list()[0]?.address);
+    await feed.until(() => feed.of('K').length === 1);
+    expect(deck.hub.list()[0]).toMatchObject({ approved: true, bound: true });
+    await feed.close();
+  }, 30_000);
+
+  it('tells the dashboard the new display settings and their revision when the button changes the power', async () => {
+    running = await start();
+    const { deck } = running;
+    const told: { revision: string; on: boolean }[] = [];
+    deck.on('display', ({ revision, display }) => told.push({ revision, on: display.on }));
+    const before = deck.vault.revision;
+    deck.hub.emit('button', id, 2);
+    await vi.waitFor(() => expect(told).toHaveLength(1));
+    expect(told[0]).toEqual({ revision: deck.vault.revision, on: false });
+    expect(told[0]?.revision).not.toBe(before);
+    await deck.updateDisplay({ brightness: 35 }, told[0]?.revision);
+    expect(told).toHaveLength(2);
+    expect(deck.vault.settings.display).toMatchObject({ on: false, brightness: 35 });
+    await expect(deck.updateDisplay({ brightness: 40 }, before)).rejects.toThrow();
+  }, 30_000);
+
+  it('does not save the display as off when the button is pressed while an automation keeps it dark', async () => {
+    running = await start();
+    const { deck } = running;
+    const dark = {
+      id: 'night',
+      name: 'Night',
+      on: true,
+      match: 'all' as const,
+      when: [{ type: 'days' as const, days: [1, 2, 3, 4, 5, 6, 7] }],
+      then: [{ type: 'power' as const, on: false }],
+    };
+    await deck.saveSettings({ automations: [dark] });
+    await vi.waitFor(() => expect(deck.state().display.on).toBe(false));
+    expect(deck.vault.settings.display.on).toBe(true);
+    const notes = () =>
+      deck.logs(500).filter(({ message }) => message.startsWith('The wall button did nothing'));
+    for (const presses of [2, 1] as const) {
+      const noted = notes().length;
+      deck.hub.emit('button', id, presses);
+      await vi.waitFor(() => expect(notes()).toHaveLength(noted + 1));
+      await pause(350);
+    }
+    expect(deck.vault.settings.display.on).toBe(true);
+    await deck.saveSettings({ automations: [] });
+    await vi.waitFor(() => expect(deck.state().display.on).toBe(true));
+  }, 30_000);
+});
+
+describe('what the button of the wall does to the display', () => {
+  it('turns a display on that was saved as off, leaves one alone that an automation keeps dark, and otherwise skips or turns off', () => {
+    const rows = [true, false].flatMap((saved) =>
+      [true, false].flatMap((shown) =>
+        ([1, 2] as const).map(
+          (presses) =>
+            `${String(saved)} ${String(shown)} ${String(presses)} ${buttonStep(saved, shown, presses)}`,
+        ),
+      ),
+    );
+    expect(rows).toEqual([
+      'true true 1 skip',
+      'true true 2 off',
+      'true false 1 held',
+      'true false 2 held',
+      'false true 1 skip',
+      'false true 2 held',
+      'false false 1 on',
+      'false false 2 on',
+    ]);
+  });
 });

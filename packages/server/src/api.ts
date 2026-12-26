@@ -1075,6 +1075,9 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
   const onLog = (entry: unknown) => {
     for (const ws of clients.keys()) sendJson(ws, { type: 'log', entry });
   };
+  const onDisplay = (change: { readonly revision: string; readonly display: unknown }) => {
+    for (const ws of clients.keys()) sendJson(ws, { type: 'display', ...change });
+  };
   const onRevoked = (revoked: { readonly kind: 'session' | 'token' | 'wall'; readonly id: string }) => {
     for (const [ws, entry] of clients) {
       const hit =
@@ -1099,6 +1102,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
   deck.on('state', onState);
   deck.on('walls', onWalls);
   deck.on('log', onLog);
+  deck.on('display', onDisplay);
   deck.access.on('revoked', onRevoked);
 
   const heartbeat = setInterval(() => {
@@ -1235,6 +1239,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
     deck.off('state', onState);
     deck.off('walls', onWalls);
     deck.off('log', onLog);
+    deck.off('display', onDisplay);
     deck.access.off('revoked', onRevoked);
     for (const ws of wss.clients) ws.terminate();
     clients.clear();

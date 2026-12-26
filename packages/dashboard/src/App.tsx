@@ -167,6 +167,10 @@ export function App() {
         if (extra.walls) setWalls(extra.walls);
       },
       onWalls: (nextWalls) => setWalls(nextWalls),
+      onDisplay: (nextRevision, display) => {
+        setRevision(nextRevision);
+        setSettings((prev) => (prev ? { ...prev, display } : prev));
+      },
       onLog: (entry) =>
         setLogs((prev) => {
           const next = [...prev, entry];

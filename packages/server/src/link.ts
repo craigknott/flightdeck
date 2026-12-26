@@ -1,11 +1,14 @@
-import { streamTag } from './wall-auth.ts';
+import { streamTag, streamTagBytes } from './wall-auth.ts';
 import { pictureMessage, smallestPictureMessage, tagMessage } from './wire.ts';
 
 export interface Pipe {
   write(data: Uint8Array): boolean;
   close(): void;
   finish?(): void;
+  size?(data: Uint8Array): number;
 }
+
+const tagLength = tagMessage(new Uint8Array(streamTagBytes)).length;
 
 export function taggedPipe(pipe: Pipe, session: Uint8Array, plainFirst = 0): Pipe {
   let number = 0;
@@ -21,6 +24,7 @@ export function taggedPipe(pipe: Pipe, session: Uint8Array, plainFirst = 0): Pip
       return pipe.write(Buffer.concat([data, tag]));
     },
     close: () => pipe.close(),
+    size: (data) => (plain > 0 ? data.length : data.length + tagLength),
   };
   return pipe.finish ? { ...tagged, finish: () => pipe.finish?.() } : tagged;
 }
@@ -118,7 +122,7 @@ export class PictureLink {
   }
 
   private write(data: Uint8Array): void {
-    this.bytes += data.length;
+    this.bytes += this.pipe.size?.(data) ?? data.length;
     if (!this.pipe.write(data)) this.stuckSince = performance.now();
   }
 }

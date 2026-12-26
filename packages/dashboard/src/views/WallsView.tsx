@@ -247,6 +247,17 @@ export function WallsView({ walls, firmware, onWallsChanged, onRefresh, onError 
                       >
                         Rename
                       </button>
+                      {wall.connected && wall.caps.includes('hmac') && !wall.secured && !wall.bound && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          title="The wall gets its key once you approve the address it connects from."
+                          disabled={busyId === wall.id}
+                          onClick={() => void handleApprove(wall)}
+                        >
+                          Approve this address
+                        </button>
+                      )}
                       {canOffer && firmware.available && (
                         <button
                           type="button"

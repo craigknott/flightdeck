@@ -194,6 +194,44 @@ describe('a wall of the old firmware next to the new one', () => {
     expect(hub.expectedFirmware(address)).toEqual(offer);
   });
 
+  it('hears nothing more when another wall signs in for the first time, even with an update on offer', () => {
+    const { access, hub, join, target } = setUp(offer);
+    const other = 'ffee01';
+    const elsewhere = '192.168.7.21';
+    access.approveWall(id, 'Office', address);
+    access.changeWall(id, { update: offer.version });
+    const { wall } = join({ version: '0.1.7' });
+    access.approveWall(other, 'Den', elsewhere);
+    const first = new FakeWall();
+    const unsigned = hub.connect(hello({ id: other, address: elsewhere, caps: allCaps }), first);
+    expect(first.of('K')).toHaveLength(1);
+    if (unsigned) hub.gone(other, unsigned);
+    const heard = wall.raw.map(({ kind }) => kind).join('');
+    expect(heard).toContain('U');
+    const entry = hub.enter(other, target(other));
+    if (!entry) throw new Error('The hub refused a right signature.');
+    const signed = new FakeWall();
+    signed.expect(entry.keys.session);
+    hub.connect(hello({ id: other, address: elsewhere, caps: allCaps, keys: entry.keys }), signed);
+    expect(access.wall(other)).toMatchObject({ secured: true });
+    expect(hub.list().find((each) => each.id === other)).toMatchObject({ secured: true });
+    expect(wall.raw.map(({ kind }) => kind).join('')).toBe(heard);
+  });
+
+  it('counts every byte it sends, the tags of a signed stream too', () => {
+    const { enrol, signIn, join, hub } = setUp(offer);
+    const sent = ({ raw }: FakeWall) => raw.reduce((total, { body }) => total + 3 + body.length, 0);
+    const plain = join({ version: '0.1.7' });
+    hub.show(plainPicture(1));
+    expect(plain.link?.bytes).toBe(sent(plain.wall));
+    if (plain.link) hub.gone(id, plain.link);
+    enrol();
+    const signed = signIn();
+    hub.show(plainPicture(2));
+    expect(signed.wall.raw.filter(({ kind }) => kind === 'M').length).toBeGreaterThan(2);
+    expect(signed.link?.bytes).toBe(sent(signed.wall));
+  });
+
   it('hears exactly the bytes that the server before firmware 0.2.0 sent for the same events', () => {
     const fixed = Date.parse('2026-12-25T18:00:00Z');
     const picture = (seed: number) => {

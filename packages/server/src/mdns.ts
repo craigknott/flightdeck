@@ -417,6 +417,8 @@ export class MdnsAdvertiser {
   #stopping: Promise<void> | undefined;
   #repeat: NodeJS.Timeout | undefined;
   #recheck: NodeJS.Timeout | undefined;
+  #retry: NodeJS.Timeout | undefined;
+  #stopped = false;
   #joined = new Set<string>();
   #waiting = false;
   #announced: readonly MdnsInterface[] = [];
@@ -435,11 +437,15 @@ export class MdnsAdvertiser {
   }
 
   start(): Promise<boolean> {
-    this.#starting ??= this.#open();
+    this.#stopped = false;
+    clearTimeout(this.#retry);
+    this.#starting ??= this.#open(false);
     return this.#starting;
   }
 
   stop(): Promise<void> {
+    this.#stopped = true;
+    clearTimeout(this.#retry);
     this.#stopping ??= this.#shutDown().finally(() => {
       this.#starting = undefined;
       this.#stopping = undefined;
@@ -447,20 +453,39 @@ export class MdnsAdvertiser {
     return this.#stopping;
   }
 
-  async #open(): Promise<boolean> {
+  #reopenLater(): void {
+    if (this.#stopped) return;
+    clearTimeout(this.#retry);
+    this.#retry = setTimeout(() => {
+      if (this.#stopped || this.#socket || this.#starting) return;
+      this.#starting = this.#open(true);
+    }, this.#options.recheckMs ?? recheckDelayMs);
+    this.#retry.unref();
+  }
+
+  async #open(again: boolean): Promise<boolean> {
     const { service, port = mdnsPort, bind = '0.0.0.0', multicast = true } = this.#options;
     let socket: Socket | undefined;
     try {
       buildAnnouncement(service, undefined, 0);
       socket = createSocket({ type: 'udp4', reuseAddr: true });
       await bindSocket(socket, port, bind);
+      if (this.#stopped && again) {
+        await closeSocket(socket);
+        this.#starting = undefined;
+        return false;
+      }
       this.#listen(socket);
       if (multicast) this.#join(socket);
+      if (again) this.#note('Network discovery is working again.');
       return true;
     } catch (cause) {
       this.#socket = undefined;
       if (socket) await closeSocket(socket);
-      this.#note(`Network discovery could not start (${errorCode(cause)}).`);
+      if (again) {
+        this.#starting = undefined;
+        this.#reopenLater();
+      } else this.#note(`Network discovery could not start (${errorCode(cause)}).`);
       return false;
     }
   }
@@ -472,8 +497,12 @@ export class MdnsAdvertiser {
       this.#socket = undefined;
       clearTimeout(this.#repeat);
       clearInterval(this.#recheck);
+      this.#announced = [];
+      this.#joined.clear();
+      this.#starting = undefined;
       socket.close();
-      this.#note(`Network discovery stopped working (${errorCode(cause)}).`);
+      this.#note(`Network discovery stopped working (${errorCode(cause)}). It tries again by itself.`);
+      this.#reopenLater();
     });
     socket.on('message', (message, from) => this.#receive(socket, message, from));
   }

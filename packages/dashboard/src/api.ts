@@ -320,6 +320,13 @@ export class LiveSocket {
         });
       } else if (msg['type'] === 'walls' && Array.isArray(msg['walls'])) {
         this.handlers.onWalls?.(msg['walls'] as WallInfo[]);
+      } else if (
+        msg['type'] === 'display' &&
+        typeof msg['revision'] === 'string' &&
+        typeof msg['display'] === 'object' &&
+        msg['display'] !== null
+      ) {
+        this.handlers.onDisplay?.(msg['revision'], msg['display'] as DisplaySettings);
       } else if (msg['type'] === 'log' && msg['entry']) {
         this.handlers.onLog?.(msg['entry'] as LogEntry);
       }

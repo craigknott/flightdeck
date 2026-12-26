@@ -77,6 +77,7 @@ export interface DeckEvents {
   state: [state: EngineState];
   walls: [walls: WallInfo[]];
   log: [entry: LogEntry];
+  display: [change: { readonly revision: string; readonly display: DisplaySettings }];
 }
 
 export interface DeckOptions {
@@ -226,6 +227,14 @@ export async function rgb565ToPng(
 }
 
 const pressGap = 300;
+
+export type ButtonStep = 'on' | 'off' | 'skip' | 'held';
+
+export function buttonStep(saved: boolean, shown: boolean, presses: 1 | 2): ButtonStep {
+  if (!shown) return saved ? 'held' : 'on';
+  if (presses === 1) return 'skip';
+  return saved ? 'off' : 'held';
+}
 
 export function clockStyleOf({ hour12, locale }: Pick<Settings['place'], 'hour12' | 'locale'>): ClockStyle {
   const parts = new Intl.DateTimeFormat(locale, { day: 'numeric', month: 'short' }).formatToParts(0);
@@ -431,6 +440,7 @@ export class Deck extends EventEmitter<DeckEvents> {
       await this.host.configure(this.vault.resolved);
       await this.refreshSnapshots();
     });
+    this.emit('display', { revision: this.vault.revision, display: this.vault.settings.display });
   }
 
   async savePluginConfig(
@@ -608,11 +618,13 @@ export class Deck extends EventEmitter<DeckEvents> {
     const now = this.now();
     if (this.stopping || Math.abs(now - this.pressedAt) < pressGap) return;
     this.pressedAt = now;
-    const { on } = this.vault.settings.display;
+    const step = buttonStep(this.vault.settings.display.on, this.state().display.on, presses);
     try {
-      if (!on) await this.updateDisplay({ on: true });
-      else if (presses === 2) await this.updateDisplay({ on: false });
-      else await this.skip();
+      if (step === 'on') await this.updateDisplay({ on: true });
+      else if (step === 'off') await this.updateDisplay({ on: false });
+      else if (step === 'skip') await this.skip();
+      else
+        this.note('The wall button did nothing: an automation decides right now whether the display is on.');
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
       this.pushLog({

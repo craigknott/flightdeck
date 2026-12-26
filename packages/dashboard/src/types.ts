@@ -84,6 +84,7 @@ export interface WallInfo {
   readonly caps: readonly string[];
   readonly secured: boolean;
   readonly lostKey: boolean;
+  readonly bound: boolean;
 }
 
 export interface LogEntry {
@@ -343,6 +344,7 @@ export interface LiveHandlers {
     },
   ) => void;
   readonly onWalls?: (walls: readonly WallInfo[]) => void;
+  readonly onDisplay?: (revision: string, display: DisplaySettings) => void;
   readonly onLog?: (entry: LogEntry) => void;
   readonly onConnection?: (status: LiveConnection) => void;
   readonly onRevoked?: () => void;
