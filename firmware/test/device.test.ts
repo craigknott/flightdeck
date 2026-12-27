@@ -26,7 +26,7 @@ import {
   wallSourceNames,
   wallVersion,
 } from './build.ts';
-import { awayScreen, flashOf, keep, startUp, until, Wall, Wires } from './device.ts';
+import { awayScreen, flashOf, keep, settleBench, startUp, until, Wall, Wires } from './device.ts';
 
 const id = 'a1b2c3';
 const settled = wallVersion();
@@ -206,10 +206,10 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
   });
 
   afterEach(async () => {
-    for (const wall of walls) await wall.off();
-    for (const close of closers.reverse()) await close();
-    vi.useRealTimers();
-    rmSync(folder, { recursive: true, force: true });
+    await settleBench(walls, closers, () => {
+      vi.useRealTimers();
+      rmSync(folder, { recursive: true, force: true });
+    });
     const printed = Buffer.concat(walls.map((wall) => wall.printed));
     for (const key of secrets) {
       expect(printed.includes(key)).toBe(false);
@@ -628,6 +628,27 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     }
   });
 
+  it('keeps a three-second hold when a quick tap fires before the main loop resumes', async () => {
+    plain();
+    for (let late = 0; late < 7 * second; late += 300) {
+      const wall = await boot(true);
+      wall.order(`cut ${home.address} silent`);
+      await pass(wall, 8 * second + late);
+      expect(wall.state.setup).toBe(false);
+      wall.order('button down');
+      await pass(wall, 3100, 3100);
+      wall.order('button up');
+      await pass(wall, 50, 50);
+      wall.order('button down');
+      await pass(wall, 100, 100);
+      wall.order('button up');
+      await pass(wall, 400, 400);
+      await pass(wall, 6 * second);
+      expect([late, wall.state.setup]).toEqual([late, true]);
+      await wall.off();
+    }
+  });
+
   it('tells how it started to the server that knows it, and not to one that only answered', async () => {
     const starts = () =>
       new URL(`http://wall${wires.last('/wall')?.target ?? ''}`).searchParams.get('starts');
@@ -650,9 +671,15 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
   });
 
   it('gives up a stream on which no whole message arrives for a minute, and keeps one on which they do', async () => {
+    let seen = 0;
     const slow = await listen((_request, response) => {
+      seen += 1;
       response.useChunkedEncodingByDefault = false;
       response.writeHead(200, { Connection: 'close' });
+      if (seen === 1) {
+        const frame = pictureMessage(undefined, green);
+        if (frame) response.write(frame);
+      }
       response.write(Buffer.from([0x46, 0x08, 0x40, ...Array.from({ length: 8 }, () => 0xff)]));
       const drip = setInterval(() => response.write(Buffer.from([0])), 5 * second);
       response.on('close', () => clearInterval(drip));
@@ -662,8 +689,14 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     const wall = await boot(true);
     await pass(wall, 50 * second);
     expect(opened()).toEqual(['/wall 200']);
+    expect(wall.state.panel).toBe(sum(green));
     await pass(wall, 30 * second);
     expect(opened()).toEqual(['/wall 200', '/wall 200']);
+    expect(wall.state.panel).not.toBe(sum(green));
+    await pass(wall, 90 * second);
+    expect(opened().length).toBeGreaterThanOrEqual(3);
+    expect(wall.state.panel).not.toBe(sum(green));
+    expect(wall.shown.filter((each) => each.t > 65 * second && each.sum === sum(green))).toEqual([]);
     await wall.off();
     home.access.approveWall(id, 'Office', '127.0.0.1');
     home.hub.show(green);
@@ -674,6 +707,50 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     await pass(well, 3 * minute);
     expect(first(home)).toMatchObject({ connected: true });
     expect(streams()).toHaveLength(before);
+  });
+
+  it('finishes bench cleanup even when a wall child exits abnormally or a closer fails', async () => {
+    const order: string[] = [];
+    const firstError = new Error('first wall failed');
+    const closerError = new Error('closer failed');
+    await expect(
+      settleBench(
+        [
+          {
+            off: async () => {
+              order.push('wall-1');
+              throw firstError;
+            },
+          },
+          {
+            off: async () => {
+              order.push('wall-2');
+            },
+          },
+        ],
+        [
+          async () => {
+            order.push('close-1');
+          },
+          async () => {
+            order.push('close-2');
+            throw closerError;
+          },
+        ],
+        () => order.push('finish'),
+      ),
+    ).rejects.toBe(firstError);
+    expect(order).toEqual(['wall-1', 'wall-2', 'close-2', 'close-1', 'finish']);
+
+    home.access.approveWall(id, 'Office', '127.0.0.1');
+    plain();
+    const broken = await boot(false);
+    await pass(broken, 5 * second);
+    broken.order('bogus');
+    await expect(broken.off()).rejects.toThrow(/The bench said: broken/);
+    await expect(broken.off()).resolves.toBeUndefined();
+    const index = walls.indexOf(broken);
+    if (index >= 0) walls.splice(index, 1);
   });
 
   it('never prints its key, in any state it goes through', async () => {

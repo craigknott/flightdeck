@@ -516,7 +516,9 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (session?.link === known.link) {
       session.offered = offer;
       if (offer) known.link.tell('offer', sealedMessage(seal(session.key, 'U', offerText(offer))));
+      else known.link.drop('offer');
     } else if (offer && !known.verified) known.link.tell('offer', offerMessage(offer));
+    else if (!offer) known.link.drop('offer');
   }
 
   private offerFor({ id, version }: WallHello): FirmwareOffer | undefined {

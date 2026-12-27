@@ -204,6 +204,7 @@ export class Wall {
   private readonly output: Buffer[] = [];
   private readonly errors: Buffer[] = [];
   private readonly ended: Promise<number | null>;
+  private stopped = false;
   private why = '';
 
   private constructor(child: ChildProcessWithoutNullStreams, wires: Wires) {
@@ -244,7 +245,7 @@ export class Wall {
   }
 
   async off(): Promise<void> {
-    if (this.left) return;
+    if (this.stopped) return;
     this.child.stdin.end();
     await this.listen();
   }
@@ -277,21 +278,56 @@ export class Wall {
       } else if (word === 'ran') {
         this.state = JSON.parse(rest) as Ran;
         return this.state;
-      } else throw new Error(`The bench said: ${line}`);
+      } else {
+        this.stopped = true;
+        for (const port of this.open.splice(0)) await this.wires.shut(port);
+        await this.ended;
+        throw new Error(`The bench said: ${line}`);
+      }
     }
   }
 
   private async leave(): Promise<Ran> {
-    const code = await this.ended;
-    const why = code === null ? undefined : reasons.get(code);
-    if (why === undefined || why !== this.why) {
-      const errors = Buffer.concat(this.errors).toString('utf8');
-      throw new Error(`The wall stopped with ${String(code)} after "${this.why}".\n${errors}`);
+    this.stopped = true;
+    try {
+      const code = await this.ended;
+      const why = code === null ? undefined : reasons.get(code);
+      if (why === undefined || why !== this.why) {
+        const errors = Buffer.concat(this.errors).toString('utf8');
+        throw new Error(`The wall stopped with ${String(code)} after "${this.why}".\n${errors}`);
+      }
+      this.left = why as Left;
+      return this.state;
+    } finally {
+      for (const port of this.open.splice(0)) await this.wires.shut(port);
     }
-    for (const port of this.open.splice(0)) await this.wires.shut(port);
-    this.left = why as Left;
-    return this.state;
   }
+}
+
+export async function settleBench(
+  walls: readonly { off(): Promise<void> }[],
+  closers: readonly (() => Promise<void>)[],
+  finish: () => void,
+): Promise<void> {
+  let failure: unknown;
+  let failed = false;
+  const run = async (step: () => Promise<void>) => {
+    try {
+      await step();
+    } catch (error) {
+      if (!failed) {
+        failed = true;
+        failure = error;
+      }
+    }
+  };
+  try {
+    for (const wall of walls) await run(() => wall.off());
+    for (const close of [...closers].reverse()) await run(close);
+  } finally {
+    finish();
+  }
+  if (failed) throw failure;
 }
 
 export interface Kept {

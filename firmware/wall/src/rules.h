@@ -106,7 +106,7 @@ inline bool pairHint(Trouble trouble, bool strangerFound) { return trouble == UN
 
 inline bool pairAgain(Trouble trouble, bool disowned, bool strangerFound) { return (trouble == UNPAIRED && disowned) || (strangerFound && trouble == UNREACHABLE); }
 
-inline bool heardWell(bool signedIn, bool proven, bool bytes) { return bytes && (!signedIn || proven); }
+inline bool heardWell(bool signedIn, bool proven, bool word) { return word && (!signedIn || proven); }
 
 enum Command { NO_COMMAND, FORGET_KEY, TAKE_UPDATE, TAKE_KEY };
 

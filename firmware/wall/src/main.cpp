@@ -40,7 +40,7 @@ static volatile uint32_t rejoins = 0;
 static volatile bool joinedOnce = false;
 static Button button;
 static Press pressed = NO_PRESS;
-static std::atomic<int> sampled(NO_PRESS);
+static std::atomic<unsigned> sampled(0);
 static bool sampling = false;
 static String serving;
 static Trouble trouble = FINE;
@@ -329,8 +329,9 @@ static void runLive() {
       pictured = true;
     }
     feed.gotStyle = false;
-    if (feed.words != words) lastWord = now;
-    if (heardWell(signedIn, feed.proven, n > 0)) lastGood = now;
+    bool gotWord = feed.words != words;
+    if (gotWord) lastWord = now;
+    if (heardWell(signedIn, feed.proven, gotWord)) lastGood = now;
     if (serverKnowsUs(signedIn, feed.proven, feed.styled, feed.style & STYLE_PENDING, pictured, serving == saved.server)) {
       keepServer();
       if (!startsTold) { startsTold = true; storeNote("why", ""); }
@@ -398,13 +399,16 @@ static void runLive() {
 
 static void sampleButton(void*) {
   Press p = button.step(!digitalRead(BUTTON), millis());
-  if (p != NO_PRESS) sampled = p;
+  if (p != NO_PRESS) sampled.fetch_or(1u << p);
 }
 
 static void watchButton() {
-  Press p = sampling ? (Press)sampled.exchange(NO_PRESS) : button.step(!digitalRead(BUTTON), millis());
-  if (p == LONG_PRESS) { if (mode != SETUP) enterSetup(ASKED); }
-  else if (p != NO_PRESS && mode == LIVE) pressed = p;
+  unsigned bits = sampling ? sampled.exchange(0) : (1u << button.step(!digitalRead(BUTTON), millis()));
+  if (bits & (1u << LONG_PRESS)) { if (mode != SETUP) enterSetup(ASKED); }
+  else if (mode == LIVE) {
+    if (bits & (1u << DOUBLE_PRESS)) pressed = DOUBLE_PRESS;
+    else if (bits & (1u << SHORT_PRESS)) pressed = SHORT_PRESS;
+  }
 }
 
 void setup() {

@@ -277,6 +277,9 @@ fi
       [{ FAKE_IMAGE_FIRST: '0' }, '0.2.0'],
       [{}, 'v'.repeat(24)],
       [{}, '0.2.0"'],
+      [{}, '0.2. 0'],
+      [{}, '0.2.\n0'],
+      [{}, '0.2.\t0'],
       [{}, ''],
     ];
     for (const [env, version] of refused) {
@@ -285,6 +288,9 @@ fi
       expect(readFileSync(manifestPath, 'utf8')).toBe(prior);
       expect(readdirSync(stageDir)).toEqual(['manifest.json']);
     }
+    const trimmed = stage({ FAKE_IMAGE_BYTES: '100001' }, '  0.2.0  ');
+    expect(trimmed.status, trimmed.stderr).toBe(0);
+    expect(new FirmwareStore(stageDir).current()?.version).toBe('0.2.0');
     for (const env of [{ FAKE_IMAGE_BYTES: '100001' }, { FAKE_IMAGE_BYTES: '3342335' }]) {
       const result = stage(env, 'v'.repeat(23));
       expect(result.status, result.stderr).toBe(0);

@@ -16,7 +16,7 @@ import {
 } from './api.ts';
 import { AuthGate } from './components/AuthGate.tsx';
 import { Icon, type IconName } from './components/Icon.tsx';
-import { revisionAfter } from './revision.ts';
+import { applyDisplayUpdate, type SettingsSnapshot } from './revision.ts';
 import type {
   AuthStatus,
   DisplaySettings,
@@ -62,8 +62,11 @@ export function App() {
   const [snapshotVersion, setSnapshotVersion] = useState(0);
   const [connection, setConnection] = useState<LiveConnection>('connecting');
   const [engineState, setEngineState] = useState<EngineState | null>(null);
-  const [settings, setSettings] = useState<Settings | null>(null);
-  const [revision, setRevision] = useState('');
+  const [settingsSnapshot, setSettingsSnapshot] = useState<SettingsSnapshot<Settings>>({
+    settings: null,
+    revision: '',
+  });
+  const { settings, revision } = settingsSnapshot;
   const [plugins, setPlugins] = useState<readonly PluginInfo[]>([]);
   const [configs, setConfigs] = useState<Readonly<Record<string, PluginConfigEntry>>>({});
   const [lostSecrets, setLostSecrets] = useState<Readonly<Record<string, readonly string[]>>>({});
@@ -93,8 +96,7 @@ export function App() {
     ]);
     setEngineState(stateRes);
     setLogs(logsRes.logs);
-    setSettings(settingsRes.settings);
-    setRevision(settingsRes.revision);
+    setSettingsSnapshot({ settings: settingsRes.settings, revision: settingsRes.revision });
     setLostSecrets(settingsRes.lostSecrets);
     setPlugins(pluginsRes.plugins);
     setConfigs(settingsRes.settings.plugins);
@@ -169,8 +171,7 @@ export function App() {
       },
       onWalls: (nextWalls) => setWalls(nextWalls),
       onDisplay: (previous, nextRevision, display) => {
-        setRevision((current) => revisionAfter(current, previous, nextRevision));
-        setSettings((prev) => (prev ? { ...prev, display } : prev));
+        setSettingsSnapshot((current) => applyDisplayUpdate(current, previous, nextRevision, display));
       },
       onLog: (entry) =>
         setLogs((prev) => {
@@ -208,15 +209,13 @@ export function App() {
   }, [auth?.authenticated, tab, refreshWalls]);
 
   const handleSettingsSaved = useCallback((res: SettingsResponse) => {
-    setSettings(res.settings);
-    setRevision(res.revision);
+    setSettingsSnapshot({ settings: res.settings, revision: res.revision });
     setLostSecrets(res.lostSecrets);
   }, []);
 
   const handleDisplayUpdated = useCallback(
     (previous: string, nextRevision: string, display: DisplaySettings) => {
-      setRevision((current) => revisionAfter(current, previous, nextRevision));
-      setSettings((prev) => (prev ? { ...prev, display } : prev));
+      setSettingsSnapshot((current) => applyDisplayUpdate(current, previous, nextRevision, display));
     },
     [],
   );
@@ -265,7 +264,7 @@ export function App() {
     socketRef.current?.close();
     socketRef.current = null;
     setEngineState(null);
-    setSettings(null);
+    setSettingsSnapshot({ settings: null, revision: '' });
     await checkAuth();
   };
 
@@ -412,7 +411,16 @@ export function App() {
                 media={media}
                 onUploadMedia={handleUploadMedia}
                 onPluginSaved={({ revision: nextRev, pluginId, plugin, config, lostSecrets: nextLost }) => {
-                  setRevision(nextRev);
+                  setSettingsSnapshot((current) => ({
+                    revision: nextRev,
+                    settings:
+                      current.settings && config
+                        ? {
+                            ...current.settings,
+                            plugins: { ...current.settings.plugins, [pluginId]: config },
+                          }
+                        : current.settings,
+                  }));
                   if (plugin) {
                     setPlugins((prev) => prev.map((item) => (item.id === pluginId ? plugin : item)));
                   }

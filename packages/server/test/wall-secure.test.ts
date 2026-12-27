@@ -9,7 +9,7 @@ import { FirmwareStore, minFirmwareOfferBytes } from '../src/firmware.ts';
 import { WallHub } from '../src/hub.ts';
 import { buttonStep } from '../src/deck.ts';
 import { type RunningServer, startServer } from '../src/index.ts';
-import { newWallKey, signTarget } from '../src/wall-auth.ts';
+import { newWallKey, sessionKeys, signTarget } from '../src/wall-auth.ts';
 import { createWallServer } from '../src/wall-server.ts';
 import { CrashDisk } from './support/crash-disk.ts';
 import { rawGet, SimWall } from './support/sim-wall.ts';
@@ -834,6 +834,118 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     await deck.saveSettings({ automations: [] });
     await vi.waitFor(() => expect(deck.state().display.on).toBe(true));
   }, 30_000);
+});
+
+describe('canceled firmware offers under backpressure', () => {
+  function messageKinds(chunks: readonly Uint8Array[]): string[] {
+    const raw = Buffer.concat(chunks);
+    const kinds: string[] = [];
+    for (let at = 0; at + 3 <= raw.length;) {
+      const kind = String.fromCharCode(raw[at] ?? 0);
+      const length = raw.readUInt16LE(at + 1);
+      kinds.push(kind);
+      at += 3 + length;
+    }
+    return kinds;
+  }
+
+  function makeHub() {
+    const folder = mkdtempSync(join(tmpdir(), 'flightdeck-wall-bp-'));
+    const access = new Access({
+      file: '/data/access.json',
+      codeFile: '/data/code.txt',
+      disk: new CrashDisk(),
+    });
+    const firmware = new FirmwareStore(folder);
+    const book = new Map<string, string>();
+    const hub = new WallHub({
+      access,
+      timezone: () => 'America/Chicago',
+      firmware: () => firmware.current(),
+      keys: {
+        get: (wallId) => book.get(wallId),
+        set: (wallId, key) => {
+          if (key === undefined) book.delete(wallId);
+          else book.set(wallId, key);
+        },
+      },
+    });
+    putFirmware(folder, '0.3.0', image(0x52));
+    return { folder, access, hub, book };
+  }
+
+  it('drops a queued legacy offer when re-approval cancels the update while the pipe is blocked', () => {
+    const { folder, access, hub } = makeHub();
+    try {
+      access.approveWall(id, 'Office', '127.0.0.1');
+      let blocked = true;
+      const chunks: Buffer[] = [];
+      const link = hub.connect(
+        { id, address: '127.0.0.1', version: '0.1.7', signal: -50, heap: 100_000, starts: '1' },
+        {
+          write: (data) => {
+            if (blocked) return false;
+            chunks.push(Buffer.from(data));
+            return true;
+          },
+          close: () => undefined,
+        },
+      );
+      expect(link).toBeDefined();
+      access.changeWall(id, { update: '0.3.0' });
+      access.approveWall(id, 'Office', '127.0.0.1');
+      blocked = false;
+      link?.drained();
+      expect(access.wall(id)?.update).toBeNull();
+      expect(hub.expectedFirmware('127.0.0.1')).toBeUndefined();
+      expect(messageKinds(chunks)).not.toContain('U');
+    } finally {
+      hub.stop();
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
+  it('drops a queued signed offer when the update is canceled while the pipe is blocked', () => {
+    const { folder, access, hub, book } = makeHub();
+    try {
+      const rawKey = newWallKey();
+      book.set(id, rawKey);
+      access.approveWall(id, 'Office', '127.0.0.1', true);
+      const keys = sessionKeys(Buffer.from(rawKey, 'hex'), id, 'a'.repeat(32), 'b'.repeat(16));
+      let blocked = true;
+      const chunks: Buffer[] = [];
+      const link = hub.connect(
+        {
+          id,
+          address: '127.0.0.1',
+          version: '0.2.0',
+          signal: -50,
+          heap: 100_000,
+          starts: '1',
+          caps: ['rle', 'state', 'btn', 'hmac'],
+          keys,
+        },
+        {
+          write: (data) => {
+            if (blocked) return false;
+            chunks.push(Buffer.from(data));
+            return true;
+          },
+          close: () => undefined,
+        },
+      );
+      expect(link).toBeDefined();
+      access.changeWall(id, { update: '0.3.0' });
+      access.changeWall(id, { update: null });
+      blocked = false;
+      link?.drained();
+      expect(hub.signedFirmware(id)).toBeUndefined();
+      expect(messageKinds(chunks)).not.toContain('S');
+    } finally {
+      hub.stop();
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('what the button of the wall does to the display', () => {

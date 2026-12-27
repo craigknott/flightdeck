@@ -273,7 +273,10 @@ if [[ -n "$stage_ota" ]]; then
     echo "Error: built firmware not found at ${built_bin}." >&2
     exit 1
   fi
-  fw_version="$(tr -d '[:space:]' < "$version_file")"
+  fw_version="$(cat "$version_file"; printf x)"
+  fw_version="${fw_version%x}"
+  fw_version="${fw_version#"${fw_version%%[![:space:]]*}"}"
+  fw_version="${fw_version%"${fw_version##*[![:space:]]}"}"
   if [[ ! "$fw_version" =~ ^[0-9A-Za-z._-]{1,23}$ ]]; then
     echo "Error: ${version_file} must hold a version of 1 to 23 letters, digits, dots, dashes or underscores." >&2
     exit 1
