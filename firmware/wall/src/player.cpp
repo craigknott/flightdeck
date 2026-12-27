@@ -1,6 +1,6 @@
 #include "player.h"
 
-constexpr uint32_t LATE_MOST = 60, LATE_FOR = 30000;
+constexpr uint32_t LATE_MOST = 60, LATE_FOR = 30000, HANDOVER = 2;
 
 void Player::keep(uint32_t now) {
   uint32_t passed = (now - at) / 1000;
@@ -26,8 +26,13 @@ void Player::hear(uint32_t said, uint32_t now) {
   knows = true;
 }
 
-Player::View Player::look(uint32_t now, bool quiet) {
-  if (feed.local && ranOut(now)) { feed.drop(); own = true; }
+bool Player::ranOut(uint32_t now, bool linked) const {
+  uint32_t t = epoch(now), until = feed.card.until;
+  return knows && t >= until && t - until >= (linked ? HANDOVER : 0);
+}
+
+Player::View Player::look(uint32_t now, bool linked, bool quiet) {
+  if (feed.local && ranOut(now, linked)) { feed.drop(); own = true; }
   else if (feed.local || feed.pictures != pictures) own = false;
   pictures = feed.pictures;
   if (!feed.local) return quiet || (own && !feed.painting()) ? AWAY : SAME;

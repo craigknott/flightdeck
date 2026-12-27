@@ -135,6 +135,10 @@ describe('the forecast', () => {
       wind: 'SW 8 mph',
     });
     expect(plugin.card('hours')).toBeUndefined();
+    plugin.setNow('2026-12-26T01:14:59.999Z');
+    expect(plugin.items('now')).toHaveLength(1);
+    plugin.setNow('2026-12-26T01:15:00Z');
+    expect(plugin.items('now')).toHaveLength(0);
   });
 
   it('sends only the rounded place and reports metric degrees in a metric home', async () => {

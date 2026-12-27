@@ -199,7 +199,7 @@ function setUp(seed: number) {
       store: openStore(':memory:'),
       media: { read: async () => undefined },
     });
-    engine.on('audience', () => toHub.push(() => relay.takeAudience()));
+    engine.on('audience', (audience) => toHub.push(() => relay.takeAudience(audience)));
     engine.on('card', (card) => toHub.push(() => relay.takeCard(card)));
     engine.on('film', (film) => {
       if (film) looks.set(film.id, display.theme.slice(5) as Look);

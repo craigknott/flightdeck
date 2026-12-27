@@ -197,6 +197,7 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     hub.on('changed', () => {
       const page = asked || !hub.audience.cards ? undefined : shown.mock.lastCall?.[0];
       asked = hub.audience.cards;
+      hub.answer(hub.audience);
       if (page) hub.show(page);
     });
     hub.start();

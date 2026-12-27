@@ -414,7 +414,7 @@ export class Engine extends EventEmitter<EngineEvents> {
     const item: ScreenItem<unknown> | undefined =
       found ?? (sample && { id: `sample-${options.sample ?? 0}`, data: sample.data });
     if (!item) throw new InputError(`"${spec.name}" has nothing to show.`);
-    show.ask(screen, item, options.seconds, this.clock());
+    show.ask(screen, item, found !== undefined, options.seconds, this.clock());
     this.changed();
   }
 

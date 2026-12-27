@@ -217,6 +217,19 @@ describe('alerts', () => {
     expect(showing(6.1)).toBe('asked one/word b');
     expect(showing(64.9)).toBe('turn one/word b');
   });
+
+  it('keeps a page that someone asked for as it was, also when its item is gone', () => {
+    const { plugin, ring } = alerting('bell');
+    const list = ['a', 'b'];
+    const { engine, at, showing } = both(plugin, list);
+    at(0);
+    engine.showNow('one/word', { item: 'b', seconds: 60 });
+    list.pop();
+    expect(showing(5)).toBe('asked one/word b');
+    ring('door', { id: 'door', seconds: 4 });
+    expect(showing(6)).toBe('alert bell/word door');
+    expect(showing(11)).toBe('asked one/word b');
+  });
 });
 
 describe('a wall that is off', () => {
@@ -720,7 +733,7 @@ describe('pages that the wall draws itself', () => {
     ['letters that the wall does not have', { date: '25 D\u00c9C.' }],
     ['a text that is too long for a card', { weekday: 'W'.repeat(25) }],
     ['a number that is not one', { until: Number.NaN }],
-    ['facts that are about to expire', { until: start + 4000 }],
+    ['facts that ran out', { until: start }],
   ])('are pictures when they have %s', (_reason, change) => {
     const { engine, at, heard, calls } = play(clockPlugin(() => change));
     engine.setAudience(cardsOnly);
@@ -745,6 +758,42 @@ describe('pages that the wall draws itself', () => {
     date.now = 'F\u00c9VR.';
     at(1005);
     at(1010);
+    expect(logs).toHaveLength(2);
+  });
+
+  it('do not say it again after a page without a card, or with one that ran out', () => {
+    const wrong = { date: '25 D\u00c9C.' };
+    const next: { now: Partial<ClockCard> | undefined } = { now: wrong };
+    const face = makePlugin('face', (wall) => {
+      wall.screen('clock', {
+        ...wordScreen(() => [{ id: 'now', data: 'server' }]),
+        card: () =>
+          next.now && {
+            kind: 'clock',
+            until: start + 3_600_000,
+            weekday: 'FRIDAY',
+            date: 'DEC 25',
+            hour12: true,
+            seconds: true,
+            ...next.now,
+          },
+      });
+    });
+    const { engine, at, logs } = build([face], {
+      plugins: on('face'),
+      playlist: [entry('face/clock', { seconds: 5 })],
+      display: { theme: 'none' },
+    });
+    engine.setAudience(cardsOnly);
+    [wrong, undefined, wrong, { until: start }, wrong].forEach((change, step) => {
+      next.now = change;
+      at(step);
+    });
+    expect(logs).toHaveLength(1);
+    next.now = {};
+    at(6);
+    next.now = wrong;
+    at(7);
     expect(logs).toHaveLength(2);
   });
 
@@ -779,13 +828,89 @@ describe('pages that the wall draws itself', () => {
     expect(showing(110)).toBe('turn one/word a');
   });
 
-  it('become a picture before the wall would give up on them', () => {
-    const { engine, at, heard } = play(clockPlugin(() => ({ until: start + 8000 })));
+  it('stay cards until the second that they run out', () => {
+    const { engine, at, heard } = play(clockPlugin(() => ({ until: start + 4000 })));
     engine.setAudience(cardsOnly);
-    at(2.9);
+    at(3.99);
     expect(kinds(heard)).toEqual(['card']);
-    at(3.1);
+    at(4);
     expect(kinds(heard)).toEqual(['card', 'nothing', 'picture']);
+  });
+
+  function dayPlugin(turnOver: number, ends = Number.POSITIVE_INFINITY) {
+    const clock = { now: () => 0 };
+    const facts = () => ({ day: clock.now() < turnOver ? 'MONDAY' : 'TUESDAY', until: turnOver });
+    const plugin = makePlugin('face', (wall) => {
+      wall.screen('clock', {
+        ...wordScreen(() => []),
+        samples: [{ name: 'Default', data: { day: 'SAMPLE', until: 0 } }],
+        items: () => (clock.now() < ends ? [{ id: 'now', data: facts() }] : []),
+        render: (canvas, { data }: Scene<ReturnType<typeof facts>>) =>
+          void canvas.text(data.day, 2, 2, { color: '#ffffff' }),
+        card: ({ data }: Scene<ReturnType<typeof facts>>) => ({
+          kind: 'clock',
+          until: Math.min(ends, data.day === 'MONDAY' ? data.until : start + 3_600_000),
+          weekday: data.day,
+          date: 'DEC 25',
+          hour12: true,
+          seconds: true,
+        }),
+      });
+    });
+    const built = build([plugin, words('one', ['a']), ringing.plugin], {
+      plugins: on('face', 'one', 'bell'),
+      playlist: [entry('one/word', { seconds: 5 })],
+      display: { theme: 'none', transition: 'none' },
+    });
+    clock.now = () => built.clock.now;
+    const heard: string[] = [];
+    built.engine.on('card', (card) =>
+      heard.push(card?.card.kind === 'clock' ? card.card.weekday : 'no card'),
+    );
+    return { ...built, heard };
+  }
+  const ringing = alerting('bell');
+
+  it('go from one day to the next in one step when they were asked for', () => {
+    const { engine, at, heard, showing } = dayPlugin(start + 60_000);
+    engine.setAudience(cardsOnly);
+    at(0);
+    engine.showNow('face/clock', { seconds: 300 });
+    for (let time = 0.1; time < 120; time += 0.3) expect(at(time)).toHaveLength(0);
+    expect(heard).toEqual(['no card', 'MONDAY', 'TUESDAY']);
+    expect(showing(120)).toBe('asked face/clock now');
+  });
+
+  it('draw the new day at once for a viewer', () => {
+    const { engine, at } = dayPlugin(start + 60_500);
+    engine.setAudience(both);
+    engine.showNow('face/clock', { seconds: 300 });
+    at(59.9);
+    const before = asText(at(60.4));
+    expect(asText(at(60.5))).not.toBe(before);
+  });
+
+  it('end when they were asked for and their facts are gone, also behind an alert', () => {
+    const { engine, showing } = dayPlugin(start + 3_600_000, start + 60_000);
+    engine.setAudience(cardsOnly);
+    engine.showNow('face/clock', { seconds: 300 });
+    expect(showing(59.9)).toBe('asked face/clock now');
+    expect(showing(60)).toBe('turn one/word a');
+
+    const other = dayPlugin(start + 3_600_000, start + 60_000);
+    other.engine.setAudience(cardsOnly);
+    other.engine.showNow('face/clock', { seconds: 300 });
+    expect(other.showing(50)).toBe('asked face/clock now');
+    ringing.ring('door', { id: 'door', seconds: 12 });
+    expect(other.showing(51)).toBe('alert bell/word door');
+    expect(other.showing(63)).toBe('turn one/word a');
+  });
+
+  it('stay up as a sample for as long as they were asked for', () => {
+    const { engine, showing } = dayPlugin(start + 60_000, start + 60_000);
+    engine.setAudience(cardsOnly);
+    engine.showNow('face/clock', { sample: 0, seconds: 300 });
+    expect(showing(200)).toBe('asked face/clock sample-0');
   });
 
   it.each([

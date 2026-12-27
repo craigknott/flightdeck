@@ -162,7 +162,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   private ticker: NodeJS.Timeout | undefined;
   private timeAt = 0;
   private securing = false;
-  private asksForCards = false;
+  private drawnForCards = false;
   private readonly time = (): Uint8Array => timeMessage(this.now(), this.options.timezone());
 
   constructor(options: HubOptions) {
@@ -323,7 +323,6 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
 
   private changed(): void {
     this.forgetOld();
-    this.asksForCards = this.audience.cards;
     this.emit('changed');
   }
 
@@ -333,15 +332,24 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (films?.worn !== true) this.page = undefined;
   }
 
-  forgetDrawn(): void {
+  private forgetDrawn(): void {
     this.picture = this.page = undefined;
+  }
+
+  answer({ cards, films }: Audience): void {
+    this.forgetDrawn();
+    this.drawnForCards = cards || films?.worn === true;
+  }
+
+  private getsPictures(known: Known): boolean {
+    return !this.draws(known) || (this.drawnForCards && !this.card);
   }
 
   show(picture: Uint8Array): void {
     this.picture = picture;
     this.forgetOld();
     for (const known of this.known.values()) {
-      if (known.approved && !this.wearing(known) && !(this.card && this.draws(known))) {
+      if (known.approved && !this.wearing(known) && this.getsPictures(known)) {
         known.link?.show(picture, this.dressFor(known, 'none'));
       }
     }
@@ -548,7 +556,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (this.card && this.draws(known)) this.playCard(known);
     else if (this.wearing(known)) {
       if (this.page) link?.show(this.page.picture, this.dressFor(known, this.page.wears));
-    } else if (this.picture && (this.asksForCards || !this.draws(known)))
+    } else if (this.picture && this.getsPictures(known))
       link?.show(this.picture, this.dressFor(known, 'none'));
   }
 
@@ -583,7 +591,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (time) this.timeAt = now;
     for (const [id, known] of this.known) {
       const { link, approved, seen } = known;
-      if (time) link?.tell('time', this.draws(known) ? this.time : this.time());
+      if (time) this.tellTime(known);
       this.restyle(known);
       link?.check();
       if (!link && !approved && now - seen > strangerLife) {
@@ -618,7 +626,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   private greet(known: Known): void {
     const { link, hello, approved } = known;
     if (!link) return;
-    link.tell('time', this.time);
+    this.tellTime(known);
     link.tell('light', lightMessage(approved ? this.percent : pairingLight));
     this.restyle(known);
     if (!approved) {
@@ -630,6 +638,10 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
       this.offer(known);
       this.enrol(known);
     }
+  }
+
+  private tellTime(known: Known): void {
+    known.link?.tell('time', this.draws(known) ? this.time : this.time());
   }
 
   private restyle(known: Known): void {

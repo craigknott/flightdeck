@@ -68,7 +68,7 @@ function lookOf(reading: Reading): WeatherLook {
   return sky;
 }
 
-export const isFresh = (forecast: Forecast, now: number): boolean => now - forecast.now.at <= freshFor;
+export const isFresh = (forecast: Forecast, now: number): boolean => now - forecast.now.at < freshFor;
 
 export function nowPage(forecast: Forecast, now: number, format: Format): NowPage | undefined {
   if (!isFresh(forecast, now)) return undefined;

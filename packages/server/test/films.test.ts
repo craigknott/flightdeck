@@ -45,7 +45,9 @@ function setUp(streamOnly = false) {
       ...(isSigned && { keys }),
       ...changes,
     };
-    return { wall, link: hub.connect(hello, wall) as PictureLink };
+    const link = hub.connect(hello, wall) as PictureLink;
+    hub.answer(hub.audience);
+    return { wall, link };
   };
   access.approveWall(id, 'Hall', null, true);
   access.approveWall(other, 'Attic', null);

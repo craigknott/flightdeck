@@ -34,8 +34,8 @@ export class Relay {
     this.sync();
   }
 
-  takeAudience(): void {
-    this.hub.forgetDrawn();
+  takeAudience(audience: Audience): void {
+    this.hub.answer(audience);
   }
 
   takeCard(card: WallCard | null): void {

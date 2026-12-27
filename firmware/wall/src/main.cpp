@@ -279,6 +279,7 @@ static Trouble openFeed(const String& address) {
   Trouble result = troubleFor(netOpen(server, address, path, 4000));
   if (result != FINE) { server.stop(); return result; }
   feed.restart();
+  player.connected();
   signedIn = keyed; counter = 0;
   offeredShelves = offers; unsureFilms = false;
   askedKey = keyed || updateState() == SETTLED;
@@ -364,9 +365,9 @@ static void playFilm(uint32_t now) {
   showDressed();
 }
 
-static void showPage(uint32_t now, bool quiet) {
+static void showPage(uint32_t now, bool linked, bool quiet) {
   static uint32_t drawn = 0;
-  Player::View view = player.look(now, quiet);
+  Player::View view = player.look(now, linked, quiet);
   if (view == Player::SERVED) showServed();
   if (view == Player::AWAY && (fromServer || now - drawn > 1000)) { drawn = now; drawAway(now); }
   playFilm(now);
@@ -457,7 +458,7 @@ static void runLive() {
     }
     if (signedIn && feed.proven) { misses = 0; stranger = false; }
     if (feed.gotTime) player.hear(feed.epoch, now);
-    showPage(now, false);
+    showPage(now, true, false);
     if (feed.gotTime) {      // comes every 5 seconds
       feed.gotTime = false;
       if (fromServer && serving == saved.server) updateWorks();
@@ -502,7 +503,7 @@ static void runLive() {
   feed.cut();
   bool quiet = now - lastGood > 12000;
   if (quiet && !mayKeepPage(trouble, stranger)) feed.drop();
-  showPage(now, quiet);
+  showPage(now, false, quiet);
   if (quiet && !saved.proven && now - since > 2 * MINUTE) { enterSetup(NO_SERVER); return; }
   if (WiFi.status() == WL_CONNECTED && (!lastTry || now - lastTry > 3000)) {
     uint8_t unused[KEY_BYTES];

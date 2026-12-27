@@ -200,8 +200,9 @@ games.alert(game, { id: game.id, seconds: 20, cooldown: '10m' });
 - **`background: 'none'`** keeps themes away from pages that fill the whole wall, such as photos.
 - **`card()`** is optional, and only for a page that looks like the clock or the weather now. It returns values that the
   wall draws itself, or `undefined` to stream the page. `render()` still draws the previews, and the page on walls that
-  do not know cards. Text must be plain ASCII of at most 24 characters. The turn of such a page ends when `items()` no
-  longer returns its item. See [Cards](design.md#cards).
+  do not know cards. Text must be plain ASCII of at most 24 characters. `until` is the moment from which the values are
+  no longer right: from then on, `items()` must return new values or nothing. The page ends when `items()` no longer
+  returns its item. See [Cards](design.md#cards).
 - **`alert()`** interrupts the rotation. Use it for things that matter in this minute: a goal, a doorbell, a storm. The
   same `id` is not shown again during the `cooldown` (10 minutes unless you say otherwise). `priority: 'urgent'` also
   lights up a wall that is off, so keep it for danger.
