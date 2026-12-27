@@ -6,13 +6,13 @@ static uint32_t u32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | (
 void Feed::cut() {
   have = 0; kind = 0; length = done = 0;
   if (interrupted) local = gotCard = true;
-  interrupted = false;
+  interrupted = awaiting = false;
 }
 
 void Feed::restart() {
   cut();
   mask = 0; row = col = left = 0; run = op = half = low = 0;
-  locked = proven = covered = awaiting = styled = false;
+  locked = proven = covered = styled = false;
   gotTime = gotLight = gotOffer = gotStyle = gotKey = forget = false;
   number = 0; words = 0;
 }

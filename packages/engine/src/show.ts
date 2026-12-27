@@ -31,6 +31,7 @@ interface Showing {
   readonly screen: string;
   readonly entry: string | null;
   readonly urgent: boolean;
+  readonly live: boolean;
   readonly began: number;
   readonly seconds: number;
   item: ScreenItem<unknown>;
@@ -88,7 +89,6 @@ const restMs = 10 * 60_000;
 const failuresBeforeRest = 3;
 const mostWaiting = 20;
 const defaultMost = 2;
-const handoverMs = 5000;
 const idleItem: ScreenItem<unknown> = { id: 'idle', data: null };
 
 const pluginOf = (key: string) => key.split('/')[0] ?? '';
@@ -108,6 +108,7 @@ export class Show {
   private handedOver = false;
   private leaving: { from: Bitmap; at: number; spec: TransitionSpec; plugin: string } | undefined;
   private refreshedAt = 0;
+  private staleAt = Number.POSITIVE_INFINITY;
   private clock = 0;
   private choice = 'auto';
   private on = true;
@@ -167,8 +168,8 @@ export class Show {
     return true;
   }
 
-  ask(screen: string, item: ScreenItem<unknown>, seconds: number, now: number): void {
-    this.begin({ kind: 'asked', screen, entry: null, urgent: false, item, seconds }, now);
+  ask(screen: string, item: ScreenItem<unknown>, live: boolean, seconds: number, now: number): void {
+    this.begin({ kind: 'asked', screen, entry: null, urgent: false, live, item, seconds }, now);
   }
 
   skip(now: number): void {
@@ -280,6 +281,7 @@ export class Show {
             screen,
             entry: null,
             urgent: next.urgent,
+            live: false,
             item,
             seconds: options.seconds ?? alertSeconds,
           },
@@ -297,12 +299,21 @@ export class Show {
     this.paused = undefined;
     const { showing: before, left } = paused;
     if (left < shortestRest) return;
-    const item = before.kind === 'asked' ? before.item : this.stillWanted(before, now);
+    const item = this.stillWanted(before, now);
     if (item) this.begin({ ...before, item, seconds: left / 1000 }, now);
   }
 
-  private stillWanted({ screen, entry, item }: Showing, now: number): ScreenItem<unknown> | undefined {
-    if (!this.eligible(entry, now) || !this.usable(screen, now)) return undefined;
+  private stillWanted(showing: Showing, now: number): ScreenItem<unknown> | undefined {
+    const { kind, screen, entry, item } = showing;
+    if (kind === 'turn' && !(this.eligible(entry, now) && this.usable(screen, now))) return undefined;
+    return this.follows(showing) ? this.newest(showing) : item;
+  }
+
+  private follows({ kind, live, screen }: Showing): boolean {
+    return kind === 'turn' || (live && this.spec(screen)?.card !== undefined);
+  }
+
+  private newest({ screen, item }: Showing): ScreenItem<unknown> | undefined {
     return this.itemsOf(screen).find(({ id }) => id === item.id);
   }
 
@@ -314,28 +325,40 @@ export class Show {
       .map(({ id, screen, most }) => ({ id, screen, most: most ?? defaultMost }));
     const turn = this.line.next(entries, ({ screen }) => this.itemsOf(screen), now);
     if (!turn) {
-      this.begin({ kind: 'idle', screen: '', entry: null, urgent: false, item: idleItem, seconds: 2 }, now);
+      this.begin(
+        { kind: 'idle', screen: '', entry: null, urgent: false, live: false, item: idleItem, seconds: 2 },
+        now,
+      );
       return;
     }
     const entry = playlist.find(({ id }) => id === turn.entry);
     const seconds = entry?.seconds ?? turn.item.seconds ?? this.spec(turn.screen)?.seconds ?? display.seconds;
     this.begin(
-      { kind: 'turn', screen: turn.screen, entry: turn.entry, urgent: false, item: turn.item, seconds },
+      {
+        kind: 'turn',
+        screen: turn.screen,
+        entry: turn.entry,
+        urgent: false,
+        live: true,
+        item: turn.item,
+        seconds,
+      },
       now,
     );
   }
 
   private begin(
-    next: Pick<Showing, 'kind' | 'screen' | 'entry' | 'urgent' | 'item' | 'seconds'>,
+    next: Pick<Showing, 'kind' | 'screen' | 'entry' | 'urgent' | 'live' | 'item' | 'seconds'>,
     now: number,
   ): void {
     const { current, content } = this;
     const same = current?.kind === 'idle' && next.kind === 'idle';
     if (content && !same) this.leaving = { from: content, at: now, ...this.transition(now) };
-    const { kind, screen, entry, urgent, item, seconds } = next;
+    const { kind, screen, entry, urgent, live, item, seconds } = next;
     const began = same ? current.began : now;
-    this.current = { kind, screen, entry, urgent, item, seconds, began, until: now + seconds * 1000 };
+    this.current = { kind, screen, entry, urgent, live, item, seconds, began, until: now + seconds * 1000 };
     this.refreshedAt = now;
+    this.staleAt = Number.POSITIVE_INFINITY;
   }
 
   private isOver(showing: Showing, now: number): boolean {
@@ -409,9 +432,10 @@ export class Show {
   }
 
   private refresh(showing: Showing, now: number): void {
-    if (showing.kind !== 'turn' || now - this.refreshedAt < 1000) return;
+    if (!this.follows(showing) || (now - this.refreshedAt < 1000 && now < this.staleAt)) return;
     this.refreshedAt = now;
-    const item = this.itemsOf(showing.screen).find(({ id }) => id === showing.item.id);
+    this.staleAt = Number.POSITIVE_INFINITY;
+    const item = this.newest(showing);
     if (item) showing.item = item;
     else if (this.spec(showing.screen)?.card) showing.until = now;
   }
@@ -429,14 +453,15 @@ export class Show {
       );
       card = data;
       if (error) this.explain(screen, id, error);
-      else this.explained.delete(screen);
     } catch (cause) {
       this.cardless.set(screen, now + restMs);
       const message = `${id}: ${messageOf(cause)} The page is streamed for 10 minutes.`;
       this.context.log(pluginOf(screen), 'error', message);
       return undefined;
     }
-    if (!card || card.until - now < handoverMs) return undefined;
+    if (!card || card.until <= now) return undefined;
+    this.staleAt = card.until;
+    this.explained.delete(screen);
     const { text, accent, second, soft } = theme;
     return {
       card,

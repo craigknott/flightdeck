@@ -273,6 +273,7 @@ describe('a page that the wall draws itself', () => {
     access.approveWall(other, 'Attic', null);
     const { wall: able } = join({ caps: ['card'] });
     const { wall: older } = join({ id: other });
+    hub.answer(hub.audience);
     hub.showCard(clockCard());
     hub.show(plainPicture(1));
     vi.advanceTimersByTime(100);
@@ -309,6 +310,7 @@ describe('a page that the wall draws itself', () => {
     const { access, hub, join } = setUp();
     access.approveWall(id, 'Hall', null);
     const { wall, link } = join({ caps: ['card'] });
+    hub.answer(hub.audience);
     vi.advanceTimersByTime(1000);
     wall.slow = true;
     hub.show(plainPicture(1));
@@ -328,6 +330,7 @@ describe('a page that the wall draws itself', () => {
     const { access, hub, join } = setUp();
     access.approveWall(id, 'Hall', null);
     const { wall, link } = join({ caps: ['card'] });
+    hub.answer(hub.audience);
     vi.advanceTimersByTime(1000);
     wall.slow = true;
     hub.show(plainPicture(1));
@@ -376,10 +379,38 @@ describe('a page that the wall draws itself', () => {
     expect(second.wall.picture).toEqual(Buffer.from(plainPicture(3)));
   });
 
+  it.each([
+    ['as a card', 'P'],
+    ['as a picture', 'F'],
+  ])('is the first thing that walls see that arrive together, %s', (_way, letter) => {
+    const { access, hub, join } = setUp();
+    access.approveWall(id, 'Hall', null);
+    access.approveWall(other, 'Attic', null);
+    access.approveWall('aabbcc', 'Shed', null);
+    hub.show(plainPicture(1));
+    const older = join({ id: 'aabbcc' });
+    expect(older.wall.picture).toEqual(Buffer.from(plainPicture(1)));
+    const walls = [id, other].map((each) => join({ id: each, caps: ['card'] }).wall);
+    hub.show(plainPicture(2));
+    vi.advanceTimersByTime(100);
+    hub.answer(hub.audience);
+    walls.push(join({ caps: ['card'] }).wall);
+    if (letter === 'P') hub.showCard(clockCard());
+    hub.show(plainPicture(3));
+    vi.advanceTimersByTime(100);
+    for (const wall of walls.slice(1)) {
+      expect(wall.heard.map(({ kind }) => kind).filter((kind) => 'FRP'.includes(kind))).toEqual([letter]);
+      if (letter === 'F') expect(wall.picture).toEqual(Buffer.from(plainPicture(3)));
+    }
+    expect(older.wall.picture).toEqual(Buffer.from(plainPicture(3)));
+    expect(hub.isStarved).toBe(false);
+  });
+
   it('shows the picture at once when its wall connects again before the old link is gone', () => {
     const { access, hub, join } = setUp();
     access.approveWall(id, 'Hall', null);
     join({ caps: ['card'] });
+    hub.answer(hub.audience);
     hub.showCard(null);
     hub.show(plainPicture(1));
     const { wall } = join({ caps: ['card'] });
@@ -409,6 +440,28 @@ describe('a page that the wall draws itself', () => {
         .map((body) => body.readUInt32LE(0)),
     ).toEqual([told]);
     hub.stop();
+  });
+
+  it('tells an old wall that was just approved the time of its approval', () => {
+    const { access, hub, join } = setUp();
+    const { wall, link } = join();
+    vi.advanceTimersByTime(1000);
+    wall.slow = true;
+    hub.dismiss('ffffff');
+    link.show(plainPicture(4));
+    access.approveWall(id, 'Hall', '192.168.7.20');
+    const told = Math.floor(Date.now() / 1000);
+    vi.advanceTimersByTime(2000);
+    const before = wall.of('T').length;
+    wall.slow = false;
+    link.drained();
+    vi.advanceTimersByTime(100);
+    expect(
+      wall
+        .of('T')
+        .slice(before)
+        .map((body) => body.readUInt32LE(0)),
+    ).toEqual([told]);
   });
 
   it('reaches a wall that signs its stream as messages with one tag each', () => {

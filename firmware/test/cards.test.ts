@@ -4,6 +4,7 @@ import type { WallCard } from '../../packages/engine/src/index.ts';
 import { PictureLink, taggedPipe } from '../../packages/server/src/link.ts';
 import {
   cardMessage,
+  lightMessage,
   offerMessage,
   pictureMessage,
   proofMessage,
@@ -371,12 +372,45 @@ describe('cards on the wall', () => {
       .bytes(0, cardMessage(weatherCard({ until: start + 6000 })))
       .look(5000)
       .bytes(5000, timeMessage(start + 5000, zone))
-      .look(6000)
-      .bytes(7000, whole(plainPicture(7)))
-      .look(7000);
+      .look(7999)
+      .look(8000)
+      .bytes(9000, whole(plainPicture(7)))
+      .look(9000);
     const seen = wall.play(script);
-    expect(seen.map(({ source }) => source)).toEqual(['server', 'wall', 'server']);
-    expect(seen[2]?.panel.equals(plainPicture(7))).toBe(true);
+    expect(seen.map(({ source }) => source)).toEqual(['server', 'server', 'wall', 'server']);
+    expect(seen[3]?.panel.equals(plainPicture(7))).toBe(true);
+  });
+
+  it.each([
+    ['a card', (at: number) => cardMessage(weatherCard({ until: start + at + 60_000, temperature: 3 }))],
+    ['a picture', () => whole(plainPicture(7))],
+  ])('goes from a card that ran out straight to %s when the server is a moment late', (_what, next) => {
+    for (const late of [0, 40, 900, 1900]) {
+      const at = 6000 + late;
+      const script = new Script()
+        .open(0)
+        .bytes(
+          0,
+          Buffer.concat([timeMessage(start, zone), cardMessage(weatherCard({ until: start + 6000 }))]),
+        );
+      const times = Array.from({ length: 40 }, (_, index) => 5000 + index * 100);
+      for (const time of times) {
+        if (time > at && time - 100 <= at) script.bytes(at, next(at));
+        script.look(time);
+      }
+      const seen = wall.play(script);
+      expect(seen.every(({ source, linked }) => source === 'server' && linked)).toBe(true);
+      expect(seen.at(-1)?.panel.equals(seen[0]?.panel ?? Buffer.alloc(0))).toBe(false);
+    }
+  });
+
+  it('takes a card down on its last second once the link is gone', () => {
+    const lead = Buffer.concat([timeMessage(start, zone), cardMessage(weatherCard({ until: start + 6000 }))]);
+    const script = () => new Script().open(0).bytes(0, lead);
+    const early = wall.play(script().cut(5000).look(5999).look(6000));
+    expect(early.map(({ source }) => source)).toEqual(['server', 'wall']);
+    const late = wall.play(script().look(7000).cut(7000).look(7000));
+    expect(late.map(({ source }) => source)).toEqual(['server', 'wall']);
   });
 
   it('gives up on a picture that stops halfway, and never goes back to weather that ran out', () => {
@@ -385,9 +419,9 @@ describe('cards on the wall', () => {
       .open(0)
       .bytes(0, Buffer.concat([timeMessage(start, zone), cardMessage(card)]))
       .bytes(5000, whole(plainPicture(7)).subarray(0, 600))
-      .look(5999)
-      .look(6000)
-      .look(6010)
+      .look(7999)
+      .look(8000)
+      .look(8010)
       .look(20_000);
     const seen = wall.play(script);
     expect(seen.map(({ source }) => source)).toEqual(['server', 'server', 'wall', 'wall']);
@@ -411,10 +445,37 @@ describe('cards on the wall', () => {
       }
       const seen = wall.play(script);
       const own = times.filter((_, index) => seen[index]?.source === 'wall');
-      expect(own[0]).toBeLessThanOrEqual(6500);
+      expect(own[0]).toBeLessThanOrEqual(8500);
       expect(own).toHaveLength(times.length - times.indexOf(own[0] ?? 0));
     },
   );
+
+  it.each([
+    ['F', false],
+    ['R', true],
+  ])('gives up on a signed picture (%s) whose tag never came whole', (letter, packed) => {
+    const parts: Buffer[] = [];
+    const raw = { write: (data: Uint8Array) => parts.push(Buffer.from(data)) > 0, close: () => undefined };
+    const pipe = taggedPipe(raw, wallSession.session);
+    raw.write(proofMessage(wallSession.proof));
+    pipe.write(timeMessage(start, zone));
+    pipe.write(cardMessage(weatherCard({ until: start + 6000 })));
+    const lead = Buffer.concat(parts.splice(0));
+    const link = new PictureLink(pipe, { gap: 0, packed });
+    link.show(plainPicture(7));
+    link.end();
+    const picture = Buffer.concat(parts);
+    expect(picture.toString('latin1', 0, 1)).toBe(letter);
+    for (const missing of [19, 12, 1]) {
+      const script = new Script().open(0).bytes(0, lead).bytes(5000, picture.subarray(0, -missing));
+      const [before, ...after] = wall.play(script.look(7999).look(8000).look(8010).look(9000), true);
+      expect(before).toMatchObject({ source: 'server', linked: true });
+      expect(after.map(({ source }) => source)).toEqual(['server', 'wall', 'wall']);
+      const cut = new Script().open(0).bytes(0, lead).bytes(5000, picture.subarray(0, -missing));
+      const gone = wall.play(cut.cut(5500).look(5999).look(6000).look(6010), true);
+      expect(gone.map(({ source }) => source)).toEqual(['server', 'wall', 'wall']);
+    }
+  });
 
   it.each([false, true])('takes a slow picture after a card that ran out (paired: %s)', (paired) => {
     const parts: Buffer[] = [];
@@ -426,11 +487,11 @@ describe('cards on the wall', () => {
     const lead = Buffer.concat(parts.splice(0));
     pipe.write(whole(plainPicture(7)));
     const picture = Buffer.concat(parts);
-    const script = new Script().open(0).bytes(0, lead).look(6000);
+    const script = new Script().open(0).bytes(0, lead).look(8000);
     const cuts = [0, 2000, 4000, 6000, 8000, 10_000, 12_000, 14_000, 16_000, paired ? 16_395 : 16_394];
     cuts.forEach((from, part) => {
-      script.bytes(7000 + part * 1500, picture.subarray(from, cuts[part + 1]));
-      script.look(7000 + part * 1500);
+      script.bytes(9000 + part * 1500, picture.subarray(from, cuts[part + 1]));
+      script.look(9000 + part * 1500);
     });
     const seen = wall.play(script, paired);
     expect(seen.map(({ source }) => source)).toEqual([...Array.from({ length: 10 }, () => 'wall'), 'server']);
@@ -534,6 +595,25 @@ describe('cards on the wall', () => {
     },
   );
 
+  it.each([0, 2 ** 32 - 30_000])(
+    'does not run backwards when the time comes late on two connections (from %i ms)',
+    (from) => {
+      const at = (time: number) => (from + time) % 2 ** 32;
+      const script = new Script()
+        .open(from)
+        .bytes(from, timeMessage(start, zone))
+        .bytes(at(8000), timeMessage(start + 5000, zone))
+        .look(at(8000))
+        .cut(at(9000))
+        .open(at(60_000))
+        .look(at(62_000))
+        .bytes(at(63_000), timeMessage(start + 60_000, zone))
+        .look(at(63_000));
+      const epochs = wall.play(script).map(({ epoch }) => epoch - start / 1000);
+      expect(epochs).toEqual([8, 62, 63]);
+    },
+  );
+
   it.each([2500, 9000, 14_000])(
     'neither runs backwards nor brings old weather back when one time message is %i ms late',
     (late) => {
@@ -543,13 +623,15 @@ describe('cards on the wall', () => {
         .bytes(0, cardMessage(weatherCard({ until: start + 6000 })));
       const times = Array.from({ length: 80 }, (_, index) => index * 250);
       for (const time of times) {
+        if (time === 10_000) script.bytes(time, lightMessage(70));
         if (time === 5000 + late) script.bytes(time, timeMessage(start + 5000, zone));
         script.look(time);
       }
       const seen = wall.play(script);
+      expect(seen.every(({ linked }) => linked)).toBe(true);
       expect(seen.map(({ epoch }) => epoch)).toEqual(times.map((time) => Math.floor((start + time) / 1000)));
       expect(seen.map(({ source }) => source)).toEqual(
-        times.map((time) => (time < 6000 ? 'server' : 'wall')),
+        times.map((time) => (time < 8000 ? 'server' : 'wall')),
       );
     },
   );

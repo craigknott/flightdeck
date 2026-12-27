@@ -117,6 +117,7 @@ export interface EngineState {
 }
 
 export interface EngineEvents {
+  audience: [audience: Audience];
   card: [card: WallCard | null];
   frame: [picture: Uint8Array];
   state: [state: EngineState];
@@ -284,6 +285,7 @@ export class Engine extends EventEmitter<EngineEvents> {
   setAudience(audience: Audience): void {
     this.last = undefined;
     this.audience = audience;
+    this.emit('audience', audience);
   }
 
   picture(): Uint8Array {
@@ -336,7 +338,7 @@ export class Engine extends EventEmitter<EngineEvents> {
     const item: ScreenItem<unknown> | undefined =
       found ?? (sample && { id: `sample-${options.sample ?? 0}`, data: sample.data });
     if (!item) throw new InputError(`"${spec.name}" has nothing to show.`);
-    show.ask(screen, item, options.seconds, this.clock());
+    show.ask(screen, item, found !== undefined, options.seconds, this.clock());
     this.changed();
   }
 

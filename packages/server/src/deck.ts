@@ -342,6 +342,7 @@ export class Deck extends EventEmitter<DeckEvents> {
   }
 
   async start(): Promise<void> {
+    this.host.on('audience', (audience) => this.hub.answer(audience));
     this.host.on('card', (card) => {
       this.onCard = card !== null;
       this.lastFrame = undefined;
