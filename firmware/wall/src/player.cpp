@@ -34,18 +34,17 @@ bool Player::ranOut(uint32_t until, uint32_t now, bool linked) const {
 
 uint32_t Player::cardLeft(uint32_t now) const {
   uint32_t t = epoch(now);
-  if (feed.waiting() && knows) return 0;
-  return !shows ? UINT32_MAX : ends > t ? ends - t : 0;
+  return !expires ? UINT32_MAX : ends > t ? ends - t : 0;
 }
 
 Player::View Player::look(uint32_t now, bool linked, bool quiet) {
-  if (feed.pictures != pictures) shows = own = false;
+  if (feed.pictures != pictures) expires = own = false;
   pictures = feed.pictures;
   uint32_t until = feed.card.until;
-  bool over = feed.local && ranOut(until, now, linked), late = feed.gotCard && ranOut(until, now, false);
+  bool over = feed.local && ranOut(until, now, linked), late = feed.waiting() && ranOut(until, now, false);
   if (feed.local && !knows) { feed.gotCard = true; return AWAY; }
   if (feed.local && !over && !late) {
-    shows = true; own = false; ends = until;
+    expires = true; own = false; ends = until;
     uint32_t t = local(now), page = feed.card.kind != Card::TIME ? 0 : feed.card.seconds ? t : t / 60;
     if (feed.gotCard || page != drawn) {
       feed.gotCard = false;
@@ -55,8 +54,9 @@ Player::View Player::look(uint32_t now, bool linked, bool quiet) {
     }
     return SERVED;
   }
-  if (!feed.painting() && (over || (shows && ranOut(ends, now, linked)))) { feed.drop(); own = true; }
+  if (!expires && !own && (feed.local || feed.replacing()) && ranOut(until, now, false)) { expires = true; ends = epoch(now); }
+  if (!feed.painting() && (over || (expires && ranOut(ends, now, linked)))) { feed.drop(); own = true; }
   if (!quiet && (!own || feed.painting())) return SAME;
-  shows = false;
+  expires = false;
   return AWAY;
 }

@@ -550,6 +550,63 @@ describe('cards on the wall', () => {
     expect(seen.map(({ source }) => source)).toEqual(['server', 'server', 'wall']);
   });
 
+  it.each([false, true])(
+    'gives up on a picture that stops halfway after a card that came too late (paired: %s)',
+    (paired) => {
+      const parts: Buffer[] = [];
+      const raw = { write: (data: Uint8Array) => parts.push(Buffer.from(data)) > 0, close: () => undefined };
+      const pipe = paired ? taggedPipe(raw, wallSession.session) : raw;
+      if (paired) raw.write(proofMessage(wallSession.proof));
+      pipe.write(timeMessage(start, zone));
+      pipe.write(whole(plainPicture(7)));
+      const lead = Buffer.concat(parts.splice(0));
+      pipe.write(cardMessage(weatherCard({ until: start + 2000 })));
+      const late = Buffer.concat(parts.splice(0));
+      pipe.write(whole(plainPicture(8)));
+      const half = Buffer.concat(parts).subarray(0, 600);
+      for (const pause of [0, 500]) {
+        const script = new Script().open(0).bytes(0, lead).server(1000, 'stay silent');
+        if (pause)
+          script
+            .bytes(2010, late)
+            .look(2010)
+            .bytes(2010 + pause, half);
+        else script.bytes(2010, Buffer.concat([late, half])).look(2010);
+        script.look(3100).look(3990).look(4000).look(4010).server(4010, 'answer');
+        const seen = wall.play(script.look(20_000).look(24_000), paired);
+        expect(seen.slice(0, 5).map(({ source }) => source)).toEqual([
+          ...Array.from({ length: 4 - 1 }, () => 'server'),
+          'server',
+          'wall',
+        ]);
+        expect(seen[2]?.panel.equals(plainPicture(7))).toBe(true);
+        expect([seen[2]?.linked, seen[3]?.linked]).toEqual([true, false]);
+        expect(seen.at(-1)?.opens).toBe(2);
+      }
+    },
+  );
+
+  it.each([
+    ['the page before it', undefined, 0],
+    ['its own clock', cardMessage(weatherCard({ until: start + 1000, words: 'Before' })), 0],
+    ['its own clock and the picture is slow', cardMessage(weatherCard({ until: start + 1000 })), 3000],
+  ])('keeps its connection when a break ends while it shows %s', (_what, before, slow) => {
+    const lead = Buffer.concat([timeMessage(start, zone), before ?? whole(plainPicture(7))]);
+    const next = whole(plainPicture(8));
+    const missed = cardMessage(weatherCard({ until: start + 3000, words: 'Missed' }));
+    const script = new Script()
+      .open(0)
+      .bytes(0, lead)
+      .look(7900)
+      .bytes(8000, Buffer.concat([missed, next.subarray(0, 600)]))
+      .look(8000);
+    for (let at = 8010; at < 8050 + slow; at += 10) script.look(at);
+    const seen = wall.play(script.bytes(8050 + slow, next.subarray(600)).look(8050 + slow));
+    expect(seen[0]?.source).toBe(before ? 'wall' : 'server');
+    expect(seen.every(({ linked }) => linked)).toBe(true);
+    expect(seen.at(-1)?.panel.equals(plainPicture(8))).toBe(true);
+  });
+
   it('connects again after a picture took the place of a card that came too late', () => {
     const lead = Buffer.concat([timeMessage(start, zone), whole(plainPicture(7))]);
     const script = new Script()

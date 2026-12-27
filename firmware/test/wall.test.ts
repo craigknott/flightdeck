@@ -1001,7 +1001,11 @@ describe('what the wall decides by itself', () => {
   it('starts nothing that could keep it busy past the end of the card it draws', () => {
     const lefts = ['0', '1', '2', '13', '14', '52', '53', '4294967295'];
     const from = (least: number) => lefts.map((left) => `${left} ${Number(left) >= least ? 1 : 0}`);
-    expect(rows('call')).toEqual(from(2));
+    const longest = (left: string, held: number) =>
+      Number(left) > 1 ? 1000 : left === '1' && held > 5000 ? 500 : 0;
+    expect(rows('call')).toEqual(
+      lefts.flatMap((left) => [0, 5000, 5001].map((held) => `${left} ${held} ${longest(left, held)}`)),
+    );
     expect(rows('dial')).toEqual(from(14));
     const seeks = rows('seek').filter((line) => line.startsWith('6 111 '));
     expect(seeks).toEqual(from(53).map((end) => `6 111 ${end}`));

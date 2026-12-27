@@ -34,7 +34,7 @@ static Player player(canvas, feed);
 static WiFiClient server;
 static Mode mode;
 static Why why;
-static uint32_t since, lastData, lastGood, lastWord, lastTry, lastWifi, lastTold, noteAt, noteFor;
+static uint32_t since, lastData, lastGood, lastWord, lastRoom, lastTry, lastWifi, lastTold, noteAt, noteFor;
 static Phone shown = NOBODY;                 // what the setup screen says about a phone
 static bool phoneLeft = false;
 static bool fromServer = false;              // the picture on the wall came from the server
@@ -231,23 +231,23 @@ static bool sign(char* path, size_t room) {
 }
 
 // How the wall is doing: signal, free memory and the least there ever was. On its own connection, because the feed only goes one way.
-static void tellServer() {
+static void tellServer(int ms) {
   char path[SIGNED_MOST];
   int n = snprintf(path, sizeof path, "/alive?id=%06x&rssi=%d&heap=%u&low=%u&blk=%u&ch=%d&rc=%u&dr=%d&up=%u", wallId(), (int)WiFi.RSSI(), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getMaxAllocHeap(), (int)WiFi.channel(), (unsigned)rejoins, (int)reason, (unsigned)(millis() / 1000));
   char films[sizeof toldFilms];
   snprintf(films, sizeof films, "%s", shelfList());
   if (offeredShelves) snprintf(path + n, sizeof path - n, "&slow=%u&film=%s", (unsigned)slowest, films);
-  if (!sign(path, sizeof path) || netGet(serving, path, nullptr, 0, 1000) != 200) return;
+  if (!sign(path, sizeof path) || netGet(serving, path, nullptr, 0, ms) != 200) return;
   memcpy(toldFilms, films, sizeof films);
   unsureFilms = false;
   slowest = 0;
 }
 
-static void tellButton(Press p) {
+static void tellButton(Press p, int ms) {
   if (!signedIn || !feed.proven) return;
   char path[SIGNED_MOST];
   snprintf(path, sizeof path, "/button?id=%06x&e=%d", wallId(), p == DOUBLE_PRESS ? 2 : 1);
-  if (sign(path, sizeof path)) netGet(serving, path, nullptr, 0, 1000);
+  if (sign(path, sizeof path)) netGet(serving, path, nullptr, 0, ms);
 }
 
 static Trouble openFeed(const String& address) {
@@ -284,7 +284,7 @@ static Trouble openFeed(const String& address) {
   offeredShelves = offers; unsureFilms = false;
   askedKey = keyed || updateState() == SETTLED;
   if (keyed) { feed.expect(proof, session); memcpy(sessionKey, session, KEY_BYTES); }
-  lastData = lastWord = opened = millis(); lastTold = 0;
+  lastData = lastWord = lastRoom = opened = millis(); lastTold = 0;
   startsTold = false;
   return FINE;
 }
@@ -378,7 +378,7 @@ static void failedLoad(uint32_t now) {
   lastLoad = now ? now : 1;
 }
 
-static void carryFilm(uint32_t now, uint8_t* buf, size_t room) {
+static void carryFilm(uint32_t now, uint8_t* buf, size_t room, int ms) {
   if (feed.gotFilm) {
     feed.gotFilm = false;
     stopCarrying();
@@ -388,11 +388,11 @@ static void carryFilm(uint32_t now, uint8_t* buf, size_t room) {
   if (!carrying) {
     if (shelfFind(filmId(feed.filmHash))) { feed.filmSize = 0; return; }
     bool resting = lastLoad && now - lastLoad < MINUTE;
-    if (resting || !mayCall(player.cardLeft(now)) || feed.next.id != feed.worn.id || feed.filmSize > FILM_MOST || !allowance.left) return;
+    if (resting || !ms || feed.next.id != feed.worn.id || feed.filmSize > FILM_MOST || !allowance.left) return;
     char path[SIGNED_MOST];
     long length = -1;
     snprintf(path, sizeof path, "/film?id=%06x&f=%08x", wallId(), (unsigned)filmId(feed.filmHash));
-    int code = sign(path, sizeof path) ? netOpen(carrier, serving, path, 1500, &length) : -1;
+    int code = sign(path, sizeof path) ? netOpen(carrier, serving, path, ms, &length) : -1;
     if (code != 200 || length != (long)feed.filmSize || !allowance.take() || !shelfBegin(feed.filmHash, feed.filmSize, lastWorn)) {
       carrier.stop();
       failedLoad(now);
@@ -486,14 +486,16 @@ static void runLive() {
       if (mayEnrol(storeKey(unused), updateState(), serving == saved.server) && storeKeySet(feed.key)) { keepServer(); dropFeed(); lastTry = 0; return; }
     }
     if (player.overdue(now)) { dropFeed(); lastTry = 0; return; }
-    bool calls = mayCall(player.cardLeft(now));
-    if (pressed != NO_PRESS && calls) { tellButton(pressed); pressed = NO_PRESS; return; }
+    uint32_t left = player.cardLeft(now);
+    if (left > 1) lastRoom = now;
+    int ms = callTime(left, now - lastRoom);
+    if (pressed != NO_PRESS && ms) { tellButton(pressed, ms); pressed = NO_PRESS; return; }
     Link link = linkStep(signedIn, feed.proven, now - lastData, now - opened, now - lastWord);
     if (link != LINK_STAYS) { if (link == LINK_UNPROVEN && serving == saved.server) trouble = UNPAIRED; dropFeed(); return; }
     bool news = offeredShelves && (unsureFilms || strcmp(toldFilms, shelfList()));
     bool due = lastTold ? now - lastTold > (news ? 5000 : 5 * MINUTE) : now - opened > 3000;
-    if (calls && mayReport(link, signedIn, feed.proven, !n, due)) { lastTold = now ? now : 1; tellServer(); return; }
-    if (!n) carryFilm(now, buf, sizeof buf);
+    if (ms && mayReport(link, signedIn, feed.proven, !n, due)) { lastTold = now ? now : 1; tellServer(ms); return; }
+    if (!n) carryFilm(now, buf, sizeof buf, ms);
     if (!n) delay(2);
     return;
   }

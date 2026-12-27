@@ -522,14 +522,54 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       home.hub.showCard(card);
       const wall = await boot(true);
       await pass(wall, 5 * second, 100);
-      await pass(wall, card.card.until - clock, 100);
+      await pass(wall, card.card.until - 900 - clock, 100);
       await press(wall, 1);
-      await pass(wall, 300, 100);
+      await pass(wall, 1200, 100);
       expect(presses).toEqual([]);
-      home.hub.showCard(page(10 * minute));
-      await pass(wall, second, 100);
+      const next = weatherCard({ until: clock + 10 * minute });
+      home.hub.showCard(next);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      while (presses.length === 0 && clock < card.card.until + 2 * second) await pass(wall, 100, 100);
       expect(presses).toEqual([1]);
+      expect(wall.state.panel).toBe(drawn(next, clock));
+      expect(clock).toBeLessThan(card.card.until + 2 * second);
     });
+
+    it.each(['answers', 'says nothing'])(
+      'reports, tells about a press, and shows no page too long while each lasts one second and the server %s',
+      async (does) => {
+        paired(home, home.address);
+        const presses: number[] = [];
+        home.hub.on('button', (_wall, count) => presses.push(count));
+        clock += second - (clock % second);
+        const wall = await boot(true);
+        if (does === 'says nothing') {
+          home.hub.showCard(page(minute));
+          await pass(wall, second, 100);
+          wall.order(`cut ${home.address} silent`);
+        }
+        const ends = new Map<string, number>();
+        const longest: number[] = [];
+        for (let turn = 0; turn < 25; turn += 1) {
+          const until = clock - (clock % second) + second;
+          const card = weatherCard({ until, words: `Turn ${turn}` });
+          home.hub.showCard(card);
+          await new Promise((resolve) => setTimeout(resolve, 80));
+          ends.set(drawn(card, clock), until);
+          if (turn === 3) wall.order('button down');
+          for (let step = 0; step < 10; step += 1) {
+            await pass(wall, 100, 100);
+            if (turn === 3 && step === 1) wall.order('button up');
+            if (turn > 2) longest.push(clock - (ends.get(wall.state.panel) ?? 0));
+          }
+        }
+        expect(Math.max(...longest)).toBeLessThanOrEqual(3 * second);
+        expect(streams()).toHaveLength(1);
+        if (does === 'says nothing') return;
+        expect(presses).toEqual([1]);
+        expect(wires.paths()).toContain('/alive 200');
+      },
+    );
 
     it('gives the page up to say that the server no longer knows the wall', async () => {
       paired(home, home.address);

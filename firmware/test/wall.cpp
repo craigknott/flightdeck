@@ -215,11 +215,11 @@ int main(int count, char** words) {
     std::fwrite(lamps, 1, sizeof lamps, out);
     const Card& card = feed.card;
     std::printf(
-        "{\"source\":\"%s\",\"drawn\":%s,\"late\":%s,\"busy\":%s,\"opens\":%d,\"epoch\":%u,\"linked\":%s,\"proven\":%s,\"credits\":%d,\"asked\":\"%s\","
+        "{\"source\":\"%s\",\"drawn\":%s,\"late\":%s,\"replacing\":%s,\"busy\":%s,\"opens\":%d,\"epoch\":%u,\"linked\":%s,\"proven\":%s,\"credits\":%d,\"asked\":\"%s\","
         "\"films\":\"%s\",\"fetched\":%d,\"frame\":%d,\"card\":{\"kind\":%d,\"until\":%u,\"colors\":[%d,%d,%d,%d],\"hour12\":%s,\"seconds\":%s,\"look\":%d,"
         "\"degrees\":[%d,%d,%d,%d],\"feels\":%s,\"range\":%s,\"left\":\"%s\",\"right\":\"%s\"}}\n",
         fromServer ? "server" : "wall", fromServer && feed.local && !feed.gotCard ? "true" : "false",
-        feed.waiting() ? "true" : "false", stuck ? "true" : "false", opens,
+        feed.waiting() ? "true" : "false", feed.replacing() ? "true" : "false", stuck ? "true" : "false", opens,
         player.epoch(clockNow), line.open ? "true" : "false",
         feed.proven ? "true" : "false", credits, line.asked.c_str(), shelfList(), fetched, dress.film ? dress.frame : -1, card.kind, card.until, card.text, card.accent,
         card.second, card.soft, card.hour12 ? "true" : "false", card.seconds ? "true" : "false", card.look,
