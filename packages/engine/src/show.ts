@@ -218,6 +218,7 @@ export class Show {
       const dim = state.brightness < dimmestBackground;
       const wears: Wears = !spec ? 'none' : dim ? 'decoration' : 'theme';
       const card = audience.cards || worn ? this.card(current, theme.active, wears, now) : undefined;
+      if (now >= this.staleAt) continue;
       this.handedOver = card !== undefined;
       if (card && !audience.pictures) {
         this.recover(current.screen);
@@ -490,8 +491,9 @@ export class Show {
       this.context.log(pluginOf(screen), 'error', message);
       return undefined;
     }
-    if (!card || card.until <= now) return undefined;
-    this.staleAt = card.until;
+    if (!card) return undefined;
+    if (this.follows(showing) && this.refreshedAt < card.until) this.staleAt = card.until;
+    if (card.until <= now) return undefined;
     this.explained.delete(screen);
     const { text, accent, second, soft } = theme;
     return {

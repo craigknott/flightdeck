@@ -31,12 +31,19 @@ bool Player::ranOut(uint32_t now, bool linked) const {
   return knows && t >= until && t - until >= (linked ? HANDOVER : 0);
 }
 
+uint32_t Player::cardLeft(uint32_t now) const {
+  if (!feed.local || !knows) return UINT32_MAX;
+  uint32_t t = epoch(now), until = feed.card.until;
+  return until > t ? until - t : 0;
+}
+
 Player::View Player::look(uint32_t now, bool linked, bool quiet) {
   if (feed.local && ranOut(now, linked)) { feed.drop(); own = true; }
   else if (feed.local || feed.pictures != pictures) own = false;
   pictures = feed.pictures;
   if (!feed.local) return quiet || (own && !feed.painting()) ? AWAY : SAME;
   if (!knows) { feed.gotCard = true; return AWAY; }
+  if (feed.gotCard && ranOut(now, false)) return SAME;
   uint32_t t = local(now), page = feed.card.kind != Card::TIME ? 0 : feed.card.seconds ? t : t / 60;
   if (feed.gotCard || page != drawn) {
     feed.gotCard = false;

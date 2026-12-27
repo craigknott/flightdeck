@@ -547,6 +547,7 @@ describe('secrets', () => {
 
 describe('pages that the wall draws itself', () => {
   const cardsOnly = { pictures: false, cards: true };
+  const pictures = { pictures: true, cards: false };
   const both = { pictures: true, cards: true };
   const looks = makePlugin('look', (wall) => {
     const palette = { accent: [1, 2, 3] as const };
@@ -839,12 +840,17 @@ describe('pages that the wall draws itself', () => {
 
   function dayPlugin(turnOver: number, ends = Number.POSITIVE_INFINITY) {
     const clock = { now: () => 0 };
+    const reading = { takes: 0 };
     const facts = () => ({ day: clock.now() < turnOver ? 'MONDAY' : 'TUESDAY', until: turnOver });
     const plugin = makePlugin('face', (wall) => {
       wall.screen('clock', {
         ...wordScreen(() => []),
         samples: [{ name: 'Default', data: { day: 'SAMPLE', until: 0 } }],
-        items: () => (clock.now() < ends ? [{ id: 'now', data: facts() }] : []),
+        items: () => {
+          const found = clock.now() < ends ? [{ id: 'now', data: facts() }] : [];
+          built.clock.now += reading.takes;
+          return found;
+        },
         render: (canvas, { data }: Scene<ReturnType<typeof facts>>) =>
           void canvas.text(data.day, 2, 2, { color: '#ffffff' }),
         card: ({ data }: Scene<ReturnType<typeof facts>>) => ({
@@ -867,7 +873,7 @@ describe('pages that the wall draws itself', () => {
     built.engine.on('card', (card) =>
       heard.push(card?.card.kind === 'clock' ? card.card.weekday : 'no card'),
     );
-    return { ...built, heard };
+    return { ...built, heard, reading };
   }
   const ringing = alerting('bell');
 
@@ -879,6 +885,77 @@ describe('pages that the wall draws itself', () => {
     for (let time = 0.1; time < 120; time += 0.3) expect(at(time)).toHaveLength(0);
     expect(heard).toEqual(['no card', 'MONDAY', 'TUESDAY']);
     expect(showing(120)).toBe('asked face/clock now');
+  });
+
+  it.each([
+    ['somebody asks for them right before', cardsOnly],
+    ['the first wall that draws them arrives', pictures],
+  ])('are never those of the day before when %s', (_when, before) => {
+    const { engine, at, heard } = dayPlugin(start + 60_000);
+    engine.setAudience(before);
+    at(0);
+    if (before === pictures) {
+      engine.showNow('face/clock', { seconds: 300 });
+      at(59.1);
+    }
+    at(59.95);
+    if (before === cardsOnly) engine.showNow('face/clock', { seconds: 300 });
+    engine.setAudience(cardsOnly);
+    heard.length = 0;
+    expect(at(60)).toHaveLength(0);
+    expect(heard).toEqual(['TUESDAY']);
+  });
+
+  it('are never those of the day before when the day ends while their facts are read', () => {
+    const { engine, at, heard, reading, clock } = dayPlugin(start + 60_000);
+    engine.setAudience(cardsOnly);
+    at(0);
+    clock.now = start + 59_950;
+    reading.takes = 100;
+    engine.showNow('face/clock', { seconds: 300 });
+    reading.takes = 0;
+    heard.length = 0;
+    expect(at(60.1)).toHaveLength(0);
+    expect(heard).toEqual(['TUESDAY']);
+  });
+
+  it('end at once when they are asked for right before their facts are gone', () => {
+    const { engine, at, heard, showing, clock } = dayPlugin(start + 3_600_000, start + 60_000);
+    engine.setAudience(cardsOnly);
+    at(0);
+    heard.length = 0;
+    clock.now = start + 59_950;
+    engine.showNow('face/clock', { seconds: 300 });
+    expect(showing(60)).toBe('turn one/word a');
+    expect(heard).toEqual([]);
+  });
+
+  it('are pictures when they always say a time in the past, and are not asked for more often', () => {
+    let asked = 0;
+    const face = makePlugin('face', (wall) => {
+      wall.screen('clock', {
+        ...wordScreen(() => {
+          asked += 1;
+          return [{ id: 'now', data: 'server' }];
+        }),
+        card: () => ({
+          kind: 'clock',
+          until: start - 1000,
+          weekday: 'FRIDAY',
+          date: 'DEC 25',
+          hour12: true,
+          seconds: true,
+        }),
+      });
+    });
+    const { engine, at } = build([face], {
+      plugins: on('face'),
+      playlist: [entry('face/clock', { seconds: 100 })],
+      display: { theme: 'none' },
+    });
+    engine.setAudience(cardsOnly);
+    for (let time = 0; time < 10; time += 0.1) expect(asText(at(time))).toContain('#');
+    expect(asked).toBeLessThanOrEqual(12);
   });
 
   it('draw the new day at once for a viewer', () => {

@@ -983,18 +983,27 @@ describe('what the wall decides by itself', () => {
 
   it('looks for another server only with a key, after six misses or with no address, and not more often than it may', () => {
     const seeks = rows('seek');
-    expect(seeks).toHaveLength(40);
+    expect(seeks).toHaveLength(240);
     for (const line of seeks) {
-      const [misses = '', bits = '', seek = ''] = line.split(' ');
+      const [misses = '', bits = '', left = '', seek = ''] = line.split(' ');
       const [keyed, hasAddress, rested] = [...bits].map((bit) => bit === '1');
-      const expected = keyed === true && rested === true && (Number(misses) >= 6 || hasAddress !== true);
-      expect(`${misses} ${bits} ${seek}`).toBe(`${misses} ${bits} ${expected ? 1 : 0}`);
+      const wanted = Number(misses) >= 6 || hasAddress !== true;
+      const expected = keyed === true && rested === true && wanted && Number(left) > 52;
+      expect(`${misses} ${bits} ${left} ${seek}`).toBe(`${misses} ${bits} ${left} ${expected ? 1 : 0}`);
     }
-    expect(seeks).toContain('6 111 1');
-    expect(seeks).toContain('5 111 0');
-    expect(seeks).toContain('0 101 1');
-    expect(seeks).toContain('1000 011 0');
-    expect(seeks).toContain('6 110 0');
+    expect(seeks).toContain('6 111 4294967295 1');
+    expect(seeks).toContain('5 111 4294967295 0');
+    expect(seeks).toContain('0 101 4294967295 1');
+    expect(seeks).toContain('1000 011 4294967295 0');
+    expect(seeks).toContain('6 110 4294967295 0');
+  });
+
+  it('starts nothing that could keep it busy past the end of the card it draws', () => {
+    expect(rows('dial')).toEqual(['0 0', '13 0', '14 1', '52 1', '53 1', '4294967295 1']);
+    const seeks = rows('seek').filter((line) => line.startsWith('6 111 '));
+    expect(seeks).toEqual(
+      ['0 0', '13 0', '14 0', '52 0', '53 1', '4294967295 1'].map((end) => `6 111 ${end}`),
+    );
   });
 
   it('never reports on a link that it closes, whatever else is true', () => {

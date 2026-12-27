@@ -9,6 +9,7 @@ enum Trouble { FINE, UNREACHABLE, TOO_BUSY, REFUSED, UNPAIRED };
 
 constexpr uint32_t RECORD_BYTES = 32, RECORD_BLANK = 0xFFFFFFFFu, IMAGE_NEW = 0, IMAGE_PENDING = 1, IMAGE_INVALID = 3, IMAGE_ABORTED = 4, IMAGE_UNSET = 0xFFFFFFFFu;
 constexpr int MISSES_TO_SEEK = 6, MISSES_MOST = 1000;
+constexpr uint32_t DIAL_MOST = 13, SEEK_MOST = 52;
 
 inline uint32_t recordWord(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 
@@ -94,8 +95,10 @@ inline int missesUnproven(int misses, bool signedIn, bool proven) {
   return signedIn && !proven && misses < MISSES_MOST ? misses + 1 : misses;
 }
 
-inline bool shouldSeek(bool keyed, int misses, bool hasAddress, bool rested) {
-  return mayLook(keyed) && rested && (misses >= MISSES_TO_SEEK || !hasAddress);
+inline bool mayDial(uint32_t cardLeft) { return cardLeft > DIAL_MOST; }
+
+inline bool shouldSeek(bool keyed, int misses, bool hasAddress, bool rested, uint32_t cardLeft) {
+  return mayLook(keyed) && rested && cardLeft > SEEK_MOST && (misses >= MISSES_TO_SEEK || !hasAddress);
 }
 
 inline Trouble troubleFor(int code) {

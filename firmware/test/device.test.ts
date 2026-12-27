@@ -411,6 +411,39 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       expect(wall.left).toBeUndefined();
     });
 
+    it.each([
+      ['plain', false],
+      ['signed', true],
+    ])('takes the page down on time while its server is silent (%s link)', async (_link, isSigned) => {
+      if (isSigned) paired(home, home.address);
+      else {
+        plain();
+        home.access.approveWall(id, 'Office', null);
+      }
+      for (const left of [1300, 7900, 9100, 33_100, 36_100]) {
+        const card = page(40 * second - (clock % second));
+        home.hub.showCard(card);
+        const wall = await boot(true);
+        await pass(wall, 3 * second, 100);
+        const shown = drawn(card, clock);
+        expect(wall.state.panel).toBe(shown);
+        const ends = card.card.until;
+        await pass(wall, ends - clock - left, 100);
+        wall.order(`cut ${home.address} silent`);
+        home.hub.stop();
+        await pass(wall, left - 200, 100);
+        expect([left, wall.state.panel]).toEqual([left, drawn(card, clock)]);
+        await pass(wall, 1300, 100);
+        expect([left, wall.state.panel === shown]).toEqual([left, false]);
+        wall.order(`cut ${home.address} none`);
+        home.hub.start();
+        home.hub.showCard(page(10 * minute));
+        await pass(wall, 20 * second);
+        expect(first(home)).toMatchObject({ connected: true });
+        await wall.off();
+      }
+    });
+
     it('gives the page up to say that the server no longer knows the wall', async () => {
       paired(home, home.address);
       const card = page(60 * minute);

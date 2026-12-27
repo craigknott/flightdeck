@@ -156,6 +156,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   private picture: Uint8Array | undefined;
   private page: PlainPage | undefined;
   private card: Uint8Array | undefined;
+  private cardEnds = 0;
   private cardWears: Wears = 'none';
   private film: Film | undefined;
   private light: Light = { on: true, brightness: 70, alert: false };
@@ -367,6 +368,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   showCard(card: WallCard | null): void {
     const before = this.card;
     this.card = card ? cardMessage(card) : undefined;
+    this.cardEnds = card?.card.until ?? 0;
     const isSame = before !== undefined && this.card !== undefined && Buffer.compare(before, this.card) === 0;
     this.cardWears = card?.wears ?? 'none';
     this.picture = undefined;
@@ -553,8 +555,9 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
 
   private present(known: Known): void {
     const { link } = known;
-    if (this.card && this.draws(known)) this.playCard(known);
-    else if (this.wearing(known)) {
+    if (this.card && this.draws(known)) {
+      if (this.now() < this.cardEnds) this.playCard(known);
+    } else if (this.wearing(known)) {
       if (this.page) link?.show(this.page.picture, this.dressFor(known, this.page.wears));
     } else if (this.picture && this.getsPictures(known))
       link?.show(this.picture, this.dressFor(known, 'none'));

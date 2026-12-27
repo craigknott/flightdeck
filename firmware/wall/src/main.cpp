@@ -505,11 +505,12 @@ static void runLive() {
   if (quiet && !mayKeepPage(trouble, stranger)) feed.drop();
   showPage(now, false, quiet);
   if (quiet && !saved.proven && now - since > 2 * MINUTE) { enterSetup(NO_SERVER); return; }
-  if (WiFi.status() == WL_CONNECTED && (!lastTry || now - lastTry > 3000)) {
+  uint32_t left = player.cardLeft(now);
+  if (WiFi.status() == WL_CONNECTED && (!lastTry || now - lastTry > 3000) && mayDial(left)) {
     uint8_t unused[KEY_BYTES];
     bool keyed = storeKey(unused);
     bool found = false;
-    if (shouldSeek(keyed, misses, serving.length(), !lastSeek || millis() - lastSeek > 30000)) { found = seekServer(); lastSeek = millis() ? millis() : 1; }
+    if (shouldSeek(keyed, misses, serving.length(), !lastSeek || millis() - lastSeek > 30000, left)) { found = seekServer(); lastSeek = millis() ? millis() : 1; }
     if (!found) {
       trouble = serving.length() ? openFeed(serving) : UNREACHABLE;
       disowned = holdsNoKey(trouble, noKeyThere);

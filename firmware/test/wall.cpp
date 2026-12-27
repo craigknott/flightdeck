@@ -14,7 +14,11 @@ static uint32_t clockNow = 0;
 static bool near = true, joined = false, paired = false;
 static Line line = {false, false, "", ""};
 static uint16_t lamps[H][W];
-static int credits = 0;
+static int credits = 0, opens = 0;
+constexpr uint32_t DIAL_LONGEST = 12500, SEEK_LONGEST = 51500;
+enum Host { REFUSES, ANSWERS, SILENT };
+static Host host = REFUSES;
+static bool stuck = false;
 
 namespace bench {
 uint64_t now() { return clockNow; }
@@ -92,21 +96,33 @@ int32_t WiFiClass::channel() { return 6; }
 
 static int fetched = 0;
 
+static bool reaches(uint32_t patience) {
+  if (host == SILENT) {
+    clockNow += patience;
+    stuck = true;
+  }
+  return line.accepts || host == ANSWERS;
+}
+
 int netOpen(WiFiClient&, const String&, const char* path, int, long*) {
   if (std::strncmp(path, "/film", 5) == 0) {
     fetched++;
     return 0;
   }
-  if (!line.accepts) return 0;
+  if (!reaches(DIAL_LONGEST)) return 0;
   line = {false, true, "", path};
+  opens++;
   return 200;
 }
 int netGet(const String&, const char* path, String* body, size_t, int) {
-  if (!line.accepts && !line.open) return 0;
+  if (!line.open && !reaches(DIAL_LONGEST)) return 0;
   if (std::strncmp(path, "/challenge", 10) == 0 && body) *body = "0123456789abcdef0123456789abcdef";
   return 200;
 }
-int netFind(String*, void (*)()) { return 0; }
+int netFind(String*, void (*)()) {
+  reaches(SEEK_LONGEST - DIAL_LONGEST);
+  return 0;
+}
 
 bool panelStart() { return true; }
 void panelLight(int) {}
@@ -162,7 +178,8 @@ static uint32_t number(const unsigned char* at) {
 }
 
 int main(int count, char** words) {
-  if (count != 3) return 2;
+  if (count < 3) return 2;
+  bool live = count > 3;
   FILE* out = std::fopen(words[1], "wb");
   if (!out) return 2;
   paired = std::string(words[2]) == "paired";
@@ -172,7 +189,8 @@ int main(int count, char** words) {
   while (std::fread(head, 1, sizeof head, stdin) == sizeof head) {
     std::string bytes(number(head + 5), '\0');
     if (bytes.size() && std::fread(&bytes[0], 1, bytes.size(), stdin) != bytes.size()) return 2;
-    clockNow = number(head);
+    bool busy = stuck = stuck && static_cast<int32_t>(number(head) - clockNow) < 0;
+    if (!busy) clockNow = number(head);
     switch (head[4]) {
       case 'O':
         line = {true, false, "", ""};
@@ -181,24 +199,32 @@ int main(int count, char** words) {
       case 'X': line.open = false; break;
       case 'N': near = bytes[0]; break;
       case 'H': hold(bytes); break;
+      case 'R': host = static_cast<Host>(bytes[0]); break;
       case 'B':
         if (line.open) line.coming += bytes;
         break;
     }
-    do loop();
-    while (line.coming.size());
+    if (!busy) {
+      do loop();
+      while (line.coming.size());
+    }
     if (head[4] != 'S') continue;
+    if (live) std::rewind(out);
     std::fwrite(lamps, 1, sizeof lamps, out);
     const Card& card = feed.card;
     std::printf(
-        "{\"source\":\"%s\",\"epoch\":%u,\"linked\":%s,\"proven\":%s,\"credits\":%d,\"asked\":\"%s\","
+        "{\"source\":\"%s\",\"drawn\":%s,\"late\":%s,\"busy\":%s,\"opens\":%d,\"epoch\":%u,\"linked\":%s,\"proven\":%s,\"credits\":%d,\"asked\":\"%s\","
         "\"films\":\"%s\",\"fetched\":%d,\"frame\":%d,\"card\":{\"kind\":%d,\"until\":%u,\"colors\":[%d,%d,%d,%d],\"hour12\":%s,\"seconds\":%s,\"look\":%d,"
         "\"degrees\":[%d,%d,%d,%d],\"feels\":%s,\"range\":%s,\"left\":\"%s\",\"right\":\"%s\"}}\n",
-        fromServer ? "server" : "wall", player.epoch(clockNow), line.open ? "true" : "false",
+        fromServer ? "server" : "wall", fromServer && feed.local && !feed.gotCard ? "true" : "false",
+        feed.local && feed.gotCard ? "true" : "false", busy ? "true" : "false", opens,
+        player.epoch(clockNow), line.open ? "true" : "false",
         feed.proven ? "true" : "false", credits, line.asked.c_str(), shelfList(), fetched, dress.film ? dress.frame : -1, card.kind, card.until, card.text, card.accent,
         card.second, card.soft, card.hour12 ? "true" : "false", card.seconds ? "true" : "false", card.look,
         card.degrees, card.feelsLike, card.high, card.low, card.feels ? "true" : "false",
         card.range ? "true" : "false", card.left, card.right);
+    std::fflush(out);
+    std::fflush(stdout);
   }
   std::fclose(out);
 }

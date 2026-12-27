@@ -255,6 +255,11 @@ pictures a second. Two pages have one: the digital clock and the weather now. Al
   when to take it down. A wall with a connection therefore gives the next page two seconds before it shows its own clock.
   When a picture is still on its way after that, the wall gives it up and connects again. The server ends the turn of such
   a page as soon as its plugin has nothing to show on it any more, also when somebody asked for the page.
+- **A card that arrives too late is never drawn.** The page that is up stays for those two seconds, and a wall that
+  already shows its own clock keeps it. The server does not send a card that ran out to a wall that connects.
+- **A wall starts nothing that could outlast its card.** One try to connect can keep the wall busy for up to 13 seconds,
+  and a search for another server for up to 52. When the card ends sooner than that, the wall first takes it down and
+  then tries. A wall that lost the server right before the end of a card can therefore come back up to 13 seconds later.
 - **A new wall waits for the first page that was drawn for it.** The engine says from which moment on it draws for walls
   that know cards. Until then such a wall gets no picture, because the same page may follow as a card.
 - **A card gives way to news.** When the server refuses the wall, says that it is busy, or no longer holds its key, or
@@ -385,6 +390,10 @@ One command, `pnpm verify`, runs everything that CI runs:
   its loads into the flash at every step;
 - a test that connects walls of four kinds and a dashboard to the engine, lets themes, pages, reports, restarts, and
   messages come in random order, and then checks what everybody sees;
+- a test that runs the real engine, the real wall server's hub, and the wall's main loop together, one tenth of a second
+  at a time, while links break, servers fall silent, messages come late, other walls and viewers come and go, and people
+  ask for pages. No wall may show a card past its end or a picture of a page that it draws itself, and a wall with a
+  connection must show the current page;
 - a test that runs the script of the wall's setup page against a stand-in page, network, and clock;
 - a browser test of the dashboard against a real server.
 
