@@ -139,13 +139,14 @@ int Feed::apply(uint8_t k, uint16_t size) {
     if (proven || size != 32 || !sameBytes(small, wanted, 32)) return -1;
     proven = true;
   }
-  if (k == 'T' && size == 8) { epoch = u32(small); zone = (int32_t)u32(small + 4); gotTime = true; }
+  if (k == 'T' && size == 8) { epoch = u32(small); zone = (int32_t)u32(small + 4); gotTime = true; return 1; }
   if (k == 'L' && size == 1) { light = small[0] > 100 ? 100 : small[0]; gotLight = true; }
   if (k == 'C' && size == 1) { style = small[0]; gotStyle = styled = true; }
   if (k == 'P' && size <= sizeof small && readCard(small, size, card)) {
     cards++;
     local = gotCard = true;
     covered = false;
+    return 1;
   }
   if (k == 'U' && size < sizeof offer && !locked) { memcpy(offer, small, size); offer[size] = 0; gotOffer = true; }
   if (k == 'K' && size == KEY_BYTES && !locked) { memcpy(key, small, KEY_BYTES); forget = false; gotKey = true; }

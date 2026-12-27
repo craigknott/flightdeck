@@ -252,10 +252,13 @@ pictures a second. Two pages have one: the digital clock and the weather now. Al
   when to take it down. A wall with a connection therefore gives the next page two seconds before it shows its own clock.
   When a picture is still on its way after that, the wall gives it up and connects again. The server ends the turn of such
   a page as soon as its plugin has nothing to show on it any more, also when somebody asked for the page.
-- **A card that arrives too late is never drawn.** It says that the page on the panel is old, so the next page has two
-  full seconds from the moment that the card came, and then the wall shows its own clock. When the page on the panel is a
-  card that ends sooner, its own two seconds count. A wall that already shows its own clock keeps it and waits for the
-  next page as long as that takes. The server does not send a card that ran out to a wall that connects.
+- **A card that arrives too late is never drawn.** The wall throws it away at once, so it does not come back when the
+  wall's clock is set back later. But it says that the page on the panel is old, so the next page has two full seconds from
+  the moment that the first such card came, and then the wall shows its own clock. When the page on the panel is a card
+  that ends sooner, its own two seconds count. A wall that already shows its own clock keeps it and waits for the next
+  page as long as that takes. The server does not send a card that ran out to a wall that connects.
+- **The wall looks at its panel after every page and every time that arrives**, and once before it reads, so that it
+  does the same however the network cuts or joins the messages.
 - **A wall starts nothing that could outlast its card.** One try to connect can keep the wall busy for up to 13 seconds,
   and a search for another server for up to 52. When the card ends sooner than that, the wall first takes it down and
   then tries. A wall that lost the server right before the end of a card can therefore come back up to 13 seconds later.

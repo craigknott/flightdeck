@@ -9,7 +9,7 @@ struct Player {
   void keep(uint32_t now);
   void hear(uint32_t said, uint32_t now);
   void connected() { lag = 0; }
-  bool overdue(uint32_t now) const { return feed.replacing() && panel == PAGE && spent(now, true); }
+  bool overdue(uint32_t now) const { return panel == PAGE && feed.painting() && spent(now, true); }
   void covered() { put(NOTE); }
   uint32_t cardLeft(uint32_t now) const;
   uint32_t epoch(uint32_t now) const { return base + (now - at) / 1000; }

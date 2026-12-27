@@ -151,6 +151,13 @@ static uint32_t number(const unsigned char* at) {
   return at[0] | at[1] << 8 | at[2] << 16 | static_cast<uint32_t>(at[3]) << 24;
 }
 
+static bool showsCard() {
+  static Canvas alone;
+  if (!fromServer || !feed.cards) return false;
+  drawCard(alone, feed.card, player.local(clockNow));
+  return std::memcmp(lamps, alone.px, sizeof lamps) == 0;
+}
+
 int main(int count, char** words) {
   if (count < 3) return 2;
   bool live = count > 3;
@@ -167,6 +174,7 @@ int main(int count, char** words) {
       clockNow += 10;
       loop();
     }
+    if (head[4] == 'W') continue;
     bool busy = stuck = stuck && static_cast<int32_t>(number(head) - clockNow) < 0;
     if (!busy) clockNow = number(head);
     switch (head[4]) {
@@ -191,11 +199,10 @@ int main(int count, char** words) {
     std::fwrite(lamps, 1, sizeof lamps, out);
     const Card& card = feed.card;
     std::printf(
-        "{\"source\":\"%s\",\"drawn\":%s,\"late\":%s,\"replacing\":%s,\"busy\":%s,\"opens\":%d,\"epoch\":%u,\"linked\":%s,\"proven\":%s,\"credits\":%d,\"asked\":\"%s\","
+        "{\"source\":\"%s\",\"drawn\":%s,\"busy\":%s,\"unread\":%zu,\"opens\":%d,\"epoch\":%u,\"linked\":%s,\"proven\":%s,\"credits\":%d,\"asked\":\"%s\","
         "\"card\":{\"kind\":%d,\"until\":%u,\"colors\":[%d,%d,%d,%d],\"hour12\":%s,\"seconds\":%s,\"look\":%d,"
         "\"degrees\":[%d,%d,%d,%d],\"feels\":%s,\"range\":%s,\"left\":\"%s\",\"right\":\"%s\"}}\n",
-        fromServer ? "server" : "wall", fromServer && feed.local && !feed.gotCard ? "true" : "false",
-        feed.waiting() ? "true" : "false", feed.replacing() ? "true" : "false", stuck ? "true" : "false", opens,
+        fromServer ? "server" : "wall", showsCard() ? "true" : "false", stuck ? "true" : "false", line.coming.size(), opens,
         player.epoch(clockNow), line.open ? "true" : "false",
         feed.proven ? "true" : "false", credits, line.asked.c_str(), card.kind, card.until, card.text, card.accent,
         card.second, card.soft, card.hour12 ? "true" : "false", card.seconds ? "true" : "false", card.look,
