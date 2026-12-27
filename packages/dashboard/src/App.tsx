@@ -109,6 +109,7 @@ export function App() {
   const wasAuthenticatedRef = useRef(false);
   const syncRunnerRef = useRef<SyncRunner | null>(null);
   const authCheckRunnerRef = useRef<AuthCheckRunner | null>(null);
+  const fullLoadGuardRef = useRef(createStaleGuard());
   const wallsGuardRef = useRef(createStaleGuard());
   const firmwareGuardRef = useRef(createStaleGuard());
   const mediaGuardRef = useRef(createStaleGuard());
@@ -189,6 +190,7 @@ export function App() {
     socketRef.current?.close();
     socketRef.current = null;
     syncRunnerRef.current?.cancel();
+    fullLoadGuardRef.current = recordGuardedWrite(fullLoadGuardRef.current);
     wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
     firmwareGuardRef.current = recordGuardedWrite(firmwareGuardRef.current);
     mediaGuardRef.current = recordGuardedWrite(mediaGuardRef.current);
@@ -239,6 +241,8 @@ export function App() {
     const startedEpochSeq = dashboardRef.current.snapshot.epochSeq;
     const startedStatusSeq = dashboardRef.current.statusSeq;
     const startedAuthSession = authSessionRef.current;
+    const fullLoadRead = beginGuardedRead(fullLoadGuardRef.current);
+    fullLoadGuardRef.current = fullLoadRead.state;
     const wallsRead = beginGuardedRead(wallsGuardRef.current);
     wallsGuardRef.current = wallsRead.state;
     const firmwareRead = beginGuardedRead(firmwareGuardRef.current);
@@ -269,13 +273,21 @@ export function App() {
         listMedia(),
       ]);
     } catch (cause) {
-      if (!authRef.current || startedAuthSession !== authSessionRef.current) {
+      if (
+        !authRef.current ||
+        startedAuthSession !== authSessionRef.current ||
+        isGuardedReadSuperseded(fullLoadGuardRef.current, fullLoadRead.token)
+      ) {
         return { accepted: false, mismatchedPlugins: false, cancelled: true };
       }
       throw cause;
     }
     const [stateRes, logsRes, settingsRes, pluginsRes, wallsRes, mediaRes] = responses;
-    if (!authRef.current || startedAuthSession !== authSessionRef.current) {
+    if (
+      !authRef.current ||
+      startedAuthSession !== authSessionRef.current ||
+      isGuardedReadSuperseded(fullLoadGuardRef.current, fullLoadRead.token)
+    ) {
       return { accepted: false, mismatchedPlugins: false, cancelled: true };
     }
     const syncPayload = {
@@ -295,6 +307,11 @@ export function App() {
     });
     if (!applied.accepted) {
       return { accepted: false, mismatchedPlugins: false, cancelled: false };
+    }
+    const fullLoadApplied = finishGuardedRead(fullLoadGuardRef.current, fullLoadRead.token);
+    fullLoadGuardRef.current = fullLoadApplied.state;
+    if (!fullLoadApplied.accepted) {
+      return { accepted: false, mismatchedPlugins: false, cancelled: true };
     }
     setEngineState((prev) =>
       prev !== null && dashboardRef.current.statusSeq > startedStatusSeq ? prev : stateRes,
@@ -386,6 +403,8 @@ export function App() {
 
   const refreshWalls = useCallback(async () => {
     const startedAuthSession = authSessionRef.current;
+    const fullLoadRead = beginGuardedRead(fullLoadGuardRef.current);
+    fullLoadGuardRef.current = fullLoadRead.state;
     const wallsRead = beginGuardedRead(wallsGuardRef.current);
     wallsGuardRef.current = wallsRead.state;
     const firmwareRead = beginGuardedRead(firmwareGuardRef.current);
@@ -429,16 +448,13 @@ export function App() {
   }, [checkAuth]);
 
   useEffect(() => {
-    if (isAuthenticated) {
+    if (isAuthenticated && authRef.current && sessionToken === authSessionRef.current) {
       wasAuthenticatedRef.current = true;
-      return;
     }
-    if (wasAuthenticatedRef.current) {
-      clearSessionState();
-    }
-  }, [isAuthenticated, clearSessionState]);
+  }, [isAuthenticated, sessionToken]);
 
   useEffect(() => {
+    if (sessionToken !== authSessionRef.current) return;
     if (!isAuthenticated) {
       socketRef.current?.close();
       socketRef.current = null;
@@ -492,7 +508,13 @@ export function App() {
   }, [isAuthenticated, sessionToken, wsEpoch, mutateDashboard]);
 
   useEffect(() => {
-    if (isAuthenticated && tab === 'walls' && !dashboardRef.current.fullLoadNeeded) {
+    if (
+      isAuthenticated &&
+      authRef.current &&
+      sessionToken === authSessionRef.current &&
+      tab === 'walls' &&
+      !dashboardRef.current.fullLoadNeeded
+    ) {
       void refreshWalls();
     }
   }, [isAuthenticated, sessionToken, tab, refreshWalls]);
@@ -500,9 +522,10 @@ export function App() {
   const needsSync = dashboardNeedsSync(dashboard);
 
   useEffect(() => {
-    if (isAuthenticated && needsSync) {
+    if (sessionToken !== authSessionRef.current) return;
+    if (isAuthenticated && authRef.current && needsSync) {
       syncRunnerRef.current?.trigger();
-    } else {
+    } else if (!isAuthenticated || !needsSync) {
       syncRunnerRef.current?.cancel();
     }
   }, [
