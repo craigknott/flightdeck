@@ -1,7 +1,14 @@
-import { useState } from 'react';
+import { type FormEvent, useState } from 'react';
 import { ApiError, approveWall, dismissWall, removeWall, updateWall } from '../api.ts';
 import { Icon } from '../components/Icon.tsx';
-import type { FirmwareStatus, WallInfo } from '../types.ts';
+import {
+  coordinatesOf,
+  emptyLocation,
+  hasPartialLocation,
+  LocationPicker,
+  type LocationDraft,
+} from '../components/LocationPicker.tsx';
+import type { Coordinates, FirmwareStatus, WallInfo } from '../types.ts';
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -48,14 +55,71 @@ function linkLabel(wall: WallInfo): { readonly text: string; readonly tone: stri
 export interface WallsViewProps {
   readonly walls: readonly WallInfo[];
   readonly firmware: FirmwareStatus;
+  readonly sharedPlace: LocationDraft;
   readonly onWallsChanged: (walls: readonly WallInfo[]) => void;
   readonly onRefresh: () => void;
+  readonly onOpenSharedPlace: () => void;
   readonly onError: (message: string, status?: number) => void;
 }
 
-export function WallsView({ walls, firmware, onWallsChanged, onRefresh, onError }: WallsViewProps) {
+function WallLocationForm({
+  location,
+  near,
+  busy,
+  onSave,
+  onCancel,
+  onOpenSharedPlace,
+}: {
+  readonly location: Coordinates | null;
+  readonly near: Coordinates | null;
+  readonly busy: boolean;
+  readonly onSave: (location: Coordinates | null) => void;
+  readonly onCancel: () => void;
+  readonly onOpenSharedPlace: () => void;
+}) {
+  const [draft, setDraft] = useState<LocationDraft>(location ?? emptyLocation);
+  const partial = hasPartialLocation(draft);
+  const save = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const position = coordinatesOf(draft);
+    if (position || (!partial && draft.latitude === null)) onSave(position);
+  };
+
+  return (
+    <form className="schema-form wall-location-form" onSubmit={save}>
+      <div className="row-controls">
+        <p className="field-desc">This pin belongs to this wall. Weather and flights use the shared place.</p>
+        <button type="button" className="btn btn-sm" disabled={busy} onClick={onOpenSharedPlace}>
+          Open shared place settings
+        </button>
+      </div>
+      <LocationPicker value={draft} near={near} onChange={setDraft} disabled={busy} />
+      <div className="row-controls">
+        <button type="submit" className="btn btn-sm btn-primary" disabled={busy || partial}>
+          {busy ? 'Saving…' : 'Save location'}
+        </button>
+        <button type="button" className="btn btn-sm" disabled={busy} onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}
+
+export function WallsView({
+  walls,
+  firmware,
+  sharedPlace,
+  onWallsChanged,
+  onRefresh,
+  onOpenSharedPlace,
+  onError,
+}: WallsViewProps) {
   const [nameDrafts, setNameDrafts] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [locationId, setLocationId] = useState<string | null>(null);
+  const [locationBusy, setLocationBusy] = useState(false);
+  const sharedCoordinates = coordinatesOf(sharedPlace);
 
   const pending = walls.filter((wall) => !wall.approved);
   const approved = walls.filter((wall) => wall.approved);
@@ -86,6 +150,20 @@ export function WallsView({ walls, firmware, onWallsChanged, onRefresh, onError 
       else onError('Could not rename wall.');
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleSaveLocation = async (id: string, location: Coordinates | null) => {
+    setLocationBusy(true);
+    try {
+      const res = await updateWall(id, { location });
+      onWallsChanged(res.walls);
+      setLocationId(null);
+    } catch (cause) {
+      if (cause instanceof ApiError) onError(cause.message, cause.status);
+      else onError('Could not save wall location.');
+    } finally {
+      setLocationBusy(false);
     }
   };
 
@@ -133,7 +211,9 @@ export function WallsView({ walls, firmware, onWallsChanged, onRefresh, onError 
       <header className="view-header">
         <div>
           <h1>Walls</h1>
-          <p className="view-subtitle">Approve local FlightWall displays and manage firmware updates.</p>
+          <p className="view-subtitle">
+            Approve displays, set their physical locations, and manage firmware.
+          </p>
         </div>
         <div className="header-actions">
           <button type="button" className="btn" onClick={onRefresh}>
@@ -313,6 +393,32 @@ export function WallsView({ walls, firmware, onWallsChanged, onRefresh, onError 
                       </button>
                     </div>
                   </div>
+                  <div className="row-controls">
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      aria-expanded={locationId === wall.id}
+                      disabled={locationBusy}
+                      onClick={() => setLocationId(locationId === wall.id ? null : wall.id)}
+                    >
+                      {wall.location ? 'Edit location' : 'Set location'}
+                    </button>
+                    <span className="field-desc mono">
+                      {wall.location
+                        ? `${wall.location.latitude.toFixed(5)}, ${wall.location.longitude.toFixed(5)}`
+                        : 'No location set'}
+                    </span>
+                  </div>
+                  {locationId === wall.id && (
+                    <WallLocationForm
+                      location={wall.location}
+                      near={sharedCoordinates}
+                      busy={locationBusy}
+                      onSave={(location) => void handleSaveLocation(wall.id, location)}
+                      onCancel={() => setLocationId(null)}
+                      onOpenSharedPlace={onOpenSharedPlace}
+                    />
+                  )}
                   <div className="wall-meta-grid">
                     <div>
                       <span className="wall-stat-label">Address</span>

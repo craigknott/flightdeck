@@ -304,6 +304,11 @@ a:hover {
   gap: 12px;
 }
 
+.section-heading {
+  margin: 0;
+  font: inherit;
+}
+
 .alert-banner {
   display: flex;
   align-items: center;
@@ -607,6 +612,44 @@ a:hover {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+}
+
+.location-picker,
+.location-map-wrap {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.location-map-frame {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+}
+
+.location-map {
+  height: clamp(220px, 43vh, 360px);
+  isolation: isolate;
+}
+
+.location-map-center {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 12px;
+  height: 12px;
+  transform: translate(-50%, -50%);
+  border: 2px solid #17212b;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px #fff;
+  pointer-events: none;
+}
+
+.wall-location-form {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
 }
 
 .bezel {

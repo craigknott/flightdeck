@@ -98,13 +98,23 @@ For `docker-compose.yml`, `systemd`, `launchd`, Tailscale, password resets, and 
   - `8771` — Authenticated dashboard UI, REST API, live RGB565 WebSocket (`/api/live`), and token-gated webhooks
     (`/hooks/:plugin/:action`)
 
+## Set a wall’s location
+
+Open **Walls** and choose **Set location** on an approved wall, even if it is offline. Use your device’s current
+location, choose a spot on the map, or enter latitude and longitude directly. Select **Save location** to store the
+pin for that wall. The map loads tiles from OpenStreetMap. Current location requires browser permission and works
+on HTTPS or localhost. On a plain HTTP LAN address, use the map or enter coordinates.
+
+Every wall can have its own saved pin. **Settings → General → Shared place** is the location used by the shared
+show, including Weather, Flights, and location-based automations.
+
 ## iOS Shortcuts setup for Presence
 
 Presence calculates whether a phone is inside your home geofence **once in memory and immediately discards the
 coordinates**. Neither `flightdeck.db` nor `settings.json` ever stores submitted latitude, longitude, or distance.
 
-1. Open **Settings → General → Place** in the Flightdeck dashboard, enter your home **Latitude** and **Longitude**,
-   and click **Save place**.
+1. Open **Settings → General → Shared place** in the Flightdeck dashboard, set your home location, and click
+   **Save place**.
 2. Open **Plugins → Presence**, toggle **Enabled** on, add each household member (for example `Key: alex`,
    `Name: Alex`), adjust **Home radius** if desired (default `150 m`), and click **Save**.
 3. Under **Actions and hooks → Update presence**, click **Create hook token**.

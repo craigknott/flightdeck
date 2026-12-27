@@ -338,6 +338,7 @@ function makeWall(id: string, name: string): WallInfo {
   return {
     id,
     name,
+    location: null,
     approved: true,
     moved: false,
     number: null,

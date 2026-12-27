@@ -59,9 +59,15 @@ export interface FirmwareStatus {
   readonly error: string | null;
 }
 
+export interface Coordinates {
+  readonly latitude: number;
+  readonly longitude: number;
+}
+
 export interface WallInfo {
   readonly id: string;
   readonly name: string | null;
+  readonly location: Coordinates | null;
   readonly approved: boolean;
   readonly moved: boolean;
   readonly number: string | null;
