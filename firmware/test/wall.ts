@@ -1,10 +1,11 @@
-import { type ChildProcessWithoutNullStreams, execFileSync, spawn } from 'node:child_process';
+import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sessionKeys } from '../../packages/server/src/wall-auth.ts';
 import { pictureBytes } from '../../packages/server/src/wire.ts';
-import { buildScriptedWall, patience } from './build.ts';
+import { buildScriptedWall } from './build.ts';
+import { runWith } from './run.ts';
 
 export const wallSession = sessionKeys(
   Buffer.alloc(32, 0x5a),
@@ -146,12 +147,8 @@ export class VirtualWall {
 
   play(script: Script, paired = false): Seen[] {
     const out = join(this.folder, 'panel.raw');
-    const text = execFileSync(this.program, [out, paired ? 'paired' : 'new'], {
-      input: Buffer.concat(script.parts),
-      encoding: 'utf8',
-      maxBuffer: 64 * 1024 * 1024,
-      timeout: patience,
-    });
+    const words = [out, paired ? 'paired' : 'new'];
+    const text = runWith(Buffer.concat(script.parts), this.program, words).toString('utf8');
     const raw = readFileSync(out);
     return text
       .split('\n')

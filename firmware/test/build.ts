@@ -13,7 +13,6 @@ const frozen = [`-I${ours('legacy-0.1.7')}`, ...current];
 const sources = (...names: string[]) => names.map((name) => wall('src', `${name}.cpp`));
 const compile = promisify(execFile);
 
-export const patience = 60_000;
 const chipOnly = ['panel.cpp', 'portal.cpp'];
 
 function qrCode(folder: string): string {

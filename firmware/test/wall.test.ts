@@ -33,6 +33,7 @@ import {
   wallSourceNames,
   wallVersion,
 } from './build.ts';
+import { runWith } from './run.ts';
 
 let folder = '';
 let tools = '';
@@ -48,7 +49,7 @@ afterAll(() => {
 });
 
 const run = (words: readonly string[], input: Uint8Array | string = '') =>
-  execFileSync(tools, words, { input, encoding: 'utf8' }).trimEnd();
+  runWith(input, tools, words).toString('utf8').trimEnd();
 const lines = (text: string) => (text === '' ? [] : text.split('\n'));
 
 function randomNumbers(seed: number) {

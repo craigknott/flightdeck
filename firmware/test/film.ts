@@ -1,13 +1,11 @@
-import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Film } from '../../packages/engine/src/film.ts';
 import { pictureBytes } from '../../packages/server/src/wire.ts';
-import { buildFilmBench, patience } from './build.ts';
-
-const roomy = 64 * 1024 * 1024;
+import { buildFilmBench } from './build.ts';
+import { runWith, tryWith } from './run.ts';
 
 export interface Drawing {
   readonly page: Uint8Array;
@@ -20,8 +18,8 @@ export class FilmBench {
   readonly folder = mkdtempSync(join(tmpdir(), 'flightdeck-films-'));
   private readonly program = buildFilmBench(this.folder);
 
-  run(words: readonly string[], input?: Uint8Array) {
-    return spawnSync(this.program, words, { maxBuffer: roomy, timeout: patience, ...(input && { input }) });
+  run(words: readonly string[], input: Uint8Array | string = '') {
+    return tryWith(input, this.program, words);
   }
 
   draw(film: Film, drawings: readonly Drawing[]): Buffer[] {
@@ -33,7 +31,7 @@ export class FilmBench {
         page,
       ]),
     );
-    const out = execFileSync(this.program, ['draw', file], { input, maxBuffer: roomy, timeout: patience });
+    const out = runWith(input, this.program, ['draw', file]);
     return drawings.map((_, index) => out.subarray(index * pictureBytes, (index + 1) * pictureBytes));
   }
 
