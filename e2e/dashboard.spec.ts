@@ -536,6 +536,11 @@ test('full dashboard flow: setup, live matrix, presence hook privacy, and wall p
     await expect(page.getByRole('heading', { name: 'Live console' })).toBeVisible();
     await nav.getByRole('button', { name: 'Settings' }).click();
     await expect(page.getByLabel('Latitude', { exact: true })).toHaveValue('30.2672');
+    await expect(page.getByLabel('Location source')).toHaveValue('auto');
+    await expect(page.getByText('Office Wall supplies the show’s coordinates.')).toBeVisible();
+    await page.getByLabel('Location source').selectOption('manual');
+    await page.getByRole('button', { name: 'Save place' }).click();
+    await expect(page.getByText('Place settings saved.')).toBeVisible();
     await page.getByRole('button', { name: 'Manage wall locations' }).click();
     await approvedRow.getByRole('button', { name: 'Edit location' }).click();
     await expect(approvedRow.getByLabel('Latitude')).toHaveValue(wallLatitude);
@@ -561,6 +566,7 @@ test('full dashboard flow: setup, live matrix, presence hook privacy, and wall p
     await approvedRow.getByRole('button', { name: 'Set location' }).click();
     await approvedRow.getByRole('button', { name: 'Open shared place settings' }).click();
     await expect(page.getByRole('heading', { name: 'Shared place' })).toBeVisible();
+    await expect(page.getByLabel('Location source')).toHaveValue('manual');
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);

@@ -169,7 +169,9 @@ export const skipScreen = (): Promise<{ readonly ok: true }> => request('/api/sk
 export const getSettings = (): Promise<SettingsResponse> => request('/api/settings');
 
 export const patchSettings = (
-  patch: Partial<Pick<Settings, 'place' | 'display' | 'panel' | 'playlist' | 'automations'>> & {
+  patch: Partial<
+    Pick<Settings, 'place' | 'locationSource' | 'display' | 'panel' | 'playlist' | 'automations'>
+  > & {
     readonly revision?: string;
   },
 ): Promise<{

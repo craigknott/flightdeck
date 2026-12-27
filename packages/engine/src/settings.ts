@@ -85,6 +85,10 @@ export const placeSettings = z.object({
     .default('en-US'),
 });
 
+export const locationSource = z
+  .string()
+  .regex(/^(?:auto|manual|[0-9a-f]{6})$/, 'Choose automatic, manual, or a wall.');
+
 export const displaySettings = z.object({
   on: z.boolean().default(true),
   brightness: z.int().min(0).max(100).default(70),
@@ -99,6 +103,7 @@ export const displaySettings = z.object({
 export const settings = z.object({
   version: z.literal(1).default(1),
   place: placeSettings.prefault({}),
+  locationSource: locationSource.default('auto'),
   display: displaySettings.prefault({}),
   panel: z
     .object({ width: z.int().min(16).max(256).default(128), height: z.int().min(8).max(64).default(64) })

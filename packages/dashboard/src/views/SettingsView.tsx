@@ -24,6 +24,7 @@ import type {
   SettingsResponse,
   SettingsSubTab,
   TokenInfo,
+  WallInfo,
 } from '../types.ts';
 
 function formatBytes(bytes: number): string {
@@ -38,6 +39,7 @@ function formatDate(ms: number): string {
 
 export interface SettingsViewProps {
   readonly settings: Settings;
+  readonly walls: readonly WallInfo[];
   readonly revision: string;
   readonly epochSeq: number;
   readonly snapshotVersion: number;
@@ -72,6 +74,7 @@ export interface SettingsViewProps {
 
 export function SettingsView({
   settings,
+  walls,
   revision,
   epochSeq,
   snapshotVersion,
@@ -89,6 +92,7 @@ export function SettingsView({
 }: SettingsViewProps) {
   const [tab, setTab] = useState<SettingsSubTab>(initialSubTab);
   const [place, setPlace] = useState<PlaceSettings>(settings.place);
+  const [locationSource, setLocationSource] = useState(settings.locationSource);
   const [placeBaseRevision, setPlaceBaseRevision] = useState(revision);
   const [placeDirty, setPlaceDirty] = useState(false);
   const [display, setDisplay] = useState<DisplaySettings>(settings.display);
@@ -123,6 +127,7 @@ export function SettingsView({
 
   useEffect(() => {
     setPlace(settings.place);
+    setLocationSource(settings.locationSource);
     setPlaceBaseRevision(revision);
     setPlaceDirty(false);
     setDisplay(settings.display);
@@ -133,9 +138,10 @@ export function SettingsView({
   useEffect(() => {
     if (!placeDirty) {
       setPlace(settings.place);
+      setLocationSource(settings.locationSource);
       setPlaceBaseRevision(revision);
     }
-  }, [settings.place, revision, placeDirty]);
+  }, [settings.place, settings.locationSource, revision, placeDirty]);
 
   useEffect(() => {
     if (!displayDirty) {
@@ -192,6 +198,13 @@ export function SettingsView({
     })),
   );
 
+  const wallsWithPins = walls.filter((wall) => wall.location !== null);
+  const locationWalls = wallsWithPins.filter(
+    (wall) => locationSource === 'auto' || wall.id === locationSource,
+  );
+  const sourceWall = locationWalls.length === 1 ? locationWalls[0] : undefined;
+  const unavailableSource = locationSource !== 'auto' && locationSource !== 'manual' && !sourceWall;
+
   const savePlace = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (hasPartialLocation(place)) return;
@@ -199,7 +212,7 @@ export function SettingsView({
     setNotice(null);
     const startedEpochSeq = epochSeq;
     try {
-      const res = await patchSettings({ revision: placeBaseRevision, place });
+      const res = await patchSettings({ revision: placeBaseRevision, place, locationSource });
       const prevPlaceRev = placeBaseRevision;
       setPlaceBaseRevision(res.revision);
       if (displayBaseRevision === prevPlaceRev) setDisplayBaseRevision(res.revision);
@@ -408,7 +421,36 @@ export function SettingsView({
               </button>
             </div>
             <p className="field-desc">
-              Weather, flights, and automations use this location for the shared show.
+              Weather, flights, and location-based automations use one location for the shared show.
+            </p>
+            <label className="field">
+              <span className="field-label">Location source</span>
+              <select
+                className="select"
+                value={locationSource}
+                disabled={generalBusy}
+                aria-describedby="show-location-source"
+                onChange={(event) => {
+                  setLocationSource(event.target.value);
+                  setPlaceDirty(true);
+                }}
+              >
+                <option value="auto">Automatic</option>
+                <option value="manual">Manual coordinates</option>
+                {wallsWithPins.map((wall) => (
+                  <option key={wall.id} value={wall.id}>
+                    {wall.name ?? wall.id} ({wall.id})
+                  </option>
+                ))}
+                {unavailableSource && (
+                  <option value={locationSource}>Selected wall has no saved location</option>
+                )}
+              </select>
+            </label>
+            <p id="show-location-source" className="field-desc">
+              {sourceWall
+                ? `${sourceWall.name ?? sourceWall.id} supplies the show’s coordinates.`
+                : 'The show uses the manual coordinates below. Automatic uses a wall pin when exactly one wall has a saved location.'}
             </p>
             <div className="field-grid">
               <label className="field">
@@ -459,15 +501,18 @@ export function SettingsView({
                 />
               </label>
             </div>
-            <LocationPicker
-              key={snapshotVersion}
-              value={place}
-              disabled={generalBusy}
-              onChange={({ latitude, longitude }) => {
-                setPlace((previous) => ({ ...previous, latitude, longitude }));
-                setPlaceDirty(true);
-              }}
-            />
+            <div className="location-picker">
+              <div className="field-label">Manual coordinates</div>
+              <LocationPicker
+                key={snapshotVersion}
+                value={place}
+                disabled={generalBusy}
+                onChange={({ latitude, longitude }) => {
+                  setPlace((previous) => ({ ...previous, latitude, longitude }));
+                  setPlaceDirty(true);
+                }}
+              />
+            </div>
             <div className="field-row">
               <div>
                 <div className="field-label">12-hour clock</div>

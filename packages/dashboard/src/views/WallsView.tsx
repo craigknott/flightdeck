@@ -88,7 +88,9 @@ function WallLocationForm({
   return (
     <form className="schema-form wall-location-form" onSubmit={save}>
       <div className="row-controls">
-        <p className="field-desc">This pin belongs to this wall. Weather and flights use the shared place.</p>
+        <p className="field-desc">
+          The shared show uses this pin automatically when it’s the only saved wall location.
+        </p>
         <button type="button" className="btn btn-sm" disabled={busy} onClick={onOpenSharedPlace}>
           Open shared place settings
         </button>

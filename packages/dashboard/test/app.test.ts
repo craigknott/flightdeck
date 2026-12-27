@@ -369,6 +369,7 @@ function makeWall(id: string, name: string): WallInfo {
 function makeSettings(): Settings {
   return {
     version: 1,
+    locationSource: 'auto',
     place: {
       name: 'Home',
       latitude: null,

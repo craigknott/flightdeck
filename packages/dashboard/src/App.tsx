@@ -869,6 +869,7 @@ export function App() {
             {tab === 'settings' && (
               <SettingsView
                 settings={settings}
+                walls={walls}
                 revision={revision}
                 epochSeq={settingsSnapshot.epochSeq}
                 snapshotVersion={snapshotVersion}

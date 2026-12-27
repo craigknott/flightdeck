@@ -363,7 +363,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     await legacy.until(() => legacy.of('F').length === 1);
     deck.approveWall(id, 'Office');
     putFirmware(deck.folder.firmware, '0.2.0', image(0x21));
-    deck.updateWall(id, { update: '0.2.0' });
+    await deck.updateWall(id, { update: '0.2.0' });
     await legacy.until(() => legacy.of('U').length === 1);
     expect(new Set(legacy.heard.map(({ kind }) => kind))).toEqual(new Set(['T', 'L', 'F', 'U']));
     await legacy.close();
@@ -410,7 +410,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     expect(JSON.parse(secrets())).toEqual({ '@walls': { [id]: key } });
 
     putFirmware(deck.folder.firmware, '0.3.0', image(0x31));
-    deck.updateWall(id, { update: '0.3.0' });
+    await deck.updateWall(id, { update: '0.3.0' });
     await signed.until(() => wall.unsealed(signed).length === 1);
     expect(signed.of('U')).toEqual([]);
     const fetch = wall.sign(`/firmware.bin?id=${id}`);
@@ -450,7 +450,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     expect(afterRestart.heard[0]?.body.equals(again.proof ?? Buffer.alloc(0))).toBe(true);
     expect(running.deck.hub.list()[0]).toMatchObject({ approved: true, secured: true });
 
-    running.deck.removeWall(id);
+    await running.deck.removeWall(id);
     await afterRestart.until(() => afterRestart.ended);
     expect(again.unsealed(afterRestart).at(-1)).toEqual({ kind: 'K', body: Buffer.alloc(0) });
     expect(JSON.parse(secrets())).toEqual({});
@@ -534,7 +534,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     const waiting = await copy.open();
     await waiting.until(() => waiting.of('F').length === 1);
     expect(deck.hub.list()[0]).toMatchObject({ approved: false, lostKey: true });
-    deck.removeWall(id);
+    await deck.removeWall(id);
     await waiting.until(() => waiting.ended);
     expect(deck.access.wall(id)).toBeUndefined();
     expect(keys()).toEqual({});
@@ -648,7 +648,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     await waiting.until(() => waiting.of('C').length === 1);
     expect(deck.hub.list()[0]).toMatchObject({ approved: false, lostKey: true });
     putFirmware(deck.folder.firmware, '0.3.0', image(0x31));
-    deck.updateWall(id, { update: '0.3.0' });
+    await deck.updateWall(id, { update: '0.3.0' });
     deck.approveWall(id, 'Office', '192.168.7.99');
     await pause(60);
     expect(waiting.of('K')).toEqual([]);
@@ -666,7 +666,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     const { deck } = running;
     deck.approveWall(id, 'Office', '127.0.0.1');
     putFirmware(deck.folder.firmware, '0.3.0', image(0x31));
-    deck.updateWall(id, { update: '0.3.0' });
+    await deck.updateWall(id, { update: '0.3.0' });
     const wall = new SimWall(running.wallPort, id, '0.2.0');
     const first = await wall.open(caps);
     await first.until(() => first.of('U').length === 1);
@@ -685,12 +685,12 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
 
     deck.approveWall(id, 'Office', '127.0.0.1');
     const other = new SimWall(running.wallPort, id, '0.2.0');
-    deck.updateWall(id, { update: '0.3.0' });
+    await deck.updateWall(id, { update: '0.3.0' });
     const waits = await other.open(caps);
     await waits.until(() => waits.of('U').length === 1);
     await pause(50);
     expect(waits.of('K')).toEqual([]);
-    deck.updateWall(id, { update: null });
+    await deck.updateWall(id, { update: null });
     await waits.until(() => waits.of('K').length === 1);
     await waits.close();
   }, 30_000);
@@ -708,7 +708,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     const signed = await wall.open(caps);
     await signed.until(() => signed.heard.length > 0);
     putFirmware(deck.folder.firmware, '0.3.0', image(0x31));
-    deck.updateWall(id, { update: '0.3.0' });
+    await deck.updateWall(id, { update: '0.3.0' });
     await signed.until(() => wall.unsealed(signed).length === 1);
     await signed.close();
     await pause(30);
@@ -740,7 +740,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     await legacy.until(() => legacy.of('F').length === 1);
     deck.approveWall(id, 'Office');
     putFirmware(deck.folder.firmware, '0.2.0', image(0x21));
-    deck.updateWall(id, { update: '0.2.0' });
+    await deck.updateWall(id, { update: '0.2.0' });
     await legacy.until(() => legacy.of('U').length === 1);
     const heard = legacy.heard.filter(({ kind }) => kind !== 'T' && kind !== 'F').length;
     deck.approveWall(id, 'Den');
@@ -761,14 +761,14 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     await legacy.until(() => legacy.of('F').length === 1);
     deck.approveWall(id, 'Office');
     putFirmware(deck.folder.firmware, '0.2.0', image(0x21));
-    deck.updateWall(id, { update: '0.2.0' });
+    await deck.updateWall(id, { update: '0.2.0' });
     await legacy.until(() => legacy.of('U').length === 1);
     await legacy.close();
     await pause(30);
     deck.approveWall(id, 'Office', '192.168.7.99');
     expect(deck.hub.mayFetchFirmware('127.0.0.1')).toBe(false);
     expect((await rawGet(running.wallPort, '/firmware.bin')).status).toBe(403);
-    deck.updateWall(id, { update: '0.2.0' });
+    await deck.updateWall(id, { update: '0.2.0' });
     expect(deck.hub.mayFetchFirmware('127.0.0.1')).toBe(false);
     expect((await rawGet(running.wallPort, '/firmware.bin')).status).toBe(403);
     expect(deck.hub.list()[0]).toMatchObject({ approved: false, moved: true });

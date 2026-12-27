@@ -5,6 +5,7 @@ import type { Duplex } from 'node:stream';
 import {
   automation as automationSchema,
   InputError,
+  locationSource,
   placeSettings as placeSettingsSchema,
   playlistEntry as playlistEntrySchema,
   pluginId as pluginIdSchema,
@@ -180,6 +181,7 @@ const settingsPatchBody = z
         message: 'Use a valid locale such as en-US.',
       })
       .optional(),
+    locationSource: locationSource.optional(),
     display: fullDisplayBody.optional(),
     panel: z
       .object({ width: z.literal(128), height: z.literal(64) })
@@ -712,6 +714,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
     const { revision, ...patch } = settingsPatchBody.parse(await readRequestJson(c));
     const filtered: SettingsPatch = {
       ...(patch.place !== undefined ? { place: patch.place } : {}),
+      ...(patch.locationSource !== undefined ? { locationSource: patch.locationSource } : {}),
       ...(patch.display !== undefined ? { display: patch.display } : {}),
       ...(patch.panel !== undefined ? { panel: patch.panel } : {}),
       ...(patch.playlist !== undefined ? { playlist: patch.playlist } : {}),
@@ -917,7 +920,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
     requireCaller(c, 'owner');
     const id = wallId.parse(c.req.param('id'));
     const body = updateWallBody.parse(await readRequestJson(c));
-    deck.updateWall(id, body);
+    await deck.updateWall(id, body);
     return c.json({ ok: true, walls: deck.hub.list() });
   });
 
@@ -928,10 +931,10 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
     return c.json({ ok: true, walls: deck.hub.list() });
   });
 
-  app.delete('/api/walls/:id', (c) => {
+  app.delete('/api/walls/:id', async (c) => {
     requireCaller(c, 'owner');
     const id = wallId.parse(c.req.param('id'));
-    deck.removeWall(id);
+    await deck.removeWall(id);
     return c.json({ ok: true, walls: deck.hub.list() });
   });
 
