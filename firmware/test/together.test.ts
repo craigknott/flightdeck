@@ -19,7 +19,9 @@ const period = 20_000;
 const handOver = 2000;
 const settled = 4000;
 const longestReturn = 70_000;
-const pages = ['bell', 'facts', 'often', 'plain'] as const;
+const longestWait = 14_000;
+const never = Number.POSITIVE_INFINITY;
+const pages = ['bell', 'facts', 'often', 'plain', 'calm'] as const;
 const ids = { chip: 'a1b2c3', old: '0a0a0a', other: '0b0b0b' } as const;
 type Page = (typeof pages)[number];
 type Random = (below: number) => number;
@@ -29,29 +31,46 @@ interface Mark {
   readonly number: number;
 }
 
-const periodAt = (time: number) => Math.floor(time / period);
-const hasCard = ({ page, number }: Mark) => page === 'facts' || (page === 'often' && number % 2 === 0);
+const often = { lasts: 13_000, from: 4000 };
+const calm = { lasts: 170_000, from: 9000 };
+const cycleOf = (page: string) =>
+  page === 'often' ? often : page === 'calm' ? calm : { lasts: period, from: 0 };
+const numberAt = (page: string, time: number) =>
+  Math.floor((time - begun - cycleOf(page).from) / cycleOf(page).lasts) + 1;
+const endOf = (page: string, number: number) => begun + number * cycleOf(page).lasts + cycleOf(page).from;
+const fromAnEnd = (time: number) =>
+  Math.min(
+    ...['facts', 'often', 'calm'].map((page) => {
+      const end = endOf(page, numberAt(page, time));
+      return Math.min(end - time, time - end + cycleOf(page).lasts);
+    }),
+  );
+const hasCard = ({ page, number }: Mark) =>
+  page === 'facts' || page === 'calm' || (page === 'often' && number % 2 === 0);
 
 function draw(canvas: Canvas, page: Page, number: number): void {
   canvas.pixel(0, 0, 'white');
   const bits = (value: number, count: number, row: number) => {
     for (let bit = 0; bit < count; bit += 1) if ((value >> bit) & 1) canvas.pixel(bit * 3, row, 'white');
   };
-  bits(pages.indexOf(page), 2, 20);
+  bits(pages.indexOf(page), 3, 20);
   bits(number, 30, 40);
+  const noise = randomNumbers(number * pages.length + pages.indexOf(page));
+  for (let dot = 0; dot < 128 * 12; dot += 1)
+    canvas.pixel(dot % 128, 50 + Math.floor(dot / 128), [noise(256), noise(256), noise(256)]);
 }
 
 function read(picture: Buffer): Mark | undefined {
   const lit = (x: number, y: number) => picture.readUInt16LE((y * 128 + x) * 2) !== 0;
   const bits = (count: number, row: number) =>
     Array.from({ length: count }, (_, bit) => (lit(bit * 3, row) ? 1 << bit : 0)).reduce((a, b) => a | b, 0);
-  return lit(0, 0) ? { page: pages[bits(2, 20)] ?? 'bell', number: bits(30, 40) } : undefined;
+  return lit(0, 0) ? { page: pages[bits(3, 20)] ?? 'bell', number: bits(30, 40) } : undefined;
 }
 
 function readCard(body: Buffer): Mark {
   const words = body.toString('latin1');
   const page = pages.find((name) => words.includes(name)) ?? 'nothing';
-  return { page, number: periodAt(body.readUInt32LE(2) * 1000) - 1 };
+  return { page, number: numberAt(page, body.readUInt32LE(2) * 1000) - 1 };
 }
 
 function randomNumbers(seed: number): Random {
@@ -113,7 +132,7 @@ class Server {
     engine.on('film', (film) => toHub.post(soon(), () => relay.takeFilm(film)));
     engine.on('page', (page) => toHub.post(soon(), () => relay.takePage(page)));
     engine.on('frame', (frame) => toHub.post(soon(), () => relay.takeFrame(Buffer.from(frame))));
-    const playlist = ['facts', 'plain', 'often', 'facts'].map((id, index) => ({
+    const playlist = ['facts', 'plain', 'often', 'calm', 'facts'].map((id, index) => ({
       id: `${id}${index}`,
       screen: `demo/${id}`,
       seconds: 7 + random(30),
@@ -129,14 +148,14 @@ class Server {
         wall.screen<number>(id, {
           name: id,
           samples: [{ name: 'One', data: 0 }],
-          items: () => (id === 'bell' ? [] : [{ id: 'now', data: periodAt(Date.now()) }]),
+          items: () => (id === 'bell' ? [] : [{ id: 'now', data: numberAt(id, Date.now()) }]),
           render: (canvas, { data }) => draw(canvas, id, data),
           ...(id !== 'plain' && {
             card: ({ data }) =>
               hasCard({ page: id, number: data })
                 ? {
                     kind: 'weather',
-                    until: (data + 1) * period,
+                    until: endOf(id, data),
                     look: 'snow',
                     temperature: data % 100,
                     feels: null,
@@ -149,7 +168,7 @@ class Server {
           }),
         });
       const [bell] = pages.map(page);
-      this.ring = () => bell?.alert(periodAt(Date.now()), { id: `${Date.now()}`, seconds: 3 });
+      this.ring = () => bell?.alert(numberAt('bell', Date.now()), { id: `${Date.now()}`, seconds: 3 });
     });
   }
 
@@ -171,7 +190,7 @@ class Server {
     const { screen, kind } = this.engine.state().showing;
     const page = screen?.slice('demo/'.length) ?? '';
     const keepsItem = page === 'bell' || (page === 'plain' && kind === 'asked');
-    this.past.push({ at: now, page, number: keepsItem ? undefined : periodAt(now) });
+    this.past.push({ at: now, page, number: keepsItem ? undefined : numberAt(page, now) });
     if (this.past.length > 100) this.past.shift();
   }
 
@@ -196,6 +215,7 @@ class Chip {
   reachableSince = Date.now();
   rate = Number.POSITIVE_INFINITY;
   longestLag = 0;
+  waitsSince = 0;
   private pressed = false;
   private opens = 0;
   private link: PictureLink | undefined;
@@ -225,6 +245,7 @@ class Chip {
   private receive(): Buffer {
     const parts: Buffer[] = [];
     let room = this.rate;
+    if (!this.isBehind) this.waitsSince = Date.now();
     for (let next = this.coming[0]; next && room > 0; next = this.coming[0]) {
       const part = next.bytes.subarray(0, room);
       parts.push(part);
@@ -246,7 +267,7 @@ class Chip {
   private arrive(): void {
     const coming: { sent: number; bytes: Buffer }[] = [];
     this.coming = coming;
-    this.openedAt = Date.now();
+    this.openedAt = this.waitsSince = Date.now();
     this.link = this.hub.connect(
       {
         id: ids.chip,
@@ -367,7 +388,7 @@ async function run(seed: number): Promise<{ fault?: string; cards: number }> {
     'other wall': () => guests.comeOrGo(ids.other, ['state', 'card']),
     viewer: () => server.look(1 - server.viewers),
     ask: () => {
-      const screen = `demo/${pages[1 + random(3)] ?? 'facts'}`;
+      const screen = `demo/${pages[1 + random(4)] ?? 'facts'}`;
       const seconds = 1 + random(60);
       orders.push(() => engine.showNow(screen, { seconds }));
     },
@@ -381,6 +402,30 @@ async function run(seed: number): Promise<{ fault?: string; cards: number }> {
       chip.rate = 10 + random(1500);
       setTimeout(() => (chip.rate = Number.POSITIVE_INFINITY), random(8000));
     },
+    'late page': () => {
+      const now = Date.now();
+      const next = numberAt('often', now);
+      const ends = endOf('often', next + (next % 2));
+      const before = (time: number, run: () => void) => setTimeout(run, Math.max(0, ends - now - time));
+      const show = (page: Page, seconds: number) =>
+        orders.push(() => engine.showNow(`demo/${page}`, { seconds }));
+      if (random(2) === 0) before(2000 + random(9000), () => show('calm', 60));
+      if (random(3) === 0) {
+        before(16_000, () => {
+          chip.host = 'refuse';
+          chip.cut();
+        });
+        before(random(3500), () => (chip.host = 'answer'));
+      }
+      before(random(500), () => show('often', 1 + random(60)));
+      before(300, () => {
+        const held = 300 + random(1300);
+        disturb(held);
+        chip.lane.hold(held);
+      });
+      before(0, () => (chip.rate = 60 + random(400)));
+      before(-1000 - random(6000), () => (chip.rate = Number.POSITIVE_INFINITY));
+    },
     press: () => chip.press(),
   };
   const names = Object.keys(events);
@@ -393,7 +438,9 @@ async function run(seed: number): Promise<{ fault?: string; cards: number }> {
   };
 
   const known = new Map<string, Mark & { readonly until: number }>();
-  let [cards, behind, before, overdue, replacedFrom] = [0, 0, '', 0, 0];
+  let [cards, behind, before, overdue] = [0, 0, '', 0];
+  let lateSince: number | undefined;
+  let last: (Seen & { readonly shown: number }) | undefined;
   const judge = (seen: Seen & { readonly gaveUp: boolean }): string | undefined => {
     const now = Date.now();
     if (seen.busy || chip.isBehind) disturb(1001);
@@ -405,18 +452,27 @@ async function run(seed: number): Promise<{ fault?: string; cards: number }> {
 
     const panel = createHash('sha256').update(seen.panel).digest('hex');
     const ends = seen.card.until * 1000;
-    if (seen.drawn) known.set(panel, { page: seen.card.left, number: periodAt(ends) - 1, until: ends });
+    if (seen.drawn)
+      known.set(panel, { page: seen.card.left, number: numberAt(seen.card.left, ends) - 1, until: ends });
     const card = known.get(panel);
     const isNew = card !== undefined && panel !== before;
     before = panel;
     if (isNew) cards += 1;
     if (isNew && over(card.until) >= 0) return 'draws a card that had ended';
-    if (!seen.replacing) replacedFrom = now - behind;
-    const isReplaced = seen.replacing && seen.source === 'server';
+    const mayGiveUp =
+      seen.busy ||
+      last?.busy === true ||
+      now - chip.waitsSince > longestWait ||
+      (last?.source === 'server' && over(last.shown) >= handOver) ||
+      (lateSince !== undefined && now - lateSince >= handOver);
+    const gaveUpEarly = seen.gaveUp && last?.replacing === true && !mayGiveUp;
+    last = { ...seen, shown: card?.until ?? never };
+    if (gaveUpEarly) return 'gave up a picture that was in time';
+    const isUp = card?.page === seen.card.left && card.until === ends;
+    const isPassedOver = seen.source === 'server' && !isUp && (seen.late || seen.replacing);
+    lateSince = isPassedOver && over(ends) >= 0 ? (lateSince ?? now) : undefined;
     const isOverdue =
-      (card && over(card.until) >= patience) ||
-      (seen.late && over(ends) >= patience) ||
-      (isReplaced && over(Math.max(ends, replacedFrom)) >= patience);
+      (card && over(card.until) >= patience) || (lateSince !== undefined && now - lateSince >= patience);
     overdue = isOverdue ? overdue + 1 : 0;
     if (overdue > 1) return 'keeps a card that ended';
     if (card && now - card.until > 1000 + chip.latency + chip.longestLag + step + patience)
@@ -448,8 +504,8 @@ async function run(seed: number): Promise<{ fault?: string; cards: number }> {
   try {
     for (let index = 0; index < steps; index += 1) {
       vi.advanceTimersByTime(step);
-      const fromEnd = Math.abs(((Date.now() + period / 2) % period) - period / 2);
-      if (random(fromEnd < 1500 ? 12 : 80) === 0) for (let more = random(4); more >= 0; more -= 1) happen();
+      if (random(fromAnEnd(Date.now()) < 1500 ? 12 : 80) === 0)
+        for (let more = random(4); more >= 0; more -= 1) happen();
       server.step();
       const fault = judge(await chip.step());
       const when = (Date.now() - begun) / 1000;
