@@ -15,7 +15,7 @@ and `version.py`.
 
 | File | Change |
 |---|---|
-| `feed.*` | Packed pictures (`R`), clock style (`C`), server proof (`A`), key (`K`), sealed commands (`S`), a checked tag after every message of a signed stream (`M`), cards (`P`); a card gives way to a picture, and comes back when the link breaks before the picture is whole; all state starts again with each connection |
+| `feed.*` | Packed pictures (`R`), clock style (`C`), server proof (`A`), key (`K`), sealed commands (`S`), a checked tag after every message of a signed stream (`M`), cards (`P`); a card gives way to a whole picture, and comes back when the link breaks before the picture is whole; all state starts again with each connection |
 | `card.*` | New. Reads a card and draws it |
 | `player.*` | New. Keeps the time, also when the chip's timer starts over, and decides whether a card, a picture, or the wall's own clock is on |
 | `sign.*`, `sha.cpp` | New. HMAC-SHA256 over mbedTLS's SHA-256, also piece by piece for the stream tags; request signing, connection keys, and the hash of a downloaded update, which fails as a whole when any step of it fails |

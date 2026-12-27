@@ -8,6 +8,7 @@ struct Player {
   Player(Canvas& c, Feed& f) : canvas(c), feed(f) {}
   void keep(uint32_t now);
   void hear(uint32_t said, uint32_t now);
+  bool overdue(uint32_t now) const { return feed.replacing() && ranOut(now); }
   uint32_t epoch(uint32_t now) const { return base + (now - at) / 1000; }
   uint32_t local(uint32_t now) const { return epoch(now) + feed.zone; }
   View look(uint32_t now, bool quiet);
@@ -15,5 +16,7 @@ struct Player {
  private:
   Canvas& canvas;
   Feed& feed;
-  uint32_t base = 0, at = 0, drawn = 0;
+  uint32_t base = 0, at = 0, drawn = 0, lag = 0, lagsSince = 0, pictures = 0;
+  bool own = false;
+  bool ranOut(uint32_t now) const { return knows && epoch(now) >= feed.card.until; }
 };

@@ -282,7 +282,7 @@ export class Engine extends EventEmitter<EngineEvents> {
   }
 
   setAudience(audience: Audience): void {
-    if (audience.pictures && !this.audience.pictures) this.last = undefined;
+    this.last = undefined;
     this.audience = audience;
   }
 

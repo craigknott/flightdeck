@@ -76,8 +76,9 @@ export function nowPage(forecast: Forecast, now: number, format: Format): NowPag
   const look = lookOf(reading);
   const today = format.local(now).date;
   const day = forecast.days.find(({ at }) => format.local(at).date === today);
+  const midnight = format.instant(addDays(today, 1)).getTime();
   return {
-    until: reading.at + freshFor,
+    until: Math.min(reading.at + freshFor, day ? midnight : Number.POSITIVE_INFINITY),
     temperature: reading.temperature,
     feels: reading.feels,
     look,

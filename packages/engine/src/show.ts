@@ -14,6 +14,7 @@ import {
   toMs,
   type TransitionSpec,
 } from '@flightdeck/sdk';
+import type { z } from 'zod';
 import { blank, compose, maskOf } from './compositor.ts';
 import { Line } from './line.ts';
 import { activeTheme, fade, idlePicture, plainTheme, themeOfTheDay } from './looks.ts';
@@ -102,6 +103,7 @@ export class Show {
   private readonly cooling = new Map<string, number>();
   private readonly trouble = new Map<string, { count: number; until: number }>();
   private readonly cardless = new Map<string, number>();
+  private readonly explained = new Set<string>();
   private content: Bitmap | undefined;
   private handedOver = false;
   private leaving: { from: Bitmap; at: number; spec: TransitionSpec; plugin: string } | undefined;
@@ -188,6 +190,7 @@ export class Show {
       if (!current) break;
       const theme = this.theme(state.theme, now);
       this.refresh(current, now);
+      if (now >= current.until) continue;
       const card = audience.cards ? this.card(current, theme.active, now) : undefined;
       this.handedOver = card !== undefined;
       if (card && !audience.pictures) {
@@ -408,7 +411,9 @@ export class Show {
   private refresh(showing: Showing, now: number): void {
     if (showing.kind !== 'turn' || now - this.refreshedAt < 1000) return;
     this.refreshedAt = now;
-    showing.item = this.itemsOf(showing.screen).find(({ id }) => id === showing.item.id) ?? showing.item;
+    const item = this.itemsOf(showing.screen).find(({ id }) => id === showing.item.id);
+    if (item) showing.item = item;
+    else if (this.spec(showing.screen)?.card) showing.until = now;
   }
 
   private card(showing: Showing, theme: ActiveTheme, now: number): WallCard | undefined {
@@ -416,12 +421,17 @@ export class Show {
     const spec = this.spec(screen);
     if (!spec?.card || (this.cardless.get(screen) ?? 0) > now) return undefined;
     const scene = this.sceneOf(showing, theme, now);
+    const id = screen.slice(screen.indexOf('/') + 1);
     let card: Card | undefined;
     try {
-      card = this.context.watch.during(pluginOf(screen), () => cardShape.safeParse(spec.card?.(scene)).data);
+      const { data, error } = this.context.watch.during(pluginOf(screen), () =>
+        cardShape.optional().safeParse(spec.card?.(scene)),
+      );
+      card = data;
+      if (error) this.explain(screen, id, error);
+      else this.explained.delete(screen);
     } catch (cause) {
       this.cardless.set(screen, now + restMs);
-      const id = screen.slice(screen.indexOf('/') + 1);
       const message = `${id}: ${messageOf(cause)} The page is streamed for 10 minutes.`;
       this.context.log(pluginOf(screen), 'error', message);
       return undefined;
@@ -432,6 +442,14 @@ export class Show {
       card,
       palette: { text: rgb(text), accent: rgb(accent), second: rgb(second), soft: rgb(soft) },
     };
+  }
+
+  private explain(screen: string, id: string, { issues: [issue] }: z.ZodError): void {
+    if (this.explained.has(screen)) return;
+    this.explained.add(screen);
+    const reason = issue ? `${issue.path.join('.')}: ${issue.message}` : 'it is not a card';
+    const message = `${id}: The wall cannot draw this page itself (${reason}). It gets pictures.`;
+    this.context.log(pluginOf(screen), 'warn', message);
   }
 
   private draw(showing: Showing, theme: ActiveTheme, now: number): Bitmap | undefined {

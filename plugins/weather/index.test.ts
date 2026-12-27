@@ -112,6 +112,14 @@ describe('the forecast', () => {
     expect(plugin.signal('freezing-tonight')).toBe(false);
   });
 
+  it('lets the wall draw the highs and lows of a day no longer than that day', async () => {
+    const late = '2026-12-26T05:50:00Z';
+    const next = Date.parse('2026-12-26T06:00:00Z');
+    const plugin = host({ forecast: forecast(late), warnings: { features: [] } }, { now: late });
+    await plugin.run();
+    expect(plugin.card('now')).toMatchObject({ until: next, high: 33, low: 19 });
+  });
+
   it('lets the wall draw the weather now until the forecast is stale', async () => {
     const plugin = host({ forecast: forecast(christmas), warnings: { features: [] } });
     await plugin.run();

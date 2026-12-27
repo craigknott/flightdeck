@@ -165,6 +165,36 @@ describe('cards in a running server', () => {
     expect(running.deck.host.audience).toEqual({ pictures: false, cards: true });
   });
 
+  it('brings an old wall the page although it stands still and the dashboard had it before', async () => {
+    await start();
+    const modern = connectWall(newWall);
+    await vi.waitFor(() => expect(lastDrawn(modern.heard())).toBe('P'));
+    running.deck.setViewers(1);
+    await vi.waitFor(() => expect(running.deck.liveFrame()).toBeDefined());
+    const legacy = connectWall(oldWall);
+    await vi.waitFor(() => expect(legacy.heard().picture.equals(red)).toBe(true));
+    expect(legacy.heard().of('F')[0]).toHaveLength(8 + pictureBytes);
+  });
+
+  it.each([
+    ['time', ['P']],
+    ['chart', ['F']],
+  ])('greets its first wall with the page "%s" once, in the way that it is shown', async (screen, wanted) => {
+    await start();
+    await play(screen);
+    await running.deck.skip();
+    const color = screen === 'time' ? red : blue;
+    await vi.waitFor(() => expect(Buffer.from(running.deck.liveFrame() ?? []).equals(color)).toBe(true));
+    const wall = connectWall(newWall);
+    await vi.waitFor(() => expect(lastDrawn(wall.heard())).toBe(wanted[0]));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const pages = wall
+      .heard()
+      .heard.map(({ kind }) => kind)
+      .filter((kind) => 'FRP'.includes(kind));
+    expect(pages).toEqual(wanted);
+  });
+
   it('draws one picture on request while no pictures are drawn', async () => {
     await start();
     const wall = connectWall(newWall);

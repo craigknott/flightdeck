@@ -63,8 +63,9 @@ int Feed::take(const uint8_t* data, size_t n) {
       if ((kind == 'F' || kind == 'R') && done == 8) {
         mask = u32(small) | (uint64_t)u32(small + 4) << 32;
         left = __builtin_popcountll(mask);
+        if (!covered && ~mask) return -1;
         if (kind == 'F' && left * 256 + 8 != length) return -1;
-        if (kind == 'R' && ((!covered && ~mask) || (left ? length < 8 + left * 2 : length != 8))) return -1;
+        if (kind == 'R' && (left ? length < 8 + left * 2 : length != 8)) return -1;
         row = mask ? __builtin_ctzll(mask) : 0;
         col = 0; run = op = half = 0;
       }

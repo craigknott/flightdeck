@@ -729,6 +729,56 @@ describe('pages that the wall draws itself', () => {
     expect(calls.render).toBe(1);
   });
 
+  it('say once why the wall cannot draw them, and again only after it could', () => {
+    const date = { now: '25 D\u00c9C.' };
+    const { engine, at, logs, heard } = play(
+      clockPlugin(() => ({ date: date.now })),
+      { playlist: [entry('face/clock', { seconds: 5 })] },
+    );
+    engine.setAudience(cardsOnly);
+    for (let time = 0; time < 1000; time += 5) at(time);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatch(/^warn face: clock: The wall cannot draw this page itself \(date: .+\)\. /);
+    date.now = 'DEC 25';
+    at(1000);
+    expect(heard.at(-1)).toMatchObject({ card: { date: 'DEC 25' } });
+    date.now = 'F\u00c9VR.';
+    at(1005);
+    at(1010);
+    expect(logs).toHaveLength(2);
+  });
+
+  it.each([
+    ['walls draw it themselves', cardsOnly],
+    ['somebody gets pictures', both],
+  ])('end when their facts are gone, not at the end of their turn, while %s', (_who, audience) => {
+    const facts = { left: [{ id: 'now', data: 'server' }] };
+    const face = makePlugin('face', (wall) => {
+      wall.screen('clock', {
+        ...wordScreen(() => facts.left),
+        card: () => ({
+          kind: 'clock',
+          until: start + 100_000,
+          weekday: 'FRIDAY',
+          date: 'DEC 25',
+          hour12: true,
+          seconds: true,
+        }),
+      });
+    });
+    const { engine, showing } = build([face, words('one', ['a'])], {
+      plugins: on('face', 'one'),
+      playlist: [entry('face/clock', { seconds: 300 }), entry('one/word', { seconds: 5 })],
+      display: { theme: 'none' },
+    });
+    engine.setAudience(audience);
+    expect(showing(0)).toBe('turn face/clock now');
+    expect(showing(98)).toBe('turn face/clock now');
+    facts.left = [];
+    expect(showing(99)).toBe('turn one/word a');
+    expect(showing(110)).toBe('turn one/word a');
+  });
+
   it('become a picture before the wall would give up on them', () => {
     const { engine, at, heard } = play(clockPlugin(() => ({ until: start + 8000 })));
     engine.setAudience(cardsOnly);

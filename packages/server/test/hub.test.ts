@@ -376,6 +376,41 @@ describe('a page that the wall draws itself', () => {
     expect(second.wall.picture).toEqual(Buffer.from(plainPicture(3)));
   });
 
+  it('shows the picture at once when its wall connects again before the old link is gone', () => {
+    const { access, hub, join } = setUp();
+    access.approveWall(id, 'Hall', null);
+    join({ caps: ['card'] });
+    hub.showCard(null);
+    hub.show(plainPicture(1));
+    const { wall } = join({ caps: ['card'] });
+    expect(wall.picture).toEqual(Buffer.from(plainPicture(1)));
+    expect(hub.isStarved).toBe(false);
+  });
+
+  it('changes nothing in the time that a busy old wall is told', () => {
+    const { access, hub, join } = setUp();
+    access.approveWall(id, 'Hall', null);
+    const { wall, link } = join();
+    hub.start();
+    vi.advanceTimersByTime(1100);
+    wall.slow = true;
+    hub.show(plainPicture(1));
+    vi.advanceTimersByTime(4900);
+    const told = Math.floor(Date.now() / 1000);
+    vi.advanceTimersByTime(2000);
+    const before = wall.of('T').length;
+    wall.slow = false;
+    link.drained();
+    vi.advanceTimersByTime(100);
+    expect(
+      wall
+        .of('T')
+        .slice(before)
+        .map((body) => body.readUInt32LE(0)),
+    ).toEqual([told]);
+    hub.stop();
+  });
+
   it('reaches a wall that signs its stream as messages with one tag each', () => {
     const { access, hub } = setUp();
     access.approveWall(id, 'Hall', null, true);

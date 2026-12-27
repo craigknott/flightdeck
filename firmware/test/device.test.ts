@@ -189,6 +189,13 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
         },
       },
     });
+    const shown = vi.spyOn(hub, 'show');
+    let asked = false;
+    hub.on('changed', () => {
+      const page = asked || !hub.audience.cards ? undefined : shown.mock.lastCall?.[0];
+      asked = hub.audience.cards;
+      if (page) hub.show(page);
+    });
     hub.start();
     closers.push(() => {
       hub.stop();

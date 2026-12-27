@@ -736,7 +736,7 @@ export class Deck extends EventEmitter<DeckEvents> {
     const { cards, pictures: streaming } = this.hub.audience;
     const pictures = streaming || this.viewers > 0;
     const before = this.host.audience;
-    if (before.cards === cards && before.pictures === pictures) return;
+    if (before.cards === cards && before.pictures === pictures && !this.hub.isStarved) return;
     if (pictures && !before.pictures && this.onCard) this.lastFrame = undefined;
     this.host.setAudience({ cards, pictures });
   }
