@@ -7,25 +7,40 @@
 #pragma once
 #include <stddef.h>
 #include "canvas.h"
+#include "sign.h"
 
 struct Feed {
   Canvas& canvas;
   uint32_t pictures = 0;     // how many whole pictures came in
+  uint32_t words = 0;
   uint32_t epoch = 0;
   int32_t zone = 0;
   uint8_t light = 70;
+  uint8_t style = 0;
   char offer[112] = "";
-  bool gotTime = false, gotLight = false, gotOffer = false;  // the reader sets these back
+  uint8_t key[KEY_BYTES];
+  bool forget = false;
+  bool gotTime = false, gotLight = false, gotOffer = false, gotStyle = false, gotKey = false;  // the reader sets these back
+  bool proven = false, styled = false;
 
   explicit Feed(Canvas& c) : canvas(c) {}
-  void restart() { have = 0; kind = 0; }
+  void restart();
+  void expect(const uint8_t proof[32], const uint8_t session[KEY_BYTES]);
   // Takes bytes as they come. Stops after a whole picture so it can be shown; gives back how many bytes it used, or -1 when the stream makes no sense.
   int take(const uint8_t* data, size_t n);
 
  private:
-  uint8_t head[3], small[111], kind = 0;
+  uint8_t head[3], small[136], kind = 0;
   uint16_t length = 0, done = 0, have = 0;
   uint64_t mask = 0;
-  int row = 0;
-  bool finish();
+  int row = 0, col = 0, left = 0;
+  uint8_t run = 0, op = 0, half = 0, low = 0;
+  bool locked = false, covered = false, awaiting = false;
+  uint8_t wanted[32], session[KEY_BYTES];
+  uint8_t due[16], tag[16], heldKind = 0;
+  uint16_t heldLength = 0;
+  uint32_t number = 0;
+  int packed(uint8_t b);
+  int finish();
+  int apply(uint8_t k, uint16_t size);
 };

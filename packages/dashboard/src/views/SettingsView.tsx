@@ -38,6 +38,7 @@ function formatDate(ms: number): string {
 export interface SettingsViewProps {
   readonly settings: Settings;
   readonly revision: string;
+  readonly epochSeq: number;
   readonly snapshotVersion: number;
   readonly plugins: readonly PluginInfo[];
   readonly media: readonly MediaInfo[];
@@ -48,16 +49,29 @@ export interface SettingsViewProps {
     readonly example?: unknown;
   } | null;
   readonly onClearPrefill: () => void;
-  readonly onSaved: (res: SettingsResponse) => void;
-  readonly onDisplayUpdated: (revision: string, display: DisplaySettings) => void;
+  readonly onSaved: (res: SettingsResponse, startedEpochSeq: number) => void;
+  readonly onDisplayUpdated: (
+    update: {
+      readonly epoch: string;
+      readonly previous: string;
+      readonly revision: string;
+      readonly version: number;
+      readonly display: DisplaySettings;
+      readonly changed: boolean;
+    },
+    startedEpochSeq: number,
+  ) => void;
   readonly onUploadMedia: (file: File) => Promise<MediaInfo>;
-  readonly onMediaChanged: (next: readonly MediaInfo[]) => void;
+  readonly onMediaChanged: (
+    next: readonly MediaInfo[] | ((prev: readonly MediaInfo[]) => readonly MediaInfo[]),
+  ) => void;
   readonly onError: (message: string, status?: number) => void;
 }
 
 export function SettingsView({
   settings,
   revision,
+  epochSeq,
   snapshotVersion,
   plugins,
   media,
@@ -179,13 +193,23 @@ export function SettingsView({
     event.preventDefault();
     setGeneralBusy(true);
     setNotice(null);
+    const startedEpochSeq = epochSeq;
     try {
       const res = await patchSettings({ revision: placeBaseRevision, place });
       const prevPlaceRev = placeBaseRevision;
       setPlaceBaseRevision(res.revision);
       if (displayBaseRevision === prevPlaceRev) setDisplayBaseRevision(res.revision);
       setPlaceDirty(false);
-      onSaved({ revision: res.revision, settings: res.settings, lostSecrets: res.lostSecrets });
+      onSaved(
+        {
+          epoch: res.epoch,
+          revision: res.revision,
+          version: res.version,
+          settings: res.settings,
+          lostSecrets: res.lostSecrets,
+        },
+        startedEpochSeq,
+      );
       setNotice('Place settings saved.');
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);
@@ -199,6 +223,7 @@ export function SettingsView({
     event.preventDefault();
     setGeneralBusy(true);
     setNotice(null);
+    const startedEpochSeq = epochSeq;
     try {
       const res = await updateDisplay({
         revision: displayBaseRevision,
@@ -212,7 +237,17 @@ export function SettingsView({
       setDisplayBaseRevision(res.revision);
       if (placeBaseRevision === prevDisplayRev) setPlaceBaseRevision(res.revision);
       setDisplayDirty(false);
-      onDisplayUpdated(res.revision, res.display);
+      onDisplayUpdated(
+        {
+          epoch: res.epoch,
+          previous: res.previous,
+          revision: res.revision,
+          version: res.version,
+          display: res.display,
+          changed: res.changed,
+        },
+        startedEpochSeq,
+      );
       setNotice('Display defaults saved.');
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);
@@ -287,7 +322,7 @@ export function SettingsView({
   const handleDeleteMedia = async (id: string) => {
     try {
       await deleteMedia(id);
-      onMediaChanged(media.filter((item) => item.id !== id));
+      onMediaChanged((prev) => prev.filter((item) => item.id !== id));
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);
       else onError('Could not delete picture.');

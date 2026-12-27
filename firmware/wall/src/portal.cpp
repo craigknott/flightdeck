@@ -12,7 +12,7 @@
 static httpd_handle_t web;
 static WiFiUDP names;
 static std::mutex guard;                  // for everything below: that task uses it too
-static bool open_ = false, wished = false, reading = false, looking = false;
+static bool open_ = false, wished = false, reading = false, looking = false, paired = false, anew = false;
 static char code[9];
 static Wish wish;
 static std::string state = "idle", said, address, networks;
@@ -73,7 +73,7 @@ static esp_err_t sendNetworks(httpd_req_t* r) {
     reading = true;
     if (!looking && httpd_req_get_url_query_len(r)) look();      // "?again=1"
     found();
-    out = std::string("{\"ready\":") + (looking ? "false" : "true") + ",\"server\":" + jsonText(address) + ",\"networks\":[" + (looking ? "" : networks) + "]}";
+    out = std::string("{\"ready\":") + (looking ? "false" : "true") + ",\"server\":" + jsonText(address) + ",\"paired\":" + (paired ? "true" : "false") + ",\"again\":" + (anew ? "true" : "false") + ",\"networks\":[" + (looking ? "" : networks) + "]}";
   }
   return answer(r, out);
 }
@@ -101,9 +101,9 @@ static esp_err_t join(httpd_req_t* r) {
     if (state == "busy") wrong = "The wall is still busy with the last try.";
     else if (ssid.empty() || ssid.size() > 32) wrong = "Choose a network first.";
     else if (pass.size() && (pass.size() < 8 || pass.size() > 63)) wrong = "A Wi-Fi password has 8 to 63 characters.";
-    else if (!splitHost(server, host, port)) wrong = "That server address doesn't look right. It should look like 192.168.1.5:8770.";
+    else if (server.size() && !splitHost(server, host, port)) wrong = "That server address doesn't look right. It should look like 192.168.1.5:8770, or stay empty.";
     if (!wrong) {
-      wish = {ssid.c_str(), pass.c_str(), server.c_str()};
+      wish = {ssid.c_str(), pass.c_str(), server.c_str(), formValue(body, "fresh") == "1"};
       address = server;
       wished = true;
       state = "busy"; said = "Joining " + ssid + "...";
@@ -125,8 +125,11 @@ static void serve() {
 
 // ---- on and off ----
 
-void portalStart() {
+void portalStart(bool again) {
   if (open_) return;
+  uint8_t unused[32];
+  paired = storeKey(unused);
+  anew = again && paired;
   WiFi.setAutoReconnect(false);            // it would go on searching on every channel after a failed try
   WiFi.mode(WIFI_STA);
   // The list first, and only then our own network: a phone that joins in the middle of a search gets lost.

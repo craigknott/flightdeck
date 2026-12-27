@@ -14,13 +14,14 @@ flash_size_bytes=8388608
 
 usage() {
   cat <<'EOF'
-Usage: ./firmware/flash.sh --server <host[:port]> [options]
+Usage: ./firmware/flash.sh [--server <host[:port]>] [options]
 
 Builds and optionally flashes firmware/wall to the FlightWall Mini (ESP32-S3).
 Refuses to run unless a verified 8 MB stock backup exists first.
 
 Options:
-  --server <addr>     Flightdeck wall server host[:port], e.g. 192.168.1.5:8770 (env: WALL_SERVER)
+  --server <addr>     Flightdeck wall server host[:port], e.g. 192.168.1.5:8770 (env: WALL_SERVER).
+                      Without it the wall finds the server on its network by itself.
   --port <device>     USB serial device for flashing (env: FLIGHTDECK_USB_PORT)
   --backup-dir <dir>  Folder containing verified backups (default: firmware/backups)
   --backup <file>     Specific backup file to verify
@@ -78,11 +79,6 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$server" ]]; then
-  echo "Error: --server <host[:port]> is required (for example: 192.168.1.5:8770)." >&2
-  exit 2
-fi
-
 validate_server() {
   local s="$1"
   local host="$s"
@@ -113,10 +109,12 @@ validate_server() {
   return 0
 }
 
-if ! validate_server "$server"; then
+if [[ -n "$server" ]] && ! validate_server "$server"; then
   echo "Error: --server must match host[:port] (1-64 chars of A-Z, a-z, 0-9, ., - and optional port 1-65535)." >&2
   exit 2
 fi
+
+server_label="${server:-found by the wall on its network}"
 
 sha256_file() {
   local target="$1"
@@ -249,7 +247,7 @@ if [[ "$build_only" == "false" ]]; then
   if [[ "$assume_yes" == "false" ]]; then
     echo ""
     echo "Ready to flash FlightWall Mini:"
-    echo "  Server: ${server}"
+    echo "  Server: ${server_label}"
     echo "  Port:   ${port}"
     echo "  Backup: ${verified_backup}"
     read -r -p "Type FLASH to continue: " confirm
@@ -261,10 +259,10 @@ if [[ "$build_only" == "false" ]]; then
 fi
 
 if [[ "$build_only" == "true" ]]; then
-  echo "Building firmware for server ${server}..."
+  echo "Building firmware for server ${server_label}..."
   WALL_SERVER="$server" pio run -d "$wall_dir" -e wall
 else
-  echo "Building and flashing firmware for server ${server} on ${port}..."
+  echo "Building and flashing firmware for server ${server_label} on ${port}..."
   WALL_SERVER="$server" pio run -d "$wall_dir" -e wall -t upload --upload-port "$port"
 fi
 
@@ -275,7 +273,23 @@ if [[ -n "$stage_ota" ]]; then
     echo "Error: built firmware not found at ${built_bin}." >&2
     exit 1
   fi
-  fw_version="$(tr -d '[:space:]' < "$version_file")"
+  fw_version="$(cat "$version_file"; printf x)"
+  fw_version="${fw_version%x}"
+  fw_version="${fw_version#"${fw_version%%[![:space:]]*}"}"
+  fw_version="${fw_version%"${fw_version##*[![:space:]]}"}"
+  if [[ ! "$fw_version" =~ ^[0-9A-Za-z._-]{1,23}$ ]]; then
+    echo "Error: ${version_file} must hold a version of 1 to 23 letters, digits, dots, dashes or underscores." >&2
+    exit 1
+  fi
+  built_size="$(file_size_bytes "$built_bin")"
+  if (( built_size < 100001 || built_size > 3342335 )); then
+    echo "Error: the built firmware is ${built_size} bytes. A wall takes 100001 to 3342335 bytes over Wi-Fi." >&2
+    exit 1
+  fi
+  if [[ "$(first_byte_hex "$built_bin")" != "e9" ]]; then
+    echo "Error: the built firmware does not start with the byte 0xE9." >&2
+    exit 1
+  fi
   mkdir -p "$stage_ota"
   stage_ota="$(cd "$stage_ota" && pwd)"
   tmp_bin="${stage_ota}/.firmware.bin.$$.tmp"

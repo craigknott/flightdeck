@@ -27,6 +27,9 @@ type SecretBook = Readonly<Record<string, Readonly<Record<string, string>>>>;
 
 const secretBook = z.record(z.string(), z.record(z.string(), z.string()));
 
+const wallBook = '@walls';
+const wallKeyPattern = /^[0-9a-f]{64}$/;
+
 const digest = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16);
 
 const write = (value: unknown) => `${JSON.stringify(value, null, 2)}\n`;
@@ -61,12 +64,14 @@ export interface SaveOptions {
 }
 
 export class Vault {
+  readonly epoch = randomBytes(8).toString('hex');
   private readonly disk: Disk;
   private readonly files: Pick<DataFolder, 'settings' | 'secrets'>;
   private current: Settings;
   private book: SecretBook;
   private settingsText: string | undefined;
   private secretsText: string | undefined;
+  private generation = 0;
 
   constructor(files: Pick<DataFolder, 'settings' | 'secrets'>, disk: Disk) {
     this.files = files;
@@ -87,6 +92,10 @@ export class Vault {
 
   get revision(): string {
     return digest(this.settingsText ?? '');
+  }
+
+  get version(): number {
+    return this.generation;
   }
 
   get resolved(): { settings: Settings; secrets: Record<string, string[]> } {
@@ -150,6 +159,7 @@ export class Vault {
     this.replace(files.settings, text);
     this.settingsText = text;
     this.current = next;
+    this.generation += 1;
     this.tidy();
   }
 
@@ -180,6 +190,26 @@ export class Vault {
     );
   }
 
+  wallKey(id: string): string | undefined {
+    const key = this.find(wallBook, id);
+    return key !== undefined && wallKeyPattern.test(key) ? key : undefined;
+  }
+
+  setWallKey(id: string, key: string | undefined): void {
+    if (key !== undefined && !wallKeyPattern.test(key)) throw new VaultError('A wall key has 64 hex digits.');
+    if (this.find(wallBook, id) === key) return;
+    if (this.disk.read(this.files.secrets) !== this.secretsText) {
+      throw new ConflictError(
+        'The settings files were changed outside Flightdeck. Restart Flightdeck to use them.',
+      );
+    }
+    const walls = Object.entries(this.book[wallBook] ?? {}).filter(([other]) => other !== id);
+    if (key !== undefined) walls.push([id, key]);
+    const others = Object.entries(this.book).filter(([book]) => book !== wallBook);
+    if (walls.length > 0) others.push([wallBook, Object.fromEntries(walls)]);
+    this.writeSecrets(Object.fromEntries(others));
+  }
+
   private find(plugin: string, ref: string): string | undefined {
     const known = this.book[plugin];
     return known && Object.hasOwn(known, ref) ? known[ref] : undefined;
@@ -208,6 +238,8 @@ export class Vault {
         if (secret !== undefined) (kept[plugin] ??= {})[ref] = secret;
       }
     }
+    const walls = this.book[wallBook];
+    if (walls && Object.keys(walls).length > 0) kept[wallBook] = { ...walls };
     const count = (book: SecretBook) => Object.values(book).flatMap((refs) => Object.keys(refs)).length;
     if (count(kept) === count(this.book)) return;
     try {

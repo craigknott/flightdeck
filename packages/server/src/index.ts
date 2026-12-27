@@ -1,7 +1,9 @@
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { hostname } from 'node:os';
 import { createApi } from './api.ts';
 import { Deck } from './deck.ts';
+import { discoveryState, interfacesFor, MdnsAdvertiser, mdnsHostLabel, privateInterfaces } from './mdns.ts';
 import { createWallServer } from './wall-server.ts';
 
 export { Access, AccessError, scope, ThrottledError, wallId } from './access.ts';
@@ -25,8 +27,10 @@ export {
   parseHostHeader,
 } from './hosts.ts';
 export { pairingPicture, WallHub } from './hub.ts';
-export type { HubOptions, Light, WallHello, WallInfo, WallReport } from './hub.ts';
+export type { HubOptions, Light, WallCap, WallHello, WallInfo, WallKeys, WallReport } from './hub.ts';
 export { AlreadyRunningError, lockFolder } from './lock.ts';
+export { flightdeckServiceType, MdnsAdvertiser } from './mdns.ts';
+export type { MdnsAdvertiserOptions, MdnsInterface, MdnsService } from './mdns.ts';
 export { ConflictError, SecretUseError, Vault, VaultError } from './vault.ts';
 export { createWallServer } from './wall-server.ts';
 export type { WallServerOptions } from './wall-server.ts';
@@ -42,6 +46,7 @@ export interface StartServerOptions {
   readonly allowedHosts?: readonly string[];
   readonly passwordCost?: number;
   readonly now?: () => number;
+  readonly discovery?: boolean;
 }
 
 export interface RunningServer {
@@ -51,6 +56,7 @@ export interface RunningServer {
   readonly wallPort: number;
   readonly apiPort: number;
   readonly setupCode: string | undefined;
+  readonly announcing: 'off' | 'waiting' | 'on';
   readonly close: () => Promise<void>;
 }
 
@@ -93,14 +99,16 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
     allowedHosts,
     passwordCost,
     now,
+    discovery = false,
   } = options;
   const deck = new Deck({ dataDir, pluginsDir, passwordCost, now });
   const wallServer = createWallServer({ hub: deck.hub, firmware: deck.firmware, allowedHosts });
   const api = createApi({ deck, allowedHosts, dashboardDir });
+  let advertiser: MdnsAdvertiser | undefined;
   const close = async () => {
     const wallClosed = closeServer(wallServer);
     try {
-      await Promise.allSettled([api.close(), deck.beginStop()]);
+      await Promise.allSettled([api.close(), deck.beginStop(), advertiser?.stop()]);
     } finally {
       try {
         await deck.stop();
@@ -114,6 +122,20 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
     await deck.start();
     const boundWallPort = await listen(wallServer, wallPort, wallHost);
     const boundApiPort = await listen(api.server, apiPort, apiHost);
+    if (discovery) {
+      advertiser = new MdnsAdvertiser({
+        service: {
+          instance: 'Flightdeck',
+          host: mdnsHostLabel(hostname()),
+          port: boundWallPort,
+          txt: { v: '1' },
+        },
+        interfaces: () => interfacesFor(wallHost, privateInterfaces()),
+        note: (message) => deck.note(message),
+      });
+    }
+    const started = (await advertiser?.start()) ?? false;
+    const running = advertiser;
     return {
       deck,
       wallServer,
@@ -121,6 +143,9 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
       wallPort: boundWallPort,
       apiPort: boundApiPort,
       setupCode: deck.access.setupCode,
+      get announcing() {
+        return discoveryState(started, running);
+      },
       close,
     };
   } catch (cause) {

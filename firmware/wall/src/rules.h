@@ -1,0 +1,135 @@
+#pragma once
+#include <stdint.h>
+
+enum Boot { SETTLED, TRYING, UNSURE };
+enum Lookup { ANSWERED, NO_ENTRY, NOT_OTA, FAILED };
+enum Link { LINK_STAYS, LINK_SILENT, LINK_UNPROVEN };
+enum Step { USE_ADDRESS, PROVE_LATER, ASK_OWNER, NO_SERVER_FOUND };
+enum Trouble { FINE, UNREACHABLE, TOO_BUSY, REFUSED, UNPAIRED };
+
+constexpr uint32_t RECORD_BYTES = 32, RECORD_BLANK = 0xFFFFFFFFu, IMAGE_NEW = 0, IMAGE_PENDING = 1, IMAGE_INVALID = 3, IMAGE_ABORTED = 4, IMAGE_UNSET = 0xFFFFFFFFu;
+constexpr int MISSES_TO_SEEK = 6, MISSES_MOST = 1000;
+
+inline uint32_t recordWord(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+
+inline bool imagePending(uint32_t state) { return state == IMAGE_NEW || state == IMAGE_PENDING; }
+
+inline bool imageKnown(uint32_t state) { return state <= IMAGE_ABORTED || state == IMAGE_UNSET; }
+
+inline uint32_t recordSum(const uint8_t* p) {
+  uint32_t sum = 0;
+  for (int i = 0; i < 4; i++) {
+    sum ^= p[i];
+    for (int bit = 0; bit < 8; bit++) sum = sum & 1 ? sum >> 1 ^ 0xEDB88320u : sum >> 1;
+  }
+  return ~sum;
+}
+
+inline bool recordLive(const uint8_t* p) {
+  uint32_t state = recordWord(p + 24);
+  return recordWord(p) != RECORD_BLANK && state != IMAGE_INVALID && state != IMAGE_ABORTED && recordWord(p + 28) == recordSum(p);
+}
+
+inline Boot bootFromRecord(bool read, const uint8_t* first, const uint8_t* second, uint32_t slot, uint32_t slots) {
+  if (!read || !slots || slot >= slots) return UNSURE;
+  bool one = recordLive(first), two = recordLive(second);
+  if (!one && !two) return SETTLED;
+  const uint8_t* chosen = one && two ? (recordWord(second) > recordWord(first) ? second : first) : one ? first : second;
+  uint32_t state = recordWord(chosen + 24);
+  if ((recordWord(chosen) - 1) % slots != slot) return SETTLED;
+  if (imagePending(state)) return TRYING;
+  return imageKnown(state) ? SETTLED : UNSURE;
+}
+
+inline Boot bootState(Lookup lookup, uint32_t state, Boot record) {
+  if (lookup == ANSWERED) {
+    if (imagePending(state) || record == TRYING) return TRYING;
+    return imageKnown(state) && record == SETTLED ? SETTLED : UNSURE;
+  }
+  if (lookup == NOT_OTA) return SETTLED;
+  if (lookup == NO_ENTRY) return record;
+  return UNSURE;
+}
+
+inline const char* capsFor(bool keyed, Boot boot) {
+  return keyed || boot == SETTLED ? "rle,state,btn,hmac" : "rle,state";
+}
+
+inline bool mayEnrol(bool keyed, Boot boot, bool atSaved) { return !keyed && boot == SETTLED && atSaved; }
+
+inline bool mayUpdate(Boot boot, int tries, bool atSaved) { return boot == SETTLED && tries < 3 && atSaved; }
+
+enum Mark { MARK_STAYS, MARK_SET, MARK_CLEARED };
+
+inline Mark badMark(bool tried, bool runsIt, bool powerOn) { return powerOn ? MARK_CLEARED : tried && !runsIt ? MARK_SET : MARK_STAYS; }
+
+inline bool mayLook(bool keyed) { return keyed; }
+
+inline int missesAfter(int misses, Trouble opened, bool keyed) {
+  if (opened == FINE) return keyed ? misses : 0;
+  return misses < MISSES_MOST ? misses + 1 : misses;
+}
+
+inline int missesUnproven(int misses, bool signedIn, bool proven) {
+  return signedIn && !proven && misses < MISSES_MOST ? misses + 1 : misses;
+}
+
+inline bool shouldSeek(bool keyed, int misses, bool hasAddress, bool rested) {
+  return mayLook(keyed) && rested && (misses >= MISSES_TO_SEEK || !hasAddress);
+}
+
+inline Trouble troubleFor(int code) {
+  if (code == 200) return FINE;
+  if (code <= 0) return UNREACHABLE;
+  return code == 503 ? TOO_BUSY : code == 401 ? UNPAIRED : REFUSED;
+}
+
+inline bool shouldAskAgain(bool keyed, bool askedForKey, Boot boot) { return !keyed && !askedForKey && boot == SETTLED; }
+
+inline bool shouldSearch(bool hasAddress, bool sameAsSaved, bool answers) { return !answers && (!hasAddress || sameAsSaved); }
+
+inline Step setupStep(bool answers, bool found, bool keyed) {
+  if (answers) return USE_ADDRESS;
+  if (!found) return NO_SERVER_FOUND;
+  return keyed ? PROVE_LATER : ASK_OWNER;
+}
+
+inline bool mayForget(bool fresh, Step step) { return fresh && step == USE_ADDRESS; }
+
+inline bool holdsNoKey(Trouble opened, bool noKeyThere) { return opened == UNPAIRED && noKeyThere; }
+
+inline bool trialHears(Trouble opened, bool noKeyThere, bool atSaved) { return holdsNoKey(opened, noKeyThere) && atSaved; }
+
+inline bool namesAddress(bool keyed, bool atSaved) { return keyed && !atSaved; }
+
+inline bool pairHint(Trouble trouble, bool strangerFound) { return trouble == UNPAIRED || (strangerFound && trouble == UNREACHABLE); }
+
+inline bool pairAgain(Trouble trouble, bool disowned, bool strangerFound) { return (trouble == UNPAIRED && disowned) || (strangerFound && trouble == UNREACHABLE); }
+
+inline bool heardWell(bool signedIn, bool proven, bool word) { return word && (!signedIn || proven); }
+
+enum Command { NO_COMMAND, FORGET_KEY, TAKE_UPDATE, TAKE_KEY };
+
+inline Command nextCommand(bool gotKey, bool forget, bool gotOffer) {
+  if (gotKey && forget) return FORGET_KEY;
+  if (gotOffer) return TAKE_UPDATE;
+  return gotKey ? TAKE_KEY : NO_COMMAND;
+}
+
+inline bool serverKnowsUs(bool signedIn, bool proven, bool styled, bool pending, bool pictured, bool atSaved) {
+  if (signedIn) return proven;
+  if (!atSaved) return false;
+  return styled ? !pending : pictured;
+}
+
+constexpr uint32_t QUIET_MOST = 15000, PROOF_MOST = 6000, WORD_MOST = 60000;
+
+inline Link linkStep(bool signedIn, bool proven, uint32_t quiet, uint32_t open, uint32_t wordless) {
+  if (quiet > QUIET_MOST || wordless > WORD_MOST) return LINK_SILENT;
+  if (signedIn && !proven && open > PROOF_MOST) return LINK_UNPROVEN;
+  return LINK_STAYS;
+}
+
+inline bool mayReport(Link link, bool signedIn, bool proven, bool idle, bool due) {
+  return link == LINK_STAYS && idle && due && (!signedIn || proven);
+}

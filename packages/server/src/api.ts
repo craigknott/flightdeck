@@ -674,8 +674,8 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
       ...(seconds !== undefined ? { seconds } : {}),
       ...(frameRate !== undefined ? { frameRate } : {}),
     };
-    await deck.updateDisplay(patch, revision);
-    return c.json({ ok: true, revision: deck.vault.revision, display: deck.vault.settings.display });
+    const change = await deck.updateDisplay(patch, revision);
+    return c.json({ ok: true, ...change });
   });
 
   app.post('/api/show', async (c) => {
@@ -697,11 +697,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
 
   app.get('/api/settings', (c) => {
     requireCaller(c, 'owner');
-    return c.json({
-      revision: deck.vault.revision,
-      settings: deck.vault.settings,
-      lostSecrets: deck.lostSecrets(),
-    });
+    return c.json(deck.settingsSnapshot());
   });
 
   app.patch('/api/settings', async (c) => {
@@ -714,13 +710,8 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
       ...(patch.playlist !== undefined ? { playlist: patch.playlist } : {}),
       ...(patch.automations !== undefined ? { automations: patch.automations } : {}),
     };
-    await deck.saveSettings(filtered, revision);
-    return c.json({
-      ok: true,
-      revision: deck.vault.revision,
-      settings: deck.vault.settings,
-      lostSecrets: deck.lostSecrets(),
-    });
+    const saved = await deck.saveSettings(filtered, revision);
+    return c.json({ ok: true, ...saved });
   });
 
   app.get('/api/plugins', (c) => {
@@ -740,14 +731,8 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
     requireCaller(c, 'owner');
     const id = pluginIdSchema.parse(c.req.param('id'));
     const body = pluginSaveBody.parse(await readRequestJson(c));
-    await deck.savePluginConfig(id, { on: body.on, config: body.config }, body.revision);
-    return c.json({
-      ok: true,
-      revision: deck.vault.revision,
-      plugin: deck.catalogue().find((plugin) => plugin.id === id) ?? null,
-      config: deck.vault.settings.plugins[id] ?? null,
-      lostSecrets: deck.lostSecrets()[id] ?? [],
-    });
+    const saved = await deck.savePluginConfig(id, { on: body.on, config: body.config }, body.revision);
+    return c.json({ ok: true, ...saved });
   });
 
   app.post('/api/plugins/:id/refresh', async (c) => {
@@ -929,6 +914,13 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
     return c.json({ ok: true, walls: deck.hub.list() });
   });
 
+  app.post('/api/walls/:id/dismiss', (c) => {
+    requireCaller(c, 'owner');
+    const id = wallId.parse(c.req.param('id'));
+    deck.dismissWall(id);
+    return c.json({ ok: true, walls: deck.hub.list() });
+  });
+
   app.delete('/api/walls/:id', (c) => {
     requireCaller(c, 'owner');
     const id = wallId.parse(c.req.param('id'));
@@ -1067,13 +1059,31 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
     for (const ws of clients.keys()) sendFrame(ws, frame);
   };
   const onState = (state: unknown) => {
-    for (const ws of clients.keys()) sendJson(ws, { type: 'state', state });
+    for (const ws of clients.keys()) {
+      sendJson(ws, {
+        type: 'state',
+        state,
+        revision: deck.vault.revision,
+        epoch: deck.vault.epoch,
+        version: deck.vault.version,
+      });
+    }
   };
   const onWalls = (walls: unknown) => {
     for (const ws of clients.keys()) sendJson(ws, { type: 'walls', walls });
   };
   const onLog = (entry: unknown) => {
     for (const ws of clients.keys()) sendJson(ws, { type: 'log', entry });
+  };
+  const onDisplay = (change: {
+    readonly epoch: string;
+    readonly previous: string;
+    readonly revision: string;
+    readonly version: number;
+    readonly display: unknown;
+    readonly changed: boolean;
+  }) => {
+    for (const ws of clients.keys()) sendJson(ws, { type: 'display', ...change });
   };
   const onRevoked = (revoked: { readonly kind: 'session' | 'token' | 'wall'; readonly id: string }) => {
     for (const [ws, entry] of clients) {
@@ -1099,6 +1109,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
   deck.on('state', onState);
   deck.on('walls', onWalls);
   deck.on('log', onLog);
+  deck.on('display', onDisplay);
   deck.access.on('revoked', onRevoked);
 
   const heartbeat = setInterval(() => {
@@ -1218,6 +1229,8 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
         walls: deck.hub.list(),
         panel: deck.vault.settings.panel,
         revision: deck.vault.revision,
+        epoch: deck.vault.epoch,
+        version: deck.vault.version,
       });
       sendFrame(ws, deck.currentFrame());
     });
@@ -1235,6 +1248,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
     deck.off('state', onState);
     deck.off('walls', onWalls);
     deck.off('log', onLog);
+    deck.off('display', onDisplay);
     deck.access.off('revoked', onRevoked);
     for (const ws of wss.clients) ws.terminate();
     clients.clear();

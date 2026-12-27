@@ -36,7 +36,7 @@ import { WallHub, type WallInfo } from './hub.ts';
 import { lockFolder } from './lock.ts';
 import type { FormNode } from './secrets.ts';
 import { Vault, VaultError } from './vault.ts';
-import { columns, pictureBytes, rows } from './wire.ts';
+import { type ClockStyle, columns, pictureBytes, rows } from './wire.ts';
 
 export const maxMediaBytes = 10 * 1024 * 1024;
 const maxLogs = 500;
@@ -72,11 +72,39 @@ export interface MediaInfo {
   readonly contentType: string;
 }
 
+export interface DisplayChange {
+  readonly epoch: string;
+  readonly previous: string;
+  readonly revision: string;
+  readonly version: number;
+  readonly display: DisplaySettings;
+  readonly changed: boolean;
+}
+
+export interface SettingsSnapshotResult {
+  readonly epoch: string;
+  readonly revision: string;
+  readonly version: number;
+  readonly settings: Settings;
+  readonly lostSecrets: Readonly<Record<string, readonly string[]>>;
+}
+
+export interface PluginSaveResult {
+  readonly epoch: string;
+  readonly revision: string;
+  readonly version: number;
+  readonly settings: Settings;
+  readonly plugin: PluginInfo | null;
+  readonly config: Settings['plugins'][string] | null;
+  readonly lostSecrets: readonly string[];
+}
+
 export interface DeckEvents {
   frame: [picture: Uint8Array];
   state: [state: EngineState];
   walls: [walls: WallInfo[]];
   log: [entry: LogEntry];
+  display: [change: DisplayChange];
 }
 
 export interface DeckOptions {
@@ -225,6 +253,22 @@ export async function rgb565ToPng(
   return base.png().toBuffer();
 }
 
+const pressGap = 300;
+
+export type ButtonStep = 'on' | 'off' | 'skip' | 'held';
+
+export function buttonStep(saved: boolean, shown: boolean, presses: 1 | 2): ButtonStep {
+  if (!shown) return saved ? 'held' : 'on';
+  if (presses === 1) return 'skip';
+  return saved ? 'off' : 'held';
+}
+
+export function clockStyleOf({ hour12, locale }: Pick<Settings['place'], 'hour12' | 'locale'>): ClockStyle {
+  const parts = new Intl.DateTimeFormat(locale, { day: 'numeric', month: 'short' }).formatToParts(0);
+  const order = parts.flatMap(({ type }) => (type === 'day' || type === 'month' ? [type] : []));
+  return { hour24: !hour12, dayFirst: order[0] === 'day' };
+}
+
 export class Deck extends EventEmitter<DeckEvents> {
   readonly folder: DataFolder;
   readonly vault: Vault;
@@ -243,6 +287,7 @@ export class Deck extends EventEmitter<DeckEvents> {
   private stopping = false;
   private hostStopping: Promise<void> | undefined;
   private queue: Promise<void> = Promise.resolve();
+  private pressedAt = Number.NEGATIVE_INFINITY;
 
   constructor({ dataDir, pluginsDir, now = Date.now, passwordCost }: DeckOptions) {
     super();
@@ -272,6 +317,11 @@ export class Deck extends EventEmitter<DeckEvents> {
         firmware: () => this.firmware.current(),
         now,
         note: (message) => this.pushLog({ at: this.now(), plugin: 'flightdeck', level: 'info', message }),
+        keys: {
+          get: (id) => this.vault.wallKey(id),
+          set: (id, key) => this.vault.setWallKey(id, key),
+        },
+        style: () => clockStyleOf(this.vault.settings.place),
       });
       this.host = new PluginHost({
         folders: [
@@ -309,6 +359,7 @@ export class Deck extends EventEmitter<DeckEvents> {
       void this.refreshSnapshots().catch(() => undefined);
     });
     this.hub.on('changed', () => this.emit('walls', this.hub.list()));
+    this.hub.on('button', (_id, presses) => void this.pressed(presses));
 
     await this.host.start(this.vault.resolved);
     this.cachedPlugins = await this.host.call('catalogue');
@@ -396,8 +447,18 @@ export class Deck extends EventEmitter<DeckEvents> {
     return new Uint8Array(width * height * 2);
   }
 
-  async saveSettings(patch: SettingsPatch, revision?: string): Promise<void> {
-    await this.serialize(async () => {
+  settingsSnapshot(): SettingsSnapshotResult {
+    return {
+      epoch: this.vault.epoch,
+      revision: this.vault.revision,
+      version: this.vault.version,
+      settings: this.vault.settings,
+      lostSecrets: this.lostSecrets(),
+    };
+  }
+
+  async saveSettings(patch: SettingsPatch, revision?: string): Promise<SettingsSnapshotResult> {
+    return this.serialize(async () => {
       if (patch.panel !== undefined) assertSupportedPanel(patch.panel);
       if (patch.place !== undefined && !isValidLocale(patch.place.locale)) {
         throw new InputError('Use a valid locale such as en-US.');
@@ -405,25 +466,39 @@ export class Deck extends EventEmitter<DeckEvents> {
       this.vault.save((settings) => ({ ...settings, ...patch }), { revision });
       await this.host.configure(this.vault.resolved);
       await this.refreshSnapshots();
+      return this.settingsSnapshot();
     });
   }
 
-  async updateDisplay(patch: Partial<DisplaySettings>, revision?: string): Promise<void> {
-    await this.serialize(async () => {
+  async updateDisplay(patch: Partial<DisplaySettings>, revision?: string): Promise<DisplayChange> {
+    const change = await this.serialize(async () => {
+      const previous = this.vault.revision;
+      const beforeVersion = this.vault.version;
       this.vault.save((settings) => ({ ...settings, display: { ...settings.display, ...patch } }), {
         revision,
       });
+      const saved = {
+        epoch: this.vault.epoch,
+        previous,
+        revision: this.vault.revision,
+        version: this.vault.version,
+        display: this.vault.settings.display,
+        changed: this.vault.version !== beforeVersion,
+      };
       await this.host.configure(this.vault.resolved);
       await this.refreshSnapshots();
+      return saved;
     });
+    if (change.changed) this.emit('display', change);
+    return change;
   }
 
   async savePluginConfig(
     pluginId: string,
     change: { readonly on: boolean; readonly config: Record<string, unknown> },
     revision?: string,
-  ): Promise<void> {
-    await this.serialize(async () => {
+  ): Promise<PluginSaveResult> {
+    return this.serialize(async () => {
       const info = this.cachedPlugins.find((plugin) => plugin.id === pluginId);
       if (!info) throw new InputError(`There is no plugin "${pluginId}".`);
       const form =
@@ -446,6 +521,15 @@ export class Deck extends EventEmitter<DeckEvents> {
       );
       await this.host.configure(this.vault.resolved);
       await this.refreshSnapshots();
+      return {
+        epoch: this.vault.epoch,
+        revision: this.vault.revision,
+        version: this.vault.version,
+        settings: this.vault.settings,
+        plugin: this.cachedPlugins.find((plugin) => plugin.id === pluginId) ?? null,
+        config: this.vault.settings.plugins[pluginId] ?? null,
+        lostSecrets: this.lostSecrets()[pluginId] ?? [],
+      };
     });
   }
 
@@ -520,7 +604,17 @@ export class Deck extends EventEmitter<DeckEvents> {
     } else {
       address = seen?.address ?? this.access.wall(id)?.address ?? null;
     }
-    this.access.approveWall(id, name, address);
+    const record = this.access.wall(id);
+    const lostKey = this.hub.lostKey(id);
+    const moved = record !== undefined && !record.secured && record.address !== address;
+    if (lostKey || moved) this.hub.resetKey(id);
+    this.access.approveWall(
+      id,
+      name,
+      address,
+      !lostKey && record?.secured === true,
+      lostKey ? (record?.update ?? null) : null,
+    );
   }
 
   updateWall(id: string, change: { readonly name?: string; readonly update?: string | null }): void {
@@ -535,6 +629,10 @@ export class Deck extends EventEmitter<DeckEvents> {
 
   removeWall(id: string): void {
     this.access.removeWall(id);
+  }
+
+  dismissWall(id: string): void {
+    this.hub.dismiss(id);
   }
 
   listMedia(): MediaInfo[] {
@@ -583,6 +681,32 @@ export class Deck extends EventEmitter<DeckEvents> {
     return true;
   }
 
+  note(message: string): void {
+    this.pushLog({ at: this.now(), plugin: 'flightdeck', level: 'info', message });
+  }
+
+  private async pressed(presses: 1 | 2): Promise<void> {
+    const now = this.now();
+    if (this.stopping || Math.abs(now - this.pressedAt) < pressGap) return;
+    this.pressedAt = now;
+    const step = buttonStep(this.vault.settings.display.on, this.state().display.on, presses);
+    try {
+      if (step === 'on') await this.updateDisplay({ on: true });
+      else if (step === 'off') await this.updateDisplay({ on: false });
+      else if (step === 'skip') await this.skip();
+      else
+        this.note('The wall button did nothing: an automation decides right now whether the display is on.');
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      this.pushLog({
+        at: this.now(),
+        plugin: 'flightdeck',
+        level: 'warn',
+        message: `The wall button did nothing: ${message}`,
+      });
+    }
+  }
+
   private syncLight(state: EngineState): void {
     this.hub.setLight({
       on: state.display.on,
@@ -606,7 +730,7 @@ export class Deck extends EventEmitter<DeckEvents> {
     this.emit('state', this.lastState);
   }
 
-  private serialize(task: () => Promise<void>): Promise<void> {
+  private serialize<T>(task: () => Promise<T>): Promise<T> {
     if (this.stopping) {
       return Promise.reject(new RestartError('Flightdeck is stopping.'));
     }
@@ -614,7 +738,10 @@ export class Deck extends EventEmitter<DeckEvents> {
       if (this.stopping) throw new RestartError('Flightdeck is stopping.');
       return task();
     });
-    this.queue = next.catch(() => undefined);
+    this.queue = next.then(
+      () => undefined,
+      () => undefined,
+    );
     return next;
   }
 

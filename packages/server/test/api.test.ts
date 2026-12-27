@@ -5,7 +5,7 @@ import { connect as tcpConnect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import sharp from 'sharp';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { type RunningServer, startServer } from '../src/index.ts';
 
@@ -586,8 +586,18 @@ describe('secrets, revisions, hooks, and previews', () => {
     expect(running.deck.access.trustsWall('0a1b2c', '192.168.1.236')).toBe(true);
     expect(running.deck.access.trustsWall('0a1b2c', '192.168.1.99')).toBe(false);
 
+    const dismissed = await customRequest(
+      running.apiPort,
+      'POST',
+      '/api/walls/0a1b2c/dismiss',
+      sameOriginHeaders(),
+    );
+    expect(dismissed.status).toBe(200);
+    expect(running.deck.access.trustsWall('0a1b2c', '192.168.1.236')).toBe(true);
+
     const removed = await customRequest(running.apiPort, 'DELETE', '/api/walls/0a1b2c', sameOriginHeaders());
     expect(removed.status).toBe(200);
+    expect(running.deck.access.wall('0a1b2c')).toBeUndefined();
 
     const samplePng = await sharp({
       create: { width: 16, height: 16, channels: 4, background: { r: 255, g: 0, b: 0, alpha: 1 } },
@@ -702,6 +712,46 @@ describe('secrets, revisions, hooks, and previews', () => {
       display: { on: boolean; theme: string; seconds: number; brightness: number };
     };
     expect(body.display).toMatchObject({ on: false, theme: 'none', seconds: 25, brightness: 30 });
+  });
+
+  it('answers a display change with its own revision, so that a save from before a later change is refused', async () => {
+    const { deck } = running;
+    const before = deck.vault.revision;
+    const playlist = deck.vault.settings.playlist;
+    expect(playlist.length).toBeGreaterThan(0);
+    const change = deck.updateDisplay.bind(deck);
+    let later: Promise<unknown> | undefined;
+    vi.spyOn(deck, 'updateDisplay').mockImplementation((patch, revision) => {
+      const first = change(patch, revision);
+      later = deck.saveSettings({ playlist: [] });
+      return first;
+    });
+    const response = await customRequest(
+      running.apiPort,
+      'POST',
+      '/api/display',
+      sameOriginHeaders(),
+      JSON.stringify({ brightness: 31, revision: before }),
+    );
+    await later;
+    expect(response.status).toBe(200);
+    const body = JSON.parse(response.body.toString('utf8')) as {
+      previous: string;
+      revision: string;
+      display: { brightness: number };
+    };
+    expect(body).toMatchObject({ previous: before, display: { brightness: 31 } });
+    expect(body.revision).not.toBe(before);
+    expect(body.revision).not.toBe(deck.vault.revision);
+    const stale = await customRequest(
+      running.apiPort,
+      'PATCH',
+      '/api/settings',
+      sameOriginHeaders(),
+      JSON.stringify({ revision: body.revision, playlist }),
+    );
+    expect(stale.status).toBe(409);
+    expect(deck.vault.settings.playlist).toEqual([]);
   });
 
   it('serializes concurrent plugin reloads and rejects malformed multipart uploads with 400', async () => {
@@ -973,4 +1023,38 @@ describe('live WebSocket', () => {
     partialSocket.destroy();
     await reloadPromise;
   }, 15_000);
+
+  it('includes epoch, version, and revision on initial and ongoing WebSocket state messages', async () => {
+    const states: Record<string, unknown>[] = [];
+    const ws = new WebSocket(`ws://${hostHeader}/api/live`, {
+      headers: { Host: hostHeader, Origin: baseUrl, Cookie: cookieHeader },
+    });
+    ws.on('message', (data, isBinary) => {
+      if (isBinary || !Buffer.isBuffer(data)) return;
+      const parsed = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
+      if (parsed['type'] === 'state') states.push(parsed);
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', resolve);
+      ws.once('error', reject);
+    });
+    try {
+      await vi.waitFor(() => expect(states.length).toBeGreaterThanOrEqual(1));
+      expect(states[0]).toMatchObject({
+        epoch: running.deck.vault.epoch,
+        version: running.deck.vault.version,
+        revision: running.deck.vault.revision,
+      });
+      const before = states.length;
+      running.deck.emit('state', running.deck.state());
+      await vi.waitFor(() => expect(states.length).toBeGreaterThan(before));
+      expect(states.at(-1)).toMatchObject({
+        epoch: running.deck.vault.epoch,
+        version: running.deck.vault.version,
+        revision: running.deck.vault.revision,
+      });
+    } finally {
+      ws.terminate();
+    }
+  });
 });

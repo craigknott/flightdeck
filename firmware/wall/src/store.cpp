@@ -3,6 +3,8 @@
 
 Saved saved;
 static Preferences p;
+static uint8_t key[32];
+static bool keyed = false;
 
 void storeLoad() {
   p.begin("wall", false);
@@ -10,6 +12,7 @@ void storeLoad() {
   saved.pass = p.getString("pass", "");
   saved.server = p.getString("tower", SERVER_ADDRESS);     // the key keeps its first name, so that walls in use keep their address
   saved.proven = p.getBool("proven", false);
+  keyed = p.isKey("key") && p.getBytesLength("key") == sizeof key && p.getBytes("key", key, sizeof key) == sizeof key;
 }
 
 void storeSave() {
@@ -32,3 +35,21 @@ bool storeThirdQuickStart() {
 }
 
 void storeCalm() { if (p.getUChar("starts", 0)) p.putUChar("starts", 0); }
+
+bool storeKey(uint8_t out[32]) {
+  if (keyed) memcpy(out, key, sizeof key);
+  return keyed;
+}
+
+bool storeKeySet(const uint8_t fresh[32]) {
+  uint8_t back[32];
+  keyed = p.putBytes("key", fresh, 32) == 32 && p.getBytes("key", back, 32) == 32 && !memcmp(back, fresh, 32);
+  if (keyed) memcpy(key, fresh, 32); else if (p.isKey("key")) p.remove("key");
+  return keyed;
+}
+
+void storeKeyClear() {
+  keyed = false;
+  memset(key, 0, sizeof key);
+  if (p.isKey("key")) p.remove("key");
+}

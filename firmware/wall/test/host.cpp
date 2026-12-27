@@ -39,15 +39,15 @@ int main(int n, char** a) {
   }
   if (n > 2 && !strcmp(a[1], "screens")) {
     auto to = [&](const char* s) { static char p[300]; snprintf(p, sizeof p, "%s/%s.raw", a[2], s); save(p); };
-    screenSetup(c, "Wall-Setup", "48213907", "New here"); to("setup");
-    screenSetup(c, "Wall-Setup", "00000000", "Set me up"); to("setup2");
+    screenSetup(c, "Flightdeck-Setup", "48213907", "New here"); to("setup");
+    screenSetup(c, "Flightdeck-Setup", "00000000", "Set me up"); to("setup2");
     screenPhone(c, "192.168.4.1", false); to("phone");
     screenPhone(c, "192.168.4.1", true); to("reading");
     screenNote(c, "Joining Wi-Fi", "A network with a very long name", "", AMBER); to("joining");
     screenNote(c, "Wrong password", "Café Wi-Fi", "Try again on your phone", RED); to("wrong");
     screenNote(c, "No server", "192.168.1.20:8770", "Check it on your phone", RED); to("notower");
-    screenAway(c, 1000000 * 86400L + 12 * 3600 + 5 * 60, true, "Waiting for server"); to("away");
-    screenAway(c, 0, false, "Waiting for server"); to("away0");
+    screenAway(c, 1000000 * 86400L + 18 * 3600 + 5 * 60, true, STYLE_24H | STYLE_DAY_FIRST, "Server unreachable", "", ""); to("away");
+    screenAway(c, 0, false, 0, "No server", "192.168.1.20:8770", "Looking for Flightdeck"); to("away0");
     screenUpdate(c, 62); to("update");
     return 0;
   }

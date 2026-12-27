@@ -57,16 +57,18 @@ function fromDraftRules(rules: readonly DraftRule[]): Automation[] {
 export interface AutomationsViewProps {
   readonly settings: Settings;
   readonly revision: string;
+  readonly epochSeq: number;
   readonly snapshotVersion: number;
   readonly activeIds: readonly string[];
   readonly plugins: readonly PluginInfo[];
-  readonly onSaved: (res: SettingsResponse) => void;
+  readonly onSaved: (res: SettingsResponse, startedEpochSeq: number) => void;
   readonly onError: (message: string, status?: number) => void;
 }
 
 export function AutomationsView({
   settings,
   revision,
+  epochSeq,
   snapshotVersion,
   activeIds,
   plugins,
@@ -182,12 +184,22 @@ export function AutomationsView({
     }
     setBusy(true);
     setNotice(null);
+    const startedEpochSeq = epochSeq;
     try {
       const res = await patchSettings({ revision: baseRevision, automations: fromDraftRules(draft) });
       setBaseRevision(res.revision);
       setDirty(false);
       setNotice('Automations saved.');
-      onSaved({ revision: res.revision, settings: res.settings, lostSecrets: res.lostSecrets });
+      onSaved(
+        {
+          epoch: res.epoch,
+          revision: res.revision,
+          version: res.version,
+          settings: res.settings,
+          lostSecrets: res.lostSecrets,
+        },
+        startedEpochSeq,
+      );
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);
       else onError('Could not save automations.');

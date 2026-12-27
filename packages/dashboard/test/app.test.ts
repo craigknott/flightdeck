@@ -1,0 +1,1172 @@
+import { createElement } from 'react';
+import type { createRoot, Root } from 'react-dom/client';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { App } from '../src/App.tsx';
+import type { ApiError } from '../src/api.ts';
+import type {
+  AuthStatus,
+  EngineState,
+  FirmwareStatus,
+  LiveHandlers,
+  LogEntry,
+  MediaInfo,
+  PluginInfo,
+  Settings,
+  StateResponse,
+  WallInfo,
+} from '../src/types.ts';
+import type { LiveViewProps } from '../src/views/LiveView.tsx';
+import type { PlaylistViewProps } from '../src/views/PlaylistView.tsx';
+import type { WallsViewProps } from '../src/views/WallsView.tsx';
+
+interface MockSocketInstance {
+  connected: boolean;
+  closed: boolean;
+  readonly handlers: LiveHandlers;
+}
+
+const state = vi.hoisted(() => ({
+  unauthorizedHandler: null as (() => void) | null,
+  sockets: [] as MockSocketInstance[],
+  liveProps: null as LiveViewProps | null,
+  playlistProps: null as PlaylistViewProps | null,
+  wallsProps: null as WallsViewProps | null,
+  getAuthStatus: vi.fn<() => Promise<AuthStatus>>(),
+  getState: vi.fn<() => Promise<StateResponse>>(),
+  getLogs: vi.fn<(limit?: number) => Promise<{ readonly logs: readonly LogEntry[] }>>(),
+  getSettings: vi.fn<
+    () => Promise<{
+      readonly epoch: string;
+      readonly revision: string;
+      readonly version: number;
+      readonly settings: Settings;
+      readonly lostSecrets: Readonly<Record<string, readonly string[]>>;
+    }>
+  >(),
+  getPlugins: vi.fn<() => Promise<{ readonly revision?: string; readonly plugins: readonly PluginInfo[] }>>(),
+  getWalls:
+    vi.fn<() => Promise<{ readonly walls: readonly WallInfo[]; readonly firmware: FirmwareStatus }>>(),
+  listMedia: vi.fn<() => Promise<{ readonly media: readonly MediaInfo[] }>>(),
+}));
+
+vi.mock('../src/api.ts', () => {
+  class MockApiError extends Error {
+    override readonly name = 'ApiError';
+    readonly status: number;
+    readonly issues: readonly never[];
+    readonly retryAfter: number | undefined;
+
+    constructor(status: number, message: string, issues: readonly never[] = [], retryAfter?: number) {
+      super(message);
+      this.status = status;
+      this.issues = issues;
+      this.retryAfter = retryAfter;
+    }
+  }
+
+  class MockLiveSocket {
+    connected = false;
+    closed = false;
+    readonly handlers: LiveHandlers;
+
+    constructor(handlers: LiveHandlers) {
+      this.handlers = handlers;
+      state.sockets.push(this);
+    }
+
+    connect(): void {
+      this.connected = true;
+      this.handlers.onConnection?.('live');
+    }
+
+    close(): void {
+      this.closed = true;
+    }
+  }
+
+  return {
+    ApiError: MockApiError,
+    LiveSocket: MockLiveSocket,
+    setUnauthorizedHandler: (handler: (() => void) | null) => {
+      state.unauthorizedHandler = handler;
+    },
+    getAuthStatus: () => state.getAuthStatus(),
+    getState: () => state.getState(),
+    getLogs: (limit?: number) => state.getLogs(limit),
+    getSettings: () => state.getSettings(),
+    getPlugins: () => state.getPlugins(),
+    getWalls: () => state.getWalls(),
+    listMedia: () => state.listMedia(),
+    patchSettings: vi.fn(),
+    setupAccount: vi.fn(),
+    signIn: vi.fn(),
+    signOut: vi.fn(async () => ({ ok: true as const })),
+    uploadMedia: vi.fn(),
+  };
+});
+
+vi.mock('../src/views/LiveView.tsx', () => ({
+  LiveView: (props: LiveViewProps) => {
+    state.liveProps = props;
+    return createElement('div', { 'data-view': 'live' }, 'LiveView');
+  },
+}));
+
+vi.mock('../src/views/PlaylistView.tsx', () => ({
+  PlaylistView: (props: PlaylistViewProps) => {
+    state.playlistProps = props;
+    return createElement('div', { 'data-view': 'playlist' }, `${props.revision}:${props.snapshotVersion}`);
+  },
+}));
+
+vi.mock('../src/views/WallsView.tsx', () => ({
+  WallsView: (props: WallsViewProps) => {
+    state.wallsProps = props;
+    return createElement(
+      'div',
+      { 'data-view': 'walls' },
+      props.walls.map((wall) => wall.name ?? wall.id).join(','),
+    );
+  },
+}));
+
+class FakeNode {
+  readonly nodeType: number;
+  ownerDocument: FakeDocument | null;
+  parentNode: FakeNode | null = null;
+  childNodes: FakeNode[] = [];
+  firstChild: FakeNode | null = null;
+  lastChild: FakeNode | null = null;
+  nextSibling: FakeNode | null = null;
+  previousSibling: FakeNode | null = null;
+
+  constructor(nodeType: number, ownerDocument: FakeDocument | null) {
+    this.nodeType = nodeType;
+    this.ownerDocument = ownerDocument;
+  }
+
+  private syncLinks(): void {
+    for (let i = 0; i < this.childNodes.length; i += 1) {
+      const node = this.childNodes[i];
+      if (!node) continue;
+      node.previousSibling = i > 0 ? (this.childNodes[i - 1] ?? null) : null;
+      node.nextSibling = i + 1 < this.childNodes.length ? (this.childNodes[i + 1] ?? null) : null;
+    }
+    this.firstChild = this.childNodes[0] ?? null;
+    this.lastChild = this.childNodes[this.childNodes.length - 1] ?? null;
+  }
+
+  appendChild(child: FakeNode): FakeNode {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.push(child);
+    this.syncLinks();
+    return child;
+  }
+
+  insertBefore(child: FakeNode, ref: FakeNode | null): FakeNode {
+    if (!ref) return this.appendChild(child);
+    if (child.parentNode) child.parentNode.removeChild(child);
+    const idx = this.childNodes.indexOf(ref);
+    child.parentNode = this;
+    this.childNodes.splice(idx < 0 ? this.childNodes.length : idx, 0, child);
+    this.syncLinks();
+    return child;
+  }
+
+  removeChild(child: FakeNode): FakeNode {
+    const idx = this.childNodes.indexOf(child);
+    if (idx >= 0) this.childNodes.splice(idx, 1);
+    child.parentNode = null;
+    child.previousSibling = null;
+    child.nextSibling = null;
+    this.syncLinks();
+    return child;
+  }
+
+  get textContent(): string {
+    return this.childNodes.map((child) => child.textContent).join('');
+  }
+
+  set textContent(value: string) {
+    for (const child of [...this.childNodes]) this.removeChild(child);
+    if (value !== '' && this.ownerDocument) {
+      this.appendChild(new FakeText(value, this.ownerDocument));
+    }
+  }
+}
+
+class FakeText extends FakeNode {
+  nodeValue: string;
+
+  constructor(data: string, ownerDocument: FakeDocument) {
+    super(3, ownerDocument);
+    this.nodeValue = data;
+  }
+
+  override get textContent(): string {
+    return this.nodeValue;
+  }
+
+  override set textContent(value: string) {
+    this.nodeValue = String(value);
+  }
+}
+
+type FakeListener = (event: Event) => void;
+
+class FakeElement extends FakeNode {
+  readonly tagName: string;
+  readonly nodeName: string;
+  readonly namespaceURI = 'http://www.w3.org/1999/xhtml';
+  readonly attributes = new Map<string, string>();
+  readonly style: Record<string, string> = {};
+  readonly listeners = new Map<string, Set<FakeListener>>();
+  value = '';
+  disabled = false;
+
+  constructor(tag: string, ownerDocument: FakeDocument) {
+    super(1, ownerDocument);
+    this.tagName = tag.toUpperCase();
+    this.nodeName = this.tagName;
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attributes.set(name, String(value));
+  }
+
+  removeAttribute(name: string): void {
+    this.attributes.delete(name);
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attributes.get(name) ?? null;
+  }
+
+  addEventListener(type: string, listener: FakeListener): void {
+    const existing = this.listeners.get(type) ?? new Set<FakeListener>();
+    existing.add(listener);
+    this.listeners.set(type, existing);
+  }
+
+  removeEventListener(type: string, listener: FakeListener): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+
+  dispatchEvent(event: Event): boolean {
+    Object.defineProperty(event, 'target', { value: this, configurable: true });
+    const bubble = (node: FakeNode | null): void => {
+      if (!node) return;
+      if (node instanceof FakeElement) {
+        for (const listener of [...(node.listeners.get(event.type) ?? [])]) {
+          listener(event);
+        }
+      }
+      bubble(node.parentNode);
+    };
+    bubble(this);
+    return !event.defaultPrevented;
+  }
+
+  click(): void {
+    this.dispatchEvent(new Event('click', { bubbles: true, cancelable: true }));
+  }
+
+  focus(): void {}
+
+  blur(): void {}
+
+  setSelectionRange(): void {}
+}
+
+class FakeIFrameElement extends FakeElement {}
+
+class FakeDocument extends FakeNode {
+  documentElement: FakeElement;
+  body: FakeElement;
+  defaultView: unknown;
+  activeElement: FakeElement | null = null;
+
+  constructor(view: unknown) {
+    super(9, null);
+    this.ownerDocument = this;
+    this.defaultView = view;
+    this.documentElement = new FakeElement('html', this);
+    this.body = new FakeElement('body', this);
+    this.documentElement.appendChild(this.body);
+  }
+
+  createElement(tag: string): FakeElement {
+    return new FakeElement(tag, this);
+  }
+
+  createElementNS(_ns: string, tag: string): FakeElement {
+    return new FakeElement(tag, this);
+  }
+
+  createTextNode(text: string): FakeText {
+    return new FakeText(String(text), this);
+  }
+
+  addEventListener(): void {}
+
+  removeEventListener(): void {}
+}
+
+function findElements(root: FakeNode, predicate: (el: FakeElement) => boolean): FakeElement[] {
+  const out: FakeElement[] = [];
+  const walk = (node: FakeNode) => {
+    if (node instanceof FakeElement && predicate(node)) out.push(node);
+    for (const child of node.childNodes) walk(child);
+  };
+  walk(root);
+  return out;
+}
+
+function findButtonByText(root: FakeNode, label: string): FakeElement {
+  const matches = findElements(root, (el) => el.tagName === 'BUTTON' && el.textContent.includes(label));
+  const button = matches[0];
+  if (!button) throw new Error(`Button containing "${label}" not found in "${root.textContent}"`);
+  return button;
+}
+
+function findAlerts(root: FakeNode): FakeElement[] {
+  return findElements(root, (el) => el.getAttribute('role') === 'alert');
+}
+
+function makeWall(id: string, name: string): WallInfo {
+  return {
+    id,
+    name,
+    approved: true,
+    moved: false,
+    number: null,
+    connected: true,
+    seen: 1,
+    address: '192.168.1.50',
+    version: '0.2.0',
+    signal: -50,
+    heap: 100_000,
+    lowestHeap: 90_000,
+    largestBlock: 60_000,
+    channel: 6,
+    rejoins: 0,
+    dropReason: 0,
+    uptime: 60,
+    starts: null,
+    update: null,
+    pictures: 10,
+    bytes: 1000,
+    caps: ['hmac'],
+    secured: true,
+    lostKey: false,
+    bound: true,
+  };
+}
+
+function makeSettings(): Settings {
+  return {
+    version: 1,
+    place: {
+      name: 'Home',
+      latitude: null,
+      longitude: null,
+      timezone: 'UTC',
+      units: 'metric',
+      hour12: false,
+      locale: 'en-US',
+    },
+    display: {
+      on: true,
+      brightness: 80,
+      theme: 'none',
+      themeStrength: 100,
+      transition: 'none',
+      clock: false,
+      seconds: 15,
+      frameRate: 30,
+    },
+    panel: { width: 128, height: 64 },
+    plugins: {},
+    playlist: [],
+    automations: [],
+  };
+}
+
+function makeEngineState(): EngineState {
+  return {
+    at: 1,
+    showing: {
+      kind: 'idle',
+      screen: null,
+      item: null,
+      title: 'Idle',
+      plugin: null,
+      began: 0,
+      until: null,
+    },
+    display: {
+      on: true,
+      brightness: 80,
+      theme: 'none',
+      by: {},
+    },
+    automations: [],
+    signals: [],
+    jobs: {},
+    statuses: {},
+  };
+}
+
+interface SchedulerHost {
+  setImmediate: (callback: () => void) => number;
+  clearImmediate: (id: number) => void;
+  document?: unknown;
+  window?: unknown;
+  HTMLElement?: unknown;
+  HTMLIFrameElement?: unknown;
+  Element?: unknown;
+  Node?: unknown;
+  addEventListener?: unknown;
+  removeEventListener?: unknown;
+}
+
+const host = globalThis as unknown as SchedulerHost;
+const originalSetImmediate = host.setImmediate;
+const originalClearImmediate = host.clearImmediate;
+const savedGlobals = new Map<string, PropertyDescriptor | undefined>();
+const patchedGlobalKeys = [
+  'document',
+  'window',
+  'HTMLElement',
+  'HTMLIFrameElement',
+  'Element',
+  'Node',
+  'addEventListener',
+  'removeEventListener',
+] as const;
+
+let deferScheduler = false;
+let nextImmediateId = 1;
+const scheduled = new Map<number, () => void>();
+let fakeDocument: FakeDocument;
+let createRootFn: typeof createRoot;
+let appComponent: typeof App;
+let apiErrorCtor: typeof ApiError;
+
+async function flushMicrotasks(turns = 8): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+function stepOneScheduledTask(): boolean {
+  const first = scheduled.entries().next();
+  if (first.done) return false;
+  const [id, task] = first.value;
+  scheduled.delete(id);
+  task();
+  return true;
+}
+
+async function flushAll(): Promise<void> {
+  for (let step = 0; step < 60; step += 1) {
+    await flushMicrotasks();
+    if (!stepOneScheduledTask()) {
+      await flushMicrotasks();
+      if (scheduled.size === 0) return;
+    }
+  }
+  throw new Error(`Scheduler did not settle with ${scheduled.size} pending task(s)`);
+}
+
+function installGlobal(key: (typeof patchedGlobalKeys)[number], value: unknown): void {
+  Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+}
+
+describe('App session isolation and full-load failure guards', () => {
+  let root: Root | null = null;
+  let container: FakeElement | null = null;
+
+  beforeAll(async () => {
+    for (const key of patchedGlobalKeys) {
+      savedGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    }
+    fakeDocument = new FakeDocument(globalThis);
+    installGlobal('document', fakeDocument);
+    installGlobal('window', globalThis);
+    installGlobal('HTMLElement', FakeElement);
+    installGlobal('HTMLIFrameElement', FakeIFrameElement);
+    installGlobal('Element', FakeElement);
+    installGlobal('Node', FakeNode);
+    installGlobal('addEventListener', () => {});
+    installGlobal('removeEventListener', () => {});
+
+    host.setImmediate = (callback: () => void) => {
+      if (!deferScheduler) {
+        return originalSetImmediate(callback);
+      }
+      const id = nextImmediateId;
+      nextImmediateId += 1;
+      scheduled.set(id, callback);
+      return id;
+    };
+    host.clearImmediate = (id: number) => {
+      if (scheduled.delete(id)) return;
+      originalClearImmediate(id);
+    };
+
+    const apiModule = await import('../src/api.ts');
+    const reactDomClient = await import('react-dom/client');
+    const appModule = await import('../src/App.tsx');
+    apiErrorCtor = apiModule.ApiError;
+    createRootFn = reactDomClient.createRoot;
+    appComponent = appModule.App;
+  });
+
+  afterAll(() => {
+    deferScheduler = false;
+    scheduled.clear();
+    host.setImmediate = originalSetImmediate;
+    host.clearImmediate = originalClearImmediate;
+    for (const key of patchedGlobalKeys) {
+      const descriptor = savedGlobals.get(key);
+      if (descriptor) {
+        Object.defineProperty(globalThis, key, descriptor);
+      } else {
+        Reflect.deleteProperty(globalThis, key);
+      }
+    }
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    state.sockets.length = 0;
+    state.liveProps = null;
+    state.playlistProps = null;
+    state.wallsProps = null;
+    state.unauthorizedHandler = null;
+    scheduled.clear();
+    deferScheduler = true;
+
+    const firmware: FirmwareStatus = { available: null, error: null };
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [],
+    }));
+    state.getLogs.mockImplementation(async () => ({ logs: [] }));
+    state.getSettings.mockImplementation(async () => ({
+      epoch: 'E1',
+      revision: 'r0',
+      version: 0,
+      settings: makeSettings(),
+      lostSecrets: {},
+    }));
+    state.getPlugins.mockImplementation(async () => ({ revision: 'r0', plugins: [] }));
+    state.getWalls.mockImplementation(async () => ({ walls: [makeWall('w1', 'E1 Wall')], firmware }));
+    state.listMedia.mockImplementation(async () => ({ media: [] }));
+
+    container = fakeDocument.createElement('div');
+    fakeDocument.body.appendChild(container);
+    root = createRootFn(container as unknown as Element);
+  });
+
+  afterEach(async () => {
+    try {
+      if (root) {
+        root.unmount();
+        await flushAll();
+      }
+    } finally {
+      root = null;
+      if (container?.parentNode) container.parentNode.removeChild(container);
+      container = null;
+      scheduled.clear();
+      deferScheduler = false;
+    }
+  });
+
+  it('does not let a deferred signed-out passive effect erase the next session id before a third session arrives', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const firmware: FirmwareStatus = { available: null, error: null };
+    let currentEpoch = 'E1';
+    let currentWalls: readonly WallInfo[] = [makeWall('w1', 'E1 Wall')];
+
+    state.getSettings.mockImplementation(async () => ({
+      epoch: currentEpoch,
+      revision: 'r0',
+      version: 0,
+      settings: makeSettings(),
+      lostSecrets: {},
+    }));
+    state.getWalls.mockImplementation(async () => ({ walls: currentWalls, firmware }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-E1',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+
+    expect(state.sockets).toHaveLength(1);
+    const e1Socket = state.sockets[0];
+    if (!e1Socket) throw new Error('Expected E1 socket');
+    expect(e1Socket.closed).toBe(false);
+    expect(state.liveProps).not.toBeNull();
+
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: false,
+      role: null,
+      sessionId: null,
+    });
+    state.unauthorizedHandler?.();
+    await flushMicrotasks();
+
+    let sawSignedOut = false;
+    for (let step = 0; step < 10; step += 1) {
+      if (!stepOneScheduledTask()) break;
+      await flushMicrotasks();
+      if (container.textContent.includes('Sign in to Flightdeck')) {
+        sawSignedOut = true;
+        break;
+      }
+    }
+    expect(sawSignedOut).toBe(true);
+    expect(scheduled.size).toBeGreaterThan(0);
+
+    currentEpoch = 'E2';
+    currentWalls = [makeWall('w2', 'E2 Wall')];
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-E2',
+    });
+    state.unauthorizedHandler?.();
+    await flushMicrotasks();
+
+    await flushAll();
+
+    expect(e1Socket.closed).toBe(true);
+    expect(state.sockets).toHaveLength(2);
+    const e2Socket = state.sockets[1];
+    if (!e2Socket) throw new Error('Expected E2 socket');
+    expect(e2Socket.closed).toBe(false);
+    const e2OnError = state.liveProps?.onError;
+    if (!e2OnError) throw new Error('Expected E2 LiveView onError callback');
+
+    findButtonByText(container, 'Walls').click();
+    await flushAll();
+
+    const e2OnWallsChanged = state.wallsProps?.onWallsChanged;
+    if (!e2OnWallsChanged) throw new Error('Expected E2 WallsView onWallsChanged callback');
+    expect(state.wallsProps?.walls.map((wall) => wall.name)).toEqual(['E2 Wall']);
+
+    const settingsCallsBeforeE3 = state.getSettings.mock.calls.length;
+    const wallsCallsBeforeE3 = state.getWalls.mock.calls.length;
+
+    currentEpoch = 'E3';
+    currentWalls = [makeWall('w3', 'E3 Wall')];
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-E3',
+    });
+    e2Socket.handlers.onRevoked?.();
+    await flushAll();
+
+    expect(e2Socket.closed).toBe(true);
+    expect(state.sockets).toHaveLength(3);
+    const e3Socket = state.sockets[2];
+    if (!e3Socket) throw new Error('Expected E3 socket');
+    expect(e3Socket.closed).toBe(false);
+    expect(state.getSettings.mock.calls.length).toBeGreaterThan(settingsCallsBeforeE3);
+    expect(state.getWalls.mock.calls.length).toBeGreaterThan(wallsCallsBeforeE3);
+    expect(state.wallsProps?.walls.map((wall) => wall.name)).toEqual(['E3 Wall']);
+
+    e2OnWallsChanged([makeWall('w2', 'Stale E2 Wall')]);
+    e2OnError('Stale E2 error');
+    await flushAll();
+
+    expect(state.wallsProps?.walls.map((wall) => wall.name)).toEqual(['E3 Wall']);
+    expect(findAlerts(container)).toHaveLength(0);
+  });
+
+  it('suppresses superseded full-load failures after a newer reload succeeds while still reporting latest failures', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const firmware: FirmwareStatus = { available: null, error: null };
+
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-E1',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+
+    const onError = state.liveProps?.onError;
+    if (!onError) throw new Error('Expected LiveView onError callback');
+    onError('Settings changed elsewhere.', 409);
+    await flushAll();
+
+    expect(findAlerts(container)).toHaveLength(1);
+    const reloadButton = findButtonByText(container, 'Reload latest');
+
+    let rejectFirstWalls!: (reason: unknown) => void;
+    const firstWallsPromise = new Promise<{
+      readonly walls: readonly WallInfo[];
+      readonly firmware: FirmwareStatus;
+    }>((_resolve, reject) => {
+      rejectFirstWalls = reject;
+    });
+
+    state.getWalls.mockImplementationOnce(() => firstWallsPromise);
+    state.getWalls.mockImplementationOnce(async () => ({
+      walls: [makeWall('w1', 'Reloaded Wall')],
+      firmware,
+    }));
+
+    reloadButton.click();
+    reloadButton.click();
+    await flushAll();
+
+    expect(findAlerts(container)).toHaveLength(0);
+
+    rejectFirstWalls(new Error('stale walls failure'));
+    await flushAll();
+
+    expect(findAlerts(container)).toHaveLength(0);
+    expect(container.textContent).not.toContain('Could not load Flightdeck data.');
+
+    const nextOnError = state.liveProps?.onError;
+    if (!nextOnError) throw new Error('Expected LiveView onError callback after reload');
+    nextOnError('Settings changed again.', 409);
+    await flushAll();
+
+    state.getWalls.mockRejectedValueOnce(new Error('fresh walls failure'));
+    findButtonByText(container, 'Reload latest').click();
+    await flushAll();
+
+    const alerts = findAlerts(container);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]?.textContent).toContain('Could not load Flightdeck data.');
+  });
+
+  it('preserves the latest reload error when an older reload resolves or rejects and prevents refreshWalls from cancelling reload', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const firmware: FirmwareStatus = { available: null, error: null };
+
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-E1',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+
+    const triggerConflict = async (message: string) => {
+      const errorHandler = state.wallsProps?.onError ?? state.liveProps?.onError;
+      if (!errorHandler) throw new Error('Expected view onError callback');
+      errorHandler(message, 409);
+      await flushAll();
+      expect(findAlerts(container!)).toHaveLength(1);
+    };
+
+    await triggerConflict('Conflict A');
+
+    let resolveOrderAFirst!: (res: {
+      readonly walls: readonly WallInfo[];
+      readonly firmware: FirmwareStatus;
+    }) => void;
+    const orderAFirst = new Promise<{
+      readonly walls: readonly WallInfo[];
+      readonly firmware: FirmwareStatus;
+    }>((resolve) => {
+      resolveOrderAFirst = resolve;
+    });
+
+    state.getWalls.mockImplementationOnce(() => orderAFirst);
+    state.getWalls.mockRejectedValueOnce(new apiErrorCtor(503, 'Reload 2 failed'));
+
+    const reloadButtonA = findButtonByText(container, 'Reload latest');
+    reloadButtonA.click();
+    reloadButtonA.click();
+    await flushAll();
+
+    expect(findAlerts(container)[0]?.textContent).toContain('Reload 2 failed');
+
+    resolveOrderAFirst({ walls: [makeWall('w1', 'Stale Reload 1')], firmware });
+    await flushAll();
+
+    expect(findAlerts(container)).toHaveLength(1);
+    expect(findAlerts(container)[0]?.textContent).toContain('Reload 2 failed');
+
+    await triggerConflict('Conflict B');
+
+    let rejectOrderBFirst!: (reason: unknown) => void;
+    const orderBFirst = new Promise<{
+      readonly walls: readonly WallInfo[];
+      readonly firmware: FirmwareStatus;
+    }>((_resolve, reject) => {
+      rejectOrderBFirst = reject;
+    });
+
+    state.getWalls.mockImplementationOnce(() => orderBFirst);
+    state.getWalls.mockRejectedValueOnce(new apiErrorCtor(503, 'Latest reload error'));
+
+    const reloadButtonB = findButtonByText(container, 'Reload latest');
+    reloadButtonB.click();
+    reloadButtonB.click();
+    await flushAll();
+
+    expect(findAlerts(container)[0]?.textContent).toContain('Latest reload error');
+
+    rejectOrderBFirst(new apiErrorCtor(500, 'Older reload error'));
+    await flushAll();
+
+    expect(findAlerts(container)).toHaveLength(1);
+    expect(findAlerts(container)[0]?.textContent).toContain('Latest reload error');
+
+    findButtonByText(container, 'Walls').click();
+    await flushAll();
+
+    await triggerConflict('Conflict C');
+
+    let resolveHeldReload!: (res: {
+      readonly walls: readonly WallInfo[];
+      readonly firmware: FirmwareStatus;
+    }) => void;
+    const heldReload = new Promise<{
+      readonly walls: readonly WallInfo[];
+      readonly firmware: FirmwareStatus;
+    }>((resolve) => {
+      resolveHeldReload = resolve;
+    });
+
+    state.getWalls.mockImplementationOnce(() => heldReload);
+    state.getWalls.mockImplementationOnce(async () => ({
+      walls: [makeWall('w1', 'Refreshed Wall')],
+      firmware,
+    }));
+
+    findButtonByText(container, 'Reload latest').click();
+    await flushMicrotasks();
+
+    const onRefresh = state.wallsProps?.onRefresh;
+    if (!onRefresh) throw new Error('Expected WallsView onRefresh callback');
+    onRefresh();
+    await flushAll();
+
+    resolveHeldReload({ walls: [makeWall('w1', 'Reloaded Wall')], firmware });
+    await flushAll();
+
+    expect(findAlerts(container)).toHaveLength(0);
+  });
+
+  it('retries a conflict reload beaten by live updates, bounds retries, and cancels superseded retries', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const firmware: FirmwareStatus = { available: null, error: null };
+    let currentVersion = 1;
+
+    const settingsFor = (version: number) => ({
+      epoch: 'E1',
+      revision: `r${version}`,
+      version,
+      settings: {
+        ...makeSettings(),
+        display: { ...makeSettings().display, seconds: 10 + version },
+      },
+      lostSecrets: {},
+    });
+
+    state.getSettings.mockImplementation(async () => settingsFor(currentVersion));
+    state.getPlugins.mockImplementation(async () => ({ revision: `r${currentVersion}`, plugins: [] }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-E1',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+
+    const socket = state.sockets[0];
+    if (!socket) throw new Error('Expected active socket');
+
+    findButtonByText(container, 'Playlist').click();
+    await flushAll();
+
+    const initialPlaylist = state.playlistProps;
+    if (!initialPlaylist) throw new Error('Expected PlaylistView props');
+    expect(initialPlaylist.revision).toBe('r1');
+    const initialSnapshotVersion = initialPlaylist.snapshotVersion;
+
+    initialPlaylist.onError('Settings changed elsewhere.', 409);
+    await flushAll();
+    expect(findAlerts(container)).toHaveLength(1);
+
+    let resolveAttempt0Walls!: (res: {
+      readonly walls: readonly WallInfo[];
+      readonly firmware: FirmwareStatus;
+    }) => void;
+    const attempt0Walls = new Promise<{
+      readonly walls: readonly WallInfo[];
+      readonly firmware: FirmwareStatus;
+    }>((resolve) => {
+      resolveAttempt0Walls = resolve;
+    });
+
+    state.getWalls.mockImplementationOnce(() => attempt0Walls);
+    state.getWalls.mockImplementationOnce(async () => ({
+      walls: [makeWall('w1', 'Attempt 1 Wall')],
+      firmware,
+    }));
+
+    findButtonByText(container, 'Reload latest').click();
+    await flushMicrotasks();
+
+    currentVersion = 2;
+    socket.handlers.onDisplay?.({
+      epoch: 'E1',
+      previous: 'r1',
+      revision: 'r2',
+      version: 2,
+      display: { ...makeSettings().display, seconds: 25 },
+      changed: true,
+    });
+    await flushMicrotasks();
+
+    resolveAttempt0Walls({ walls: [makeWall('w1', 'Attempt 0 Wall')], firmware });
+    await flushAll();
+
+    expect(findAlerts(container)).toHaveLength(0);
+    expect(state.playlistProps?.revision).toBe('r2');
+    expect(state.playlistProps?.snapshotVersion).toBe(initialSnapshotVersion + 1);
+
+    state.playlistProps?.onError('Conflict before busy loop.', 409);
+    await flushAll();
+    expect(findAlerts(container)).toHaveLength(1);
+
+    const settingsCallsBeforeLoop = state.getSettings.mock.calls.length;
+    const advanceDuringWalls = async () => {
+      await Promise.resolve();
+      const prev = currentVersion;
+      currentVersion = prev + 1;
+      socket.handlers.onDisplay?.({
+        epoch: 'E1',
+        previous: `r${prev}`,
+        revision: `r${currentVersion}`,
+        version: currentVersion,
+        display: { ...makeSettings().display, seconds: 10 + currentVersion },
+        changed: true,
+      });
+      return { walls: [makeWall('w1', 'Moving Wall')], firmware };
+    };
+
+    state.getWalls.mockImplementationOnce(advanceDuringWalls);
+    state.getWalls.mockImplementationOnce(advanceDuringWalls);
+    state.getWalls.mockImplementationOnce(advanceDuringWalls);
+
+    findButtonByText(container, 'Reload latest').click();
+    await flushAll();
+
+    expect(state.getSettings.mock.calls.length - settingsCallsBeforeLoop).toBe(3);
+    const boundedAlerts = findAlerts(container);
+    expect(boundedAlerts).toHaveLength(1);
+    expect(boundedAlerts[0]?.textContent).toContain('Reload latest');
+    expect(boundedAlerts[0]?.textContent).toContain(
+      'Could not reload latest settings while updates were in flight. Try again.',
+    );
+
+    let resolveCancelledReload!: (res: {
+      readonly walls: readonly WallInfo[];
+      readonly firmware: FirmwareStatus;
+    }) => void;
+    const cancelledReloadWalls = new Promise<{
+      readonly walls: readonly WallInfo[];
+      readonly firmware: FirmwareStatus;
+    }>((resolve) => {
+      resolveCancelledReload = resolve;
+    });
+
+    state.getWalls.mockImplementationOnce(() => cancelledReloadWalls);
+    state.getWalls.mockImplementationOnce(async () => ({
+      walls: [makeWall('w1', 'Reload 2 Wall')],
+      firmware,
+    }));
+
+    const reloadBtnC = findButtonByText(container, 'Reload latest');
+    reloadBtnC.click();
+    await flushMicrotasks();
+
+    const prevVer = currentVersion;
+    currentVersion = prevVer + 1;
+    socket.handlers.onDisplay?.({
+      epoch: 'E1',
+      previous: `r${prevVer}`,
+      revision: `r${currentVersion}`,
+      version: currentVersion,
+      display: { ...makeSettings().display, seconds: 10 + currentVersion },
+      changed: true,
+    });
+    await flushMicrotasks();
+
+    reloadBtnC.click();
+    await flushAll();
+
+    expect(findAlerts(container)).toHaveLength(0);
+    const settingsCallsAfterReload2 = state.getSettings.mock.calls.length;
+
+    resolveCancelledReload({ walls: [makeWall('w1', 'Cancelled Reload Wall')], firmware });
+    await flushAll();
+
+    expect(state.getSettings.mock.calls.length).toBe(settingsCallsAfterReload2);
+    expect(findAlerts(container)).toHaveLength(0);
+  });
+
+  it('cancels a pending conflict reload retry on session replacement and on unmount', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const firmware: FirmwareStatus = { available: null, error: null };
+    let currentEpoch = 'E1';
+    let currentVersion = 1;
+
+    state.getSettings.mockImplementation(async () => ({
+      epoch: currentEpoch,
+      revision: `r${currentVersion}`,
+      version: currentVersion,
+      settings: {
+        ...makeSettings(),
+        display: { ...makeSettings().display, seconds: 10 + currentVersion },
+      },
+      lostSecrets: {},
+    }));
+    state.getPlugins.mockImplementation(async () => ({
+      revision: `r${currentVersion}`,
+      plugins: [],
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-E1',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+
+    const e1Socket = state.sockets[0];
+    if (!e1Socket) throw new Error('Expected E1 socket');
+
+    findButtonByText(container, 'Playlist').click();
+    await flushAll();
+
+    state.playlistProps?.onError('Conflict before session replacement.', 409);
+    await flushAll();
+    expect(findAlerts(container)).toHaveLength(1);
+
+    let resolveE1Reload!: (res: {
+      readonly walls: readonly WallInfo[];
+      readonly firmware: FirmwareStatus;
+    }) => void;
+    const e1ReloadWalls = new Promise<{
+      readonly walls: readonly WallInfo[];
+      readonly firmware: FirmwareStatus;
+    }>((resolve) => {
+      resolveE1Reload = resolve;
+    });
+
+    state.getWalls.mockImplementationOnce(() => e1ReloadWalls);
+    findButtonByText(container, 'Reload latest').click();
+    await flushMicrotasks();
+
+    e1Socket.handlers.onDisplay?.({
+      epoch: 'E1',
+      previous: 'r1',
+      revision: 'r2',
+      version: 2,
+      display: { ...makeSettings().display, seconds: 25 },
+      changed: true,
+    });
+    await flushMicrotasks();
+
+    currentEpoch = 'E2';
+    currentVersion = 1;
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-E2',
+    });
+    e1Socket.handlers.onRevoked?.();
+    await flushAll();
+
+    expect(e1Socket.closed).toBe(true);
+    expect(state.sockets).toHaveLength(2);
+    const e2Socket = state.sockets[1];
+    if (!e2Socket) throw new Error('Expected E2 socket');
+    expect(findAlerts(container)).toHaveLength(0);
+    expect(state.playlistProps?.revision).toBe('r1');
+
+    const settingsCallsAfterE2 = state.getSettings.mock.calls.length;
+    const e2SnapshotVersion = state.playlistProps?.snapshotVersion;
+
+    resolveE1Reload({ walls: [makeWall('w1', 'Stale E1 Wall')], firmware });
+    await flushAll();
+
+    expect(state.getSettings.mock.calls.length).toBe(settingsCallsAfterE2);
+    expect(state.playlistProps?.snapshotVersion).toBe(e2SnapshotVersion);
+    expect(findAlerts(container)).toHaveLength(0);
+
+    state.playlistProps?.onError('Conflict before unmount.', 409);
+    await flushAll();
+    expect(findAlerts(container)).toHaveLength(1);
+
+    let resolveUnmountReload!: (res: {
+      readonly walls: readonly WallInfo[];
+      readonly firmware: FirmwareStatus;
+    }) => void;
+    const unmountReloadWalls = new Promise<{
+      readonly walls: readonly WallInfo[];
+      readonly firmware: FirmwareStatus;
+    }>((resolve) => {
+      resolveUnmountReload = resolve;
+    });
+
+    state.getWalls.mockImplementationOnce(() => unmountReloadWalls);
+    findButtonByText(container, 'Reload latest').click();
+    await flushMicrotasks();
+
+    e2Socket.handlers.onDisplay?.({
+      epoch: 'E2',
+      previous: 'r1',
+      revision: 'r2',
+      version: 2,
+      display: { ...makeSettings().display, seconds: 30 },
+      changed: true,
+    });
+    await flushMicrotasks();
+
+    const settingsCallsBeforeUnmount = state.getSettings.mock.calls.length;
+    const activeRoot = root;
+    root = null;
+    activeRoot.unmount();
+    await flushAll();
+
+    resolveUnmountReload({ walls: [makeWall('w2', 'Unmount Wall')], firmware });
+    await flushAll();
+
+    expect(state.getSettings.mock.calls.length).toBe(settingsCallsBeforeUnmount);
+  });
+});

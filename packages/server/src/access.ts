@@ -39,6 +39,7 @@ const wallRecord = z.object({
   approved: z.number(),
   address: z.string().nullable().default(null),
   update: z.string().nullable().default(null),
+  secured: z.boolean().default(false),
 });
 const accessFile = z.object({
   version: z.literal(1),
@@ -250,8 +251,14 @@ export class Access extends EventEmitter<{ revoked: [Revocation]; changed: [] }>
     return this.file.walls.find((wall) => wall.id === id);
   }
 
-  approveWall(id: string, name: string, address: string | null): void {
-    const wall: Wall = { id, name, approved: this.now(), address, update: null };
+  approveWall(
+    id: string,
+    name: string,
+    address: string | null,
+    secured = false,
+    update: string | null = null,
+  ): void {
+    const wall: Wall = { id, name, approved: this.now(), address, update, secured };
     this.write({ ...this.file, walls: [...this.file.walls.filter((other) => other.id !== id), wall] });
     this.emit('changed');
   }
@@ -266,6 +273,16 @@ export class Access extends EventEmitter<{ revoked: [Revocation]; changed: [] }>
     this.write({
       ...this.file,
       walls: this.file.walls.map((wall) => (wall.id === id ? { ...wall, ...change } : wall)),
+    });
+    this.emit('changed');
+  }
+
+  secureWall(id: string, secured: boolean): void {
+    const wall = this.wall(id);
+    if (!wall || wall.secured === secured) return;
+    this.write({
+      ...this.file,
+      walls: this.file.walls.map((other) => (other.id === id ? { ...other, secured } : other)),
     });
     this.emit('changed');
   }

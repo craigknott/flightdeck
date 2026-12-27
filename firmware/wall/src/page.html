@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="dark">
-<title>Set up your wall</title>
+<title>Set up your Flightdeck wall</title>
 <style>
 :root{--bg:#101216;--card:#181b21;--line:#2a2f38;--ink:#eceff4;--soft:#a3abb8;--amber:#ffae1a;--red:#ff8175;--green:#46dd7c}
 *{box-sizing:border-box}[hidden]{display:none!important}
@@ -36,7 +36,7 @@ summary{padding:12px 0;color:var(--soft);cursor:pointer}
 </head>
 <body>
 <main>
-<h1>Set up your wall</h1>
+<h1>Set up your Flightdeck wall</h1>
 <p>Choose the Wi-Fi it should use.</p>
 <form id="form">
 <div id="list" role="radiogroup" aria-label="Wi-Fi networks"><p role="status">Looking for networks…</p></div>
@@ -44,53 +44,62 @@ summary{padding:12px 0;color:var(--soft);cursor:pointer}
 <label class="field" id="otherBox" hidden>Network name<input id="other" maxlength="32" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></label>
 <div id="passBox"><label class="field">Password<input id="pass" type="password" maxlength="63" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></label>
 <label class="show"><input type="checkbox" id="see">Show password</label></div>
-<details id="more"><summary>More</summary><label class="field">Server address<input id="server" maxlength="70" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" inputmode="url"></label></details>
+<details id="more"><summary>More</summary><label class="field">Server address<input id="server" maxlength="70" placeholder="Found by itself" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" inputmode="url"></label>
+<label class="show" id="freshBox" hidden><input type="checkbox" id="fresh">Pair with the server again</label></details>
 <button class="main" id="go">Connect</button>
 <p id="said" role="status"></p>
 </form>
 </main>
 <script>
 const $=id=>document.getElementById(id);
-let nets=[], timer=0;
+let nets=[], scan=0, poll=0, seen=false, kept=null, sent="";
 const say=(text,kind="")=>{$("said").textContent=text;$("said").className=kind};
-const picked=()=>{const r=document.querySelector("input[name=net]:checked");return r?r.value==="other"?{name:$("other").value.trim(),other:true}:nets[+r.value]:null};
+const picked=()=>{const r=document.querySelector("input[name=net]:checked");return r?r.value==="other"?{name:$("other").value.trim(),other:true}:nets[+r.value]:kept&&kept.other?{name:$("other").value.trim(),other:true}:kept};
 function choose(){const p=picked();$("otherBox").hidden=!(p&&p.other);$("passBox").hidden=!!(p&&p.open)}
 function row(value,name,note){
   const l=document.createElement("label"),i=document.createElement("input"),s=document.createElement("span"),n=document.createElement("small");
   i.type="radio";i.name="net";i.value=value;i.onchange=choose;s.textContent=name;n.textContent=note;l.append(i,s,n);return l;
 }
 async function look(again){
-  clearTimeout(timer);
+  clearTimeout(scan);
   try{
     const d=await(await fetch("/networks"+(again?"?again=1":""))).json();
-    if(!$("server").value)$("server").value=d.server;
+    if(!$("server").value&&!seen)$("server").value=d.server;
+    if(!seen){seen=true;$("freshBox").hidden=!d.paired;$("fresh").checked=!!d.again;if(d.again)$("more").open=true}
     if(d.ready){
       const was=picked();
       nets=d.networks.sort((a,b)=>b.signal-a.signal);
       $("list").replaceChildren(...nets.map((n,i)=>row(i,n.name,(n.open?"No password, ":"")+(n.signal>-60?"strong":n.signal>-75?"good":"weak"))),row("other","Another network",""));
       if(was){const i=was.other?"other":nets.findIndex(n=>n.name===was.name),r=document.querySelector(`input[name=net][value="${i}"]`);if(r)r.checked=true}
-      choose();return;
+      kept=null;choose();return;
     }
   }catch(e){}
-  timer=setTimeout(look,1500);
+  scan=setTimeout(look,1500);
 }
-$("again").onclick=()=>{$("list").innerHTML='<p role="status">Looking for networks…</p>';look(true)};
+$("again").onclick=()=>{kept=picked();$("list").innerHTML='<p role="status">Looking for networks…</p>';look(true)};
 $("see").onchange=e=>$("pass").type=e.target.checked?"text":"password";
 async function watch(){
   try{
     const d=await(await fetch("/state")).json();
     if(d.state==="done"){say(d.text,"done");return}
+    if(d.state==="found"){
+      const typed=$("server").value!==sent;
+      if(!typed)$("server").value=d.text;
+      $("more").open=true;$("go").disabled=false;$("go").textContent=typed?"Connect":"Use this server";
+      say(typed?"The wall found Flightdeck at "+d.text+" and kept the address you typed. Tap Connect to use yours.":"The wall found Flightdeck at "+d.text+". If that is your server, tap Use this server. If not, type the right address.");
+      return
+    }
     if(d.state==="error"){say(d.text,"error");$("go").disabled=false;if(d.text.includes("server"))$("more").open=true;return}
   }catch(e){say("The wall is changing networks. It shows there how it went.")}
-  timer=setTimeout(watch,1500);
+  poll=setTimeout(watch,1500);
 }
 $("form").onsubmit=async e=>{
   e.preventDefault();
   const p=picked();
   if(!p||!p.name){say("Choose a network first.","error");return}
-  clearTimeout(timer);$("go").disabled=true;say("Joining "+p.name+"… This takes up to half a minute.");
+  clearTimeout(scan);clearTimeout(poll);$("go").disabled=true;sent=$("server").value;say("Joining "+p.name+"… This takes up to half a minute.");
   try{
-    const r=await fetch("/join",{method:"POST",body:new URLSearchParams({ssid:p.name,pass:p.open?"":$("pass").value,server:$("server").value})}),d=await r.json();
+    const r=await fetch("/join",{method:"POST",body:new URLSearchParams({ssid:p.name,pass:p.open?"":$("pass").value,server:$("server").value,fresh:$("fresh").checked?"1":"0"})}),d=await r.json();
     if(!r.ok){say(d.text,"error");$("go").disabled=false;return}
   }catch(x){}
   watch();

@@ -1,20 +1,26 @@
 // The wall: joins the Wi-Fi, shows what the server sends, and can be set up from a phone by scanning a code.
 #include <Arduino.h>
-#include <HTTPClient.h>
 #include <WiFi.h>
+#include <atomic>
 #include <esp_log.h>
 #include <esp_task_wdt.h>
+#include <esp_timer.h>
+#include "button.h"
 #include "canvas.h"
 #include "feed.h"
+#include "net.h"
 #include "panel.h"
 #include "portal.h"
+#include "rules.h"
 #include "screens.h"
+#include "sign.h"
 #include "store.h"
-#include "update.h"
+#include "ota.h"
 #include "words.h"
 
 constexpr int BUTTON = 17;                  // S1 on the board
 constexpr int SETUP_LIGHT = 30;
+constexpr uint64_t BUTTON_EVERY = 5000;
 constexpr uint32_t MINUTE = 60000;
 
 enum Mode { JOINING, LIVE, SETUP };
@@ -25,17 +31,29 @@ static Feed feed(canvas);
 static WiFiClient server;
 static Mode mode;
 static Why why;
-static uint32_t since, lastData, lastTry, lastWifi, lastTold, noteUntil, clockAt;
+static uint32_t since, lastData, lastGood, lastWord, lastTry, lastWifi, lastTold, noteAt, noteFor, clockAt;
 static Phone shown = NOBODY;                 // what the setup screen says about a phone
 static bool phoneLeft = false;
 static bool fromServer = false;              // the picture on the wall came from the server
 static volatile int reason = 0;             // why the last try to join failed
+static volatile uint32_t rejoins = 0;
+static volatile bool joinedOnce = false;
+static Button button;
+static Press pressed = NO_PRESS;
+static std::atomic<unsigned> sampled(0);
+static bool sampling = false;
+static String serving;
+static Trouble trouble = FINE;
+static int misses = 0;
+static uint32_t lastSeek = 0, counter = 0, opened = 0;
+static bool signedIn = false, askedKey = false, noKeyThere = false, disowned = false, stranger = false, startsTold = false;
+static uint8_t sessionKey[KEY_BYTES];
 
 static void say(const char* title, const String& line1, const String& line2, uint16_t color, uint32_t ms = 0) {
   screenNote(canvas, title, line1.c_str(), line2.c_str(), color);
   panelShow(canvas);
   fromServer = false;
-  noteUntil = ms ? millis() + ms : 0;
+  noteAt = millis(); noteFor = ms;
 }
 
 static void begin(const String& ssid, const String& pass) {
@@ -45,16 +63,23 @@ static void begin(const String& ssid, const String& pass) {
 }
 
 static bool serverAnswers(const String& address) {
-  WiFiClient net;
-  HTTPClient http;
-  http.setConnectTimeout(4000);
-  http.setTimeout(4000);
-  std::string host;
-  uint16_t port;
-  if (!splitHost(address.c_str(), host, port)) return false;
-  bool ok = http.begin(net, host.c_str(), port, "/healthz") && http.GET() == 200 && http.getString() == "ok";
-  http.end();
-  return ok;
+  String body;
+  return netGet(address, "/healthz", &body, 8, 4000) == 200 && body == "ok";
+}
+
+static void busy() {
+  esp_task_wdt_reset();
+  portalRun();
+}
+
+static bool findServer(String& address) {
+  String found[FOUND_MOST];
+  int n = netFind(found, busy);
+  for (int i = 0; i < n; i++) {
+    esp_task_wdt_reset();
+    if (serverAnswers(found[i])) { address = found[i]; return true; }
+  }
+  return false;
 }
 
 static void enterJoining() {
@@ -74,23 +99,25 @@ static void drawSetup() {
   panelLight(SETUP_LIGHT);
   panelShow(canvas);
   fromServer = false;
-  noteUntil = 0;
+  noteFor = 0;
 }
 
 static void enterSetup(Why w) {
+  bool again = pairAgain(trouble, disowned, stranger);
   server.stop();
   mode = SETUP; why = w; since = lastTry = millis();
   phoneLeft = false;
   WiFi.disconnect();
   panelLight(SETUP_LIGHT);
   say("One moment", "Looking for Wi-Fi", "", AMBER);
-  portalStart();
+  portalStart(again);
   drawSetup();
 }
 
 static void enterLive() {
   portalStop();
-  mode = LIVE; since = lastWifi = lastData = millis(); lastTry = 0;
+  mode = LIVE; since = lastWifi = lastData = lastGood = millis(); lastTry = 0;
+  serving = saved.server; trouble = FINE; misses = 0; lastSeek = 0; signedIn = false; disowned = false; stranger = false; pressed = NO_PRESS;
   Serial.printf("on %s as %s\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
 }
 
@@ -108,9 +135,12 @@ static bool waitForWifi(uint32_t ms) {
 }
 
 static void tryWish(const Wish& w) {
-  say("Joining", w.ssid, "", AMBER);
-  begin(w.ssid, w.pass);
-  if (!waitForWifi(25000)) {
+  bool joined = WiFi.status() == WL_CONNECTED && WiFi.localIP() && WiFi.SSID() == w.ssid && saved.ssid == w.ssid && saved.pass == w.pass;
+  if (!joined) {
+    say("Joining", w.ssid, "", AMBER);
+    begin(w.ssid, w.pass);
+  }
+  if (!joined && !waitForWifi(25000)) {
     int r = reason;
     bool key = r == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT || r == WIFI_REASON_HANDSHAKE_TIMEOUT || r == WIFI_REASON_AUTH_FAIL || r == WIFI_REASON_MIC_FAILURE;
     String text = key ? "That password didn't work for " + w.ssid + "." : r == WIFI_REASON_NO_AP_FOUND ? w.ssid + " wasn't found. The wall only sees 2.4 GHz networks." : "Couldn't join " + w.ssid + ". Check the password and try again.";
@@ -119,17 +149,37 @@ static void tryWish(const Wish& w) {
     say(key ? "Wrong password" : "Couldn't join", w.ssid, "Try again on your phone", RED, 8000);
     return;
   }
-  bool ok = serverAnswers(w.server);
-  saved.ssid = w.ssid; saved.pass = w.pass; saved.server = w.server; saved.proven = ok;
+  String address = w.server, found;
+  uint8_t unused[KEY_BYTES];
+  bool keyed = storeKey(unused) && !w.fresh;
+  bool ok = address.length() && serverAnswers(address);
+  if (shouldSearch(address.length(), address == saved.server, ok)) {
+    say("Looking", "for Flightdeck", "on " + w.ssid, AMBER);
+    if (!findServer(found)) found = "";
+  }
+  Step step = setupStep(ok, found.length(), keyed);
+  if (mayForget(w.fresh, step)) storeKeyClear();
+  bool prove = step == PROVE_LATER;
+  saved.ssid = w.ssid; saved.pass = w.pass; saved.proven = ok || prove;
+  if (address.length()) saved.server = address;
   storeSave();
-  if (!ok) {
-    portalSay("error", "The wall joined " + w.ssid + ", but the server didn't answer at " + w.server + ". Check that address under More, and that this network is allowed to reach the server.");
-    say("No server", w.server, "Check it on your phone", RED, 8000);
+  if (step == ASK_OWNER) {
+    portalSay("found", found);
+    say("Found server", found, "Confirm on your phone", AMBER, 60000);
+    return;
+  }
+  if (step == NO_SERVER_FOUND) {
+    String text = "The wall joined " + w.ssid;
+    if (w.server.length()) text += ", but the server didn't answer at " + w.server + ". Check that address under More, or clear it to let the wall look for the server, and check that this network is allowed to reach it.";
+    else text += ", but found no Flightdeck server there. Start Flightdeck, or type its address under More.";
+    portalSay("error", text);
+    say("No server", w.server.length() ? w.server : w.ssid, "Check it on your phone", RED, 8000);
     why = NO_SERVER;
     return;
   }
-  portalSay("done", "The wall is on " + w.ssid + ". You can close this page.");
-  say("Connected", w.ssid, "", GREEN);
+  if (prove) portalSay("done", "The wall is on " + w.ssid + " and is looking for the Flightdeck server it was paired with. You can close this page.");
+  else portalSay("done", "The wall is on " + w.ssid + " and uses Flightdeck at " + address + ". You can close this page.");
+  say("Connected", w.ssid, prove ? String("Looking for Flightdeck") : address, GREEN);
   uint32_t t = millis();                    // leave the phone a moment to read it
   while (millis() - t < 5000) { portalRun(); esp_task_wdt_reset(); delay(5); }
   enterLive();
@@ -138,7 +188,7 @@ static void tryWish(const Wish& w) {
 static void runSetup() {
   Wish w;
   if (portalWish(w)) { tryWish(w); lastTry = millis(); return; }
-  if (noteUntil ? millis() > noteUntil : portalPhone() != shown) drawSetup();
+  if (noteFor ? millis() - noteAt > noteFor : portalPhone() != shown) drawSetup();
   // Go back by itself when the Wi-Fi returns, unless a phone is busy here.
   uint32_t pause = why == ASKED ? 5 * MINUTE : MINUTE;
   if (!saved.ssid.length() || shown != NOBODY || millis() - lastTry < pause) return;
@@ -156,36 +206,99 @@ static void runSetup() {
 
 static unsigned wallId() { return ESP.getEfuseMac() >> 24 & 0xFFFFFF; }
 
-// How the wall is doing: signal, free memory and the least there ever was. On its own connection, because the feed only goes one way.
-static void tellServer() {
-  std::string host;
-  uint16_t port;
-  if (!splitHost(saved.server.c_str(), host, port)) return;
-  char path[96];
-  snprintf(path, sizeof path, "/alive?id=%06x&rssi=%d&heap=%u&low=%u", wallId(), (int)WiFi.RSSI(), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap());
-  WiFiClient net;
-  HTTPClient http;
-  http.setConnectTimeout(1000);
-  http.setTimeout(1000);
-  if (http.begin(net, host.c_str(), port, path)) http.GET();
-  http.end();
+static bool sign(char* path, size_t room) {
+  if (!signedIn) return true;
+  size_t n = strlen(path);
+  snprintf(path + n, room - n, "&c=%u", (unsigned)++counter);
+  return signTarget(sessionKey, path, room);
 }
 
-static bool openFeed() {
-  std::string host;
-  uint16_t port;
-  if (!splitHost(saved.server.c_str(), host, port) || !server.connect(host.c_str(), port, 3000)) return false;
-  server.setNoDelay(true);
-  server.printf("GET /wall?id=%06x&v=%s&rssi=%d&heap=%u&starts=%s HTTP/1.0\r\nHost: %s\r\n\r\n", wallId(), FW_VERSION, WiFi.RSSI(), ESP.getFreeHeap(), storeNote("why").c_str(), saved.server.c_str());
-  server.setTimeout(4);
-  String line = server.readStringUntil('\n');
-  bool ok = line.startsWith("HTTP/1.") && line.indexOf(" 200") > 0;
-  for (int i = 0; ok && i < 40; i++) {
-    line = server.readStringUntil('\n');
-    if (line == "\r") { feed.restart(); lastData = millis(); storeNote("why", ""); return true; }
+// How the wall is doing: signal, free memory and the least there ever was. On its own connection, because the feed only goes one way.
+static void tellServer() {
+  char path[SIGNED_MOST];
+  snprintf(path, sizeof path, "/alive?id=%06x&rssi=%d&heap=%u&low=%u&blk=%u&ch=%d&rc=%u&dr=%d&up=%u", wallId(), (int)WiFi.RSSI(), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getMaxAllocHeap(), (int)WiFi.channel(), (unsigned)rejoins, (int)reason, (unsigned)(millis() / 1000));
+  if (sign(path, sizeof path)) netGet(serving, path, nullptr, 0, 1000);
+}
+
+static void tellButton(Press p) {
+  if (!signedIn || !feed.proven) return;
+  char path[SIGNED_MOST];
+  snprintf(path, sizeof path, "/button?id=%06x&e=%d", wallId(), p == DOUBLE_PRESS ? 2 : 1);
+  if (sign(path, sizeof path)) netGet(serving, path, nullptr, 0, 1000);
+}
+
+static Trouble openFeed(const String& address) {
+  char path[SIGNED_MOST], id[8], mine[20];
+  uint8_t key[KEY_BYTES], proof[32], session[KEY_BYTES];
+  bool keyed = storeKey(key);
+  noKeyThere = false;
+  snprintf(id, sizeof id, "%06x", wallId());
+  int n = snprintf(path, sizeof path, "/wall?id=%s&v=%s&rssi=%d&heap=%u&starts=%s&caps=%s", id, FW_VERSION, (int)WiFi.RSSI(), (unsigned)ESP.getFreeHeap(), storeNote("why").c_str(), capsFor(keyed, updateState()));
+  if (n < 0 || (size_t)n >= sizeof path) return UNREACHABLE;
+  if (keyed) {
+    String nonce;
+    char ask[32];
+    snprintf(ask, sizeof ask, "/challenge?id=%s", id);
+    int code = netGet(address, ask, &nonce, 32);
+    if (code == 404) { noKeyThere = true; return UNPAIRED; }
+    if (code != 200 || nonce.length() != 32 || !isHex(nonce.c_str(), 32)) return code > 0 ? REFUSED : UNREACHABLE;
+    esp_task_wdt_reset();
+    snprintf(mine, sizeof mine, "%08x%08x", (unsigned)esp_random(), (unsigned)esp_random());
+    bool named = namesAddress(keyed, address == saved.server);
+    int more = snprintf(path + n, sizeof path - n, "&n=%s&wn=%s%s%s", nonce.c_str(), mine, named ? "&at=" : "", named ? address.c_str() : "");
+    if (more < 0 || (size_t)(n + more) >= sizeof path) return UNREACHABLE;
+    if (!signTarget(key, path, sizeof path) || !sessionKeys(key, id, nonce.c_str(), mine, proof, session)) return UNREACHABLE;
   }
-  server.stop();
+  Trouble result = troubleFor(netOpen(server, address, path, 4000));
+  if (result != FINE) { server.stop(); return result; }
+  feed.restart();
+  signedIn = keyed; counter = 0;
+  askedKey = keyed || updateState() == SETTLED;
+  if (keyed) { feed.expect(proof, session); memcpy(sessionKey, session, KEY_BYTES); }
+  lastData = lastWord = opened = millis(); lastTold = 0;
+  startsTold = false;
+  return FINE;
+}
+
+static void keepServer() {
+  if (serving == saved.server && saved.proven) return;
+  saved.server = serving; saved.proven = true;
+  storeSave();
+}
+
+static bool seekServer() {
+  String found[FOUND_MOST];
+  int n = netFind(found, busy);
+  bool strange = false;
+  for (int i = 0; i < n; i++) {
+    if (found[i] == serving) continue;
+    esp_task_wdt_reset();
+    Trouble result = openFeed(found[i]);
+    if (result == FINE) { serving = found[i]; trouble = FINE; misses = 0; stranger = false; return true; }
+    if (holdsNoKey(result, noKeyThere)) strange = true;
+  }
+  stranger = strange;
   return false;
+}
+
+static void dropFeed() {
+  server.stop();
+  misses = missesUnproven(misses, signedIn, feed.proven);
+  signedIn = false;
+  if (serving != saved.server) serving = saved.server;
+}
+
+static void drawAway(uint32_t now) {
+  bool wifi = WiFi.status() == WL_CONNECTED;
+  bool waiting = (trouble == TOO_BUSY || trouble == REFUSED) && (feed.style & STYLE_PENDING);
+  bool known = feed.epoch != 0;
+  bool unpaired = trouble == UNPAIRED, hint = pairHint(trouble, stranger);
+  const char* status = !wifi ? "Wi-Fi down" : unpaired ? (known ? "Not paired: hold button" : "Not paired") : hint ? (known ? "New server: hold button" : "New server found") : waiting ? (known ? "Waiting for approval" : "Not approved") : trouble == TOO_BUSY ? "Server busy" : trouble == REFUSED ? "Server refused" : known ? "Server unreachable" : "No server";
+  String line1 = !wifi ? saved.ssid : hint ? String("Hold the button 3 s") : waiting ? String("Approve this wall") : serving;
+  const char* line2 = !wifi ? wifiTrouble(reason) : hint ? "to pair it again" : waiting ? "in Flightdeck" : "Looking for Flightdeck";
+  screenAway(canvas, (int64_t)feed.epoch + feed.zone + (now - clockAt) / 1000, known, feed.style, status, line1.c_str(), line2);
+  panelShow(canvas);
+  fromServer = false;
 }
 
 static void runLive() {
@@ -198,58 +311,115 @@ static void runLive() {
   if (server.connected() || server.available()) {
     int n = server.available() ? server.read(buf, sizeof buf) : 0;
     if (n > 0) lastData = now;
+    bool pictured = false;
+    uint32_t words = feed.words;
     for (int at = 0; at < n;) {
       uint32_t before = feed.pictures;
       int used = feed.take(buf + at, n - at);
-      if (used < 0) { Serial.println("the stream makes no sense, starting over"); server.stop(); return; }
+      if (used < 0) {
+        Serial.println("the stream makes no sense, starting over");
+        if (signedIn && !feed.proven && serving == saved.server) trouble = UNPAIRED;
+        dropFeed();
+        return;
+      }
       at += used;
       if (feed.pictures == before) continue;
       if (!fromServer) { fromServer = true; panelLight(feed.light); }
       panelShow(canvas);
-      if (!saved.proven) { saved.proven = true; storeSave(); }
+      pictured = true;
     }
-    if (feed.gotTime) { feed.gotTime = false; clockAt = now; if (fromServer) updateWorks(); }      // comes every 5 seconds
+    feed.gotStyle = false;
+    bool gotWord = feed.words != words;
+    if (gotWord) lastWord = now;
+    if (heardWell(signedIn, feed.proven, gotWord)) lastGood = now;
+    if (serverKnowsUs(signedIn, feed.proven, feed.styled, feed.style & STYLE_PENDING, pictured, serving == saved.server)) {
+      keepServer();
+      if (!startsTold) { startsTold = true; storeNote("why", ""); }
+    }
+    if (signedIn && feed.proven) { misses = 0; stranger = false; }
+    if (feed.gotTime) {      // comes every 5 seconds
+      feed.gotTime = false; clockAt = now;
+      if (fromServer && serving == saved.server) updateWorks();
+    }
+    if (shouldAskAgain(signedIn, askedKey, updateState())) { dropFeed(); lastTry = 0; return; }
     if (feed.gotLight) { feed.gotLight = false; panelLight(feed.light); }
-    if (feed.gotOffer) {
+    Command command = nextCommand(feed.gotKey, feed.forget, feed.gotOffer);
+    if (command == FORGET_KEY) { feed.gotKey = false; storeKeyClear(); dropFeed(); lastTry = 0; return; }
+    if (command == TAKE_UPDATE) {
       feed.gotOffer = false;
-      if (updateWanted(feed.offer)) { server.stop(); updateInstall(feed.offer, canvas); lastTry = 0; fromServer = false; return; }
+      if (updateWanted(feed.offer, serving == saved.server)) {
+        char path[SIGNED_MOST];
+        if (signedIn) snprintf(path, sizeof path, "/firmware.bin?id=%06x", wallId()); else snprintf(path, sizeof path, "/firmware.bin");
+        bool ok = sign(path, sizeof path);
+        server.stop();
+        if (ok) updateInstall(feed.offer, canvas, serving, path);
+        dropFeed(); lastTry = 0; fromServer = false;
+        return;
+      }
     }
-    if (now - lastData > 15000) server.stop();
-    if (!n && now - lastTold > 5 * MINUTE) { lastTold = now; tellServer(); }
+    if (feed.gotKey) {
+      feed.gotKey = false;
+      uint8_t unused[KEY_BYTES];
+      if (mayEnrol(storeKey(unused), updateState(), serving == saved.server) && storeKeySet(feed.key)) { keepServer(); dropFeed(); lastTry = 0; return; }
+    }
+    if (pressed != NO_PRESS) { tellButton(pressed); pressed = NO_PRESS; }
+    Link link = linkStep(signedIn, feed.proven, now - lastData, now - opened, now - lastWord);
+    if (link != LINK_STAYS) { if (link == LINK_UNPROVEN && serving == saved.server) trouble = UNPAIRED; dropFeed(); return; }
+    bool due = lastTold ? now - lastTold > 5 * MINUTE : now - opened > 3000;
+    if (mayReport(link, signedIn, feed.proven, !n, due)) { lastTold = now ? now : 1; tellServer(); }
     if (!n) delay(2);
     return;
   }
 
   // No link: keep the last picture for a moment, then show our own clock.
-  if (now - lastData > 12000) {
+  pressed = NO_PRESS;
+  if (signedIn || serving != saved.server) dropFeed();
+  if (now - lastGood > 12000) {
     static uint32_t drawn = 0;
-    if (fromServer || now - drawn > 1000) {
-      drawn = now;
-      screenAway(canvas, feed.epoch + feed.zone + (now - clockAt) / 1000, feed.epoch, WiFi.status() == WL_CONNECTED ? "Waiting for server" : "Waiting for Wi-Fi");
-      panelShow(canvas);
-      fromServer = false;
-    }
+    if (fromServer || now - drawn > 1000) { drawn = now; drawAway(now); }
     if (!saved.proven && now - since > 2 * MINUTE) { enterSetup(NO_SERVER); return; }
   }
-  if (WiFi.status() == WL_CONNECTED && (!lastTry || now - lastTry > 3000)) { openFeed(); lastTry = millis(); }
+  if (WiFi.status() == WL_CONNECTED && (!lastTry || now - lastTry > 3000)) {
+    uint8_t unused[KEY_BYTES];
+    bool keyed = storeKey(unused);
+    bool found = false;
+    if (shouldSeek(keyed, misses, serving.length(), !lastSeek || millis() - lastSeek > 30000)) { found = seekServer(); lastSeek = millis() ? millis() : 1; }
+    if (!found) {
+      trouble = serving.length() ? openFeed(serving) : UNREACHABLE;
+      disowned = holdsNoKey(trouble, noKeyThere);
+      if (trialHears(trouble, noKeyThere, serving == saved.server)) updateWorks();
+      misses = missesAfter(misses, trouble, keyed);
+    }
+    lastTry = millis();
+  }
   delay(5);
 }
 
 // ---- start ----
 
+static void sampleButton(void*) {
+  Press p = button.step(!digitalRead(BUTTON), millis());
+  if (p != NO_PRESS) sampled.fetch_or(1u << p);
+}
+
 static void watchButton() {
-  static uint32_t down = 0;
-  static bool works = false;                // a line that never goes up isn't a button
-  if (digitalRead(BUTTON)) { works = true; down = 0; return; }
-  if (!works) return;
-  if (!down) down = millis();
-  if (millis() - down > 3000 && mode != SETUP) { down = 0; enterSetup(ASKED); }
+  unsigned bits = sampling ? sampled.exchange(0) : (1u << button.step(!digitalRead(BUTTON), millis()));
+  if (bits & (1u << LONG_PRESS)) { if (mode != SETUP) enterSetup(ASKED); }
+  else if (mode == LIVE) {
+    if (bits & (1u << DOUBLE_PRESS)) pressed = DOUBLE_PRESS;
+    else if (bits & (1u << SHORT_PRESS)) pressed = SHORT_PRESS;
+  }
 }
 
 void setup() {
   Serial.setTxTimeoutMs(0);                 // never wait for a computer that isn't there
   Serial.begin(115200);
   pinMode(BUTTON, INPUT_PULLUP);
+  esp_timer_create_args_t every = {};
+  every.callback = sampleButton;
+  every.name = "button";
+  esp_timer_handle_t timer = nullptr;
+  sampling = esp_timer_create(&every, &timer) == ESP_OK && esp_timer_start_periodic(timer, BUTTON_EVERY) == ESP_OK;
   storeLoad();
   updateBoot();
   bool asked = storeThirdQuickStart();
@@ -263,13 +433,17 @@ void setup() {
   esp_task_wdt_init(40, true);
   esp_task_wdt_add(nullptr);
   WiFi.persistent(false);
-  WiFi.setHostname("flightwall");
+  WiFi.setHostname("flightdeck-wall");
   WiFi.setSleep(false);
   WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
     int r = info.wifi_sta_disconnected.reason;
     if (r != WIFI_REASON_ASSOC_LEAVE) reason = r;
     Serial.printf("wifi: not joined, reason %d\n", r);
   }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t) {
+    if (joinedOnce) rejoins = rejoins + 1;
+    joinedOnce = true;
+  }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
   // what a phone does on our own network, for the USB log
   WiFi.onEvent([](arduino_event_id_t e, arduino_event_info_t) {
     const char* what = e == ARDUINO_EVENT_WIFI_AP_START ? "network is up" : e == ARDUINO_EVENT_WIFI_AP_STOP ? "network is down" : e == ARDUINO_EVENT_WIFI_AP_STACONNECTED ? "phone joined" : e == ARDUINO_EVENT_WIFI_AP_STADISCONNECTED ? "phone left" : e == ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED ? "phone got an address" : nullptr;

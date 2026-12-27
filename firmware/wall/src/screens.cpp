@@ -1,15 +1,23 @@
 #include "screens.h"
 #include <stdio.h>
+#include <string.h>
+#include "words.h"
 
 void screenSetup(Canvas& c, const char* network, const char* code, const char* title) {
-  char s[64];
+  char s[64], first[33] = "";
   snprintf(s, sizeof s, "WIFI:T:WPA;S:%s;P:%s;;", network, code);
   c.clear();
   c.qr(s);
-  c.text(68, 12, title, SMALL, AMBER, 60);
-  c.text(68, 23, "Scan me", LIGHT, SOFT, 60);
-  c.text(68, 33, "or join", LIGHT, SOFT, 60);
-  c.text(68, 47, network, SMALL, WHITE, 60);
+  const char* second = network;
+  const char* dash = strrchr(network, '-');
+  if (dash && c.width(network, SMALL) > 60 && (size_t)(dash - network) + 1 < sizeof first) {
+    memcpy(first, network, dash - network + 1);
+    second = dash + 1;
+  }
+  c.text(68, 10, title, SMALL, AMBER, 60);
+  c.text(68, 21, "Scan, or join", LIGHT, SOFT, 60);
+  if (*first) c.text(68, 34, first, SMALL, WHITE, 60);
+  c.text(68, *first ? 45 : 40, second, SMALL, WHITE, 60);
   c.text(68, 59, code, SMALL, WHITE, 60);
 }
 
@@ -32,17 +40,15 @@ void screenNote(Canvas& c, const char* title, const char* line1, const char* lin
   c.middle(53, line2, LIGHT, SOFT);
 }
 
-void screenAway(Canvas& c, long t, bool known, const char* note) {
+void screenAway(Canvas& c, int64_t t, bool known, uint8_t style, const char* status, const char* line1, const char* line2) {
+  if (!known) { screenNote(c, status, line1, line2, AMBER); return; }
+  char s[24];
   c.clear();
-  if (known) {
-    int hour = t / 3600 % 24, minute = t / 60 % 60;
-    char s[8];
-    snprintf(s, sizeof s, "%d:%02d", hour % 12 ? hour % 12 : 12, minute);
-    c.middle(38, s, CLOCK, WHITE);
-    c.middle(57, note, LIGHT, DIM);
-  } else {
-    c.middle(36, note, SMALL, SOFT);
-  }
+  clockText(t, style & STYLE_24H, s, sizeof s);
+  c.middle(29, s, CLOCK, WHITE);
+  dateText(t, style & STYLE_DAY_FIRST, s, sizeof s);
+  c.middle(44, s, SMALL, SOFT);
+  c.middle(58, status, LIGHT, DIM);
 }
 
 void screenUpdate(Canvas& c, int percent) {

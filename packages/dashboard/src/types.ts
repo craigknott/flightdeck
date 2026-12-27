@@ -72,10 +72,19 @@ export interface WallInfo {
   readonly signal: number | null;
   readonly heap: number | null;
   readonly lowestHeap: number | null;
+  readonly largestBlock: number | null;
+  readonly channel: number | null;
+  readonly rejoins: number | null;
+  readonly dropReason: number | null;
+  readonly uptime: number | null;
   readonly starts: string | null;
   readonly update: string | null;
   readonly pictures: number;
   readonly bytes: number;
+  readonly caps: readonly string[];
+  readonly secured: boolean;
+  readonly lostKey: boolean;
+  readonly bound: boolean;
 }
 
 export interface LogEntry {
@@ -300,7 +309,9 @@ export interface Settings {
 }
 
 export interface SettingsResponse {
+  readonly epoch: string;
   readonly revision: string;
+  readonly version: number;
   readonly settings: Settings;
   readonly lostSecrets: Readonly<Record<string, readonly string[]>>;
 }
@@ -332,9 +343,19 @@ export interface LiveHandlers {
       readonly walls?: readonly WallInfo[];
       readonly panel?: PanelSize;
       readonly revision?: string;
+      readonly epoch?: string;
+      readonly version?: number;
     },
   ) => void;
   readonly onWalls?: (walls: readonly WallInfo[]) => void;
+  readonly onDisplay?: (update: {
+    readonly epoch: string;
+    readonly previous: string;
+    readonly revision: string;
+    readonly version: number;
+    readonly display: DisplaySettings;
+    readonly changed?: boolean;
+  }) => void;
   readonly onLog?: (entry: LogEntry) => void;
   readonly onConnection?: (status: LiveConnection) => void;
   readonly onRevoked?: () => void;

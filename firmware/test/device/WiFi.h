@@ -1,0 +1,75 @@
+#pragma once
+#include <Arduino.h>
+
+typedef enum {
+  WL_IDLE_STATUS = 0,
+  WL_NO_SSID_AVAIL = 1,
+  WL_SCAN_COMPLETED = 2,
+  WL_CONNECTED = 3,
+  WL_CONNECT_FAILED = 4,
+  WL_CONNECTION_LOST = 5,
+  WL_DISCONNECTED = 6
+} wl_status_t;
+typedef enum { WIFI_STA = 1, WIFI_AP = 2, WIFI_AP_STA = 3 } wifi_mode_t;
+enum {
+  WIFI_REASON_AUTH_EXPIRE = 2,
+  WIFI_REASON_ASSOC_LEAVE = 8,
+  WIFI_REASON_MIC_FAILURE = 14,
+  WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT = 15,
+  WIFI_REASON_BEACON_TIMEOUT = 200,
+  WIFI_REASON_NO_AP_FOUND = 201,
+  WIFI_REASON_AUTH_FAIL = 202,
+  WIFI_REASON_HANDSHAKE_TIMEOUT = 204
+};
+
+typedef enum {
+  ARDUINO_EVENT_WIFI_STA_GOT_IP,
+  ARDUINO_EVENT_WIFI_STA_DISCONNECTED,
+  ARDUINO_EVENT_WIFI_AP_START,
+  ARDUINO_EVENT_WIFI_AP_STOP,
+  ARDUINO_EVENT_WIFI_AP_STACONNECTED,
+  ARDUINO_EVENT_WIFI_AP_STADISCONNECTED,
+  ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED,
+  ARDUINO_EVENT_MAX
+} arduino_event_id_t;
+typedef union { struct { uint8_t reason; } wifi_sta_disconnected; } arduino_event_info_t;
+typedef void (*WiFiEventSysCb)(arduino_event_id_t event, arduino_event_info_t info);
+
+struct Wire;
+
+class WiFiClient : public Print {
+ public:
+  WiFiClient() : wire(nullptr) {}
+  WiFiClient(const WiFiClient&) = delete;
+  WiFiClient& operator=(const WiFiClient&) = delete;
+  ~WiFiClient() override;
+  int connect(const char* host, uint16_t port, int32_t timeoutMs);
+  size_t write(const uint8_t* data, size_t size) override;
+  void stop();
+  uint8_t connected();
+  int available();
+  int read();
+  int read(uint8_t* buffer, size_t size);
+  int setNoDelay(bool on);
+
+ private:
+  Wire* wire;
+};
+
+class WiFiClass {
+ public:
+  wl_status_t status();
+  wl_status_t begin(const char* ssid, const char* passphrase = nullptr);
+  bool disconnect(bool wifioff = false, bool eraseap = false);
+  bool mode(wifi_mode_t mode);
+  void persistent(bool on);
+  bool setHostname(const char* name);
+  bool setSleep(bool on);
+  int onEvent(WiFiEventSysCb callback, arduino_event_id_t event = ARDUINO_EVENT_MAX);
+  IPAddress localIP();
+  IPAddress subnetMask();
+  String SSID();
+  int8_t RSSI();
+  int32_t channel();
+};
+extern WiFiClass WiFi;

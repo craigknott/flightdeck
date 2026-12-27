@@ -93,7 +93,7 @@ for ((i=0; i<\${#args[@]}; i++)); do
 done
 if [[ -n "$dir" ]]; then
   mkdir -p "$dir/.pio/build/wall"
-  node -e "const b = Buffer.alloc(150000, 0x11); b[0] = 0xe9; require('node:fs').writeFileSync(process.argv[1], b);" "$dir/.pio/build/wall/firmware.bin"
+  node -e "const b = Buffer.alloc(Number(process.argv[2]), 0x11); b[0] = Number(process.argv[3]); require('node:fs').writeFileSync(process.argv[1], b);" "$dir/.pio/build/wall/firmware.bin" "\${FAKE_IMAGE_BYTES:-150000}" "\${FAKE_IMAGE_FIRST:-233}"
 fi
 `,
     );
@@ -198,6 +198,13 @@ fi
       expect(result.status, bad).not.toBe(0);
     }
 
+    const found = spawnSync(isolatedFlash, ['--backup-dir', backupDir, '--build-only'], {
+      env: { ...envWithStubs(), WALL_SERVER: '' },
+      encoding: 'utf8',
+    });
+    expect(found.status, found.stderr).toBe(0);
+    expect(found.stdout).toContain('found by the wall on its network');
+
     const repoBin = join(repoRoot, 'firmware', 'wall', '.pio', 'build', 'wall', 'firmware.bin');
     const beforeRepoBin = existsSync(repoBin) ? sha256(readFileSync(repoBin)) : null;
 
@@ -245,6 +252,50 @@ fi
     );
     expect(clash.status).not.toBe(0);
     expect(readFileSync(manifestPath, 'utf8')).toBe(priorManifest);
+  });
+
+  it('stages no build that a wall would refuse, and leaves the staged update as it was', () => {
+    const backup = makeFlashImage(0x33);
+    writeBackup('valid.bin', backup, `${sha256(backup)}  valid.bin\n`);
+    const stageDir = join(root, 'ota');
+    mkdirSync(stageDir);
+    const manifestPath = join(stageDir, 'manifest.json');
+    const prior = JSON.stringify({ version: '0.1.9', file: 'previous.bin', sha256: 'a'.repeat(64) });
+    writeFileSync(manifestPath, prior);
+    const versionFile = join(root, 'fw', 'wall', 'VERSION');
+    const stage = (env: Record<string, string>, version = '0.2.0') => {
+      writeFileSync(versionFile, `${version}\n`);
+      return spawnSync(
+        isolatedFlash,
+        ['--server', '192.168.1.5:8770', '--backup-dir', backupDir, '--build-only', '--stage-ota', stageDir],
+        { env: { ...envWithStubs(), ...env }, encoding: 'utf8' },
+      );
+    };
+    const refused: [Record<string, string>, string][] = [
+      [{ FAKE_IMAGE_BYTES: '100000' }, '0.2.0'],
+      [{ FAKE_IMAGE_BYTES: '3342336' }, '0.2.0'],
+      [{ FAKE_IMAGE_FIRST: '0' }, '0.2.0'],
+      [{}, 'v'.repeat(24)],
+      [{}, '0.2.0"'],
+      [{}, '0.2. 0'],
+      [{}, '0.2.\n0'],
+      [{}, '0.2.\t0'],
+      [{}, ''],
+    ];
+    for (const [env, version] of refused) {
+      const result = stage(env, version);
+      expect(result.status, JSON.stringify([env, version])).not.toBe(0);
+      expect(readFileSync(manifestPath, 'utf8')).toBe(prior);
+      expect(readdirSync(stageDir)).toEqual(['manifest.json']);
+    }
+    const trimmed = stage({ FAKE_IMAGE_BYTES: '100001' }, '  0.2.0  ');
+    expect(trimmed.status, trimmed.stderr).toBe(0);
+    expect(new FirmwareStore(stageDir).current()?.version).toBe('0.2.0');
+    for (const env of [{ FAKE_IMAGE_BYTES: '100001' }, { FAKE_IMAGE_BYTES: '3342335' }]) {
+      const result = stage(env, 'v'.repeat(23));
+      expect(result.status, result.stderr).toBe(0);
+      expect(new FirmwareStore(stageDir).current()?.size).toBe(Number(env.FAKE_IMAGE_BYTES));
+    }
   });
 
   it('rejects zero baud and publishes non-colliding backups when invoked concurrently', async () => {

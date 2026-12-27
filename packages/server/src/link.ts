@@ -1,19 +1,45 @@
-import { pictureMessage } from './wire.ts';
+import { streamTag, streamTagBytes } from './wall-auth.ts';
+import { pictureMessage, smallestPictureMessage, tagMessage } from './wire.ts';
 
 export interface Pipe {
   write(data: Uint8Array): boolean;
   close(): void;
+  finish?(): void;
+  size?(data: Uint8Array): number;
+}
+
+const tagLength = tagMessage(new Uint8Array(streamTagBytes)).length;
+
+export function taggedPipe(pipe: Pipe, session: Uint8Array, plainFirst = 0): Pipe {
+  let number = 0;
+  let plain = plainFirst;
+  const tagged: Pipe = {
+    write: (data) => {
+      if (plain > 0) {
+        plain -= 1;
+        return pipe.write(data);
+      }
+      const tag = tagMessage(streamTag(session, number, data));
+      number += 1;
+      return pipe.write(Buffer.concat([data, tag]));
+    },
+    close: () => pipe.close(),
+    size: (data) => (plain > 0 ? data.length : data.length + tagLength),
+  };
+  return pipe.finish ? { ...tagged, finish: () => pipe.finish?.() } : tagged;
 }
 
 export interface LinkOptions {
   readonly gap?: number;
   readonly patience?: number;
+  readonly packed?: boolean;
 }
 
 export class PictureLink {
   private readonly pipe: Pipe;
   private readonly gap: number;
   private readonly patience: number;
+  private readonly packed: boolean;
   private readonly notes = new Map<string, Uint8Array>();
   private sent: Uint8Array | undefined;
   private newest: Uint8Array | undefined;
@@ -24,10 +50,11 @@ export class PictureLink {
   pictures = 0;
   bytes = 0;
 
-  constructor(pipe: Pipe, { gap = 75, patience = 12_000 }: LinkOptions = {}) {
+  constructor(pipe: Pipe, { gap = 75, patience = 12_000, packed = false }: LinkOptions = {}) {
     this.pipe = pipe;
     this.gap = gap;
     this.patience = patience;
+    this.packed = packed;
   }
 
   show(picture: Uint8Array): void {
@@ -38,6 +65,10 @@ export class PictureLink {
   tell(kind: string, message: Uint8Array): void {
     this.notes.set(kind, message);
     this.flush();
+  }
+
+  drop(kind: string): void {
+    this.notes.delete(kind);
   }
 
   drained(): void {
@@ -53,6 +84,15 @@ export class PictureLink {
     if (this.closed) return;
     this.end();
     this.pipe.close();
+  }
+
+  finish(): void {
+    if (this.closed) return;
+    for (const note of this.notes.values()) this.write(note);
+    this.notes.clear();
+    this.end();
+    if (this.pipe.finish) this.pipe.finish();
+    else this.pipe.close();
   }
 
   end(): void {
@@ -77,7 +117,7 @@ export class PictureLink {
     }
     const { newest, sent } = this;
     this.newest = undefined;
-    const message = pictureMessage(sent, newest);
+    const message = this.packed ? smallestPictureMessage(sent, newest) : pictureMessage(sent, newest);
     if (!message) return;
     this.sent = Uint8Array.from(newest);
     this.sentAt = performance.now();
@@ -86,7 +126,7 @@ export class PictureLink {
   }
 
   private write(data: Uint8Array): void {
-    this.bytes += data.length;
+    this.bytes += this.pipe.size?.(data) ?? data.length;
     if (!this.pipe.write(data)) this.stuckSince = performance.now();
   }
 }

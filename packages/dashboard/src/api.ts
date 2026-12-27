@@ -147,8 +147,15 @@ export const getLogs = (limit = 200): Promise<{ readonly logs: readonly LogEntry
 
 export const updateDisplay = (
   patch: Partial<DisplaySettings> & { readonly revision?: string },
-): Promise<{ readonly ok: true; readonly revision: string; readonly display: DisplaySettings }> =>
-  request('/api/display', { method: 'POST', body: patch });
+): Promise<{
+  readonly ok: true;
+  readonly epoch: string;
+  readonly previous: string;
+  readonly revision: string;
+  readonly version: number;
+  readonly display: DisplaySettings;
+  readonly changed: boolean;
+}> => request('/api/display', { method: 'POST', body: patch });
 
 export const showNow = (payload: {
   readonly screen: string;
@@ -167,7 +174,9 @@ export const patchSettings = (
   },
 ): Promise<{
   readonly ok: true;
+  readonly epoch: string;
   readonly revision: string;
+  readonly version: number;
   readonly settings: Settings;
   readonly lostSecrets: Readonly<Record<string, readonly string[]>>;
 }> => request('/api/settings', { method: 'PATCH', body: patch });
@@ -183,7 +192,10 @@ export const savePlugin = (
   },
 ): Promise<{
   readonly ok: true;
+  readonly epoch: string;
   readonly revision: string;
+  readonly version: number;
+  readonly settings: Settings;
   readonly plugin: PluginInfo | null;
   readonly config: PluginConfigEntry | null;
   readonly lostSecrets: readonly string[];
@@ -246,6 +258,11 @@ export const updateWall = (
 ): Promise<{ readonly ok: true; readonly walls: readonly WallInfo[] }> =>
   request(`/api/walls/${encodeURIComponent(id)}`, { method: 'PATCH', body: change });
 
+export const dismissWall = (
+  id: string,
+): Promise<{ readonly ok: true; readonly walls: readonly WallInfo[] }> =>
+  request(`/api/walls/${encodeURIComponent(id)}/dismiss`, { method: 'POST' });
+
 export const removeWall = (id: string): Promise<{ readonly ok: true; readonly walls: readonly WallInfo[] }> =>
   request(`/api/walls/${encodeURIComponent(id)}`, { method: 'DELETE' });
 
@@ -294,6 +311,7 @@ export class LiveSocket {
     });
 
     ws.addEventListener('message', (event: MessageEvent) => {
+      if (this.disposed) return;
       if (event.data instanceof ArrayBuffer) {
         const frame = new Uint8Array(event.data);
         this.lastFrame = frame;
@@ -317,9 +335,28 @@ export class LiveSocket {
               ? (msg['panel'] as PanelSize)
               : undefined,
           revision: typeof msg['revision'] === 'string' ? msg['revision'] : undefined,
+          epoch: typeof msg['epoch'] === 'string' ? msg['epoch'] : undefined,
+          version: typeof msg['version'] === 'number' ? msg['version'] : undefined,
         });
       } else if (msg['type'] === 'walls' && Array.isArray(msg['walls'])) {
         this.handlers.onWalls?.(msg['walls'] as WallInfo[]);
+      } else if (
+        msg['type'] === 'display' &&
+        typeof msg['epoch'] === 'string' &&
+        typeof msg['previous'] === 'string' &&
+        typeof msg['revision'] === 'string' &&
+        typeof msg['version'] === 'number' &&
+        typeof msg['display'] === 'object' &&
+        msg['display'] !== null
+      ) {
+        this.handlers.onDisplay?.({
+          epoch: msg['epoch'],
+          previous: msg['previous'],
+          revision: msg['revision'],
+          version: msg['version'],
+          display: msg['display'] as DisplaySettings,
+          changed: msg['changed'] !== false,
+        });
       } else if (msg['type'] === 'log' && msg['entry']) {
         this.handlers.onLog?.(msg['entry'] as LogEntry);
       }

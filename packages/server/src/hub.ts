@@ -2,8 +2,32 @@ import { randomInt } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { Canvas, header, toRgb565 } from '@flightdeck/sdk';
 import type { Access } from './access.ts';
-import { PictureLink, type Pipe } from './link.ts';
-import { type FirmwareOffer, lightMessage, offerMessage, timeMessage } from './wire.ts';
+import { PictureLink, taggedPipe, type Pipe } from './link.ts';
+import {
+  Challenges,
+  counterOf,
+  isWallNonce,
+  newWallKey,
+  seal,
+  type SessionKeys,
+  sessionKeys,
+  signedPart,
+} from './wall-auth.ts';
+import {
+  type ClockStyle,
+  type FirmwareOffer,
+  keyMessage,
+  lightMessage,
+  offerMessage,
+  offerText,
+  proofMessage,
+  sealedMessage,
+  styleMessage,
+  timeMessage,
+} from './wire.ts';
+
+export const wallCaps = ['rle', 'state', 'btn', 'hmac'] as const;
+export type WallCap = (typeof wallCaps)[number];
 
 export interface WallHello {
   readonly id: string;
@@ -12,12 +36,19 @@ export interface WallHello {
   readonly signal: number | null;
   readonly heap: number | null;
   readonly starts: string;
+  readonly caps?: readonly WallCap[];
+  readonly keys?: SessionKeys;
 }
 
 export interface WallReport {
   readonly signal: number | null;
   readonly heap: number | null;
   readonly lowestHeap: number | null;
+  readonly largestBlock?: number | null;
+  readonly channel?: number | null;
+  readonly rejoins?: number | null;
+  readonly dropReason?: number | null;
+  readonly uptime?: number | null;
 }
 
 export interface WallInfo {
@@ -33,10 +64,24 @@ export interface WallInfo {
   readonly signal: number | null;
   readonly heap: number | null;
   readonly lowestHeap: number | null;
+  readonly largestBlock: number | null;
+  readonly channel: number | null;
+  readonly rejoins: number | null;
+  readonly dropReason: number | null;
+  readonly uptime: number | null;
   readonly starts: string | null;
   readonly update: string | null;
   readonly pictures: number;
   readonly bytes: number;
+  readonly caps: readonly WallCap[];
+  readonly secured: boolean;
+  readonly lostKey: boolean;
+  readonly bound: boolean;
+}
+
+export interface WallKeys {
+  get(id: string): string | undefined;
+  set(id: string, key: string | undefined): void;
 }
 
 interface Known {
@@ -44,8 +89,20 @@ interface Known {
   report: WallReport | undefined;
   link: PictureLink | undefined;
   approved: boolean;
+  verified: boolean;
   seen: number;
   offered: FirmwareOffer | undefined;
+  style: number | undefined;
+  keyed: boolean;
+}
+
+interface Session {
+  readonly key: Buffer;
+  readonly version: string;
+  counter: number;
+  offered: FirmwareOffer | undefined;
+  link: PictureLink | undefined;
+  seen: number;
 }
 
 export interface Light {
@@ -60,6 +117,13 @@ export interface HubOptions {
   readonly firmware?: () => FirmwareOffer | undefined;
   readonly now?: () => number;
   readonly note?: (message: string) => void;
+  readonly keys?: WallKeys;
+  readonly style?: () => ClockStyle;
+}
+
+export interface WallEntry {
+  readonly signed: string;
+  readonly keys: SessionKeys;
 }
 
 const timeGap = 5000;
@@ -68,28 +132,37 @@ const alertLight = 40;
 const mostStrangers = 8;
 const strangerLife = 15 * 60_000;
 const fetchWindow = 10 * 60_000;
+const noStyle: ClockStyle = { hour24: false, dayFirst: false };
 
-export class WallHub extends EventEmitter<{ changed: [] }> {
+export class WallHub extends EventEmitter<{ changed: []; button: [id: string, presses: 1 | 2] }> {
   private readonly options: HubOptions;
   private readonly now: () => number;
   private readonly known = new Map<string, Known>();
+  private readonly sessions = new Map<string, Session>();
   private readonly numbers = new Map<string, string>();
+  private readonly challenges: Challenges;
   private picture: Uint8Array | undefined;
   private light: Light = { on: true, brightness: 70, alert: false };
   private ticker: NodeJS.Timeout | undefined;
   private timeAt = 0;
+  private securing = false;
 
   constructor(options: HubOptions) {
     super();
     this.options = options;
     this.now = options.now ?? Date.now;
+    this.challenges = new Challenges(this.now);
     options.access.on('revoked', ({ kind, id }) => {
       if (kind !== 'wall') return;
-      this.known.get(id)?.link?.close();
+      const link = this.known.get(id)?.link;
+      if (this.forget(id)) link?.finish();
+      else link?.close();
       this.known.delete(id);
       this.emit('changed');
     });
-    options.access.on('changed', () => this.refresh());
+    options.access.on('changed', () => {
+      if (!this.securing) this.refresh();
+    });
   }
 
   start(): void {
@@ -102,37 +175,117 @@ export class WallHub extends EventEmitter<{ changed: [] }> {
     for (const { link } of this.known.values()) link?.close();
   }
 
+  challenge(id: string): string | undefined {
+    if (this.keyOf(id) === undefined || !this.options.access.wall(id)) return undefined;
+    return this.challenges.issue(id);
+  }
+
+  enter(id: string, target: string): WallEntry | undefined {
+    const key = this.keyOf(id);
+    if (key === undefined || !this.options.access.wall(id)) return undefined;
+    const signed = signedPart(key, target);
+    if (signed === undefined) return undefined;
+    const params = new URLSearchParams(signed.slice(signed.indexOf('?') + 1));
+    const [nonce, wallNonce] = [params.get('n') ?? '', params.get('wn') ?? ''];
+    if (params.get('id') !== id || !isWallNonce(wallNonce) || !this.challenges.spend(id, nonce)) {
+      return undefined;
+    }
+    return { signed, keys: sessionKeys(key, id, nonce, wallNonce) };
+  }
+
+  signedBy(id: string, target: string): string | undefined {
+    const session = this.sessions.get(id);
+    if (!session) return undefined;
+    const signed = signedPart(session.key, target);
+    const counter = signed === undefined ? undefined : counterOf(signed);
+    if (signed === undefined || counter === undefined || counter <= session.counter) return undefined;
+    session.counter = counter;
+    return signed;
+  }
+
+  secures(id: string): boolean {
+    return this.sessions.has(id) || this.options.access.wall(id)?.secured === true;
+  }
+
+  press(id: string, presses: 1 | 2): void {
+    const known = this.known.get(id);
+    if (!known?.verified || !known.link || !known.approved) return;
+    this.emit('button', id, presses);
+  }
+
   connect(hello: WallHello, pipe: Pipe): PictureLink | undefined {
     const { access, note } = this.options;
-    const approved = access.trustsWall(hello.id, hello.address);
+    const verified = hello.keys !== undefined && access.wall(hello.id) !== undefined;
+    if (verified) {
+      this.securing = true;
+      try {
+        access.secureWall(hello.id, true);
+      } catch {
+        note?.('A wall could not connect: its record could not be saved in access.json.');
+        return undefined;
+      } finally {
+        this.securing = false;
+      }
+    }
+    const approved = verified || this.trusts(hello, false);
     const before = this.known.get(hello.id);
     if (!approved && ((before?.link && before.approved) || !this.admits(hello.id))) return undefined;
     before?.link?.close();
-    const link = new PictureLink(pipe);
+    const proven = hello.keys !== undefined && verified;
+    const link = new PictureLink(proven ? taggedPipe(pipe, hello.keys.session, 1) : pipe, {
+      packed: hello.caps?.includes('rle') === true,
+    });
+    if (proven) link.tell('proof', proofMessage(hello.keys.proof));
     const known: Known = {
       hello,
       report: undefined,
       link,
       approved,
+      verified,
       seen: this.now(),
       offered: undefined,
+      style: undefined,
+      keyed: false,
     };
     this.known.set(hello.id, known);
-    if (!before?.link) {
-      note?.(this.welcomeOf(hello.id, approved));
+    if (hello.keys && verified) {
+      this.sessions.set(hello.id, {
+        key: hello.keys.session,
+        version: hello.version,
+        counter: 0,
+        offered: undefined,
+        link,
+        seen: this.now(),
+      });
     }
-    this.greet(known);
-    this.emit('changed');
+    try {
+      if (!before?.link) note?.(this.welcomeOf(hello.id, approved));
+      this.greet(known);
+      this.emit('changed');
+    } catch (cause) {
+      link.close();
+      this.release(hello.id, link);
+      throw new Error('A wall could not be greeted.', { cause });
+    }
     return link;
   }
 
   gone(id: string, link: PictureLink): void {
+    if (this.release(id, link)) this.emit('changed');
+  }
+
+  private release(id: string, link: PictureLink): boolean {
     link.end();
+    const session = this.sessions.get(id);
+    if (session?.link === link) {
+      session.link = undefined;
+      session.seen = this.now();
+    }
     const known = this.known.get(id);
-    if (known?.link !== link) return;
+    if (known?.link !== link) return false;
     known.link = undefined;
     known.seen = this.now();
-    this.emit('changed');
+    return true;
   }
 
   report(id: string, report: WallReport): void {
@@ -161,6 +314,7 @@ export class WallHub extends EventEmitter<{ changed: [] }> {
     const now = this.now();
     for (const { hello, seen, link, approved, offered } of this.known.values()) {
       if (!approved || hello.address !== address || !offered) continue;
+      if (this.secures(hello.id)) continue;
       if (link === undefined && now - seen >= fetchWindow) continue;
       if (this.options.access.wall(hello.id)?.update !== offered.version) continue;
       if (hello.version === offered.version) continue;
@@ -169,8 +323,52 @@ export class WallHub extends EventEmitter<{ changed: [] }> {
     return undefined;
   }
 
+  signedFirmware(id: string): FirmwareOffer | undefined {
+    const session = this.sessions.get(id);
+    if (!session?.offered) return undefined;
+    if (session.link === undefined && this.now() - session.seen >= fetchWindow) return undefined;
+    if (this.options.access.wall(id)?.update !== session.offered.version) return undefined;
+    return session.version === session.offered.version ? undefined : session.offered;
+  }
+
   mayFetchFirmware(address: string): boolean {
     return this.expectedFirmware(address) !== undefined;
+  }
+
+  resetKey(id: string): void {
+    const known = this.known.get(id);
+    if (known?.verified) known.link?.close();
+    if (known) known.keyed = false;
+    this.sessions.delete(id);
+    this.options.keys?.set(id, undefined);
+  }
+
+  private forget(id: string): boolean {
+    const session = this.sessions.get(id);
+    const known = this.known.get(id);
+    const told = session !== undefined && known?.verified === true && session.link === known.link;
+    known?.link?.drop('offer');
+    if (told) known.link?.tell('key', sealedMessage(seal(session.key, 'K', new Uint8Array())));
+    this.sessions.delete(id);
+    try {
+      this.options.keys?.set(id, undefined);
+    } catch {
+      this.options.note?.('The key of the removed wall could not be deleted from secrets.json.');
+    }
+    return told;
+  }
+
+  dismiss(id: string): void {
+    const known = this.known.get(id);
+    if (!known || known.approved) return;
+    known.link?.close();
+    this.known.delete(id);
+    this.emit('changed');
+  }
+
+  lostKey(id: string): boolean {
+    const known = this.known.get(id);
+    return this.options.access.wall(id)?.secured === true && known !== undefined && !known.verified;
   }
 
   list(): WallInfo[] {
@@ -182,6 +380,7 @@ export class WallHub extends EventEmitter<{ changed: [] }> {
       const known = this.known.get(id);
       const news = known?.report ?? known?.hello;
       const isTrusted = known ? known.approved : wall !== undefined;
+      const report = known?.report;
       return {
         id,
         name: wall?.name ?? null,
@@ -194,11 +393,20 @@ export class WallHub extends EventEmitter<{ changed: [] }> {
         version: known?.hello.version ?? null,
         signal: news?.signal ?? null,
         heap: news?.heap ?? null,
-        lowestHeap: known?.report?.lowestHeap ?? null,
+        lowestHeap: report?.lowestHeap ?? null,
+        largestBlock: report?.largestBlock ?? null,
+        channel: report?.channel ?? null,
+        rejoins: report?.rejoins ?? null,
+        dropReason: report?.dropReason ?? null,
+        uptime: report?.uptime ?? null,
         starts: known?.hello.starts ?? null,
         update: wall?.update ?? null,
         pictures: known?.link?.pictures ?? 0,
         bytes: known?.link?.bytes ?? 0,
+        caps: known?.hello.caps ?? [],
+        secured: known ? known.verified : wall?.secured === true,
+        lostKey: this.lostKey(id),
+        bound: wall !== undefined && known !== undefined && wall.address === known.hello.address,
       };
     });
   }
@@ -209,29 +417,52 @@ export class WallHub extends EventEmitter<{ changed: [] }> {
     return alert ? Math.max(brightness, alertLight) : 0;
   }
 
+  private keyOf(id: string): Buffer | undefined {
+    const key = this.options.keys?.get(id);
+    return key === undefined ? undefined : Buffer.from(key, 'hex');
+  }
+
+  private trusts({ id, address }: WallHello, verified: boolean): boolean {
+    const wall = this.options.access.wall(id);
+    if (!wall) return false;
+    if (verified) return wall.secured;
+    return !wall.secured && this.options.access.trustsWall(id, address);
+  }
+
   private tick(): void {
     const now = this.now();
     const time = now - this.timeAt >= timeGap || now < this.timeAt;
     if (time) this.timeAt = now;
-    for (const [id, { link, approved, seen }] of this.known) {
+    for (const [id, known] of this.known) {
+      const { link, approved, seen } = known;
       if (time) link?.tell('time', timeMessage(now, this.options.timezone()));
+      this.restyle(known);
       link?.check();
       if (!link && !approved && now - seen > strangerLife) {
         this.known.delete(id);
         this.numbers.delete(id);
       }
     }
+    for (const [id, session] of this.sessions) {
+      if (!session.link && now - session.seen >= fetchWindow) this.sessions.delete(id);
+    }
   }
 
   private refresh(): void {
     for (const known of this.known.values()) {
-      const { hello, approved, link } = known;
-      const trusted = this.options.access.trustsWall(hello.id, hello.address);
-      if (trusted && approved) this.offer(known);
-      else if (trusted) {
+      const { hello, approved, verified, link } = known;
+      const trusted = this.trusts(hello, verified);
+      if (trusted && approved) {
+        this.offer(known);
+        this.enrol(known);
+      } else if (trusted) {
         known.approved = true;
         this.greet(known);
-      } else if (approved) link?.close();
+      } else if (approved) {
+        link?.close();
+        known.approved = false;
+        known.offered = undefined;
+      }
     }
     this.emit('changed');
   }
@@ -241,16 +472,53 @@ export class WallHub extends EventEmitter<{ changed: [] }> {
     if (!link) return;
     link.tell('time', timeMessage(this.now(), this.options.timezone()));
     link.tell('light', lightMessage(approved ? this.percent : pairingLight));
-    if (!approved) link.show(pairingPicture(this.numberOf(hello.id)));
-    else if (this.picture) link.show(this.picture);
-    if (approved) this.offer(known);
+    this.restyle(known);
+    if (!approved) {
+      const again = this.options.access.wall(hello.id)?.secured === true;
+      link.show(pairingPicture(this.numberOf(hello.id), again));
+    } else if (this.picture) link.show(this.picture);
+    if (approved) {
+      this.offer(known);
+      this.enrol(known);
+    }
+  }
+
+  private restyle(known: Known): void {
+    if (!known.link || known.hello.caps?.includes('state') !== true) return;
+    const message = styleMessage(this.options.style?.() ?? noStyle, !known.approved);
+    const style = message.at(-1);
+    if (style === known.style) return;
+    known.style = style;
+    known.link.tell('style', message);
+  }
+
+  private enrol(known: Known): void {
+    const { link, hello, verified, keyed, offered } = known;
+    const { keys, access, note } = this.options;
+    if (!keys || !link || verified || keyed || offered || hello.caps?.includes('hmac') !== true) return;
+    const wall = access.wall(hello.id);
+    if (!wall || wall.secured || wall.address === null || wall.address !== hello.address) return;
+    try {
+      const key = newWallKey();
+      keys.set(hello.id, key);
+      known.keyed = true;
+      link.tell('key', keyMessage(Buffer.from(key, 'hex')));
+    } catch {
+      note?.(`The wall "${wall.name}" keeps its old way to connect: its key could not be saved.`);
+    }
   }
 
   private offer(known: Known): void {
     if (!known.link) return;
     const offer = this.offerFor(known.hello);
     known.offered = offer;
-    if (offer) known.link.tell('offer', offerMessage(offer));
+    const session = known.verified ? this.sessions.get(known.hello.id) : undefined;
+    if (session?.link === known.link) {
+      session.offered = offer;
+      if (offer) known.link.tell('offer', sealedMessage(seal(session.key, 'U', offerText(offer))));
+      else known.link.drop('offer');
+    } else if (offer && !known.verified) known.link.tell('offer', offerMessage(offer));
+    else if (!offer) known.link.drop('offer');
   }
 
   private offerFor({ id, version }: WallHello): FirmwareOffer | undefined {
@@ -280,16 +548,17 @@ export class WallHub extends EventEmitter<{ changed: [] }> {
   }
 
   private welcomeOf(id: string, approved: boolean): string {
-    const name = this.options.access.wall(id)?.name;
-    if (approved) return `The wall "${name ?? id}" is connected.`;
-    if (name === undefined) return 'A new wall wants to connect.';
-    return `The wall "${name}" wants to connect from a new address.`;
+    const wall = this.options.access.wall(id);
+    if (approved) return `The wall "${wall?.name ?? id}" is connected.`;
+    if (wall === undefined) return 'A new wall wants to connect.';
+    if (wall.secured) return `The wall "${wall.name}" wants to connect without its key.`;
+    return `The wall "${wall.name}" wants to connect from a new address.`;
   }
 }
 
-export function pairingPicture(number: string): Uint8Array {
+export function pairingPicture(number: string, again = false): Uint8Array {
   const canvas = new Canvas(128, 64);
-  const top = header(canvas, { title: 'NEW WALL', icon: 'wifi', color: 'amber' });
+  const top = header(canvas, { title: again ? 'PAIR AGAIN' : 'NEW WALL', icon: 'wifi', color: 'amber' });
   canvas.text(number, 64, top + 7, { font: '3xl', align: 'center' });
   canvas.text('Approve this number', 64, 45, { font: 'thin', color: 'soft', align: 'center' });
   canvas.text('in Flightdeck', 64, 55, { font: 'xs', color: 'soft', align: 'center' });
