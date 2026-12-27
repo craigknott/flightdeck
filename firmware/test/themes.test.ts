@@ -11,7 +11,7 @@ import {
   timeMessage,
 } from '../../packages/server/src/wire.ts';
 import { clockCard, plainPicture, weatherCard, withRow } from '../../packages/server/test/support/wall.ts';
-import { FilmBench, liveFilm } from './film.ts';
+import { type Drawing, FilmBench, liveFilm } from './film.ts';
 import { Script, type Seen, VirtualWall, wallSession } from './wall.ts';
 
 const zone = 'America/Chicago';
@@ -78,8 +78,8 @@ class Server {
 
 const stocked = () => new Script().hold(0, snow.body).hold(0, hearts.body).open(0);
 
-const draw = (film: Film, page: Uint8Array, frame: number, bare = false): Buffer =>
-  bench.draw(film, [{ page, frame, bare }])[0] ?? Buffer.alloc(0);
+const draw = (film: Film, page: Uint8Array, frame: number, how: Partial<Drawing> = {}): Buffer =>
+  bench.draw(film, [{ page, frame, ...how }])[0] ?? Buffer.alloc(0);
 
 const cardPage = (card: WallCard, at: number): Buffer => {
   const plain = new Script().open(0).bytes(0, timeMessage(start, zone)).bytes(at, cardMessage(card)).look(at);
@@ -155,7 +155,7 @@ describe('a theme on the wall', () => {
     const long = stocked().bytes(0, new Server().play(card, snow)).cut(100).look(30_000).look(31_000);
     const [early, late, over] = wall.play(long.look(61_000), true);
     expect(early?.frame).not.toBe(late?.frame);
-    same(late, draw(snow, cardPage(card, 0), late?.frame ?? 0));
+    same(late, draw(snow, cardPage(card, 0), late?.frame ?? 0, { isCard: true }));
     expect(over?.source).toBe('wall');
   });
 
@@ -204,7 +204,7 @@ describe('a theme on the wall', () => {
     const [unknown, dim, none] = wall.play(script, true);
     expect(unknown?.frame).toBe(-1);
     same(unknown, scene);
-    same(dim, draw(snow, scene, dim?.frame ?? 0, true));
+    same(dim, draw(snow, scene, dim?.frame ?? 0, { bare: true }));
     expect(none?.frame).toBe(-1);
     same(none, scene);
   });
@@ -260,7 +260,7 @@ describe('a theme on the wall', () => {
       const random = randomNumbers(seed + 40);
       const server = new Server(0, seed % 3 > 0);
       const script = stocked().bytes(0, server.said());
-      const steps: { page: () => Uint8Array; film: Film | undefined; bare: boolean }[] = [];
+      const steps: { page: () => Uint8Array; film: Film | undefined; bare: boolean; isCard: boolean }[] = [];
       let picture = scene;
       let now = 0;
       for (let step = 0; step < 25; step += 1) {
@@ -283,15 +283,16 @@ describe('a theme on the wall', () => {
           page: () => (drawn ? cardPage(card, time) : shown),
           film: film === lost ? undefined : film,
           bare: wears === 'decoration',
+          isCard: drawn,
         });
       }
       const seen = wall.play(script, true);
       expect(seen).toHaveLength(steps.length);
-      steps.forEach(({ page, film, bare }, index) => {
+      steps.forEach(({ page, film, bare, isCard }, index) => {
         const each = seen[index];
         expect(each?.linked).toBe(true);
         expect((each?.frame ?? -1) >= 0).toBe(film !== undefined);
-        const wanted = film ? draw(film, page(), each?.frame ?? 0, bare) : page();
+        const wanted = film ? draw(film, page(), each?.frame ?? 0, { bare, isCard }) : page();
         expect(each?.panel.equals(wanted), `step ${index}`).toBe(true);
       });
     },

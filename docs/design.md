@@ -273,18 +273,20 @@ around every page. The server then sends a page only when the page itself change
 - **When it changes.** The server makes the film again when the theme or its strength changes, and every hour, for themes
   that follow the time of day. A film that comes out the same keeps its id and is not sent again. While the wall
   does not have the new one, it gets pictures. The server gives up the old film before it draws the first page in a
-  new theme, so a page never comes in the colours of one theme and with the snow of another.
+  new theme, so a page never comes in the colours of one theme and with the snow of another. After a full hour, pages
+  keep what the theme put on them until the new film is ready.
 - **The wall keeps two films** and makes room by dropping the one that it did not wear last. A film counts only once its
   label is written, which is the last step, so a power cut leaves the old film or none, never half of one.
 - **Flash wears out,** so a wall writes at most three films after a start, then one for each hour, and saves up at most
   four. The count starts again with the wall. When it runs out, pages stream.
 - **Same picture.** Without a page, the dots are exactly those that the server would draw, on a dim display as well.
-  Around a page, at least 99 of 100 are, within one step of colour. While one page fades into the next, up to one dot in
-  ten is off for a moment: the wall fades letters over black, not over the theme, and leaves out dots that are nearly
-  gone. Pictures instead would make the snow jump twice at every change of page. What a theme puts on letters, such as
-  settled snow, comes with the page. The loop repeats after 30 seconds; its last second dissolves into the start.
+  Around a page, 199 of 200 are, within one step of colour. The rest are dots of the page that are less than a tenth
+  lit: the wall leaves them out. That is a few dots at the edge of a letter, or a whole page for one or two pictures in
+  the middle of a fade. Pictures instead would make the snow jump twice at every change of page. What a theme puts on
+  letters, such as settled snow, comes with the page. The loop repeats after 30 seconds; its last second dissolves into
+  the start.
 - **Some themes cannot be stored:** one that changes with the minute, that moves or changes colour on letters, or whose
-  film is over 764 KB. The server looks at nine minutes of the hour to find out. The log names the theme, and the server
+  film is over 764 KB. The server looks at every minute of an hour to find out. The log names the theme, and the server
   streams it.
 - **While the server is away,** the theme keeps moving for as long as the page stays up. The wall's own clock and its
   setup screens have no theme.
@@ -371,7 +373,8 @@ One command, `pnpm verify`, runs everything that CI runs:
   that alternate, themes that change with their pages, a link that breaks in the middle of a message, and weeks without a
   server;
 - a test that draws every theme that ships with Flightdeck with the wall's code and compares it with the server's
-  pictures, on a bright and on a dim display and through a fade, and that breaks its loads into the flash at every step;
+  pictures, around the example pages of all plugins, on a bright and on a dim display, and through fades, and that breaks
+  its loads into the flash at every step;
 - a test that connects walls of four kinds and a dashboard to the engine, lets themes, pages, reports, restarts, and
   messages come in random order, and then checks what everybody sees;
 - a test that runs the script of the wall's setup page against a stand-in page, network, and clock;

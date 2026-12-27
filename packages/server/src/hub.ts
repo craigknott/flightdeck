@@ -331,6 +331,10 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (films?.worn !== true) this.page = undefined;
   }
 
+  forgetDrawn(): void {
+    this.picture = this.page = undefined;
+  }
+
   show(picture: Uint8Array): void {
     this.picture = picture;
     this.forgetOld();
@@ -365,6 +369,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   setFilm(film: Film | null): void {
     const before = [...this.known.values()].filter((known) => this.wearing(known));
     this.film = film ?? undefined;
+    this.forgetDrawn();
     for (const known of this.known.values()) {
       if (before.includes(known) || this.wearing(known)) this.present(known);
       this.nameFilm(known);

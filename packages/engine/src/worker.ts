@@ -50,6 +50,7 @@ const engine = new Engine({
 });
 
 current.engine = engine;
+engine.on('audience', (value) => post({ type: 'event', name: 'audience', value }));
 engine.on('card', (value) => post({ type: 'event', name: 'card', value }));
 engine.on('film', (value) => post({ type: 'event', name: 'film', value }));
 engine.on('frame', (value) => post({ type: 'event', name: 'frame', value }));

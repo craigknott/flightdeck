@@ -54,9 +54,10 @@ function build(plugins: readonly Plugin[], display: Record<string, unknown> = {}
   engine.on('page', (page) => pages.push(page));
   engine.on('card', (card) => cards.push(card));
   engine.on('frame', () => (count.frames += 1));
-  const set = (change: Record<string, unknown>) =>
+  const set = (change: Record<string, unknown>, automations: readonly unknown[] = []) =>
     engine.configure(
       configurationOf({
+        automations,
         plugins: Object.fromEntries(plugins.map(({ id }) => [id, { on: true }])),
         playlist: [{ id: 'one', screen: 'one/word' }],
         display: { theme: 'look/drift', transition: 'none', ...change },
@@ -238,6 +239,18 @@ describe('a theme that a wall can keep', () => {
     ],
     ['looks different at half past', { background: halfPast }, 'changes with the minute.'],
     [
+      'looks different in one minute of the hour',
+      {
+        background: (canvas, { now }) => void canvas.fill(now.getUTCMinutes() === 10 ? '#ff0000' : '#0000ff'),
+      },
+      'changes with the minute.',
+    ],
+    [
+      'blinks on the letters ten times a second',
+      { decorate: lettersBy(({ t }) => Math.round(t * 10)) },
+      'moves around the letters of a page.',
+    ],
+    [
       'colours letters by the minute',
       { decorate: lettersBy(({ now }) => now.getUTCMinutes()) },
       'changes with the minute.',
@@ -279,7 +292,7 @@ describe('a page for a wall that keeps the theme', () => {
     expect(pages[0]?.wears).toBe('theme');
     expect(dot(pages[0]?.picture, 127, 63)).toBe(0);
     expect(dot(pages[0]?.picture, 0, 0)).toBe(0);
-    expect(Buffer.from(pages[0]?.picture ?? []).includes(Buffer.from([0xff, 0xff]))).toBe(true);
+    expect(Buffer.from(pages[0]?.picture ?? []).includes(Buffer.from([0xdf, 0xff]))).toBe(true);
     expect(count.frames).toBe(0);
   });
 
@@ -325,7 +338,7 @@ describe('a page for a wall that keeps the theme', () => {
     wear();
     at(0);
     const picture = pages[0]?.picture;
-    expect([dot(picture, 25, 35), dot(picture, 40, 40), dot(picture, 20, 29)]).toEqual([1, 0xffff, 0xffff]);
+    expect([dot(picture, 25, 35), dot(picture, 40, 40), dot(picture, 20, 29)]).toEqual([1, 0xffdf, 0xffff]);
     expect([dot(picture, 100, 2), dot(picture, 0, 0), dot(picture, 21, 29)]).toEqual([0, 0, 0]);
   });
 
@@ -419,19 +432,53 @@ describe('a page for a wall that keeps the theme', () => {
     expect(told).toEqual(['page f800', 'no film', 'frame 7e0']);
     expect(shoot(2)?.id).not.toBe(first?.id);
     at(3);
-    expect(told.slice(3)).toEqual(['film', 'page 7e0']);
+    expect(told.slice(3)).toEqual(['film', 'page 7c0']);
   });
 
-  it('gets the letters of the new hour when the theme puts something else on them', () => {
-    const hourly: ThemeSpec['decorate'] = (canvas, { now, content }) => {
-      if (content.has(20, 30)) canvas.pixel(20, 29, now.getUTCHours() % 2 ? '#ff0000' : '#00ff00');
+  it.each([
+    ['only on the letters', false],
+    ['everywhere', true],
+  ])('changes with the hour together with the theme that changes %s', (_where, isEverywhere) => {
+    const colour = ({ now }: { now: Date }) => (now.getUTCHours() % 2 ? '#ff0000' : '#00ff00');
+    const decorate: ThemeSpec['decorate'] = (canvas, scene) => {
+      if (scene.content.has(20, 30)) canvas.pixel(20, 29, colour(scene));
     };
-    const { pages, at, wear } = build([
+    const background: ThemeSpec['background'] = (canvas, scene) =>
+      void canvas.rect(0, 0, 3, 3, isEverywhere ? colour(scene) : '#0000ff');
+    const { engine, films, pages, at, shoot, wear } = build([
       word(always, { render: (canvas) => void canvas.rect(20, 30, 10, 10, 'white') }),
-      themes({ drift: { background: drift, decorate: hourly } }),
+      themes({ drift: { background, decorate } }),
     ]);
+    const first = wear();
+    const letters = () => pages.map(({ picture }) => dot(picture, 20, 29));
+    for (const seconds of [0, 60, hour, hour + 1]) {
+      at(seconds);
+      engine.shoot(0);
+    }
+    expect(films.at(-1)).toBe(first);
+    expect(letters()).toEqual([0x07e0]);
+    const second = shoot(hour + 2);
+    expect(second?.id === first?.id).toBe(!isEverywhere);
+    expect(letters()).toEqual([0x07e0]);
+    at(hour + 3);
+    expect(letters()).toEqual([0x07e0, 0xf820]);
+  });
+
+  it('shows the theme through half clear letters as the wall shows it next to them', () => {
+    const { pages, set, at, wear } = build(
+      [
+        word(always, { render: (canvas) => void canvas.rect(20, 30, 10, 10, 'white', { alpha: 0.5 }) }),
+        themes({ drift: { background: (canvas) => void canvas.fill('#0000ff') } }),
+      ],
+      { themeStrength: 1 },
+    );
+    const dim = { id: 'dim', name: 'Dim', then: [{ type: 'brightness', percent: 10 }] };
+    set({ themeStrength: 1 }, [{ ...dim, when: [{ type: 'time', from: '12:01', to: '13:00' }] }]);
     wear();
-    for (const seconds of [0, 60, hour, hour + 60]) at(seconds);
-    expect(pages.map(({ picture }) => dot(picture, 20, 29))).toEqual([0x07e0, 0xf800]);
+    at(0);
+    at(60);
+    const blue = pages.map(({ picture }) => dot(picture, 25, 35) & 31);
+    expect(blue).toEqual([17, 16]);
+    expect(pages.map(({ picture }) => dot(picture, 2, 2))).toEqual([0, 0]);
   });
 });

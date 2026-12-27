@@ -121,6 +121,7 @@ export interface EngineState {
 }
 
 export interface EngineEvents {
+  audience: [audience: Audience];
   card: [card: WallCard | null];
   film: [film: Film | null];
   frame: [picture: Uint8Array];
@@ -207,6 +208,7 @@ export class Engine extends EventEmitter<EngineEvents> {
   private lastPage: PlainPage | undefined;
   private film: Film | null | undefined;
   private filming: Filming | undefined;
+  private filmedAt: number | undefined;
   private loop: NodeJS.Timeout | undefined;
   private stateTimer: NodeJS.Timeout | undefined;
   private pruner: NodeJS.Timeout | undefined;
@@ -308,6 +310,7 @@ export class Engine extends EventEmitter<EngineEvents> {
     this.last = undefined;
     this.lastPage = undefined;
     this.audience = audience;
+    this.emit('audience', audience);
   }
 
   shoot(until: number, now = this.clock()): void {
@@ -319,6 +322,7 @@ export class Engine extends EventEmitter<EngineEvents> {
     if (!maker) return;
     const end = (film: Film | null, level: 'info' | 'warn', reason?: string) => {
       this.filming = { look, hour, spec, maker: undefined };
+      this.filmedAt = now;
       this.keepFilm(film);
       if (reason !== undefined) this.note(pluginOf(look), level, streamed(name, reason));
     };
@@ -373,7 +377,7 @@ export class Engine extends EventEmitter<EngineEvents> {
     this.backdrop(show, now);
     const before = show.showing;
     this.watch.idle();
-    const shown = show.tick(now, this.display, this.reached(audience));
+    const shown = show.tick(now, this.display, this.reached(audience), this.filmedAt);
     const after = show.showing;
     if (before.screen !== after.screen || before.item !== after.item || before.began !== after.began)
       this.changed();

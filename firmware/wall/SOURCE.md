@@ -78,7 +78,11 @@ until the server names a film again. An `N` for the film that is already on its 
 | Pictures | | Rows from top to bottom. Each has its number, the lengths of three lists (4 bytes together), and then the lists: background dots that differ from the still, decoration dots, and the dots that need another colour when the background is left out. A dot is its column and colour (3 bytes), from left to right |
 
 The wall draws dots of the background dimmed next to the page and hides them under it. It leaves out a decoration dot on
-the page or next to it. In a page with a theme, the colour `0` means "nothing here" and `1` means black.
+the page or next to it.
+
+A page that wears a theme reads some colours differently. `0` means "nothing here". `1` means black. The lowest bit of
+green says that the dot belongs to the theme, such as snow on a letter: the wall draws it, but dims and leaves out nothing
+next to it. In a page that the wall draws itself, every dot belongs to the page.
 
 ## Upstream
 

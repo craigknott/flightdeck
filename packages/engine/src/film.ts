@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { type Bitmap, bitmap, Canvas, toRgb565 } from '@flightdeck/canvas';
-import { maskOf } from './compositor.ts';
+import { compose, type Layers, maskOf } from './compositor.ts';
 
 export const filmRate = 12;
 export const filmFrames = 30 * filmRate;
@@ -8,11 +8,14 @@ export const filmRoom = 764 * 1024;
 
 const version = 1;
 const seam = filmRate;
-const firstSecond = 10;
+const loose = 0x20;
 const [columns, rows] = [128, 64];
 const dots = columns * rows;
 const tooBig = `is too big to keep on a wall.`;
-const minutes = [0, 7, 15, 22, 30, 37, 45, 52, 59];
+const minutes = Array.from({ length: 60 }, (_, minute) => minute);
+const moments = [0, 0.1, 0.35, 0.8, 1.7, 3.1, 4.9, 7.3, 10.6, 14.2, 19.4, 24.7, 29.9];
+
+export const firstSecond = 10;
 
 export type Wears = 'none' | 'theme' | 'decoration';
 
@@ -23,6 +26,7 @@ export interface Film {
 }
 
 export interface Scenery {
+  readonly background: (t: number) => Bitmap | undefined;
   readonly paint: (t: number, minute?: number) => Sight;
   readonly decorate: (t: number, content?: Bitmap, minute?: number) => Bitmap | undefined;
 }
@@ -64,20 +68,17 @@ export function addedBy(content: Bitmap, scenery: Scenery, t: number, minute?: n
   return count > 0 ? added : undefined;
 }
 
-export function plainPage(content: Bitmap, added?: Bitmap): Uint8Array {
-  const { width, height } = content;
+export function plainPage(layers: Layers): Uint8Array {
+  const { content, decoration } = layers;
   const mask = maskOf(content);
-  const page = toRgb565(content);
-  const extra = added && toRgb565(added);
-  for (let dot = 0; dot < width * height; dot += 1) {
-    const at = dot * 2;
-    const isContent = mask.has(dot % width, Math.floor(dot / width));
-    const isExtra = !isContent && (added?.pixels[dot * 4 + 3] ?? 0) > 0;
-    if (isExtra) page.set(extra?.subarray(at, at + 2) ?? [], at);
-    if (!isContent && !isExtra) page.fill(0, at, at + 2);
-    else if (page[at] === 0 && page[at + 1] === 0) page[at] = 1;
-  }
-  return page;
+  const page = words(compose(layers));
+  page.forEach((value, dot) => {
+    const isContent = mask.has(dot % content.width, Math.floor(dot / content.width));
+    const isAdded = !isContent && (decoration?.pixels[dot * 4 + 3] ?? 0) > 0;
+    if (isContent) page[dot] = value & ~loose || 1;
+    else page[dot] = isAdded ? value | loose : 0;
+  });
+  return new Uint8Array(page.buffer);
 }
 
 function lettering(): Bitmap {
@@ -102,15 +103,17 @@ function* trouble(scenery: Scenery): Generator<undefined, string | undefined> {
   const page = lettering();
   const onLetters = (t: number, minute?: number) =>
     addedBy(page, scenery, t, minute)?.pixels ?? new Uint8Array();
-  const hourly = (index: number) => minutes[index];
-  for (const t of [firstSecond + 1.5, firstSecond + 17.25]) {
+  for (const [t, some] of [
+    [firstSecond + 1.5, minutes],
+    [firstSecond + 17.25, minutes.filter((minute) => minute % 7 === 0)],
+  ] as const) {
     const looks = [
-      (index: number) => scenery.paint(t, hourly(index)).dressed.pixels,
-      (index: number) => onLetters(t, hourly(index)),
+      (index: number) => scenery.paint(t, some[index]).dressed.pixels,
+      (index: number) => onLetters(t, some[index]),
     ];
-    for (const look of looks) if (yield* differs(minutes.length, look)) return 'changes with the minute.';
+    for (const look of looks) if (yield* differs(some.length, look)) return 'changes with the minute.';
   }
-  if (yield* differs(6, (part) => onLetters(firstSecond + part * 4.6)))
+  if (yield* differs(moments.length, (index) => onLetters(firstSecond + (moments[index] ?? 0))))
     return 'moves around the letters of a page.';
   return undefined;
 }

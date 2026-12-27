@@ -342,6 +342,7 @@ export class Deck extends EventEmitter<DeckEvents> {
   }
 
   async start(): Promise<void> {
+    this.host.on('audience', () => this.relay.takeAudience());
     this.host.on('card', (card) => this.relay.takeCard(card));
     this.host.on('film', (film) => this.relay.takeFilm(film));
     this.host.on('page', (page) => this.relay.takePage(page));

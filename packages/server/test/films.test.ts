@@ -115,6 +115,22 @@ describe('a theme that a wall keeps', () => {
     expect(dresses(wall)).toEqual([`${snow.id} 00`]);
   });
 
+  it('waits for the next page when the wall has the new one already', () => {
+    const { hub, join } = setUp();
+    hub.setFilm(snow);
+    const { wall } = join({ films: [snow.id, hearts.id] });
+    hub.showPage({ picture: plainPicture(4), wears: 'theme' });
+    pass();
+    hub.setFilm(hearts);
+    pass();
+    expect(dresses(wall)).toEqual([`${snow.id} 00`]);
+    expect(kinds(wall)).toEqual(['D', 'F']);
+    hub.showPage({ picture: plainPicture(4), wears: 'theme' });
+    pass();
+    expect(dresses(wall)).toEqual([`${snow.id} 00`, `${hearts.id} 00`]);
+    expect(kinds(wall)).toEqual(['D', 'F', 'D', 'F']);
+  });
+
   it('gives way to pictures when it changes, and when the wall lost it', () => {
     const { hub, join } = setUp();
     hub.setFilm(snow);

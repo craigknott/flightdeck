@@ -44,9 +44,10 @@ bool Film::read(const uint8_t* data, size_t size) {
   return true;
 }
 
-static void filled(const uint16_t* dots, uint64_t out[2]) {
-  out[0] = out[1] = 0;
-  for (int x = 0; x < W; x++) if (dots[x]) out[x >> 6] |= 1ull << (x & 63);
+void Dress::solid(int y) {
+  const uint16_t* dots = under->px[y];
+  rows[2][0] = rows[2][1] = 0;
+  for (int x = 0; x < W; x++) if (dots[x] && (drawn || !(dots[x] & LOOSE_DOT))) rows[2][x >> 6] |= 1ull << (x & 63);
 }
 
 static uint16_t shaded(uint16_t color) {
@@ -63,13 +64,13 @@ void Dress::open(const Canvas& page) {
   next = from + u32(table + 4 * at);
   end = from + u32(table + 4 * at + 4);
   rows[1][0] = rows[1][1] = 0;
-  filled(page.px[0], rows[2]);
+  solid(0);
 }
 
 const uint16_t* Dress::row(int y) {
   memcpy(rows[0], rows[1], sizeof rows[0]);
   memcpy(rows[1], rows[2], sizeof rows[1]);
-  if (y + 1 < H) filled(under->px[y + 1], rows[2]);
+  if (y + 1 < H) solid(y + 1);
   else rows[2][0] = rows[2][1] = 0;
   const uint8_t* still = film->body + STILL_AT + (size_t)y * W * 2;
   for (int x = 0; x < W; x++) line[x] = bare ? 0 : u16(still + x * 2);
@@ -88,11 +89,14 @@ const uint16_t* Dress::row(int y) {
   uint64_t low = rows[0][0] | rows[1][0] | rows[2][0], high = rows[0][1] | rows[1][1] | rows[2][1];
   uint64_t near[2] = {low | low << 1 | low >> 1 | high << 63, high | high << 1 | high >> 1 | low >> 63};
   const uint16_t* page = under->px[y];
-  for (int x = 0; x < W; x++) if (near[x >> 6] >> (x & 63) & 1) line[x] = page[x] ? page[x] == 1 ? 0 : page[x] : shaded(line[x]);
+  for (int x = 0; x < W; x++) {
+    if (page[x]) line[x] = page[x] == BLACK_DOT ? 0 : page[x];
+    else if (near[x >> 6] >> (x & 63) & 1) line[x] = shaded(line[x]);
+  }
   for (int i = 0; i < fronts + dims; i++) {
     const uint8_t* dot = i < fronts ? front + i * 3 : dim + (i - fronts) * 3;
     int x = dot[0];
-    if (!(near[x >> 6] >> (x & 63) & 1)) line[x] = u16(dot + 1);
+    if (!page[x] && !(near[x >> 6] >> (x & 63) & 1)) line[x] = u16(dot + 1);
   }
   return line;
 }

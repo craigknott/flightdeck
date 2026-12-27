@@ -15,7 +15,7 @@ import {
   type TransitionSpec,
 } from '@flightdeck/sdk';
 import { blank, compose, maskOf } from './compositor.ts';
-import { addedBy, plainPage, type Scenery, type Wears } from './film.ts';
+import { addedBy, firstSecond, plainPage, type Scenery, type Wears } from './film.ts';
 import { Line } from './line.ts';
 import { activeTheme, fade, idlePicture, plainTheme, themeOfTheDay } from './looks.ts';
 import type { AlertRequest, PluginInstance } from './plugins.ts';
@@ -129,7 +129,8 @@ export class Show {
   private on = true;
   private themeCache: { date: string; choice: string; id: string | undefined } | undefined;
   private readonly started: number;
-  private plain: { content: Bitmap; spec: ThemeSpec; hour: number; picture: Uint8Array } | undefined;
+  private plain:
+    { content: Bitmap; spec: ThemeSpec; hour: number; strength: number; picture: Uint8Array } | undefined;
 
   constructor(context: ShowContext, now: number) {
     this.context = context;
@@ -195,7 +196,7 @@ export class Show {
     this.advance(now);
   }
 
-  tick(now: number, state: DisplayState, audience: Audience): Shown {
+  tick(now: number, state: DisplayState, audience: Audience, filmed = now): Shown {
     this.clock = now;
     this.choice = state.theme;
     this.on = state.on;
@@ -228,7 +229,7 @@ export class Show {
         const picture = isFinished ? this.dress(mixed, spec, theme.active, now, strength) : undefined;
         const plain = () =>
           spec
-            ? this.undress(mixed, spec, theme.active, now)
+            ? this.undress(mixed, spec, theme.active, strength, filmed)
             : toRgb565(this.dress(mixed, spec, theme.active, now));
         return { picture, page: worn && !card ? { picture: plain(), wears } : undefined, card };
       }
@@ -576,12 +577,14 @@ export class Show {
     };
     const decorationAt = (scene: ReturnType<typeof sceneAt>, content: Bitmap) =>
       layer(spec.decorate && ((canvas) => spec.decorate?.(canvas, { ...scene, content: maskOf(content) })));
+    const backgroundAt = (scene: ReturnType<typeof sceneAt>) =>
+      strength > 0 ? layer(spec.background && ((canvas) => spec.background?.(canvas, scene))) : undefined;
     return {
+      background: (t) => backgroundAt(sceneAt(t)),
       decorate: (t, content = empty, wanted = minute) => decorationAt(sceneAt(t, wanted), content),
       paint: (t, wanted) => {
         const scene = sceneAt(t, wanted);
-        const background =
-          strength > 0 ? layer(spec.background && ((canvas) => spec.background?.(canvas, scene))) : undefined;
+        const background = backgroundAt(scene);
         const behind = compose({ content: empty, strength, background });
         const decoration = decorationAt(scene, empty);
         const bare = compose({ content: empty, strength: 0, decoration });
@@ -591,22 +594,29 @@ export class Show {
     };
   }
 
-  private undress(content: Bitmap, spec: ThemeSpec, active: ActiveTheme, now: number): Uint8Array {
+  private undress(
+    content: Bitmap,
+    spec: ThemeSpec,
+    active: ActiveTheme,
+    strength: number,
+    filmed: number,
+  ): Uint8Array {
     const { plain } = this;
-    const hour = this.hourOf(now);
-    const isSame = plain?.content.pixels.every((value, index) => value === content.pixels[index]);
-    if (plain?.spec === spec && plain.hour === hour && isSame) return plain.picture;
-    let added: Bitmap | undefined;
-    if (spec.decorate) {
-      try {
-        const scenery = this.scenery(spec, active, now, 0);
-        added = addedBy(content, scenery, (now - this.started) / 1000);
-      } catch (cause) {
-        this.stumble(themeKey(active.id), messageOf(cause));
-      }
+    const hour = this.hourOf(filmed);
+    const isSame = plain?.spec === spec && plain.hour === hour && plain.strength === strength;
+    if (isSame && plain.content.pixels.every((value, index) => value === content.pixels[index]))
+      return plain.picture;
+    let background: Bitmap | undefined;
+    let decoration: Bitmap | undefined;
+    try {
+      const scenery = this.scenery(spec, active, filmed, strength);
+      background = scenery.background(firstSecond);
+      decoration = spec.decorate && addedBy(content, scenery, firstSecond);
+    } catch (cause) {
+      this.stumble(themeKey(active.id), messageOf(cause));
     }
-    const picture = plainPage(content, added);
-    this.plain = { content, spec, hour, picture };
+    const picture = plainPage({ content, background, decoration, strength });
+    this.plain = { content, spec, hour, strength, picture };
     return picture;
   }
 

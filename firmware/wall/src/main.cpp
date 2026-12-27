@@ -335,6 +335,7 @@ static Dress* dressed() {
   const Film* film = shelfFind(feed.worn.id);
   if (film != dress.film) { dress.film = film; dress.frame = 0; pace = Pace(); canvas.changed = ~0ull; }
   dress.bare = feed.worn.bare;
+  dress.drawn = feed.local;
   if (film) lastWorn = feed.worn.id;
   else if (feed.worn.id) unsureFilms = true;
   return film ? &dress : nullptr;

@@ -203,7 +203,8 @@ export class PluginHost extends EventEmitter<HostEvents> {
       return;
     }
     if (message.type === 'event') {
-      if (message.name === 'card') this.emit('card', message.value);
+      if (message.name === 'audience') this.emit('audience', message.value);
+      else if (message.name === 'card') this.emit('card', message.value);
       else if (message.name === 'film') this.emit('film', message.value);
       else if (message.name === 'frame') this.emit('frame', message.value);
       else if (message.name === 'page') this.emit('page', message.value);

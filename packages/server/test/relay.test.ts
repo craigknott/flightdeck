@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { type Audience, Engine, type Film, openStore } from '@flightdeck/engine';
-import type { ThemeSpec } from '@flightdeck/sdk';
+import type { Canvas, Rgb, ThemeSpec } from '@flightdeck/sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as films from '../../engine/src/film.ts';
 import { configurationOf, makePlugin } from '../../engine/test/helpers.ts';
@@ -10,7 +10,7 @@ import type { PictureLink } from '../src/link.ts';
 import { Relay } from '../src/relay.ts';
 import { sessionKeys } from '../src/wall-auth.ts';
 import { CrashDisk } from './support/crash-disk.ts';
-import { FakeWall } from './support/wall.ts';
+import { FakeWall, type Heard } from './support/wall.ts';
 
 vi.mock('../../engine/src/film.ts', async (original) => {
   const real = await original<typeof films>();
@@ -27,15 +27,25 @@ vi.mock('../../engine/src/film.ts', async (original) => {
 });
 
 const begun = Date.parse('2026-12-25T18:00:00Z');
-const colours = { red: 0xf800, green: 0x07e0, blue: 0x001f } as const;
+const colours = { red: 0xf800, green: 0x07c0, blue: 0x001f } as const;
 type Look = keyof typeof colours;
 
 const themeOf = (text: readonly [number, number, number], sky: string): ThemeSpec => ({
   name: 'A theme',
   palette: { text },
-  background: (canvas) => void canvas.fill(sky),
+  background: (canvas, { now }) =>
+    void canvas.fill(sky).rect(100, 60, 1 + (now.getUTCHours() % 2), 1, 'white'),
   decorate: (canvas) => void canvas.pixel(127, 63, 'white'),
 });
+
+const edition = { number: 0, bits: 14, row: 40 };
+
+const drawEdition = (canvas: Canvas, text: Rgb) => {
+  canvas.rect(0, 0, 9, 9, text);
+  for (let bit = 0; bit < edition.bits; bit += 1)
+    if ((edition.number >> bit) & 1) canvas.pixel(bit * 3, edition.row, 'white');
+  return canvas;
+};
 
 const plugin = makePlugin('demo', (wall) => {
   const samples = [{ name: 'One', data: null }];
@@ -46,7 +56,7 @@ const plugin = makePlugin('demo', (wall) => {
       samples,
       items,
       background,
-      render: (canvas, { theme }) => void canvas.rect(0, 0, 9, 9, theme.text).pixel(column, 30, 'white'),
+      render: (canvas, { theme }) => void drawEdition(canvas, theme.text).pixel(column, 30, 'white'),
     });
   page('one', 40, 'theme');
   page('two', 50, 'theme');
@@ -55,7 +65,7 @@ const plugin = makePlugin('demo', (wall) => {
     name: 'Clock',
     samples,
     items,
-    render: (canvas, { theme }) => void canvas.rect(0, 0, 9, 9, theme.text),
+    render: (canvas, { theme }) => void drawEdition(canvas, theme.text),
     card: ({ now }) => ({
       kind: 'clock',
       until: Math.floor(now.getTime() / 3_600_000) * 3_600_000 + 7_200_000,
@@ -71,7 +81,14 @@ const plugin = makePlugin('demo', (wall) => {
 });
 
 const dot = (picture: Uint8Array, x: number, y: number) =>
-  Buffer.from(picture).readUInt16LE((y * 128 + x) * 2);
+  Buffer.from(picture).readUInt16LE((y * 128 + x) * 2) & 0xffdf;
+
+const editionOf = (picture: Uint8Array) => {
+  let number = 0;
+  for (let bit = 0; bit < edition.bits; bit += 1)
+    if (dot(picture, bit * 3, edition.row) === 0xffdf) number |= 1 << bit;
+  return number;
+};
 
 class ModelWall {
   readonly id: string;
@@ -82,9 +99,10 @@ class ModelWall {
   shelves: string[] = [];
   wall = new FakeWall();
   link: PictureLink | undefined;
-  private read = 0;
   private wanted: string | undefined;
   private next = '';
+  private edition = 0;
+  private lastWorn = '';
   shown = { kind: '', dress: '' };
 
   constructor(id: string, caps: readonly WallCap[], signed: boolean, looks: Map<string, Look>) {
@@ -93,7 +111,7 @@ class ModelWall {
 
   connect(hub: WallHub, count: number): void {
     this.wall = new FakeWall();
-    this.read = 0;
+    this.wall.onHeard = (message) => this.hear(message);
     this.wanted = undefined;
     this.next = '';
     const keys = sessionKeys(Buffer.alloc(32, 7), this.id, '0'.repeat(32), String(count).padStart(16, '0'));
@@ -119,25 +137,26 @@ class ModelWall {
     this.link = undefined;
   }
 
-  listen(): void {
-    for (const { kind, body } of this.wall.heard.slice(this.read)) {
-      if (kind === 'N') this.wanted = body.toString('hex', 0, 4);
-      if (kind === 'D') this.next = body.toString('hex');
-      if (kind !== 'F' && kind !== 'P') continue;
-      this.shown = { kind, dress: this.next };
-      const look = this.looks.get(this.next.slice(0, 8));
-      if (kind === 'F' && look && dot(this.wall.picture, 4, 4) !== colours[look])
-        this.faults.push(`A page in another look came with the theme "${look}".`);
-    }
-    this.read = this.wall.heard.length;
+  private hear({ kind, body }: Heard): void {
+    if (kind === 'N') this.wanted = body.toString('hex', 0, 4);
+    if (kind === 'D') this.next = body.toString('hex');
+    if (kind !== 'F' && kind !== 'P') return;
+    this.shown = { kind, dress: this.next };
+    if (!/^0*$/.test(this.next)) this.lastWorn = this.next.slice(0, 8);
+    const look = this.looks.get(this.next.slice(0, 8));
+    if (kind === 'F' && look && dot(this.wall.picture, 4, 4) !== colours[look])
+      this.faults.push(`A page in another look came with the theme "${look}".`);
+    if (kind === 'P' || dot(this.wall.picture, 4, 4) === 0) return;
+    const number = editionOf(this.wall.picture);
+    if (number < this.edition) this.faults.push(`Page ${number} came after page ${this.edition}.`);
+    this.edition = number;
   }
 
   load(hub: WallHub): void {
     const { wanted } = this;
     if (!wanted) return;
-    const worn = this.shown.dress.slice(0, 8);
     if (hub.filmFor(this.id, wanted) && !this.shelves.includes(wanted))
-      this.shelves = [...this.shelves.filter((film) => film === worn).slice(0, 1), wanted];
+      this.shelves = [...this.shelves.filter((film) => film === this.lastWorn).slice(0, 1), wanted];
     this.wanted = undefined;
   }
 
@@ -147,6 +166,7 @@ class ModelWall {
 }
 
 function setUp(seed: number) {
+  edition.number = 0;
   let state = seed * 7919 + 1;
   const random = (below: number) => {
     state = (state * 48_271) % 2_147_483_647;
@@ -179,6 +199,7 @@ function setUp(seed: number) {
       store: openStore(':memory:'),
       media: { read: async () => undefined },
     });
+    engine.on('audience', () => toHub.push(() => relay.takeAudience()));
     engine.on('card', (card) => toHub.push(() => relay.takeCard(card)));
     engine.on('film', (film) => {
       if (film) looks.set(film.id, display.theme.slice(5) as Look);
@@ -219,6 +240,8 @@ function setUp(seed: number) {
     obeyAll: () => obey(Number.POSITIVE_INFINITY),
     wait: () => vi.advanceTimersByTime(1 + random(200)),
     turn: () => vi.advanceTimersByTime(5000),
+    change: () => (edition.number += 1),
+    changeAgain: () => (edition.number += 1),
     hour: () => {
       if (random(4) === 0) vi.advanceTimersByTime(3_600_000);
     },
@@ -259,7 +282,6 @@ function setUp(seed: number) {
     const name = names[random(names.length)] ?? 'draw';
     done.push(name);
     steps[name]?.();
-    for (const wall of walls) wall.listen();
   };
   const settle = () => {
     for (let round = 0; round < 16; round += 1) {
@@ -268,14 +290,21 @@ function setUp(seed: number) {
       hear(Number.POSITIVE_INFINITY);
       vi.advanceTimersByTime(80);
       for (const wall of walls) {
-        wall.listen();
         if (round % 5 !== 0) continue;
         wall.load(hub);
         wall.report(hub);
       }
     }
   };
-  return { live, display, relay, hub, walls, done, step, settle };
+  const theme = (name: string) => {
+    display.theme = name;
+    live.engine.configure(configuration());
+  };
+  const join = (wall: ModelWall) => {
+    live.joins += 1;
+    wall.connect(hub, live.joins);
+  };
+  return { live, display, relay, hub, walls, done, step, settle, hear, obey, draw, theme, join, toEngine };
 }
 
 beforeEach(() => {
@@ -291,7 +320,7 @@ describe('what everybody sees', () => {
     (seed) => {
       const { live, display, relay, hub, walls, done, step, settle } = setUp(seed);
       for (let round = 0; round < 25; round += 1) {
-        for (let count = 1 + (round % 8); count > 0; count -= 1) step();
+        for (let count = 1 + ((round * 5) % 23); count > 0; count -= 1) step();
         settle();
         done.push('|');
         const story = done.join(' ');
@@ -318,4 +347,114 @@ describe('what everybody sees', () => {
       }
     },
   );
+
+  const all = Number.POSITIVE_INFINITY;
+
+  function kept() {
+    const model = setUp(1);
+    const [old, , film] = model.walls;
+    if (!old || !film) throw new Error('The model has no walls.');
+    for (const wall of [old, film]) model.join(wall);
+    model.settle();
+    expect(film.shown.dress).toMatch(/^[0-9a-f]{8}00$/);
+    expect(film.shown.dress).not.toMatch(/^0{8}/);
+    const edit = () => {
+      vi.advanceTimersByTime(100);
+      edition.number += 1;
+      model.draw();
+    };
+    return { ...model, old, film, edit };
+  }
+
+  it.each<[string, (model: ReturnType<typeof kept>) => void]>([
+    [
+      'the theme changes',
+      ({ theme, draw, hear }) => {
+        theme('demo/green');
+        draw();
+        hear(all);
+      },
+    ],
+    [
+      'the wall lost its theme',
+      ({ film, hub }) => {
+        film.shelves = [];
+        film.report(hub);
+      },
+    ],
+  ])('is never an older page after a newer one when requests cross with pictures and %s', (_what, happen) => {
+    const model = kept();
+    const { hub, old, film, edit, hear, obey, join, settle } = model;
+    edit();
+    old.leave(hub);
+    obey(all);
+    join(old);
+    hear(all);
+    edit();
+    hear(all);
+    vi.advanceTimersByTime(100);
+    expect(editionOf(film.wall.picture)).toBe(2);
+    happen(model);
+    vi.advanceTimersByTime(100);
+    settle();
+    expect([...old.faults, ...film.faults]).toEqual([]);
+    expect([old, film].map(({ wall }) => editionOf(wall.picture))).toEqual([2, 2]);
+  });
+
+  it('is asked for once each time, however often the walls report before the answer', () => {
+    const { hub, relay, old, film, toEngine, join, draw, hear, settle } = kept();
+    old.leave(hub);
+    relay.setViewers(1);
+    settle();
+    for (let time = 0; time < 2; time += 1) {
+      expect(toEngine).toHaveLength(0);
+      join(old);
+      film.report(hub);
+      relay.setViewers(2);
+      relay.setViewers(1);
+      draw();
+      hear(all);
+      film.report(hub);
+      expect(toEngine).toHaveLength(1);
+      settle();
+      expect(editionOf(old.wall.picture)).toBe(edition.number);
+      expect(dot(old.wall.picture, 4, 4)).toBe(colours.red);
+      old.leave(hub);
+      settle();
+    }
+  });
+
+  it('comes to an old wall every time it joins while the others draw the page themselves', () => {
+    const { hub, live, relay, walls, toEngine, join, settle } = setUp(1);
+    const [old, drawing] = walls;
+    if (!old || !drawing) throw new Error('The model has no walls.');
+    join(drawing);
+    relay.setViewers(1);
+    live.engine.showNow('demo/clock', { seconds: 86_400 });
+    settle();
+    expect(drawing.shown.kind).toBe('P');
+    for (let time = 0; time < 2; time += 1) {
+      join(old);
+      expect(toEngine).toHaveLength(1);
+      settle();
+      expect(dot(old.wall.picture, 4, 4)).toBe(colours.red);
+      old.leave(hub);
+      settle();
+    }
+  });
+
+  it('gets the theme of the hour, also when the wall has it already and the page stays the same', () => {
+    const { hub, live, old, film, settle } = kept();
+    old.leave(hub);
+    live.engine.showNow('demo/one', { seconds: 86_400 });
+    settle();
+    const seen = [0, 1, 2, 3, 4].map(() => {
+      vi.advanceTimersByTime(3_600_000);
+      settle();
+      return film.shown.dress;
+    });
+    expect(new Set(seen.slice(0, 2)).size).toBe(2);
+    expect(seen).toEqual([seen[0], seen[1], seen[0], seen[1], seen[0]]);
+    expect(film.shelves).toHaveLength(2);
+  });
 });

@@ -1,19 +1,19 @@
-import { writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { definePlugin, z } from '@flightdeck/sdk';
+import { fileURLToPath } from 'node:url';
+import { definePlugin, type Plugin, z } from '@flightdeck/sdk';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Engine } from '../../packages/engine/src/engine.ts';
-import { type Film, filmFrames, filmRate, filmRoom } from '../../packages/engine/src/film.ts';
+import { type Film, filmFrames, filmRate, filmRoom, firstSecond } from '../../packages/engine/src/film.ts';
 import { settings } from '../../packages/engine/src/settings.ts';
 import type { PlainPage } from '../../packages/engine/src/show.ts';
 import { openStore } from '../../packages/engine/src/store.ts';
 import { hostPlugin } from '../../packages/engine/src/testing.ts';
 import { pictureBytes } from '../../packages/server/src/wire.ts';
 import holidays from '../../plugins/holidays/index.ts';
-import { type Drawing, FilmBench, tinyFilm } from './film.ts';
+import { type Drawing, FilmBench, filmBody, filmOf, tinyFilm } from './film.ts';
 
 const dots = pictureBytes / 2;
-const firstSecond = 10;
 const now = Date.parse('2026-12-25T18:10:00Z');
 const themes = [...hostPlugin(holidays).instance.themes.keys()];
 
@@ -30,7 +30,7 @@ const pages = definePlugin({
       wall.screen(id, {
         name: id,
         samples: [{ name: 'One', data: null }],
-        items: () => [{ id: 'one', data: null }],
+        items: () => [],
         render,
       });
     page('empty', () => undefined);
@@ -44,79 +44,114 @@ const pages = definePlugin({
 });
 
 let bench: FilmBench;
+let plugins: readonly Plugin[];
 
-beforeAll(() => {
+beforeAll(async () => {
   bench = new FilmBench();
+  const folder = fileURLToPath(new URL('../../plugins', import.meta.url));
+  const ids = readdirSync(folder).filter((id) => existsSync(join(folder, id, 'index.ts')));
+  const load = async (id: string) =>
+    ((await import(join(folder, id, 'index.ts'))) as { default: Plugin }).default;
+  plugins = [pages, ...(await Promise.all(ids.map(load)))];
 }, 60_000);
 afterAll(() => bench.close());
 
-function shoot(theme: string, screens: readonly string[], display: Record<string, unknown> = {}) {
-  const engine = new Engine({
-    library: {
-      plugins: [holidays, pages].map((plugin) => ({ plugin, folder: plugin.id, builtIn: true })),
-      broken: [],
-    },
-    store: openStore(':memory:'),
-    media: { read: () => Promise.resolve(undefined) },
-    now: () => now,
-  });
-  let film: Film | null = null;
-  let page: PlainPage | undefined;
-  engine.on('film', (value) => {
-    film = value;
-  });
-  engine.on('page', (value) => {
-    page = value;
-  });
-  engine.setAudience({ pictures: true, cards: false, films: { worn: true } });
-  engine.configure({
-    settings: settings.parse({
-      place: { latitude: 41.88, longitude: -87.63, timezone: 'America/Chicago' },
-      display: { theme: `holidays/${theme}`, transition: 'none', brightness: 70, ...display },
-      plugins: {
-        holidays: { on: true, config: { intensity: 'festive' } },
-        pages: { on: true, config: {} },
+interface Look {
+  readonly page: PlainPage;
+  readonly live: Buffer;
+  readonly frame: number;
+}
+
+class Studio {
+  readonly film: Film;
+  readonly screens: readonly (readonly [screen: string, sample: number])[];
+  private readonly engine: Engine;
+  private now = now;
+  private page: PlainPage | undefined;
+  private isCard = false;
+
+  constructor(theme: string, display: Record<string, unknown> = {}) {
+    this.engine = new Engine({
+      library: {
+        plugins: plugins.map((plugin) => ({ plugin, folder: plugin.id, builtIn: true })),
+        broken: [],
       },
-      playlist: screens.map((screen) => ({ id: screen, screen: `pages/${screen}` })),
-    }),
-    secrets: {},
-    held: {},
-  });
-  engine.tick();
-  engine.shoot(Number.POSITIVE_INFINITY);
-  if (!film) throw new Error(`The theme ${theme} is not kept by the wall.`);
-  const at = (frame: number) => {
-    const picture = engine.tick(now + firstSecond * 1000 + (frame * 1000) / filmRate);
-    if (!picture || !page) throw new Error('The engine drew no page.');
-    return { live: Buffer.from(picture), page };
-  };
-  return { film: film as Film, at };
+      store: openStore(':memory:'),
+      media: { read: () => Promise.resolve(undefined) },
+      request: () => Promise.reject(new Error('There is no network.')),
+      now: () => this.now,
+    });
+    let film: Film | null = null;
+    this.engine.on('film', (value) => (film = value));
+    this.engine.on('page', (value) => (this.page = value));
+    this.engine.on('card', (value) => (this.isCard = value !== null));
+    this.engine.setAudience({ pictures: true, cards: false, films: { worn: true } });
+    this.engine.configure({
+      settings: settings.parse({
+        place: { latitude: 41.88, longitude: -87.63, timezone: 'America/Chicago' },
+        display: { theme: `holidays/${theme}`, brightness: 70, ...display },
+        plugins: Object.fromEntries(
+          plugins.map(({ id }) => [
+            id,
+            { on: true, config: id === 'holidays' ? { intensity: 'festive' } : {} },
+          ]),
+        ),
+        playlist: [],
+      }),
+      secrets: {},
+      held: {},
+    });
+    this.engine.tick();
+    this.engine.shoot(Number.POSITIVE_INFINITY);
+    if (!film) throw new Error(`The theme ${theme} is not kept by the wall.`);
+    this.film = film;
+    this.screens = this.engine
+      .catalogue()
+      .flatMap(({ screens }) =>
+        screens.flatMap(({ key, samples }) => samples.map((_, sample) => [key, sample] as const)),
+      )
+      .filter(([key]) => key !== 'pages/empty');
+  }
+
+  show(screen: string, sample: number, frame: number, age = 7000): void {
+    this.now = now + (firstSecond + frame / filmRate) * 1000 - age;
+    this.engine.showNow(screen, { sample, seconds: 60 });
+    this.engine.tick();
+  }
+
+  look(frame: number): Look | undefined {
+    this.now = now + (firstSecond + frame / filmRate) * 1000;
+    const live = Buffer.from(this.engine.tick() ?? []);
+    const { page } = this;
+    return page && page.wears !== 'none' && !this.isCard ? { page, live, frame } : undefined;
+  }
+
+  compare(looks: readonly (Look | undefined)[]) {
+    const seen = looks.filter((look) => look !== undefined);
+    const drawings = seen.map(({ frame, page }): Drawing => {
+      return { page: page.picture, frame, bare: page.wears === 'decoration' };
+    });
+    return bench
+      .draw(this.film, drawings)
+      .map((drawn, index) => ({ drawn, ...difference(drawn, seen[index]?.live ?? Buffer.alloc(0)) }));
+  }
 }
 
-type Shot = ReturnType<typeof shoot>;
+const channels = (value: number) => [(value >> 11) * 2, (value >> 5) & 63, (value & 31) * 2];
 
-function onWall({ film, at }: Shot, frames: readonly number[]) {
-  const seen = frames.map((frame) => ({ frame, ...at(frame) }));
-  const drawings = seen.map(({ frame, page }): Drawing => {
-    expect(page.wears).not.toBe('none');
-    return { page: page.picture, frame, bare: page.wears === 'decoration' };
-  });
-  return bench.draw(film, drawings).map((drawn, index) => {
-    const live = seen[index]?.live ?? Buffer.alloc(pictureBytes);
-    return { drawn, live, strange: strangeDots(drawn, live) };
-  });
-}
-
-const channels = (value: number) => [value >> 11, (value >> 5) & 63, value & 31];
-
-function strangeDots(one: Buffer, two: Buffer): number {
-  let count = 0;
+function difference(one: Buffer, two: Buffer): { strange: number; most: number } {
+  let [strange, most] = [0, 0];
   for (let dot = 0; dot < dots; dot += 1) {
     const [here, there] = [one, two].map((picture) => channels(picture.readUInt16LE(dot * 2)));
-    if (here?.some((value, index) => Math.abs(value - (there?.[index] ?? 0)) > 1)) count += 1;
+    const off = Math.max(...(here ?? []).map((value, index) => Math.abs(value - (there?.[index] ?? 0))));
+    if (off > 2) strange += 1;
+    most = Math.max(most, off);
   }
-  return count;
+  return { strange, most: most / 63 };
 }
+
+const barely = 0.13;
+const [blackDot, looseDot] = [1, 0x20];
 
 describe('a theme that the wall keeps', () => {
   const frames = [0, 7, 50, 133, 200, 291, filmFrames - filmRate - 1];
@@ -124,32 +159,88 @@ describe('a theme that the wall keeps', () => {
   it.each(themes.flatMap((theme) => [70, 10].map((brightness) => [theme, brightness] as const)))(
     'looks like the pictures that the server draws: %s at brightness %i',
     (theme, brightness) => {
-      const empty = shoot(theme, ['empty'], { brightness });
-      expect(empty.film.body.length).toBeLessThanOrEqual(filmRoom / 2);
-      for (const { drawn, live } of onWall(empty, frames)) expect(drawn.equals(live)).toBe(true);
-      const full = shoot(theme, ['full'], { brightness });
-      expect(full.film.id).toBe(empty.film.id);
-      for (const { strange } of onWall(full, frames)) expect(strange).toBeLessThanOrEqual(dots / 100);
+      const studio = new Studio(theme, { brightness });
+      expect(studio.film.body.length).toBeLessThanOrEqual(filmRoom / 2);
+      studio.show('pages/empty', 0, 0);
+      const empty = studio.compare(frames.map((frame) => studio.look(frame)));
+      expect(empty.map(({ most }) => most)).toEqual(frames.map(() => 0));
+      const turn = themes.indexOf(theme);
+      const chosen = studio.screens.filter(
+        ([screen], index) => theme === 'christmas' || screen === 'pages/full' || (index + turn) % 9 === 0,
+      );
+      const looks = chosen.map(([screen, sample], index) => {
+        const frame = (index * 37 + turn) % (filmFrames - filmRate);
+        studio.show(screen, sample, frame);
+        return studio.look(frame);
+      });
+      const full = studio.compare(looks);
+      expect(full.length).toBeGreaterThan(chosen.length / 2);
+      expect(Math.max(...full.map(({ strange }) => strange))).toBeLessThanOrEqual(dots / 200);
+      expect(Math.max(...full.map(({ most }) => most))).toBeLessThanOrEqual(barely);
     },
   );
 
-  it('stays close to them while one page fades into the next', () => {
-    const fading = shoot('christmas', ['full', 'empty'], { transition: 'auto', seconds: firstSecond });
-    const seen = onWall(fading, [...Array(filmRate).keys()]);
-    const strange = seen.map((each) => each.strange);
-    expect(new Set(seen.map(({ live }) => live.toString('latin1'))).size).toBe(filmRate);
-    expect(Math.max(...strange)).toBeLessThanOrEqual(dots / 10);
-    expect(Math.max(...strange.slice(-filmRate / 2))).toBeLessThanOrEqual(dots / 100);
+  it.each([
+    ['guest-wifi/code', 'word-clock/grid'],
+    ['pages/full', 'weather/hours'],
+    ['weather/warning', 'markets/symbol'],
+  ])('leaves out only what is nearly dark while %s fades into %s', (from, to) => {
+    const studio = new Studio('christmas', { transition: 'auto' });
+    const looks = Array.from({ length: 60 }, (_, index) => {
+      const frame = index * 3;
+      studio.show(from, 0, frame);
+      studio.show(to, 0, frame, 5 + index * 10);
+      return studio.look(frame);
+    });
+    const seen = studio.compare(looks);
+    expect(new Set(looks.map((look) => look?.live.toString('latin1'))).size).toBe(looks.length);
+    expect(seen).toHaveLength(looks.length);
+    expect(Math.max(...seen.map(({ most }) => most))).toBeLessThanOrEqual(barely);
+    expect(Math.max(...seen.slice(-10).map(({ strange }) => strange))).toBeLessThanOrEqual(dots / 200);
+  });
+
+  it('dims the theme next to the dots of a page, but not next to snow on it or for black that is not there', () => {
+    const [red, green, blue] = [0xf800, 0x07e0, 0x001f];
+    const film = filmOf(
+      filmBody(Buffer.alloc(pictureBytes, 0xff), [
+        Buffer.from([11, 0, 3, 0, 21, red & 255, red >> 8, 41, red & 255, red >> 8, 61, red & 255, red >> 8]),
+      ]),
+    );
+    const page = Buffer.alloc(pictureBytes);
+    const at = (x: number, y: number) => (y * 128 + x) * 2;
+    page.writeUInt16LE(blue & ~looseDot, at(20, 10));
+    page.writeUInt16LE(green | looseDot, at(40, 10));
+    page.writeUInt16LE(blackDot, at(60, 10));
+    const [sent, drawn] = bench.draw(film, [
+      { page, frame: 0 },
+      { page, frame: 0, isCard: true },
+    ]);
+    const dotsOf = (picture: Buffer | undefined, x: number) =>
+      [picture?.readUInt16LE(at(x, 10)), picture?.readUInt16LE(at(x + 1, 11))].map((value) => value ?? -1);
+    const shaded = 0x18e3;
+    expect([20, 40, 60].map((x) => dotsOf(sent, x))).toEqual([
+      [blue, shaded],
+      [green | looseDot, red],
+      [0, shaded],
+    ]);
+    expect([20, 40, 60].map((x) => dotsOf(drawn, x))).toEqual([
+      [blue, shaded],
+      [green | looseDot, shaded],
+      [0, shaded],
+    ]);
   });
 
   it('starts over without a jump', () => {
-    const { film, at } = shoot('christmas', ['empty']);
-    const { page } = at(0);
+    const studio = new Studio('christmas');
+    studio.show('pages/empty', 0, 0);
+    const picture = studio.look(0)?.page.picture ?? Buffer.alloc(pictureBytes);
     const all = bench.draw(
-      film,
-      Array.from({ length: filmFrames }, (_, frame) => ({ page: page.picture, frame })),
+      studio.film,
+      Array.from({ length: filmFrames }, (_, frame) => ({ page: picture, frame })),
     );
-    const steps = all.map((drawn, index) => strangeDots(drawn, all[(index + 1) % filmFrames] ?? drawn));
+    const steps = all.map(
+      (drawn, index) => difference(drawn, all[(index + 1) % filmFrames] ?? drawn).strange,
+    );
     const usual = Math.max(...steps.slice(0, filmFrames - filmRate - 1));
     expect(Math.max(...steps.slice(filmFrames - filmRate - 1))).toBeLessThanOrEqual(usual * 1.25);
   });

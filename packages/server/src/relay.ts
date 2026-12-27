@@ -7,12 +7,16 @@ export interface Drawer {
   setAudience(audience: Audience): void;
 }
 
+const isSame = (one: Audience, two: Audience): boolean =>
+  one.cards === two.cards && one.pictures === two.pictures && one.films?.worn === two.films?.worn;
+
 export class Relay {
   private readonly drawer: Drawer;
   private readonly hub: WallHub;
   private lastFrame: Uint8Array | undefined;
   private onCard = false;
   private viewers = 0;
+  private isWaiting = false;
 
   constructor(drawer: Drawer, hub: WallHub) {
     this.drawer = drawer;
@@ -30,6 +34,10 @@ export class Relay {
     this.sync();
   }
 
+  takeAudience(): void {
+    this.hub.forgetDrawn();
+  }
+
   takeCard(card: WallCard | null): void {
     this.onCard = card !== null;
     this.lastFrame = undefined;
@@ -41,21 +49,22 @@ export class Relay {
   }
 
   takePage(page: PlainPage): void {
+    this.isWaiting = false;
     if (page.picture.length === pictureBytes) this.hub.showPage(page);
   }
 
   takeFrame(frame: Uint8Array): void {
+    this.isWaiting = false;
     this.lastFrame = frame;
     if (frame.length === pictureBytes) this.hub.show(frame);
   }
 
   private sync(): void {
     const { cards, films, pictures: streaming } = this.hub.audience;
-    const pictures = streaming || this.viewers > 0;
-    const before = this.drawer.audience;
-    const isSame = before.cards === cards && before.pictures === pictures;
-    if (isSame && before.films?.worn === films?.worn && !this.hub.isStarved) return;
+    const wanted = { cards, pictures: streaming || this.viewers > 0, films };
+    if (isSame(wanted, this.drawer.audience) && (this.isWaiting || !this.hub.isStarved)) return;
     if (this.liveFrame === undefined) this.lastFrame = undefined;
-    this.drawer.setAudience({ cards, pictures, films });
+    this.isWaiting = true;
+    this.drawer.setAudience(wanted);
   }
 }

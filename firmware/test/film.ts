@@ -13,6 +13,7 @@ export interface Drawing {
   readonly page: Uint8Array;
   readonly frame: number;
   readonly bare?: boolean;
+  readonly isCard?: boolean;
 }
 
 export class FilmBench {
@@ -27,8 +28,8 @@ export class FilmBench {
     const file = join(this.folder, film.id);
     writeFileSync(file, film.body);
     const input = Buffer.concat(
-      drawings.flatMap(({ page, frame, bare = false }) => [
-        Buffer.from([frame & 255, frame >> 8, Number(bare)]),
+      drawings.flatMap(({ page, frame, bare = false, isCard = false }) => [
+        Buffer.from([frame & 255, frame >> 8, Number(bare) + 2 * Number(isCard)]),
         page,
       ]),
     );

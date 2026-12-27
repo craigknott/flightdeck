@@ -31,11 +31,12 @@ static Bytes load(const char* path) {
   return bytes;
 }
 
-static void draw(const Film& film, const Canvas& page, int frame, bool bare, uint16_t out[H][W]) {
+static void draw(const Film& film, const Canvas& page, int frame, int how, uint16_t out[H][W]) {
   Dress dress;
   dress.film = &film;
   dress.frame = static_cast<uint16_t>(frame);
-  dress.bare = bare;
+  dress.bare = how & 1;
+  dress.drawn = how & 2;
   dress.open(page);
   for (int y = 0; y < H; y++) std::memcpy(out[y], dress.row(y), sizeof out[y]);
 }
@@ -65,7 +66,7 @@ static int readAll() {
     if (body.size() && !take(body.data(), body.size())) return 2;
     Film film;
     bool good = film.read(body.data(), body.size());
-    for (int i = 0; good && i <= film.frames; i++) draw(film, page, i, i & 1, out);
+    for (int i = 0; good && i <= film.frames; i++) draw(film, page, i, i & 3, out);
     std::printf("%d\n", good);
   }
   return 0;
