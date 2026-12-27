@@ -2,7 +2,7 @@ import { randomInt } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import type { Audience, Film, PlainPage, WallCard, Wears } from '@flightdeck/engine';
 import { Canvas, header, toRgb565 } from '@flightdeck/sdk';
-import type { Access } from './access.ts';
+import type { Access, Wall } from './access.ts';
 import { PictureLink, taggedPipe, type Pipe } from './link.ts';
 import {
   Challenges,
@@ -61,6 +61,7 @@ export interface WallReport {
 export interface WallInfo {
   readonly id: string;
   readonly name: string | null;
+  readonly location: Wall['location'];
   readonly approved: boolean;
   readonly moved: boolean;
   readonly number: string | null;
@@ -507,6 +508,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
       return {
         id,
         name: wall?.name ?? null,
+        location: wall?.location ?? null,
         approved: isTrusted,
         moved: wall !== undefined && !isTrusted,
         number: isTrusted ? null : this.numberOf(id),

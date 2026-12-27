@@ -856,8 +856,13 @@ export function App() {
               <WallsView
                 walls={walls}
                 firmware={firmware}
+                sharedPlace={settings.place}
                 onWallsChanged={handleWallsChanged}
                 onRefresh={() => void refreshWalls()}
+                onOpenSharedPlace={() => {
+                  setSettingsSubTab('general');
+                  setTab('settings');
+                }}
                 onError={handleViewError}
               />
             )}
@@ -872,6 +877,7 @@ export function App() {
                 initialSubTab={settingsSubTab}
                 prefillToken={prefillToken}
                 onClearPrefill={clearPrefill}
+                onOpenWalls={() => setTab('walls')}
                 onSaved={handleSettingsSaved}
                 onDisplayUpdated={handleDisplayUpdated}
                 onUploadMedia={handleUploadMedia}

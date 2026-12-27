@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { expect, type Page, test } from '@playwright/test';
+import sharp from 'sharp';
 
 interface SpawnedServer {
   readonly apiPort: number;
@@ -250,6 +251,8 @@ test('full dashboard flow: setup, live matrix, presence hook privacy, and wall p
       isMobile ? 'nav[aria-label="Mobile navigation"]' : 'aside[aria-label="Main navigation"]',
     );
 
+    await page.context().grantPermissions(['geolocation'], { origin: baseUrl });
+    await page.context().setGeolocation({ latitude: 30.2672, longitude: -97.7431 });
     await page.goto(baseUrl);
     await expect(page.getByRole('heading', { name: 'Set up Flightdeck' })).toBeVisible();
     await page.getByLabel('Setup code').fill(server.setupCode);
@@ -289,8 +292,12 @@ test('full dashboard flow: setup, live matrix, presence hook privacy, and wall p
 
     await nav.getByRole('button', { name: 'Settings' }).click();
     await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();
-    await page.getByLabel('Latitude').fill('30.2672');
-    await page.getByLabel('Longitude').fill('-97.7431');
+    await page.getByLabel('Latitude', { exact: true }).fill('30.2');
+    await expect(page.getByText('Enter both latitude and longitude.')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Save place' })).toBeDisabled();
+    await page.getByRole('button', { name: 'Use current location' }).click();
+    await expect(page.getByLabel('Latitude', { exact: true })).toHaveValue('30.2672');
+    await expect(page.getByLabel('Longitude', { exact: true })).toHaveValue('-97.7431');
     await page.getByRole('button', { name: 'Save place' }).click();
     await expect(page.getByText('Place settings saved.')).toBeVisible();
     await assertNoHorizontalOverflow(page);
@@ -300,7 +307,10 @@ test('full dashboard flow: setup, live matrix, presence hook privacy, and wall p
     await page.getByRole('button', { name: /Presence/i }).click();
     await expect(page.getByRole('heading', { name: 'Presence' })).toBeVisible();
 
+    await page.getByText('Google Home setup', { exact: true }).click();
+    await expect(page.getByText('Enable Presence and Track household occupancy, then save.')).toBeVisible();
     await page.getByRole('switch', { name: 'Enable Presence' }).click();
+    await page.getByRole('switch', { name: 'Track household occupancy' }).click();
     await page.getByRole('button', { name: 'Add Person' }).click();
     const personCard = page.locator('.schema-list-item').first();
     await personCard.getByLabel('Key').fill('alex');
@@ -309,7 +319,48 @@ test('full dashboard flow: setup, live matrix, presence hook privacy, and wall p
     await expect(page.getByText('Saved Presence.')).toBeVisible();
     await expect(page.locator('.plugin-head .badge')).toHaveText('Running');
 
+    const bridgeAddress = page.getByLabel('Flightdeck address reachable by Home Assistant');
+    await expect(bridgeAddress).toHaveValue('');
+    await bridgeAddress.fill(baseUrl);
+    await expect(
+      page.getByText('Use this address only if Home Assistant shares Flightdeck’s network host.'),
+    ).toBeVisible();
+    await page.getByRole('button', { name: 'Generate Google Home setup' }).click();
+    const packageYaml = page.getByLabel('Home Assistant package', { exact: true });
+    await expect(packageYaml).toContainText(`${baseUrl}/hooks/presence/update-household`);
+    const secretYaml = await page.getByLabel('Home Assistant secret', { exact: true }).innerText();
+    const bridgeSecret = /"Bearer ([^"]+)"/.exec(secretYaml)?.[1];
+    expect(bridgeSecret).toBeTruthy();
+    await expect(packageYaml).toContainText('authorization: !secret flightdeck_presence_authorization');
+    await expect(packageYaml).toContainText('minutes: "/5"');
+    await bridgeAddress.fill('http://-deck.local:8771');
+    await expect(packageYaml).toHaveCount(0);
+    await bridgeAddress.fill('https://deck.example.com');
+    await expect(page.getByText('If Flightdeck rejects this hostname, add it with')).toBeVisible();
+    await bridgeAddress.fill('http://192.168.1.50:8771');
+    await expect(packageYaml).toContainText('http://192.168.1.50:8771/hooks/presence/update-household');
+    await expect(page.getByLabel('Home Assistant secret', { exact: true })).toHaveText(secretYaml);
+    await bridgeAddress.fill(baseUrl);
+    const bridgeHeaders = { Authorization: `Bearer ${bridgeSecret}`, 'Content-Type': 'application/json' };
+    const wrongScope = await fetch(`${baseUrl}/hooks/presence/update`, {
+      method: 'POST',
+      headers: bridgeHeaders,
+      body: JSON.stringify({ person: 'alex', state: 'away' }),
+    });
+    expect(wrongScope.status).toBe(403);
+    const householdUrl = `${baseUrl}/hooks/presence/update-household`;
+    for (const state of ['home', 'away']) {
+      const update = await fetch(householdUrl, {
+        method: 'POST',
+        headers: bridgeHeaders,
+        body: JSON.stringify({ state }),
+      });
+      expect(update.status).toBe(200);
+      expect(await update.json()).toEqual({ ok: true, result: { status: state } });
+    }
+
     await assertNoHorizontalOverflow(page);
+    await page.getByText('Google Home setup', { exact: true }).click();
     await page.screenshot({
       path: join(repoRoot, 'test-results', `e2e-${testInfo.project.name}-plugins.png`),
     });
@@ -379,6 +430,7 @@ test('full dashboard flow: setup, live matrix, presence hook privacy, and wall p
     expect(presenceConfigBlob).not.toContain('-97.7431');
 
     await nav.getByRole('button', { name: 'Live' }).click();
+    await expect(page.locator('[data-signal-key="presence/household-home"]')).toContainText('No');
     await expect(page.locator('[data-signal-key="presence/anyone-home"]')).toContainText('Yes');
     await expect(page.locator('[data-signal-key="presence/home-count"]')).toContainText('1');
 
@@ -412,6 +464,103 @@ test('full dashboard flow: setup, live matrix, presence hook privacy, and wall p
     await page.screenshot({
       path: join(repoRoot, 'test-results', `e2e-${testInfo.project.name}-walls-approved.png`),
     });
+
+    const tile = await sharp({
+      create: { width: 256, height: 256, channels: 3, background: '#e5dfd3' },
+    })
+      .png()
+      .toBuffer();
+    const tilePattern = 'https://tile.openstreetmap.org/**';
+    await page.route(tilePattern, (route) => route.fulfill({ contentType: 'image/png', body: tile }));
+    await approvedRow.getByRole('button', { name: 'Set location' }).click();
+    await expect(approvedRow.getByRole('button', { name: 'Open shared place settings' })).toBeVisible();
+    const tileRequest = page.waitForRequest(tilePattern);
+    await approvedRow.getByRole('button', { name: 'Choose on map' }).click();
+    expect((await tileRequest).headers()['referer']).toBe(`${baseUrl}/`);
+    const map = approvedRow.getByRole('region', { name: 'Location map' });
+    await expect(map).toBeVisible();
+    await expect(map.getByRole('link', { name: 'OpenStreetMap' })).toHaveAttribute('target', '_blank');
+    await assertNoHorizontalOverflow(page);
+
+    await approvedRow.getByLabel('Latitude').fill('47.6062');
+    await approvedRow.getByLabel('Longitude').fill('-122.3321');
+    await approvedRow.getByRole('button', { name: 'Center on pin' }).click();
+    await approvedRow.getByRole('button', { name: 'Use map center' }).click();
+    const centerLatitude = await approvedRow.getByLabel('Latitude').inputValue();
+    const centerLongitude = await approvedRow.getByLabel('Longitude').inputValue();
+    expect(Number(centerLatitude)).toBeCloseTo(47.6062, 3);
+    expect(Number(centerLongitude)).toBeCloseTo(-122.3321, 3);
+
+    await approvedRow.getByLabel('Latitude').fill('35.6762');
+    await approvedRow.getByLabel('Longitude').fill('139.6503');
+    const position = { x: 120, y: 100 };
+    if (isMobile) {
+      await page.setViewportSize({ width: 412, height: 844 });
+      await page.evaluate(() => {
+        const { navigator } = globalThis as unknown as { navigator: { geolocation: object } };
+        Object.defineProperty(navigator.geolocation, 'getCurrentPosition', { value: () => undefined });
+      });
+      const locate = approvedRow.getByRole('button', { name: 'Use current location' });
+      await locate.tap();
+      await expect(locate).toBeDisabled();
+      await map.scrollIntoViewIfNeeded();
+      const before = await map.boundingBox();
+      if (!before) throw new Error('Expected a visible location map.');
+      const session = await page.context().newCDPSession(page);
+      await session.send('Input.dispatchTouchEvent', {
+        type: 'touchStart',
+        touchPoints: [{ x: before.x + position.x, y: before.y + position.y }],
+      });
+      await expect(locate).toBeEnabled();
+      expect((await map.boundingBox())?.y).toBeCloseTo(before.y, 1);
+      await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await session.detach();
+    } else {
+      await map.click({ position, delay: 100 });
+    }
+    await expect(approvedRow.getByLabel('Latitude')).not.toHaveValue('35.6762');
+    const wallLatitude = await approvedRow.getByLabel('Latitude').inputValue();
+    const wallLongitude = await approvedRow.getByLabel('Longitude').inputValue();
+    expect(wallLatitude).not.toBe('');
+    expect(wallLatitude).not.toBe(centerLatitude);
+    expect(wallLongitude).not.toBe('');
+    expect(Number(wallLatitude)).toBeCloseTo(47.6062, 1);
+    expect(Number(wallLongitude)).toBeCloseTo(-122.3321, 1);
+    await page.screenshot({
+      path: join(repoRoot, 'test-results', `e2e-${testInfo.project.name}-wall-location.png`),
+    });
+    await approvedRow.getByRole('button', { name: 'Save location' }).click();
+    await expect(approvedRow.getByRole('button', { name: 'Edit location' })).toBeVisible();
+
+    await page.reload();
+    await expect(page.getByRole('heading', { name: 'Live console' })).toBeVisible();
+    await nav.getByRole('button', { name: 'Settings' }).click();
+    await expect(page.getByLabel('Latitude', { exact: true })).toHaveValue('30.2672');
+    await page.getByRole('button', { name: 'Manage wall locations' }).click();
+    await approvedRow.getByRole('button', { name: 'Edit location' }).click();
+    await expect(approvedRow.getByLabel('Latitude')).toHaveValue(wallLatitude);
+    await expect(approvedRow.getByLabel('Longitude')).toHaveValue(wallLongitude);
+
+    await page.route('**/assets/LocationMap-*.js', (route) =>
+      route.fulfill({ contentType: 'text/javascript', body: 'throw new Error("Map bundle unavailable");' }),
+    );
+    await approvedRow.getByRole('button', { name: 'Choose on map' }).click();
+    await expect(approvedRow.getByRole('status')).toHaveText(
+      'The map could not load. Enter coordinates or reload to try the map again.',
+    );
+    await approvedRow.getByLabel('Latitude').fill('47.61');
+    await approvedRow.getByLabel('Longitude').fill('-122.33');
+    await approvedRow.getByRole('button', { name: 'Save location' }).click();
+    await expect(approvedRow).toContainText('47.61000, -122.33000');
+
+    await approvedRow.getByRole('button', { name: 'Edit location' }).click();
+    await approvedRow.getByRole('button', { name: 'Clear coordinates' }).click();
+    await approvedRow.getByRole('button', { name: 'Save location' }).click();
+    await expect(approvedRow).toContainText('No location set');
+
+    await approvedRow.getByRole('button', { name: 'Set location' }).click();
+    await approvedRow.getByRole('button', { name: 'Open shared place settings' }).click();
+    await expect(page.getByRole('heading', { name: 'Shared place' })).toBeVisible();
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);

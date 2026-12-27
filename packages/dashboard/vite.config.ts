@@ -6,6 +6,10 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    license: { fileName: 'third-party-licenses.txt' },
+    rolldownOptions: {
+      output: { postBanner: '/* Bundled dependency licenses are available at /third-party-licenses.txt. */' },
+    },
   },
   server: {
     proxy: {

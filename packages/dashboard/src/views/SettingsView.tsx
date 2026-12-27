@@ -13,6 +13,7 @@ import {
   updateDisplay,
 } from '../api.ts';
 import { Icon } from '../components/Icon.tsx';
+import { hasPartialLocation, LocationPicker } from '../components/LocationPicker.tsx';
 import type {
   DisplaySettings,
   MediaInfo,
@@ -49,6 +50,7 @@ export interface SettingsViewProps {
     readonly example?: unknown;
   } | null;
   readonly onClearPrefill: () => void;
+  readonly onOpenWalls: () => void;
   readonly onSaved: (res: SettingsResponse, startedEpochSeq: number) => void;
   readonly onDisplayUpdated: (
     update: {
@@ -78,6 +80,7 @@ export function SettingsView({
   initialSubTab,
   prefillToken,
   onClearPrefill,
+  onOpenWalls,
   onSaved,
   onDisplayUpdated,
   onUploadMedia,
@@ -191,6 +194,7 @@ export function SettingsView({
 
   const savePlace = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (hasPartialLocation(place)) return;
     setGeneralBusy(true);
     setNotice(null);
     const startedEpochSeq = epochSeq;
@@ -397,7 +401,15 @@ export function SettingsView({
       {tab === 'general' && (
         <>
           <form className="pane schema-form" style={{ paddingTop: 0 }} onSubmit={(e) => void savePlace(e)}>
-            <h3 className="section-title">Place</h3>
+            <div className="section-title">
+              <h3 className="section-heading">Shared place</h3>
+              <button type="button" className="btn btn-sm" onClick={onOpenWalls}>
+                Manage wall locations
+              </button>
+            </div>
+            <p className="field-desc">
+              Weather, flights, and automations use this location for the shared show.
+            </p>
             <div className="field-grid">
               <label className="field">
                 <span className="field-label">Place name</span>
@@ -417,36 +429,6 @@ export function SettingsView({
                   value={place.timezone}
                   onChange={(event) => {
                     setPlace({ ...place, timezone: event.target.value });
-                    setPlaceDirty(true);
-                  }}
-                />
-              </label>
-              <label className="field">
-                <span className="field-label">Latitude</span>
-                <input
-                  className="input mono"
-                  type="number"
-                  step="any"
-                  placeholder="Optional"
-                  value={place.latitude ?? ''}
-                  onChange={(event) => {
-                    const raw = event.target.value;
-                    setPlace({ ...place, latitude: raw === '' ? null : Number(raw) });
-                    setPlaceDirty(true);
-                  }}
-                />
-              </label>
-              <label className="field">
-                <span className="field-label">Longitude</span>
-                <input
-                  className="input mono"
-                  type="number"
-                  step="any"
-                  placeholder="Optional"
-                  value={place.longitude ?? ''}
-                  onChange={(event) => {
-                    const raw = event.target.value;
-                    setPlace({ ...place, longitude: raw === '' ? null : Number(raw) });
                     setPlaceDirty(true);
                   }}
                 />
@@ -477,6 +459,15 @@ export function SettingsView({
                 />
               </label>
             </div>
+            <LocationPicker
+              key={snapshotVersion}
+              value={place}
+              disabled={generalBusy}
+              onChange={({ latitude, longitude }) => {
+                setPlace((previous) => ({ ...previous, latitude, longitude }));
+                setPlaceDirty(true);
+              }}
+            />
             <div className="field-row">
               <div>
                 <div className="field-label">12-hour clock</div>
@@ -497,7 +488,11 @@ export function SettingsView({
               </button>
             </div>
             <div>
-              <button type="submit" className="btn btn-primary" disabled={generalBusy}>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={generalBusy || hasPartialLocation(place)}
+              >
                 Save place
               </button>
             </div>

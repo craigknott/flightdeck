@@ -547,6 +547,69 @@ describe('secrets, revisions, hooks, and previews', () => {
     expect(notExposed.status).toBe(404);
   });
 
+  it('saves and clears coordinates for one approved wall at a time', async () => {
+    running.deck.approveWall('0a1b2c', 'Hall');
+    running.deck.approveWall('0a1b2d', 'Office');
+    const sharedPlace = running.deck.vault.settings.place;
+    const location = { latitude: 0, longitude: -73.98 };
+    const patch = (id: string, change: unknown) =>
+      customRequest(
+        running.apiPort,
+        'PATCH',
+        `/api/walls/${id}`,
+        sameOriginHeaders(),
+        JSON.stringify(change),
+      );
+
+    const saved = await patch('0a1b2c', { location });
+    expect(saved.status).toBe(200);
+    expect(JSON.parse(saved.body.toString('utf8'))).toMatchObject({
+      walls: [
+        { id: '0a1b2c', location },
+        { id: '0a1b2d', location: null },
+      ],
+    });
+    const { secret } = running.deck.access.createToken({
+      name: 'Dashboard monitor',
+      scope: 'read',
+      input: {},
+      inUrl: false,
+      expires: null,
+    });
+    for (const path of ['/api/state', '/api/walls']) {
+      const read = await customRequest(running.apiPort, 'GET', path, {
+        Host: hostHeader,
+        Authorization: `Bearer ${secret}`,
+      });
+      expect(read.status).toBe(200);
+      expect(JSON.parse(read.body.toString('utf8'))).toMatchObject({
+        walls: [
+          { id: '0a1b2c', location: null },
+          { id: '0a1b2d', location: null },
+        ],
+      });
+    }
+    expect((await patch('0a1b2d', { location: { latitude: 91, longitude: 0 } })).status).toBe(400);
+    expect((await patch('0a1b2d', { location: { latitude: 0 } })).status).toBe(400);
+    expect((await patch('0a1b2d', { location: { latitude: -33.86, longitude: 151.21 } })).status).toBe(200);
+
+    running.deck.approveWall('0a1b2c', 'Front Hall');
+    expect(running.deck.access.wall('0a1b2c')).toMatchObject({ location });
+    const persisted = JSON.parse(readFileSync(join(dataDir, 'access.json'), 'utf8')) as {
+      walls: { id: string; location?: unknown }[];
+    };
+    expect(persisted.walls.find((wall) => wall.id === '0a1b2c')?.location).toEqual(location);
+    const cleared = await patch('0a1b2c', { location: null });
+    expect(cleared.status).toBe(200);
+    expect(JSON.parse(cleared.body.toString('utf8'))).toMatchObject({
+      walls: [
+        { id: '0a1b2d', location: { latitude: -33.86, longitude: 151.21 } },
+        { id: '0a1b2c', location: null },
+      ],
+    });
+    expect(running.deck.vault.settings.place).toEqual(sharedPlace);
+  });
+
   it('serves PNG and RGB565 previews, walls, media, and static dashboard safely', async () => {
     const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
     const livePng = await customRequest(
@@ -838,6 +901,9 @@ describe('live WebSocket', () => {
 
   it('enforces auth and same-origin, streams state + frame, and closes immediately on revocation', async () => {
     const wsUrl = `ws://${hostHeader}/api/live`;
+    const wallId = '0a1b2c';
+    running.deck.approveWall(wallId, 'Office');
+    running.deck.updateWall(wallId, { location: { latitude: 51.5072, longitude: -0.1276 } });
 
     const unauthStatus = await new Promise<number>((resolve) => {
       const ws = new WebSocket(wsUrl, { headers: { Host: hostHeader, Origin: baseUrl } });
@@ -877,7 +943,12 @@ describe('live WebSocket', () => {
     const ws = new WebSocket(wsUrl, {
       headers: { Host: hostHeader, Authorization: `Bearer ${secret}` },
     });
-    const received = { state: false, frameSize: 0 };
+    const received = {
+      state: false,
+      frameSize: 0,
+      initialWalls: undefined as unknown,
+      walls: undefined as unknown,
+    };
     const gotInitial = new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('Timed out waiting for WS initial messages.')), 3000);
       ws.on('message', (data, isBinary) => {
@@ -887,8 +958,12 @@ describe('live WebSocket', () => {
           const text = Buffer.isBuffer(data)
             ? data.toString('utf8')
             : Buffer.from(data as ArrayBuffer).toString('utf8');
-          const parsed = JSON.parse(text) as { type?: string };
-          if (parsed.type === 'state') received.state = true;
+          const parsed = JSON.parse(text) as { type?: string; walls?: unknown };
+          if (parsed.type === 'state') {
+            received.state = true;
+            if (parsed.walls) received.initialWalls = parsed.walls;
+          }
+          if (parsed.type === 'walls') received.walls = parsed.walls;
         }
         if (received.state && received.frameSize > 0) {
           clearTimeout(timer);
@@ -899,6 +974,9 @@ describe('live WebSocket', () => {
     });
     await gotInitial;
     expect(received.frameSize).toBe(128 * 64 * 2);
+    expect(received.initialWalls).toMatchObject([{ id: wallId, location: null }]);
+    running.deck.updateWall(wallId, { location: { latitude: -33.86, longitude: 151.21 } });
+    await vi.waitFor(() => expect(received.walls).toMatchObject([{ id: wallId, location: null }]));
 
     const closed = new Promise<number>((resolve) => {
       ws.on('close', (code) => resolve(code));
