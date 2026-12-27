@@ -23,14 +23,19 @@ import {
   applyServerStateSnapshot,
   applySettingsSyncState,
   type AuthCheckRunner,
-  authSessionChanged,
+  beginGuardedRead,
   createAuthCheckRunner,
+  createStaleGuard,
   createSyncRunner,
   dashboardNeedsSync,
   type DashboardSnapshotState,
   emptyDashboardState,
+  finishGuardedRead,
   isActiveSession,
+  isGuardedReadSuperseded,
+  recordGuardedWrite,
   resetDashboardState,
+  shouldClearAuthSession,
   type SyncRunner,
 } from './revision.ts';
 import type {
@@ -104,6 +109,9 @@ export function App() {
   const wasAuthenticatedRef = useRef(false);
   const syncRunnerRef = useRef<SyncRunner | null>(null);
   const authCheckRunnerRef = useRef<AuthCheckRunner | null>(null);
+  const wallsGuardRef = useRef(createStaleGuard());
+  const firmwareGuardRef = useRef(createStaleGuard());
+  const mediaGuardRef = useRef(createStaleGuard());
   const isAuthenticated = auth?.authenticated === true && !signingOut && !signingOutRef.current;
   authRef.current = isAuthenticated;
 
@@ -155,6 +163,7 @@ export function App() {
   const handleWallsChanged = useCallback(
     (nextWalls: readonly WallInfo[]) => {
       if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
+      wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
       setWalls(nextWalls);
     },
     [sessionToken],
@@ -163,6 +172,7 @@ export function App() {
   const handleMediaChanged = useCallback(
     (next: readonly MediaInfo[] | ((prev: readonly MediaInfo[]) => readonly MediaInfo[])) => {
       if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
+      mediaGuardRef.current = recordGuardedWrite(mediaGuardRef.current);
       setMedia(next);
     },
     [sessionToken],
@@ -179,6 +189,9 @@ export function App() {
     socketRef.current?.close();
     socketRef.current = null;
     syncRunnerRef.current?.cancel();
+    wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
+    firmwareGuardRef.current = recordGuardedWrite(firmwareGuardRef.current);
+    mediaGuardRef.current = recordGuardedWrite(mediaGuardRef.current);
     setEngineState(null);
     setLogs([]);
     setMedia([]);
@@ -193,22 +206,29 @@ export function App() {
       fetchStatus: getAuthStatus,
       fallbackStatus: () => ({ setupRequired: false, authenticated: false, role: null, sessionId: null }),
       onResult: (status, opts) => {
-        if (authSessionChanged(activeSessionIdRef.current, status)) {
+        const cleared = shouldClearAuthSession(
+          wasAuthenticatedRef.current,
+          activeSessionIdRef.current,
+          status,
+        );
+        if (cleared) {
           clearSessionState();
-          activeSessionIdRef.current = status.sessionId;
-          authRef.current = !signingOutRef.current;
-          wasAuthenticatedRef.current = !signingOutRef.current;
-          setAuth(status);
-          return;
         }
-        activeSessionIdRef.current = status.authenticated ? status.sessionId : null;
-        setAuth(status);
         if (!status.authenticated) {
+          activeSessionIdRef.current = null;
+          authRef.current = false;
           if (opts.closeSocketIfUnauthenticated) {
             socketRef.current?.close();
             socketRef.current = null;
           }
-        } else if (opts.reconnectIfAuthenticated && !socketRef.current) {
+          setAuth(status);
+          return;
+        }
+        activeSessionIdRef.current = status.sessionId;
+        authRef.current = !signingOutRef.current;
+        wasAuthenticatedRef.current = !signingOutRef.current;
+        setAuth(status);
+        if (!cleared && opts.reconnectIfAuthenticated && !socketRef.current) {
           setWsEpoch((prev) => prev + 1);
         }
       },
@@ -219,6 +239,12 @@ export function App() {
     const startedEpochSeq = dashboardRef.current.snapshot.epochSeq;
     const startedStatusSeq = dashboardRef.current.statusSeq;
     const startedAuthSession = authSessionRef.current;
+    const wallsRead = beginGuardedRead(wallsGuardRef.current);
+    wallsGuardRef.current = wallsRead.state;
+    const firmwareRead = beginGuardedRead(firmwareGuardRef.current);
+    firmwareGuardRef.current = firmwareRead.state;
+    const mediaRead = beginGuardedRead(mediaGuardRef.current);
+    mediaGuardRef.current = mediaRead.state;
     let responses: Awaited<
       ReturnType<
         typeof Promise.all<
@@ -274,9 +300,15 @@ export function App() {
       prev !== null && dashboardRef.current.statusSeq > startedStatusSeq ? prev : stateRes,
     );
     setLogs(logsRes.logs);
-    setWalls(wallsRes.walls);
-    setFirmware(wallsRes.firmware);
-    setMedia(mediaRes.media);
+    const wallsApplied = finishGuardedRead(wallsGuardRef.current, wallsRead.token);
+    wallsGuardRef.current = wallsApplied.state;
+    if (wallsApplied.accepted) setWalls(wallsRes.walls);
+    const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
+    firmwareGuardRef.current = firmwareApplied.state;
+    if (firmwareApplied.accepted) setFirmware(wallsRes.firmware);
+    const mediaApplied = finishGuardedRead(mediaGuardRef.current, mediaRead.token);
+    mediaGuardRef.current = mediaApplied.state;
+    if (mediaApplied.accepted) setMedia(mediaRes.media);
     setSnapshotVersion((prev) => prev + 1);
     setBanner(null);
     return { accepted: true, mismatchedPlugins: applied.mismatchedPlugins, cancelled: false };
@@ -354,13 +386,27 @@ export function App() {
 
   const refreshWalls = useCallback(async () => {
     const startedAuthSession = authSessionRef.current;
+    const wallsRead = beginGuardedRead(wallsGuardRef.current);
+    wallsGuardRef.current = wallsRead.state;
+    const firmwareRead = beginGuardedRead(firmwareGuardRef.current);
+    firmwareGuardRef.current = firmwareRead.state;
     try {
       const res = await getWalls();
       if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
-      setWalls(res.walls);
-      setFirmware(res.firmware);
+      const wallsApplied = finishGuardedRead(wallsGuardRef.current, wallsRead.token);
+      wallsGuardRef.current = wallsApplied.state;
+      if (wallsApplied.accepted) setWalls(res.walls);
+      const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
+      firmwareGuardRef.current = firmwareApplied.state;
+      if (firmwareApplied.accepted) setFirmware(res.firmware);
     } catch (cause) {
       if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
+      if (
+        isGuardedReadSuperseded(wallsGuardRef.current, wallsRead.token) &&
+        isGuardedReadSuperseded(firmwareGuardRef.current, firmwareRead.token)
+      ) {
+        return;
+      }
       if (cause instanceof ApiError) reportError(cause.message, cause.status);
       else reportError('Could not refresh walls.');
     }
@@ -402,7 +448,10 @@ export function App() {
     const live = new LiveSocket({
       onState: (nextState, extra) => {
         setEngineState(nextState);
-        if (extra.walls) setWalls(extra.walls);
+        if (extra.walls) {
+          wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
+          setWalls(extra.walls);
+        }
         mutateDashboard((prev) =>
           applyServerStateSnapshot(prev, {
             epoch: extra.epoch,
@@ -411,7 +460,10 @@ export function App() {
           }),
         );
       },
-      onWalls: (nextWalls) => setWalls(nextWalls),
+      onWalls: (nextWalls) => {
+        wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
+        setWalls(nextWalls);
+      },
       onDisplay: (update) => {
         mutateDashboard((prev) => {
           const snapshot = applyDisplayUpdate(prev.snapshot, update);
@@ -440,7 +492,7 @@ export function App() {
   }, [isAuthenticated, sessionToken, wsEpoch, mutateDashboard]);
 
   useEffect(() => {
-    if (isAuthenticated && tab === 'walls') {
+    if (isAuthenticated && tab === 'walls' && !dashboardRef.current.fullLoadNeeded) {
       void refreshWalls();
     }
   }, [isAuthenticated, sessionToken, tab, refreshWalls]);
@@ -495,6 +547,7 @@ export function App() {
     const startedAuthSession = authSessionRef.current;
     const res = await uploadMedia(file);
     if (authRef.current && startedAuthSession === authSessionRef.current) {
+      mediaGuardRef.current = recordGuardedWrite(mediaGuardRef.current);
       setMedia((prev) => [res.media, ...prev]);
     }
     return res.media;

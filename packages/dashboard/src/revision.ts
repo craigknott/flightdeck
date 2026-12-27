@@ -16,6 +16,68 @@ export function authSessionChanged(
   return previousSessionId !== null && previousSessionId !== next.sessionId;
 }
 
+export function shouldClearAuthSession(
+  wasAuthenticated: boolean,
+  previousSessionId: string | null,
+  next: { readonly authenticated: boolean; readonly sessionId: string | null },
+): boolean {
+  if (!next.authenticated) {
+    return wasAuthenticated || previousSessionId !== null;
+  }
+  return authSessionChanged(previousSessionId, next);
+}
+
+export interface StaleGuardState {
+  readonly readSeq: number;
+  readonly appliedReadSeq: number;
+  readonly writeSeq: number;
+}
+
+export interface StaleGuardToken {
+  readonly readSeq: number;
+  readonly writeSeq: number;
+}
+
+export function createStaleGuard(): StaleGuardState {
+  return { readSeq: 0, appliedReadSeq: 0, writeSeq: 0 };
+}
+
+export function beginGuardedRead(state: StaleGuardState): {
+  readonly state: StaleGuardState;
+  readonly token: StaleGuardToken;
+} {
+  const readSeq = state.readSeq + 1;
+  return {
+    state: { ...state, readSeq },
+    token: { readSeq, writeSeq: state.writeSeq },
+  };
+}
+
+export function recordGuardedWrite(state: StaleGuardState): StaleGuardState {
+  return {
+    ...state,
+    writeSeq: state.writeSeq + 1,
+    appliedReadSeq: state.readSeq,
+  };
+}
+
+export function finishGuardedRead(
+  state: StaleGuardState,
+  token: StaleGuardToken,
+): { readonly accepted: boolean; readonly state: StaleGuardState } {
+  if (token.writeSeq !== state.writeSeq || token.readSeq <= state.appliedReadSeq) {
+    return { accepted: false, state };
+  }
+  return {
+    accepted: true,
+    state: { ...state, appliedReadSeq: token.readSeq },
+  };
+}
+
+export function isGuardedReadSuperseded(state: StaleGuardState, token: StaleGuardToken): boolean {
+  return token.readSeq <= state.appliedReadSeq;
+}
+
 export function revisionAfter(current: string, previous: string, next: string): string {
   return current === previous ? next : current;
 }

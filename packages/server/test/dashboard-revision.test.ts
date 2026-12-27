@@ -8,19 +8,25 @@ import {
   applySettingsSnapshot,
   applySettingsSyncState,
   authSessionChanged,
+  beginGuardedRead,
   createAuthCheckRunner,
+  createStaleGuard,
   createSyncRunner,
   dashboardNeedsSync,
   emptyDashboardState,
   emptySettingsSnapshot,
+  finishGuardedRead,
   hasSecretRefChange,
   isActiveSession,
+  isGuardedReadSuperseded,
   maxPendingDisplay,
   observeServerState,
   reconcilePluginSave,
+  recordGuardedWrite,
   resetDashboardState,
   resetSettingsSnapshot,
   revisionAfter,
+  shouldClearAuthSession,
   shouldResetPluginDraft,
 } from '../../dashboard/src/revision.ts';
 import type { FormNode } from '../src/secrets.ts';
@@ -1850,6 +1856,274 @@ describe('the display snapshot update', () => {
     expect(walls).toEqual([{ id: 'w2', name: 'E2 Wall' }]);
     expect(media).toEqual([{ id: 'C' }, { id: 'B' }]);
     expect(banner).toBeNull();
+  });
+
+  it('clears the previous session synchronously when an unauthenticated result precedes E2 before render', async () => {
+    interface TestSettings {
+      display: { on: boolean };
+    }
+    interface TestPlugin {
+      id: string;
+      status: 'running' | 'off';
+      message: string | null;
+    }
+
+    expect(shouldClearAuthSession(false, null, { authenticated: false, sessionId: null })).toBe(false);
+    expect(shouldClearAuthSession(true, null, { authenticated: false, sessionId: null })).toBe(true);
+    expect(shouldClearAuthSession(false, 'sess-E1', { authenticated: false, sessionId: null })).toBe(true);
+    expect(shouldClearAuthSession(true, 'sess-E1', { authenticated: true, sessionId: 'sess-E1' })).toBe(
+      false,
+    );
+    expect(shouldClearAuthSession(true, 'sess-E1', { authenticated: true, sessionId: 'sess-E2' })).toBe(true);
+
+    let wasAuthenticated = false;
+    let authRef = false;
+    let authSession = 0;
+    let activeSessionId: string | null = null;
+    let dashboard = emptyDashboardState<TestSettings, TestPlugin>();
+    let walls: readonly { readonly id: string; readonly name: string }[] = [];
+    let media: readonly { readonly id: string }[] = [];
+    let banner: string | null = null;
+    let clearCount = 0;
+
+    const clearSession = () => {
+      clearCount += 1;
+      wasAuthenticated = false;
+      authRef = false;
+      activeSessionId = null;
+      authSession += 1;
+      walls = [];
+      media = [];
+      banner = null;
+      dashboard = resetDashboardState(dashboard);
+    };
+
+    const statuses: { authenticated: boolean; sessionId: string | null }[] = [
+      { authenticated: true, sessionId: 'sess-E1' },
+      { authenticated: false, sessionId: null },
+      { authenticated: true, sessionId: 'sess-E2' },
+    ];
+    const authRunner = createAuthCheckRunner({
+      fetchStatus: async () => {
+        const next = statuses.shift();
+        if (!next) throw new Error('unexpected status check');
+        return next;
+      },
+      fallbackStatus: () => ({ authenticated: false, sessionId: null }),
+      onResult: (status) => {
+        if (shouldClearAuthSession(wasAuthenticated, activeSessionId, status)) {
+          clearSession();
+        }
+        if (!status.authenticated) {
+          activeSessionId = null;
+          authRef = false;
+          return;
+        }
+        activeSessionId = status.sessionId;
+        authRef = true;
+        wasAuthenticated = true;
+      },
+    });
+
+    await authRunner.run();
+    expect(activeSessionId).toBe('sess-E1');
+    expect(authSession).toBe(0);
+
+    dashboard = applySettingsSyncState(
+      dashboard,
+      {
+        epoch: 'E1',
+        revision: 'r0',
+        version: 0,
+        settings: { display: { on: true } },
+        lostSecrets: {},
+        plugins: [{ id: 'clock', status: 'running', message: null }],
+        pluginsRevision: 'r0',
+      },
+      dashboard.snapshot.epochSeq,
+      dashboard.statusSeq,
+      { fullLoad: true },
+    ).state;
+    walls = [{ id: 'w1', name: 'E1 Wall' }];
+    media = [{ id: 'B' }];
+
+    const capturedSession = authSession;
+    const e1WallsChanged = (next: typeof walls) => {
+      if (!isActiveSession(authRef, capturedSession, authSession)) return;
+      walls = next;
+    };
+    const e1Upload = (item: { readonly id: string }) => {
+      if (!isActiveSession(authRef, capturedSession, authSession)) return;
+      media = [item, ...media];
+    };
+    const e1Error = (message: string) => {
+      if (!isActiveSession(authRef, capturedSession, authSession)) return;
+      banner = message;
+    };
+
+    await authRunner.run();
+    expect(clearCount).toBe(1);
+    expect(authSession).toBe(1);
+    expect(activeSessionId).toBeNull();
+    expect(authRef).toBe(false);
+    expect(dashboard.fullLoadNeeded).toBe(true);
+    expect(walls).toEqual([]);
+    expect(media).toEqual([]);
+    expect(banner).toBeNull();
+
+    await authRunner.run();
+    expect(clearCount).toBe(1);
+    expect(authSession).toBe(1);
+    expect(activeSessionId).toBe('sess-E2');
+    expect(authRef).toBe(true);
+    expect(dashboard.fullLoadNeeded).toBe(true);
+
+    walls = [{ id: 'w2', name: 'E2 Wall' }];
+    media = [{ id: 'C' }, { id: 'B' }];
+
+    e1WallsChanged([{ id: 'w1', name: 'E1 Renamed' }]);
+    e1Upload({ id: 'X' });
+    e1Error('E1 error');
+
+    expect(walls).toEqual([{ id: 'w2', name: 'E2 Wall' }]);
+    expect(media).toEqual([{ id: 'C' }, { id: 'B' }]);
+    expect(banner).toBeNull();
+  });
+
+  it('rejects stale wall and firmware reads superseded by loadAll, mutations, WS updates, or newer refreshes', () => {
+    let wallsGuard = createStaleGuard();
+    let firmwareGuard = createStaleGuard();
+    let walls: readonly { readonly id: string; readonly name: string }[] = [];
+    let firmware = '0.0.0';
+    let errors: string[] = [];
+    expect(walls).toEqual([]);
+    expect(firmware).toBe('0.0.0');
+
+    const refreshOneWalls = beginGuardedRead(wallsGuard);
+    wallsGuard = refreshOneWalls.state;
+    const refreshOneFirmware = beginGuardedRead(firmwareGuard);
+    firmwareGuard = refreshOneFirmware.state;
+
+    const loadWalls = beginGuardedRead(wallsGuard);
+    wallsGuard = loadWalls.state;
+    const loadFirmware = beginGuardedRead(firmwareGuard);
+    firmwareGuard = loadFirmware.state;
+
+    const loadWallsApplied = finishGuardedRead(wallsGuard, loadWalls.token);
+    wallsGuard = loadWallsApplied.state;
+    expect(loadWallsApplied.accepted).toBe(true);
+    walls = [{ id: 'w2', name: 'Initial Wall' }];
+    expect(walls).toEqual([{ id: 'w2', name: 'Initial Wall' }]);
+
+    const loadFirmwareApplied = finishGuardedRead(firmwareGuard, loadFirmware.token);
+    firmwareGuard = loadFirmwareApplied.state;
+    expect(loadFirmwareApplied.accepted).toBe(true);
+    firmware = '0.2.0';
+
+    wallsGuard = recordGuardedWrite(wallsGuard);
+    walls = [{ id: 'w2', name: 'Renamed Wall' }];
+
+    const staleWallsApplied = finishGuardedRead(wallsGuard, refreshOneWalls.token);
+    wallsGuard = staleWallsApplied.state;
+    expect(staleWallsApplied.accepted).toBe(false);
+    if (staleWallsApplied.accepted) walls = [{ id: 'w2', name: 'Stale Wall' }];
+
+    const staleFirmwareApplied = finishGuardedRead(firmwareGuard, refreshOneFirmware.token);
+    firmwareGuard = staleFirmwareApplied.state;
+    expect(staleFirmwareApplied.accepted).toBe(false);
+    if (staleFirmwareApplied.accepted) firmware = '0.1.7';
+
+    expect(walls).toEqual([{ id: 'w2', name: 'Renamed Wall' }]);
+    expect(firmware).toBe('0.2.0');
+
+    const loadTwoWalls = beginGuardedRead(wallsGuard);
+    wallsGuard = loadTwoWalls.state;
+    const loadTwoFirmware = beginGuardedRead(firmwareGuard);
+    firmwareGuard = loadTwoFirmware.state;
+
+    wallsGuard = recordGuardedWrite(wallsGuard);
+    walls = [{ id: 'w2', name: 'WS Wall' }];
+
+    const loadTwoWallsApplied = finishGuardedRead(wallsGuard, loadTwoWalls.token);
+    wallsGuard = loadTwoWallsApplied.state;
+    expect(loadTwoWallsApplied.accepted).toBe(false);
+
+    const loadTwoFirmwareApplied = finishGuardedRead(firmwareGuard, loadTwoFirmware.token);
+    firmwareGuard = loadTwoFirmwareApplied.state;
+    expect(loadTwoFirmwareApplied.accepted).toBe(true);
+    firmware = '0.2.1';
+
+    expect(walls).toEqual([{ id: 'w2', name: 'WS Wall' }]);
+    expect(firmware).toBe('0.2.1');
+
+    const seqOneWalls = beginGuardedRead(wallsGuard);
+    wallsGuard = seqOneWalls.state;
+    const seqOneFirmware = beginGuardedRead(firmwareGuard);
+    firmwareGuard = seqOneFirmware.state;
+
+    const seqTwoWalls = beginGuardedRead(wallsGuard);
+    wallsGuard = seqTwoWalls.state;
+    const seqTwoFirmware = beginGuardedRead(firmwareGuard);
+    firmwareGuard = seqTwoFirmware.state;
+
+    const seqOneWallsApplied = finishGuardedRead(wallsGuard, seqOneWalls.token);
+    wallsGuard = seqOneWallsApplied.state;
+    expect(seqOneWallsApplied.accepted).toBe(true);
+    walls = [{ id: 'w2', name: 'First Refresh' }];
+    expect(walls).toEqual([{ id: 'w2', name: 'First Refresh' }]);
+    const seqOneFirmwareApplied = finishGuardedRead(firmwareGuard, seqOneFirmware.token);
+    firmwareGuard = seqOneFirmwareApplied.state;
+    expect(seqOneFirmwareApplied.accepted).toBe(true);
+    firmware = '0.2.2';
+    expect(firmware).toBe('0.2.2');
+
+    const seqTwoWallsApplied = finishGuardedRead(wallsGuard, seqTwoWalls.token);
+    wallsGuard = seqTwoWallsApplied.state;
+    expect(seqTwoWallsApplied.accepted).toBe(true);
+    walls = [{ id: 'w2', name: 'Second Refresh' }];
+    const seqTwoFirmwareApplied = finishGuardedRead(firmwareGuard, seqTwoFirmware.token);
+    firmwareGuard = seqTwoFirmwareApplied.state;
+    expect(seqTwoFirmwareApplied.accepted).toBe(true);
+    firmware = '0.2.3';
+
+    expect(walls).toEqual([{ id: 'w2', name: 'Second Refresh' }]);
+    expect(firmware).toBe('0.2.3');
+
+    const outOfOrderOneWalls = beginGuardedRead(wallsGuard);
+    wallsGuard = outOfOrderOneWalls.state;
+    const outOfOrderOneFirmware = beginGuardedRead(firmwareGuard);
+    firmwareGuard = outOfOrderOneFirmware.state;
+
+    const outOfOrderTwoWalls = beginGuardedRead(wallsGuard);
+    wallsGuard = outOfOrderTwoWalls.state;
+    const outOfOrderTwoFirmware = beginGuardedRead(firmwareGuard);
+    firmwareGuard = outOfOrderTwoFirmware.state;
+
+    const outOfOrderTwoWallsApplied = finishGuardedRead(wallsGuard, outOfOrderTwoWalls.token);
+    wallsGuard = outOfOrderTwoWallsApplied.state;
+    expect(outOfOrderTwoWallsApplied.accepted).toBe(true);
+    walls = [{ id: 'w2', name: 'Newer Refresh' }];
+    const outOfOrderTwoFirmwareApplied = finishGuardedRead(firmwareGuard, outOfOrderTwoFirmware.token);
+    firmwareGuard = outOfOrderTwoFirmwareApplied.state;
+    expect(outOfOrderTwoFirmwareApplied.accepted).toBe(true);
+    firmware = '0.2.4';
+
+    const outOfOrderOneWallsApplied = finishGuardedRead(wallsGuard, outOfOrderOneWalls.token);
+    wallsGuard = outOfOrderOneWallsApplied.state;
+    expect(outOfOrderOneWallsApplied.accepted).toBe(false);
+    const outOfOrderOneFirmwareApplied = finishGuardedRead(firmwareGuard, outOfOrderOneFirmware.token);
+    firmwareGuard = outOfOrderOneFirmwareApplied.state;
+    expect(outOfOrderOneFirmwareApplied.accepted).toBe(false);
+
+    if (
+      !isGuardedReadSuperseded(wallsGuard, outOfOrderOneWalls.token) ||
+      !isGuardedReadSuperseded(firmwareGuard, outOfOrderOneFirmware.token)
+    ) {
+      errors = ['stale refresh error'];
+    }
+    expect(errors).toEqual([]);
+    expect(walls).toEqual([{ id: 'w2', name: 'Newer Refresh' }]);
+    expect(firmware).toBe('0.2.4');
   });
 
   it('retires the previous server epoch on restart, rejects late responses, and syncs the new epoch', () => {
