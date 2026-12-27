@@ -1068,10 +1068,12 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
     for (const ws of clients.keys()) sendJson(ws, { type: 'log', entry });
   };
   const onDisplay = (change: {
+    readonly epoch: string;
     readonly previous: string;
     readonly revision: string;
     readonly version: number;
     readonly display: unknown;
+    readonly changed: boolean;
   }) => {
     for (const ws of clients.keys()) sendJson(ws, { type: 'display', ...change });
   };
@@ -1219,6 +1221,8 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
         walls: deck.hub.list(),
         panel: deck.vault.settings.panel,
         revision: deck.vault.revision,
+        epoch: deck.vault.epoch,
+        version: deck.vault.version,
       });
       sendFrame(ws, deck.currentFrame());
     });

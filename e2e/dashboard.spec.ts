@@ -458,6 +458,49 @@ test('secret replace/clear safety and revision conflict recovery', async ({ page
       'ghp_example_secret_123456',
     );
 
+    const backToPlugins = page.getByRole('button', { name: 'All plugins' });
+    if (await backToPlugins.isVisible()) await backToPlugins.click();
+    await page.locator('.plugin-item', { hasText: /^Weather/ }).click();
+    await expect(page.getByRole('heading', { name: 'Weather' })).toBeVisible();
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(page.getByText('Saved Weather.')).toBeVisible();
+    let markWeatherStarted: () => void = () => undefined;
+    const weatherStarted = new Promise<void>((resolve) => {
+      markWeatherStarted = resolve;
+    });
+    let releaseWeather: () => void = () => undefined;
+    const weatherGate = new Promise<void>((resolve) => {
+      releaseWeather = resolve;
+    });
+    let weatherFulfilled: () => void = () => undefined;
+    const weatherDone = new Promise<void>((resolve) => {
+      weatherFulfilled = resolve;
+    });
+    const weatherRoute = '**/api/plugins/weather';
+    await page.route(weatherRoute, async (route) => {
+      const response = await route.fetch();
+      markWeatherStarted();
+      await weatherGate;
+      await route.fulfill({ response });
+      weatherFulfilled();
+    });
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await weatherStarted;
+    if (await backToPlugins.isVisible()) await backToPlugins.click();
+    await page.locator('.plugin-item', { hasText: /^Clock/ }).click();
+    await expect(page.getByRole('heading', { name: 'Clock' })).toBeVisible();
+    releaseWeather();
+    await weatherDone;
+    await page.unroute(weatherRoute);
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(page.getByText('Saved Clock.')).toBeVisible();
+    const savedSettings = JSON.parse(readFileSync(join(server.dataDir, 'settings.json'), 'utf8')) as {
+      plugins: Record<string, { config: Record<string, unknown> }>;
+    };
+    const clockConfig = savedSettings.plugins['clock']?.config ?? {};
+    expect(clockConfig).not.toHaveProperty('advisories');
+    expect(clockConfig).not.toHaveProperty('interrupt');
+
     await nav.getByRole('button', { name: 'Playlist' }).click();
     await expect(page.getByRole('heading', { name: 'Playlist' })).toBeVisible();
     await page.getByRole('button', { name: 'Add screen' }).click();

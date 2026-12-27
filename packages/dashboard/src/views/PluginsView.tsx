@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ApiError,
   forgetPluginData,
@@ -11,6 +11,7 @@ import {
 } from '../api.ts';
 import { Icon } from '../components/Icon.tsx';
 import { defaultForSchema, SchemaForm } from '../components/SchemaForm.tsx';
+import { shouldResetPluginDraft } from '../revision.ts';
 import type {
   ConfigIssue,
   EngineState,
@@ -196,6 +197,7 @@ export interface PluginsViewProps {
   readonly media: readonly MediaInfo[];
   readonly onUploadMedia: (file: File) => Promise<MediaInfo>;
   readonly onPluginSaved: (payload: {
+    readonly epoch: string;
     readonly revision: string;
     readonly version: number;
     readonly settings: Settings;
@@ -260,22 +262,45 @@ export function PluginsView({
 
   const activePlugin =
     plugins.find((plugin) => plugin.id === selectedId) ?? filtered[0] ?? plugins[0] ?? null;
+  const activePluginIdRef = useRef<string | null>(null);
+  const draftGenerationRef = useRef(0);
+  const dirtyRef = useRef(false);
+  const saveSeqRef = useRef(0);
+  const lastSyncedRef = useRef<{ readonly pluginId: string | null; readonly snapshotVersion: number }>({
+    pluginId: null,
+    snapshotVersion: -1,
+  });
+  activePluginIdRef.current = activePlugin?.id ?? null;
+  dirtyRef.current = dirty;
+
+  const activeSavedConfig = activePlugin ? configs[activePlugin.id] : undefined;
+  const activeSavedKey = activeSavedConfig ? JSON.stringify(activeSavedConfig) : '';
 
   useEffect(() => {
     if (!activePlugin) return;
-    const saved = configs[activePlugin.id];
+    const switchedOrReloaded =
+      activePlugin.id !== lastSyncedRef.current.pluginId ||
+      snapshotVersion !== lastSyncedRef.current.snapshotVersion;
+    if (!switchedOrReloaded && dirtyRef.current) return;
+    lastSyncedRef.current = { pluginId: activePlugin.id, snapshotVersion };
+    draftGenerationRef.current += 1;
+    const saved = activeSavedConfig;
     setDraftOn(saved?.on ?? false);
     setDraftConfig(saved ? structuredClone(saved.config) : {});
     setBaseRevision(revision);
     setFormEpoch((prev) => prev + 1);
     setDirty(false);
     setIssues([]);
-  }, [activePlugin?.id, configs, snapshotVersion]);
+  }, [activePlugin?.id, activeSavedKey, snapshotVersion]);
 
   useEffect(() => {
     setNotice(null);
     setConfirmForget(false);
   }, [activePlugin?.id]);
+
+  useEffect(() => {
+    if (!dirty) setBaseRevision(revision);
+  }, [dirty, revision]);
 
   const selectPlugin = (id: string) => {
     setSelectedId(id);
@@ -284,41 +309,50 @@ export function PluginsView({
 
   const handleSave = async () => {
     if (!activePlugin) return;
+    const targetId = activePlugin.id;
+    const targetName = activePlugin.name;
+    const startedGen = draftGenerationRef.current;
+    const saveId = ++saveSeqRef.current;
     setBusy(true);
     setIssues([]);
     setNotice(null);
     try {
-      const res = await savePlugin(activePlugin.id, {
+      const res = await savePlugin(targetId, {
         on: draftOn,
         config: draftConfig,
         revision: baseRevision,
       });
-      if (res.config) {
-        setDraftOn(res.config.on);
-        setDraftConfig(structuredClone(res.config.config));
+      if (
+        shouldResetPluginDraft(activePluginIdRef.current, targetId, draftGenerationRef.current, startedGen)
+      ) {
+        if (res.config) {
+          setDraftOn(res.config.on);
+          setDraftConfig(structuredClone(res.config.config));
+        }
+        setBaseRevision(res.revision);
+        setFormEpoch((prev) => prev + 1);
+        setDirty(false);
+        setNotice(`Saved ${targetName}.`);
       }
-      setBaseRevision(res.revision);
-      setFormEpoch((prev) => prev + 1);
-      setDirty(false);
-      setNotice(`Saved ${activePlugin.name}.`);
       onPluginSaved({
+        epoch: res.epoch,
         revision: res.revision,
         version: res.version,
         settings: res.settings,
-        pluginId: activePlugin.id,
+        pluginId: targetId,
         plugin: res.plugin,
         config: res.config,
         lostSecrets: res.lostSecrets,
       });
     } catch (cause) {
       if (cause instanceof ApiError) {
-        if (cause.issues.length > 0) setIssues(cause.issues);
+        if (activePluginIdRef.current === targetId && cause.issues.length > 0) setIssues(cause.issues);
         onError(cause.message, cause.status);
       } else {
         onError('Could not save plugin settings.');
       }
     } finally {
-      setBusy(false);
+      if (saveSeqRef.current === saveId) setBusy(false);
     }
   };
 
@@ -471,6 +505,7 @@ export function PluginsView({
                   aria-label={`Enable ${activePlugin.name}`}
                   className={`toggle${draftOn ? ' on' : ''}`}
                   onClick={() => {
+                    draftGenerationRef.current += 1;
                     setDraftOn((prev) => !prev);
                     setDirty(true);
                   }}
@@ -628,6 +663,7 @@ export function PluginsView({
                   schema={activePlugin.form}
                   value={draftConfig}
                   onChange={(next) => {
+                    draftGenerationRef.current += 1;
                     setDraftConfig(next);
                     setDirty(true);
                   }}

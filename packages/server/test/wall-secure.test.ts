@@ -14,7 +14,8 @@ import { createWallServer } from '../src/wall-server.ts';
 import {
   applyDisplayUpdate,
   applySettingsSnapshot,
-  resetSettingsSnapshot,
+  emptySettingsSnapshot,
+  observeServerState,
 } from '../../dashboard/src/revision.ts';
 import { CrashDisk } from './support/crash-disk.ts';
 import { rawGet, SimWall } from './support/sim-wall.ts';
@@ -865,34 +866,32 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     const { deck } = running;
     await deck.updateDisplay({ brightness: 65 });
 
-    const initial = resetSettingsSnapshot(deck.settingsSnapshot());
+    type DeckSettings = ReturnType<typeof deck.settingsSnapshot>['settings'];
+    const initial = applySettingsSnapshot(emptySettingsSnapshot<DeckSettings>(), deck.settingsSnapshot());
     const first = await deck.updateDisplay({ on: false });
     const second = await deck.updateDisplay({ on: true });
     expect(second.revision).toBe(first.previous);
     expect(first.version).toBe(initial.version + 1);
     expect(second.version).toBe(first.version + 1);
-    const afterFirstWs = applyDisplayUpdate(
-      initial,
-      first.previous,
-      first.revision,
-      first.version,
-      first.display,
-    );
-    const afterSecondWs = applyDisplayUpdate(
-      afterFirstWs,
-      second.previous,
-      second.revision,
-      second.version,
-      second.display,
-    );
-    expect(
-      applyDisplayUpdate(afterSecondWs, first.previous, first.revision, first.version, first.display),
-    ).toBe(afterSecondWs);
+    expect(first.changed).toBe(true);
+    expect(second.changed).toBe(true);
+    const afterFirstWs = applyDisplayUpdate(initial, first);
+    const afterSecondWs = applyDisplayUpdate(afterFirstWs, second);
+    expect(applyDisplayUpdate(afterSecondWs, first)).toBe(afterSecondWs);
     expect(afterSecondWs.settings?.display.on).toBe(true);
     expect(afterSecondWs.version).toBe(deck.vault.version);
     expect(afterSecondWs.revision).toBe(deck.vault.revision);
 
-    const beforeRace = resetSettingsSnapshot(deck.settingsSnapshot());
+    const emitted: unknown[] = [];
+    const onDisplay = (event: unknown) => emitted.push(event);
+    deck.on('display', onDisplay);
+    const noop = await deck.updateDisplay({ on: true });
+    deck.off('display', onDisplay);
+    expect(noop.changed).toBe(false);
+    expect(noop.version).toBe(deck.vault.version);
+    expect(emitted).toEqual([]);
+
+    const beforeRace = applySettingsSnapshot(emptySettingsSnapshot<DeckSettings>(), deck.settingsSnapshot());
     const [pluginSaved, buttonChange] = await Promise.all([
       deck.savePluginConfig('demo', { on: true, config: { label: 'Race' } }),
       deck.updateDisplay({ on: false }),
@@ -903,39 +902,48 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     expect(pluginSaved.settings.display.on).toBe(true);
     expect(pluginSaved.config).toEqual({ on: true, config: { label: 'Race' } });
 
-    const pluginFirst = applyDisplayUpdate(
-      applySettingsSnapshot(beforeRace, pluginSaved),
-      buttonChange.previous,
-      buttonChange.revision,
-      buttonChange.version,
-      buttonChange.display,
-    );
-    const displayFirst = applySettingsSnapshot(
-      applyDisplayUpdate(
-        beforeRace,
-        buttonChange.previous,
-        buttonChange.revision,
-        buttonChange.version,
-        buttonChange.display,
-      ),
-      pluginSaved,
-    );
+    const pluginFirst = applyDisplayUpdate(applySettingsSnapshot(beforeRace, pluginSaved), buttonChange);
+    const displayFirst = applySettingsSnapshot(applyDisplayUpdate(beforeRace, buttonChange), pluginSaved);
     const expected = {
+      epoch: deck.vault.epoch,
       revision: deck.vault.revision,
       version: deck.vault.version,
       displayOn: false,
       plugin: { on: true, config: { label: 'Race' } },
       pending: [],
+      syncNeeded: false,
     };
     for (const settled of [pluginFirst, displayFirst]) {
       expect({
+        epoch: settled.epoch,
         revision: settled.revision,
         version: settled.version,
         displayOn: settled.settings?.display.on,
         plugin: settled.settings?.plugins['demo'],
         pending: settled.pending,
+        syncNeeded: settled.syncNeeded,
       }).toEqual(expected);
     }
+
+    const beforeRestart = pluginFirst;
+    await running.close();
+    running = await start();
+    const restarted = running.deck;
+    expect(restarted.vault.epoch).not.toBe(beforeRestart.epoch);
+    expect(restarted.vault.version).toBe(0);
+    expect(restarted.vault.revision).toBe(beforeRestart.revision);
+    const sawRestart = observeServerState(beforeRestart, restarted.vault.epoch, restarted.vault.version);
+    expect(sawRestart.syncNeeded).toBe(true);
+    expect(applySettingsSnapshot(sawRestart, pluginSaved)).toBe(sawRestart);
+    const resynced = applySettingsSnapshot(sawRestart, restarted.settingsSnapshot());
+    const afterRestart = await restarted.updateDisplay({ on: true });
+    expect(applyDisplayUpdate(resynced, afterRestart)).toMatchObject({
+      epoch: restarted.vault.epoch,
+      revision: afterRestart.revision,
+      version: afterRestart.version,
+      settings: { display: { on: true } },
+      syncNeeded: false,
+    });
   }, 30_000);
 });
 

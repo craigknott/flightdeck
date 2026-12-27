@@ -19,7 +19,8 @@ import { Icon, type IconName } from './components/Icon.tsx';
 import {
   applyDisplayUpdate,
   applySettingsSnapshot,
-  resetSettingsSnapshot,
+  emptySettingsSnapshot,
+  observeServerState,
   type SettingsSnapshot,
 } from './revision.ts';
 import type {
@@ -70,7 +71,7 @@ export function App() {
   const [connection, setConnection] = useState<LiveConnection>('connecting');
   const [engineState, setEngineState] = useState<EngineState | null>(null);
   const [settingsSnapshot, setSettingsSnapshot] = useState<SettingsSnapshot<Settings>>(() =>
-    resetSettingsSnapshot<Settings>({ settings: null, revision: '', version: 0 }),
+    emptySettingsSnapshot<Settings>(),
   );
   const { settings, revision } = settingsSnapshot;
   const configs = settings?.plugins ?? emptyConfigs;
@@ -82,6 +83,10 @@ export function App() {
   const [logs, setLogs] = useState<readonly LogEntry[]>([]);
   const [banner, setBanner] = useState<{ readonly message: string; readonly conflict: boolean } | null>(null);
   const socketRef = useRef<LiveSocket | null>(null);
+  const authRef = useRef(false);
+  const syncInFlightRef = useRef(false);
+  const syncRetryRef = useRef(false);
+  authRef.current = auth?.authenticated === true;
 
   const reportError = useCallback((message: string, status?: number) => {
     setBanner({ message, conflict: status === 409 });
@@ -102,10 +107,11 @@ export function App() {
     ]);
     setEngineState(stateRes);
     setLogs(logsRes.logs);
-    setSettingsSnapshot(
-      resetSettingsSnapshot({
+    setSettingsSnapshot((current) =>
+      applySettingsSnapshot(current, {
         settings: settingsRes.settings,
         revision: settingsRes.revision,
+        epoch: settingsRes.epoch,
         version: settingsRes.version,
       }),
     );
@@ -117,6 +123,35 @@ export function App() {
     setSnapshotVersion((prev) => prev + 1);
     setBanner(null);
   }, []);
+
+  const refreshSettings = useCallback(async () => {
+    if (!authRef.current) return;
+    if (syncInFlightRef.current) {
+      syncRetryRef.current = true;
+      return;
+    }
+    syncInFlightRef.current = true;
+    try {
+      do {
+        syncRetryRef.current = false;
+        const res = await getSettings();
+        if (!authRef.current) return;
+        setSettingsSnapshot((current) =>
+          applySettingsSnapshot(current, {
+            settings: res.settings,
+            revision: res.revision,
+            epoch: res.epoch,
+            version: res.version,
+          }),
+        );
+        setLostSecrets(res.lostSecrets);
+      } while (syncRetryRef.current && authRef.current);
+    } catch (cause) {
+      if (cause instanceof ApiError) reportError(cause.message, cause.status);
+    } finally {
+      syncInFlightRef.current = false;
+    }
+  }, [reportError]);
 
   const refreshWalls = useCallback(async () => {
     try {
@@ -179,12 +214,14 @@ export function App() {
       onState: (nextState, extra) => {
         setEngineState(nextState);
         if (extra.walls) setWalls(extra.walls);
+        if (extra.epoch !== undefined && extra.version !== undefined) {
+          const { epoch, version } = extra;
+          setSettingsSnapshot((current) => observeServerState(current, epoch, version));
+        }
       },
       onWalls: (nextWalls) => setWalls(nextWalls),
-      onDisplay: (previous, nextRevision, nextVersion, display) => {
-        setSettingsSnapshot((current) =>
-          applyDisplayUpdate(current, previous, nextRevision, nextVersion, display),
-        );
+      onDisplay: (update) => {
+        setSettingsSnapshot((current) => applyDisplayUpdate(current, update));
       },
       onLog: (entry) =>
         setLogs((prev) => {
@@ -221,11 +258,24 @@ export function App() {
     }
   }, [auth?.authenticated, tab, refreshWalls]);
 
+  useEffect(() => {
+    if (auth?.authenticated && settingsSnapshot.syncNeeded) {
+      void refreshSettings();
+    }
+  }, [
+    auth?.authenticated,
+    settingsSnapshot.syncNeeded,
+    settingsSnapshot.epoch,
+    settingsSnapshot.targetVersion,
+    refreshSettings,
+  ]);
+
   const handleSettingsSaved = useCallback((res: SettingsResponse) => {
     setSettingsSnapshot((current) =>
       applySettingsSnapshot(current, {
         settings: res.settings,
         revision: res.revision,
+        epoch: res.epoch,
         version: res.version,
       }),
     );
@@ -233,10 +283,15 @@ export function App() {
   }, []);
 
   const handleDisplayUpdated = useCallback(
-    (previous: string, nextRevision: string, nextVersion: number, display: DisplaySettings) => {
-      setSettingsSnapshot((current) =>
-        applyDisplayUpdate(current, previous, nextRevision, nextVersion, display),
-      );
+    (update: {
+      readonly epoch: string;
+      readonly previous: string;
+      readonly revision: string;
+      readonly version: number;
+      readonly display: DisplaySettings;
+      readonly changed: boolean;
+    }) => {
+      setSettingsSnapshot((current) => applyDisplayUpdate(current, update));
     },
     [],
   );
@@ -261,6 +316,7 @@ export function App() {
         };
         const res = await patchSettings({ revision, playlist: [...settings.playlist, entry] });
         handleSettingsSaved({
+          epoch: res.epoch,
           revision: res.revision,
           version: res.version,
           settings: res.settings,
@@ -290,7 +346,8 @@ export function App() {
     socketRef.current?.close();
     socketRef.current = null;
     setEngineState(null);
-    setSettingsSnapshot(resetSettingsSnapshot<Settings>({ settings: null, revision: '', version: 0 }));
+    syncRetryRef.current = false;
+    setSettingsSnapshot(emptySettingsSnapshot<Settings>());
     await checkAuth();
   };
 
@@ -437,6 +494,7 @@ export function App() {
                 media={media}
                 onUploadMedia={handleUploadMedia}
                 onPluginSaved={({
+                  epoch: nextEpoch,
                   revision: nextRev,
                   version: nextVer,
                   settings: nextSettings,
@@ -448,6 +506,7 @@ export function App() {
                     applySettingsSnapshot(current, {
                       settings: nextSettings,
                       revision: nextRev,
+                      epoch: nextEpoch,
                       version: nextVer,
                     }),
                   );

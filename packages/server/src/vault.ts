@@ -64,6 +64,7 @@ export interface SaveOptions {
 }
 
 export class Vault {
+  readonly epoch = randomBytes(8).toString('hex');
   private readonly disk: Disk;
   private readonly files: Pick<DataFolder, 'settings' | 'secrets'>;
   private current: Settings;

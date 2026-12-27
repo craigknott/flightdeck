@@ -188,6 +188,7 @@ export function AutomationsView({
       setDirty(false);
       setNotice('Automations saved.');
       onSaved({
+        epoch: res.epoch,
         revision: res.revision,
         version: res.version,
         settings: res.settings,

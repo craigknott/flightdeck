@@ -309,6 +309,7 @@ export interface Settings {
 }
 
 export interface SettingsResponse {
+  readonly epoch: string;
   readonly revision: string;
   readonly version: number;
   readonly settings: Settings;
@@ -342,15 +343,19 @@ export interface LiveHandlers {
       readonly walls?: readonly WallInfo[];
       readonly panel?: PanelSize;
       readonly revision?: string;
+      readonly epoch?: string;
+      readonly version?: number;
     },
   ) => void;
   readonly onWalls?: (walls: readonly WallInfo[]) => void;
-  readonly onDisplay?: (
-    previous: string,
-    revision: string,
-    version: number,
-    display: DisplaySettings,
-  ) => void;
+  readonly onDisplay?: (update: {
+    readonly epoch: string;
+    readonly previous: string;
+    readonly revision: string;
+    readonly version: number;
+    readonly display: DisplaySettings;
+    readonly changed?: boolean;
+  }) => void;
   readonly onLog?: (entry: LogEntry) => void;
   readonly onConnection?: (status: LiveConnection) => void;
   readonly onRevoked?: () => void;

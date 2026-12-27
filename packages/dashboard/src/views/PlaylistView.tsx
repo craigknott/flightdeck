@@ -96,6 +96,7 @@ export function PlaylistView({
       setDirty(false);
       setNotice('Playlist saved.');
       onSaved({
+        epoch: res.epoch,
         revision: res.revision,
         version: res.version,
         settings: res.settings,

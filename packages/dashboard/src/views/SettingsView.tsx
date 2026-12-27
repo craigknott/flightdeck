@@ -49,12 +49,14 @@ export interface SettingsViewProps {
   } | null;
   readonly onClearPrefill: () => void;
   readonly onSaved: (res: SettingsResponse) => void;
-  readonly onDisplayUpdated: (
-    previous: string,
-    revision: string,
-    version: number,
-    display: DisplaySettings,
-  ) => void;
+  readonly onDisplayUpdated: (update: {
+    readonly epoch: string;
+    readonly previous: string;
+    readonly revision: string;
+    readonly version: number;
+    readonly display: DisplaySettings;
+    readonly changed: boolean;
+  }) => void;
   readonly onUploadMedia: (file: File) => Promise<MediaInfo>;
   readonly onMediaChanged: (next: readonly MediaInfo[]) => void;
   readonly onError: (message: string, status?: number) => void;
@@ -191,6 +193,7 @@ export function SettingsView({
       if (displayBaseRevision === prevPlaceRev) setDisplayBaseRevision(res.revision);
       setPlaceDirty(false);
       onSaved({
+        epoch: res.epoch,
         revision: res.revision,
         version: res.version,
         settings: res.settings,
@@ -222,7 +225,14 @@ export function SettingsView({
       setDisplayBaseRevision(res.revision);
       if (placeBaseRevision === prevDisplayRev) setPlaceBaseRevision(res.revision);
       setDisplayDirty(false);
-      onDisplayUpdated(res.previous, res.revision, res.version, res.display);
+      onDisplayUpdated({
+        epoch: res.epoch,
+        previous: res.previous,
+        revision: res.revision,
+        version: res.version,
+        display: res.display,
+        changed: res.changed,
+      });
       setNotice('Display defaults saved.');
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);

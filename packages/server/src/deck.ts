@@ -73,13 +73,16 @@ export interface MediaInfo {
 }
 
 export interface DisplayChange {
+  readonly epoch: string;
   readonly previous: string;
   readonly revision: string;
   readonly version: number;
   readonly display: DisplaySettings;
+  readonly changed: boolean;
 }
 
 export interface SettingsSnapshotResult {
+  readonly epoch: string;
   readonly revision: string;
   readonly version: number;
   readonly settings: Settings;
@@ -87,6 +90,7 @@ export interface SettingsSnapshotResult {
 }
 
 export interface PluginSaveResult {
+  readonly epoch: string;
   readonly revision: string;
   readonly version: number;
   readonly settings: Settings;
@@ -445,6 +449,7 @@ export class Deck extends EventEmitter<DeckEvents> {
 
   settingsSnapshot(): SettingsSnapshotResult {
     return {
+      epoch: this.vault.epoch,
       revision: this.vault.revision,
       version: this.vault.version,
       settings: this.vault.settings,
@@ -468,20 +473,23 @@ export class Deck extends EventEmitter<DeckEvents> {
   async updateDisplay(patch: Partial<DisplaySettings>, revision?: string): Promise<DisplayChange> {
     const change = await this.serialize(async () => {
       const previous = this.vault.revision;
+      const beforeVersion = this.vault.version;
       this.vault.save((settings) => ({ ...settings, display: { ...settings.display, ...patch } }), {
         revision,
       });
       const saved = {
+        epoch: this.vault.epoch,
         previous,
         revision: this.vault.revision,
         version: this.vault.version,
         display: this.vault.settings.display,
+        changed: this.vault.version !== beforeVersion,
       };
       await this.host.configure(this.vault.resolved);
       await this.refreshSnapshots();
       return saved;
     });
-    this.emit('display', change);
+    if (change.changed) this.emit('display', change);
     return change;
   }
 
@@ -514,6 +522,7 @@ export class Deck extends EventEmitter<DeckEvents> {
       await this.host.configure(this.vault.resolved);
       await this.refreshSnapshots();
       return {
+        epoch: this.vault.epoch,
         revision: this.vault.revision,
         version: this.vault.version,
         settings: this.vault.settings,

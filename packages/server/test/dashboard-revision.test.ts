@@ -2,8 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   applyDisplayUpdate,
   applySettingsSnapshot,
-  resetSettingsSnapshot,
+  emptySettingsSnapshot,
+  maxPendingDisplay,
+  observeServerState,
   revisionAfter,
+  shouldResetPluginDraft,
 } from '../../dashboard/src/revision.ts';
 
 describe('the revision the dashboard saves with', () => {
@@ -21,112 +24,439 @@ describe('the revision the dashboard saves with', () => {
 });
 
 describe('the display snapshot update', () => {
-  it('advances revision, version, and display together when version and base revision match', () => {
-    const start = resetSettingsSnapshot({
-      revision: 'r0',
-      version: 0,
-      settings: { display: { seconds: 10 }, extra: 'keep' },
-    });
-    expect(applyDisplayUpdate(start, 'r0', 'r1', 1, { seconds: 15 })).toEqual({
+  it('advances revision, version, and display together when epoch, version, and base revision match', () => {
+    const start = applySettingsSnapshot(
+      emptySettingsSnapshot<{ display: { seconds: number }; extra: string }>(),
+      {
+        epoch: 'E1',
+        revision: 'r0',
+        version: 0,
+        settings: { display: { seconds: 10 }, extra: 'keep' },
+      },
+    );
+    expect(
+      applyDisplayUpdate(start, {
+        epoch: 'E1',
+        previous: 'r0',
+        revision: 'r1',
+        version: 1,
+        display: { seconds: 15 },
+        changed: true,
+      }),
+    ).toEqual({
+      epoch: 'E1',
       revision: 'r1',
       version: 1,
+      targetVersion: 1,
       settings: { display: { seconds: 15 }, extra: 'keep' },
       pending: [],
+      retiredEpochs: [],
+      syncNeeded: false,
     });
   });
 
   it('ignores a delayed HTTP response after repeated revisions (r0 -> r1 -> r0)', () => {
-    const start = resetSettingsSnapshot({
+    const start = applySettingsSnapshot(emptySettingsSnapshot<{ display: { on: boolean } }>(), {
+      epoch: 'E1',
       revision: 'r0',
       version: 0,
       settings: { display: { on: true } },
     });
-    const afterFirstWs = applyDisplayUpdate(start, 'r0', 'r1', 1, { on: false });
-    const afterSecondWs = applyDisplayUpdate(afterFirstWs, 'r1', 'r0', 2, { on: true });
-    expect(applyDisplayUpdate(afterSecondWs, 'r0', 'r1', 1, { on: false })).toBe(afterSecondWs);
-    expect(afterSecondWs).toEqual({
+    const afterFirstWs = applyDisplayUpdate(start, {
+      epoch: 'E1',
+      previous: 'r0',
+      revision: 'r1',
+      version: 1,
+      display: { on: false },
+      changed: true,
+    });
+    const afterSecondWs = applyDisplayUpdate(afterFirstWs, {
+      epoch: 'E1',
+      previous: 'r1',
+      revision: 'r0',
+      version: 2,
+      display: { on: true },
+      changed: true,
+    });
+    expect(
+      applyDisplayUpdate(afterSecondWs, {
+        epoch: 'E1',
+        previous: 'r0',
+        revision: 'r1',
+        version: 1,
+        display: { on: false },
+        changed: true,
+      }),
+    ).toBe(afterSecondWs);
+    expect(afterSecondWs).toMatchObject({
+      epoch: 'E1',
       revision: 'r0',
       version: 2,
       settings: { display: { on: true } },
       pending: [],
+      syncNeeded: false,
     });
   });
 
   it('reconciles a concurrent plugin save and display update in both delivery orders', () => {
-    const base = resetSettingsSnapshot({
-      revision: 'r0',
-      version: 0,
-      settings: { display: { on: true }, plugins: { clock: { on: false } } },
-    });
+    const base = applySettingsSnapshot(
+      emptySettingsSnapshot<{ display: { on: boolean }; plugins: { clock: { on: boolean } } }>(),
+      {
+        epoch: 'E1',
+        revision: 'r0',
+        version: 0,
+        settings: { display: { on: true }, plugins: { clock: { on: false } } },
+      },
+    );
     const pluginSave = {
+      epoch: 'E1',
       revision: 'r1',
       version: 1,
       settings: { display: { on: true }, plugins: { clock: { on: true } } },
     };
-
-    const pluginFirst = applyDisplayUpdate(applySettingsSnapshot(base, pluginSave), 'r1', 'r2', 2, {
-      on: false,
-    });
-    const displayFirst = applySettingsSnapshot(
-      applyDisplayUpdate(base, 'r1', 'r2', 2, { on: false }),
-      pluginSave,
-    );
-
-    const expected = {
+    const displayUpdate = {
+      epoch: 'E1',
+      previous: 'r1',
       revision: 'r2',
       version: 2,
+      display: { on: false },
+      changed: true,
+    };
+
+    const pluginFirst = applyDisplayUpdate(applySettingsSnapshot(base, pluginSave), displayUpdate);
+    const displayFirst = applySettingsSnapshot(applyDisplayUpdate(base, displayUpdate), pluginSave);
+
+    const expected = {
+      epoch: 'E1',
+      revision: 'r2',
+      version: 2,
+      targetVersion: 2,
       settings: { display: { on: false }, plugins: { clock: { on: true } } },
       pending: [],
+      retiredEpochs: [],
+      syncNeeded: false,
     };
     expect(pluginFirst).toEqual(expected);
     expect(displayFirst).toEqual(expected);
   });
 
   it('replays out-of-order ABA display updates once the intervening snapshot arrives', () => {
-    const base = resetSettingsSnapshot({
-      revision: 'r0',
-      version: 0,
-      settings: { display: { on: true }, plugins: { clock: { on: false } } },
+    const base = applySettingsSnapshot(
+      emptySettingsSnapshot<{ display: { on: boolean }; plugins: { clock: { on: boolean } } }>(),
+      {
+        epoch: 'E1',
+        revision: 'r0',
+        version: 0,
+        settings: { display: { on: true }, plugins: { clock: { on: false } } },
+      },
+    );
+    const afterSecond = applyDisplayUpdate(base, {
+      epoch: 'E1',
+      previous: 'r1',
+      revision: 'r2',
+      version: 2,
+      display: { on: false },
+      changed: true,
     });
-    const afterSecond = applyDisplayUpdate(base, 'r1', 'r2', 2, { on: false });
-    const afterThird = applyDisplayUpdate(afterSecond, 'r2', 'r1', 3, { on: true });
+    const afterThird = applyDisplayUpdate(afterSecond, {
+      epoch: 'E1',
+      previous: 'r2',
+      revision: 'r1',
+      version: 3,
+      display: { on: true },
+      changed: true,
+    });
     expect(afterThird.version).toBe(0);
     expect(afterThird.pending).toHaveLength(2);
     const settled = applySettingsSnapshot(afterThird, {
+      epoch: 'E1',
       revision: 'r1',
       version: 1,
       settings: { display: { on: true }, plugins: { clock: { on: true } } },
     });
-    expect(settled).toEqual({
+    expect(settled).toMatchObject({
+      epoch: 'E1',
       revision: 'r1',
       version: 3,
       settings: { display: { on: true }, plugins: { clock: { on: true } } },
       pending: [],
+      syncNeeded: false,
     });
   });
 
-  it('ignores stale snapshots and buffers future display updates until the gap closes', () => {
-    const start = resetSettingsSnapshot({
-      revision: 'r1',
+  it('guards plugin draft resets to the initiating plugin and draft generation', () => {
+    expect(shouldResetPluginDraft('weather', 'weather', 3, 3)).toBe(true);
+    expect(shouldResetPluginDraft('clock', 'weather', 3, 3)).toBe(false);
+    expect(shouldResetPluginDraft('weather', 'weather', 4, 3)).toBe(false);
+    expect(shouldResetPluginDraft(null, 'weather', 3, 3)).toBe(false);
+  });
+
+  it('retires the previous server epoch on restart, rejects late responses, and syncs the new epoch', () => {
+    const oldState = applySettingsSnapshot(emptySettingsSnapshot<{ display: { on: boolean } }>(), {
+      epoch: 'E1',
+      revision: 'r5',
+      version: 5,
+      settings: { display: { on: true } },
+    });
+    const sawRestart = observeServerState(oldState, 'E2', 0);
+    expect(sawRestart.syncNeeded).toBe(true);
+    expect(sawRestart.retiredEpochs).toContain('E1');
+    expect(
+      applySettingsSnapshot(sawRestart, {
+        epoch: 'E1',
+        revision: 'r6',
+        version: 6,
+        settings: { display: { on: false } },
+      }),
+    ).toBe(sawRestart);
+    expect(
+      applyDisplayUpdate(sawRestart, {
+        epoch: 'E1',
+        previous: 'r5',
+        revision: 'r6',
+        version: 6,
+        display: { on: false },
+        changed: true,
+      }),
+    ).toBe(sawRestart);
+
+    const earlyNewDisplay = applyDisplayUpdate(sawRestart, {
+      epoch: 'E2',
+      previous: 'r5',
+      revision: 'r6',
+      version: 1,
+      display: { on: false },
+      changed: true,
+    });
+    const synced = applySettingsSnapshot(earlyNewDisplay, {
+      epoch: 'E2',
+      revision: 'r5',
+      version: 0,
+      settings: { display: { on: true } },
+    });
+    expect(synced).toMatchObject({
+      epoch: 'E2',
+      revision: 'r6',
+      version: 1,
+      settings: { display: { on: false } },
+      pending: [],
+      syncNeeded: false,
+    });
+    const next = applyDisplayUpdate(synced, {
+      epoch: 'E2',
+      previous: 'r6',
+      revision: 'r5',
       version: 2,
-      settings: { display: { seconds: 20 } },
+      display: { on: true },
+      changed: true,
+    });
+    expect(next).toMatchObject({
+      epoch: 'E2',
+      revision: 'r5',
+      version: 2,
+      settings: { display: { on: true } },
+      syncNeeded: false,
+    });
+  });
+
+  it('keeps buffered transitions intact across no-op and duplicate same-version display events', () => {
+    const start = applySettingsSnapshot(emptySettingsSnapshot<{ display: { on: boolean } }>(), {
+      epoch: 'E1',
+      revision: 'r5',
+      version: 5,
+      settings: { display: { on: true } },
+    });
+    const buffered = applyDisplayUpdate(start, {
+      epoch: 'E1',
+      previous: 'r6',
+      revision: 'r7',
+      version: 7,
+      display: { on: true },
+      changed: true,
     });
     expect(
-      applySettingsSnapshot(start, { revision: 'r0', version: 1, settings: { display: { seconds: 5 } } }),
-    ).toBe(start);
-    const buffered = applyDisplayUpdate(start, 'r2', 'r3', 4, { seconds: 30 });
-    expect(buffered.version).toBe(2);
-    expect(buffered.pending).toHaveLength(1);
-    const reset = resetSettingsSnapshot({
-      revision: 'r9',
-      version: 0,
-      settings: { display: { seconds: 10 } },
+      applyDisplayUpdate(buffered, {
+        epoch: 'E1',
+        previous: 'r7',
+        revision: 'r7',
+        version: 7,
+        display: { on: true },
+        changed: false,
+      }),
+    ).toBe(buffered);
+    expect(
+      applyDisplayUpdate(buffered, {
+        epoch: 'E1',
+        previous: 'r7',
+        revision: 'r7',
+        version: 7,
+        display: { on: false },
+        changed: true,
+      }),
+    ).toBe(buffered);
+    const settled = applySettingsSnapshot(buffered, {
+      epoch: 'E1',
+      revision: 'r6',
+      version: 6,
+      settings: { display: { on: false } },
     });
-    expect(reset).toEqual({
-      revision: 'r9',
-      version: 0,
-      settings: { display: { seconds: 10 } },
+    expect(settled).toMatchObject({
+      epoch: 'E1',
+      revision: 'r7',
+      version: 7,
+      settings: { display: { on: true } },
       pending: [],
+      syncNeeded: false,
+    });
+  });
+
+  it('reconciles a delayed initial load against newer WebSocket display updates and state versions', () => {
+    const withState = observeServerState(emptySettingsSnapshot<{ display: { seconds: number } }>(), 'E1', 5);
+    const afterSix = applyDisplayUpdate(withState, {
+      epoch: 'E1',
+      previous: 'r5',
+      revision: 'r6',
+      version: 6,
+      display: { seconds: 20 },
+      changed: true,
+    });
+    const afterSeven = applyDisplayUpdate(afterSix, {
+      epoch: 'E1',
+      previous: 'r6',
+      revision: 'r7',
+      version: 7,
+      display: { seconds: 30 },
+      changed: true,
+    });
+    expect(
+      applySettingsSnapshot(afterSeven, {
+        epoch: 'E1',
+        revision: 'r5',
+        version: 5,
+        settings: { display: { seconds: 10 } },
+      }),
+    ).toMatchObject({
+      epoch: 'E1',
+      revision: 'r7',
+      version: 7,
+      settings: { display: { seconds: 30 } },
+      pending: [],
+      syncNeeded: false,
+    });
+
+    const withoutState = applyDisplayUpdate(emptySettingsSnapshot<{ display: { seconds: number } }>(), {
+      epoch: 'E1',
+      previous: 'r5',
+      revision: 'r6',
+      version: 6,
+      display: { seconds: 20 },
+      changed: true,
+    });
+    expect(
+      applySettingsSnapshot(withoutState, {
+        epoch: 'E1',
+        revision: 'r5',
+        version: 5,
+        settings: { display: { seconds: 10 } },
+      }),
+    ).toMatchObject({
+      epoch: 'E1',
+      revision: 'r6',
+      version: 6,
+      settings: { display: { seconds: 20 } },
+      pending: [],
+      syncNeeded: false,
+    });
+
+    const gapBeforeLoad = observeServerState(
+      emptySettingsSnapshot<{ display: { seconds: number } }>(),
+      'E1',
+      6,
+    );
+    expect(
+      applySettingsSnapshot(gapBeforeLoad, {
+        epoch: 'E1',
+        revision: 'r5',
+        version: 5,
+        settings: { display: { seconds: 10 } },
+      }),
+    ).toMatchObject({
+      epoch: 'E1',
+      revision: 'r5',
+      version: 5,
+      targetVersion: 6,
+      syncNeeded: true,
+    });
+  });
+
+  it('replays 16 buffered display events cleanly and requests a resync on the 17th', () => {
+    const start = applySettingsSnapshot(emptySettingsSnapshot<{ display: { seconds: number } }>(), {
+      epoch: 'E1',
+      revision: 'r1',
+      version: 1,
+      settings: { display: { seconds: 1 } },
+    });
+    let sixteen = start;
+    for (let version = 3; version <= 2 + maxPendingDisplay; version += 1) {
+      sixteen = applyDisplayUpdate(sixteen, {
+        epoch: 'E1',
+        previous: `r${version - 1}`,
+        revision: `r${version}`,
+        version,
+        display: { seconds: version },
+        changed: true,
+      });
+    }
+    expect(sixteen.pending).toHaveLength(maxPendingDisplay);
+    expect(sixteen.syncNeeded).toBe(false);
+    expect(
+      applySettingsSnapshot(sixteen, {
+        epoch: 'E1',
+        revision: 'r2',
+        version: 2,
+        settings: { display: { seconds: 2 } },
+      }),
+    ).toMatchObject({
+      epoch: 'E1',
+      revision: 'r18',
+      version: 18,
+      settings: { display: { seconds: 18 } },
+      pending: [],
+      syncNeeded: false,
+    });
+
+    const seventeen = applyDisplayUpdate(sixteen, {
+      epoch: 'E1',
+      previous: 'r18',
+      revision: 'r19',
+      version: 19,
+      display: { seconds: 19 },
+      changed: true,
+    });
+    expect(seventeen.pending).toHaveLength(maxPendingDisplay);
+    expect(seventeen.syncNeeded).toBe(true);
+    const stillBehind = applySettingsSnapshot(seventeen, {
+      epoch: 'E1',
+      revision: 'r2',
+      version: 2,
+      settings: { display: { seconds: 2 } },
+    });
+    expect(stillBehind.version).toBe(2);
+    expect(stillBehind.syncNeeded).toBe(true);
+    expect(
+      applySettingsSnapshot(stillBehind, {
+        epoch: 'E1',
+        revision: 'r19',
+        version: 19,
+        settings: { display: { seconds: 19 } },
+      }),
+    ).toMatchObject({
+      epoch: 'E1',
+      revision: 'r19',
+      version: 19,
+      settings: { display: { seconds: 19 } },
+      pending: [],
+      syncNeeded: false,
     });
   });
 });

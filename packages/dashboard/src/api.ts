@@ -149,10 +149,12 @@ export const updateDisplay = (
   patch: Partial<DisplaySettings> & { readonly revision?: string },
 ): Promise<{
   readonly ok: true;
+  readonly epoch: string;
   readonly previous: string;
   readonly revision: string;
   readonly version: number;
   readonly display: DisplaySettings;
+  readonly changed: boolean;
 }> => request('/api/display', { method: 'POST', body: patch });
 
 export const showNow = (payload: {
@@ -172,6 +174,7 @@ export const patchSettings = (
   },
 ): Promise<{
   readonly ok: true;
+  readonly epoch: string;
   readonly revision: string;
   readonly version: number;
   readonly settings: Settings;
@@ -189,6 +192,7 @@ export const savePlugin = (
   },
 ): Promise<{
   readonly ok: true;
+  readonly epoch: string;
   readonly revision: string;
   readonly version: number;
   readonly settings: Settings;
@@ -330,23 +334,28 @@ export class LiveSocket {
               ? (msg['panel'] as PanelSize)
               : undefined,
           revision: typeof msg['revision'] === 'string' ? msg['revision'] : undefined,
+          epoch: typeof msg['epoch'] === 'string' ? msg['epoch'] : undefined,
+          version: typeof msg['version'] === 'number' ? msg['version'] : undefined,
         });
       } else if (msg['type'] === 'walls' && Array.isArray(msg['walls'])) {
         this.handlers.onWalls?.(msg['walls'] as WallInfo[]);
       } else if (
         msg['type'] === 'display' &&
+        typeof msg['epoch'] === 'string' &&
         typeof msg['previous'] === 'string' &&
         typeof msg['revision'] === 'string' &&
         typeof msg['version'] === 'number' &&
         typeof msg['display'] === 'object' &&
         msg['display'] !== null
       ) {
-        this.handlers.onDisplay?.(
-          msg['previous'],
-          msg['revision'],
-          msg['version'],
-          msg['display'] as DisplaySettings,
-        );
+        this.handlers.onDisplay?.({
+          epoch: msg['epoch'],
+          previous: msg['previous'],
+          revision: msg['revision'],
+          version: msg['version'],
+          display: msg['display'] as DisplaySettings,
+          changed: msg['changed'] !== false,
+        });
       } else if (msg['type'] === 'log' && msg['entry']) {
         this.handlers.onLog?.(msg['entry'] as LogEntry);
       }
