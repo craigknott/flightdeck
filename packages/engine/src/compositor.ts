@@ -14,6 +14,13 @@ export function maskOf(content: Bitmap): Mask {
   };
 }
 
+export function isNear(mask: Mask, x: number, y: number): boolean {
+  for (let down = -1; down <= 1; down += 1) {
+    for (let across = -1; across <= 1; across += 1) if (mask.has(x + across, y + down)) return true;
+  }
+  return false;
+}
+
 export interface Layers {
   readonly content: Bitmap;
   readonly background?: Bitmap | undefined;
@@ -26,18 +33,14 @@ export function compose({ content, background, decoration, strength }: Layers): 
   const result = bitmap(width, height);
   const out = result.pixels;
   const mask = maskOf(content);
-  const near = (x: number, y: number) => {
-    for (let down = -1; down <= 1; down += 1) {
-      for (let across = -1; across <= 1; across += 1) if (mask.has(x + across, y + down)) return true;
-    }
-    return false;
-  };
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
       const index = (y * width + x) * 4;
       const cover = (content.pixels[index + 3] ?? 0) / 255;
       const behind = background
-        ? strength * ((background.pixels[index + 3] ?? 0) / 255) * (cover < 1 && near(x, y) ? edgeShade : 1)
+        ? strength *
+          ((background.pixels[index + 3] ?? 0) / 255) *
+          (cover < 1 && isNear(mask, x, y) ? edgeShade : 1)
         : 0;
       const over = decoration && !mask.has(x, y) ? (decoration.pixels[index + 3] ?? 0) / 255 : 0;
       for (let channel = 0; channel < 3; channel += 1) {

@@ -64,6 +64,13 @@ bool shelfStart() {
   return true;
 }
 
+void shelfStop() {
+  flash = nullptr;
+  loading = -1;
+  for (Shelf& each : shelves) each.film = Film();
+  relist();
+}
+
 const Film* shelfFind(uint32_t id) {
   for (Shelf& each : shelves) if (id && each.film.body && each.id == id) return &each.film;
   return nullptr;

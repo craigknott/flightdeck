@@ -19,7 +19,7 @@ and `version.py`.
 | `card.*` | New. Reads a card and draws it |
 | `player.*` | New. Keeps the time, also when the chip's timer starts over, and decides whether a card, a picture, or the wall's own clock is on |
 | `film.*` | New. Checks a stored theme, and lays one picture of it behind and around a page, row by row |
-| `shelf.*` | New. Two places of 768 KB for themes in the flash partition `spiffs`, which nothing else uses. A theme counts only once all of it is there and its hash and form are right |
+| `shelf.*` | New. Two places of 768 KB for themes in the flash partition `spiffs`, which nothing else uses. A theme counts only once all of it is there and its hash and form are right. All of them count as gone when the wall cannot write down which one it wears |
 | `panel.*` | Draws a page with or without a theme around it |
 | `sign.*`, `sha.cpp` | New. HMAC-SHA256 over mbedTLS's SHA-256, also piece by piece for the stream tags; request signing, connection keys, and the hash of a downloaded update, which fails as a whole when any step of it fails |
 | `rules.h` | New. What the wall decides about keys, updates, found servers, when a try to connect may start, how long a report, a button request, or the start of a theme download may take, and when to close a link or report on it, apart from the chip so that it can be tested |

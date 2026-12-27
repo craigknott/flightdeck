@@ -742,6 +742,46 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       },
     );
 
+    it.each([
+      ['it has already', true],
+      ['it just fetched', false],
+    ])(
+      'wears no theme that %s while it cannot write down which one that is, and forgets none for it',
+      async (_which, isKept) => {
+        paired(home, home.address);
+        const set = wear(home);
+        const [worn, unnoted, next] = [liveFilm(1, 30), liveFilm(2, 30), liveFilm(3, 30)];
+        const wall = await boot(true);
+        for (const film of isKept ? [unnoted, worn] : [worn]) {
+          set(film);
+          await load(wall);
+        }
+        expect(looks(worn).has(wall.state.panel)).toBe(true);
+        wall.order('refuse worn');
+        const from = wall.shown.length;
+        set(unnoted);
+        await load(wall, 20 * second);
+        await load(wall, 2 * minute);
+        expect(films()).toHaveLength(2);
+        expect(wall.shown.slice(from).filter((each) => looks(unnoted).has(each.sum))).toEqual([]);
+        expect(wall.state.panel).toBe(sum(green));
+        expect(first(home)).toMatchObject({ connected: true, theme: 'streamed' });
+        expect(streams()).toHaveLength(1);
+        set(worn);
+        await load(wall);
+        expect(wall.state.panel).toBe(sum(green));
+        await wall.off();
+
+        const again = await boot(true);
+        await load(again);
+        expect(looks(worn).has(again.state.panel)).toBe(true);
+        set(next);
+        await load(again);
+        expect(shelved()).toEqual([worn.id, next.id].sort());
+        expect(looks(next).has(again.state.panel)).toBe(true);
+      },
+    );
+
     it('goes on after the power was cut in the middle of a load, and shows no half theme', async () => {
       paired(home, home.address);
       const set = wear(home);

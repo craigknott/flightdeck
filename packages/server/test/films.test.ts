@@ -193,6 +193,27 @@ describe('a theme that a wall keeps', () => {
     expect(wall.of('P')[1]?.equals(red ?? Buffer.alloc(0))).toBe(false);
   });
 
+  it('never puts a card in its colours on a wall that comes back after it was withdrawn', () => {
+    const { hub, join } = setUp();
+    hub.setFilm(snow);
+    const kept = join({ films: [snow.id] });
+    const drawing = { id: other, caps: ['state', 'card'] as const };
+    const plain = join(drawing, false);
+    const card = { ...clockCard(), wears: 'theme' as const };
+    hub.showCard(card);
+    pass();
+    kept.link.close();
+    plain.link.close();
+    hub.setFilm(null);
+    const again = [join({ films: [snow.id] }), join(drawing, false)];
+    pass();
+    expect(again.map(({ wall }) => kinds(wall))).toEqual([[], []]);
+    hub.showCard({ ...card, wears: 'none' });
+    pass();
+    expect(again.map(({ wall }) => kinds(wall))).toEqual([['D', 'P'], ['P']]);
+    expect(join(drawing, false).wall.of('P')).toHaveLength(1);
+  });
+
   it('is not on the next page of a wall that just fetched another one, until the wall says what it has', () => {
     const { hub, join } = setUp();
     hub.setFilm(hearts);

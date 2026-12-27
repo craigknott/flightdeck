@@ -151,7 +151,7 @@ void storeLoad() {
 }
 void storeSave() {}
 String storeNote(const char*) { return ""; }
-void storeNote(const char*, const String&) {}
+bool storeNote(const char*, const String&) { return true; }
 bool storeThirdQuickStart() { return false; }
 void storeCalm() {}
 bool storeKey(uint8_t out[32]) {

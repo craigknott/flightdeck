@@ -16,6 +16,8 @@ bool has(const std::string& name);
 std::string get(const std::string& name, const std::string& fallback = "");
 void set(const std::string& name, const std::string& value);
 void drop(const std::string& name);
+void refuse(const std::string& key);
+bool refuses(const std::string& key);
 std::vector<std::string> names(const std::string& start);
 
 Record record(int sector);

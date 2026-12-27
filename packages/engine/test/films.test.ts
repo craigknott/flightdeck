@@ -286,6 +286,11 @@ describe('a theme that a wall can keep', () => {
       'moves around the letters of a page.',
     ],
     ['moves on the letters', { decorate: falling }, 'moves around the letters of a page.'],
+    [
+      'moves where other pages have letters, and does not keep clear of them',
+      { decorate: (canvas, { t }) => void canvas.pixel(Math.floor(t) % 9, 1, '#ffffff') },
+      'moves around the letters of a page.',
+    ],
     ['is too big', { background: noise }, 'is too big to keep on a wall.'],
     ['fails', { background: broken }, 'warn look: The theme "The drift" failed: no paint'],
   ])('is streamed when it %s, and says so once an hour', (_what, spec, message) => {
@@ -301,6 +306,18 @@ describe('a theme that a wall can keep', () => {
     shoot(hour);
     expect(said()).toHaveLength(2);
   });
+});
+
+it('is kept when what moves stays clear of letters by itself', () => {
+  const shy: ThemeSpec['decorate'] = (canvas, { t, content }) => {
+    const x = Math.floor(t) % 9;
+    const beside = [-1, 0, 1].flatMap((down) => [-1, 0, 1].map((across) => [x + across, 1 + down] as const));
+    if (!beside.some(([column, row]) => content.has(column, row))) canvas.pixel(x, 1, '#ffffff');
+  };
+  const { engine, shoot, logs } = build([word(always), themes({ drift: { decorate: shy } })]);
+  engine.setAudience(wanted);
+  expect(shoot()?.id).toMatch(/^[0-9a-f]{8}$/);
+  expect(logs).toEqual([]);
 });
 
 describe('a page for a wall that keeps the theme', () => {
@@ -367,6 +384,18 @@ describe('a page for a wall that keeps the theme', () => {
     expect([dot(picture, 100, 2), dot(picture, 0, 0), dot(picture, 21, 29)]).toEqual([0, 0, 0]);
   });
 
+  it('brings along what the theme draws right beside its letters, and nothing that is further away', () => {
+    const line: ThemeSpec['decorate'] = (canvas) => void canvas.rect(0, 29, 128, 1, '#ffffff');
+    const { pages, at, wear } = build([
+      word(always, { render: (canvas) => void canvas.rect(20, 30, 10, 10, 'white') }),
+      themes({ drift: { background: drift, decorate: line } }),
+    ]);
+    expect(wear()).toBeTruthy();
+    at(0);
+    const sent = Array.from({ length: 128 }, (_, x) => dot(pages[0]?.picture, x, 29));
+    expect(sent).toEqual(sent.map((_, x) => (x >= 19 && x <= 30 ? 0xffff : 0)));
+  });
+
   it('fades to the next page as pages', () => {
     const list = [{ id: 'a', data: 'WWWW', seconds: 5 }];
     const { pages, count, at, wear } = build(
@@ -414,7 +443,7 @@ describe('a page for a wall that keeps the theme', () => {
     ['for walls that get pictures', { pictures: true, cards: false }],
   ])('loses a theme whose decoration fails on it three times, %s', (_who, audience) => {
     const decorate: ThemeSpec['decorate'] = (canvas, { content }) => {
-      if (content.has(1, 1)) throw new Error('no snow');
+      if (content.has(2, 2)) throw new Error('no snow');
       canvas.pixel(127, 63, '#00ff00');
     };
     const { films, pages, logs, at, wear } = build([
@@ -466,7 +495,7 @@ describe('a page for a wall that keeps the theme', () => {
         drift: {
           background: drift,
           decorate: (canvas, { t, content }) => {
-            if (t === 10 && content.has(1, 1)) throw new Error('no snow');
+            if (t === 10 && content.has(2, 2)) throw new Error('no snow');
             canvas.pixel(127, 63, '#00ff00');
           },
         },

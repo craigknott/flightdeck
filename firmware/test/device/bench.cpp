@@ -82,6 +82,7 @@ static void order(const std::string& word, const std::string& rest) {
     cuts[first] = second == "refused" ? REFUSED : second == "silent" ? SILENT : REACHED;
     return;
   }
+  if (word == "refuse") { flash::refuse(rest); return; }
   broken("an order that the bench does not know: " + word);
 }
 

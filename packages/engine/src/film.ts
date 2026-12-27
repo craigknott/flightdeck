@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { type Bitmap, bitmap, Canvas, toRgb565 } from '@flightdeck/canvas';
-import { compose, type Layers, maskOf } from './compositor.ts';
+import { compose, isNear, type Layers, maskOf } from './compositor.ts';
 
 export const filmRate = 12;
 export const filmFrames = 30 * filmRate;
@@ -60,8 +60,10 @@ export function addedBy(content: Bitmap, scenery: Scenery, t: number, minute?: n
   for (let dot = 0; dot < content.width * content.height; dot += 1) {
     const at = dot * 4;
     const color = with_.pixels.subarray(at, at + 4);
-    if ((color[3] ?? 0) === 0 || mask.has(dot % content.width, Math.floor(dot / content.width))) continue;
-    if (color.every((value, channel) => value === without.pixels[at + channel])) continue;
+    const [x, y] = [dot % content.width, Math.floor(dot / content.width)];
+    if ((color[3] ?? 0) === 0 || mask.has(x, y)) continue;
+    const isInFilm = color.every((value, channel) => value === without.pixels[at + channel]);
+    if (isInFilm && !isNear(mask, x, y)) continue;
     added.pixels.set(color, at);
     count += 1;
   }
@@ -88,6 +90,12 @@ function lettering(): Bitmap {
   return canvas.bitmap;
 }
 
+function lettersEverywhere(): Bitmap {
+  const canvas = new Canvas(columns, rows);
+  for (let y = 1; y < rows; y += 3) for (let x = 1; x < columns; x += 3) canvas.pixel(x, y, 'white');
+  return canvas.bitmap;
+}
+
 function* differs(count: number, look: (index: number) => Values): Generator<undefined, boolean> {
   const first = look(0);
   yield;
@@ -100,8 +108,8 @@ function* differs(count: number, look: (index: number) => Values): Generator<und
 }
 
 function* trouble(scenery: Scenery): Generator<undefined, string | undefined> {
-  const page = lettering();
-  const onLetters = (t: number, minute?: number) =>
+  const [letters, everywhere] = [lettering(), lettersEverywhere()];
+  const onLetters = (t: number, minute?: number, page = letters) =>
     addedBy(page, scenery, t, minute)?.pixels ?? new Uint8Array();
   for (const [t, some] of [
     [firstSecond + 1.5, minutes],
@@ -113,8 +121,10 @@ function* trouble(scenery: Scenery): Generator<undefined, string | undefined> {
     ];
     for (const look of looks) if (yield* differs(some.length, look)) return 'changes with the minute.';
   }
-  if (yield* differs(moments.length, (index) => onLetters(firstSecond + (moments[index] ?? 0))))
-    return 'moves around the letters of a page.';
+  for (const page of [letters, everywhere]) {
+    const look = (index: number) => onLetters(firstSecond + (moments[index] ?? 0), undefined, page);
+    if (yield* differs(moments.length, look)) return 'moves around the letters of a page.';
+  }
   return undefined;
 }
 

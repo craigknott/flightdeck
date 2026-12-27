@@ -15,7 +15,8 @@ import { type Drawing, FilmBench, filmBody, filmOf, tinyFilm } from './film.ts';
 
 const dots = pictureBytes / 2;
 const now = Date.parse('2026-12-25T18:10:00Z');
-const themes = [...hostPlugin(holidays).instance.themes.keys()];
+const [christmas, lines] = ['holidays/christmas', 'pages/lines'];
+const themes = [...[...hostPlugin(holidays).instance.themes.keys()].map((id) => `holidays/${id}`), lines];
 
 const pages = definePlugin({
   sdk: 1,
@@ -33,6 +34,13 @@ const pages = definePlugin({
         items: () => [],
         render,
       });
+    wall.theme('lines', {
+      name: 'Lines',
+      background: (canvas, { t }) =>
+        void canvas.fill('#102040').rect(Math.floor(t * 4) % 128, 14, 4, 12, '#602010'),
+      decorate: (canvas) =>
+        void canvas.rect(0, 32, 128, 1, 'white').rect(64, 6, 1, 24, 'green', { alpha: 0.5 }),
+    });
     page('empty', () => undefined);
     page('full', (canvas) => {
       canvas.text('12:45', 60, 6, { font: '3xl', color: 'white', align: 'center' });
@@ -89,7 +97,7 @@ class Studio {
     this.engine.configure({
       settings: settings.parse({
         place: { latitude: 41.88, longitude: -87.63, timezone: 'America/Chicago' },
-        display: { theme: `holidays/${theme}`, brightness: 70, ...display },
+        display: { theme, brightness: 70, ...display },
         plugins: Object.fromEntries(
           plugins.map(({ id }) => [
             id,
@@ -188,7 +196,8 @@ describe('a theme that the wall keeps', () => {
       expect(dissolve(studio)).toEqual({ strange: 0, back: 0, left: 0 });
       const turn = themes.indexOf(theme);
       const chosen = studio.screens.filter(
-        ([screen], index) => theme === 'christmas' || screen === 'pages/full' || (index + turn) % 9 === 0,
+        ([screen], index) =>
+          [christmas, lines].includes(theme) || screen === 'pages/full' || (index + turn) % 9 === 0,
       );
       const looks = chosen.map(([screen, sample], index) => {
         const frame = (index * 37 + turn) % (filmFrames - filmRate);
@@ -207,7 +216,7 @@ describe('a theme that the wall keeps', () => {
     ['pages/full', 'weather/hours'],
     ['weather/warning', 'markets/symbol'],
   ])('leaves out only what is nearly dark while %s fades into %s', (from, to) => {
-    const studio = new Studio('christmas', { transition: 'auto' });
+    const studio = new Studio(christmas, { transition: 'auto' });
     const looks = Array.from({ length: 60 }, (_, index) => {
       const frame = index * 3;
       studio.show(from, 0, frame);
@@ -254,7 +263,7 @@ describe('a theme that the wall keeps', () => {
   });
 
   it('starts over without a jump', () => {
-    const studio = new Studio('christmas');
+    const studio = new Studio(christmas);
     studio.show('pages/empty', 0, 0);
     const picture = studio.look(0)?.page.picture ?? Buffer.alloc(pictureBytes);
     const all = bench.draw(

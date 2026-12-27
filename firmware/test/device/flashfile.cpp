@@ -13,6 +13,7 @@ namespace flash {
 
 static std::string file;
 static std::map<std::string, std::string> all;
+static std::string refused;
 
 static uint32_t crcOf(uint32_t sequence) {
   uint32_t crc = 0;
@@ -83,6 +84,10 @@ void drop(const std::string& name) {
   all.erase(name);
   save();
 }
+
+void refuse(const std::string& key) { refused = key; }
+
+bool refuses(const std::string& key) { return !refused.empty() && key == refused; }
 
 std::vector<std::string> names(const std::string& start) {
   std::vector<std::string> found;
@@ -187,7 +192,7 @@ String Preferences::getString(const char* key, String fallback) {
 }
 
 size_t Preferences::putString(const char* key, String value) {
-  if (!started || !key || locked) return 0;
+  if (!started || !key || locked || flash::refuses(key)) return 0;
   flash::set(entry(space, key), "s" + bench::hex((const uint8_t*)value.c_str(), value.length()));
   return value.length();
 }

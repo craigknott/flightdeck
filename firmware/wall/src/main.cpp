@@ -332,13 +332,22 @@ static void drawAway(uint32_t now) {
   fromServer = false;
 }
 
+static const Film* wearable(uint32_t id) {
+  const Film* film = shelfFind(id);
+  if (!film || lastWorn == id) return film;
+  if (storeNote("worn", String(id, HEX))) { lastWorn = id; return film; }
+  stopCarrying();
+  shelfStop();
+  shelvesReady = false;
+  return nullptr;
+}
+
 static Dress* dressed() {
-  const Film* film = shelfFind(feed.worn.id);
+  const Film* film = wearable(feed.worn.id);
   if (film != dress.film) { dress.film = film; dress.frame = 0; pace = Pace(); canvas.changed = ~0ull; }
   dress.bare = feed.worn.bare;
   dress.drawn = feed.worn.drawn;
   if (!film && feed.worn.id) unsureFilms = true;
-  if (film && lastWorn != feed.worn.id) { lastWorn = feed.worn.id; storeNote("worn", String(lastWorn, HEX)); }
   return film ? &dress : nullptr;
 }
 
