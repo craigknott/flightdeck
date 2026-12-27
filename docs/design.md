@@ -294,19 +294,24 @@ around every page. The server then sends a page only when the page itself change
   does not have the new one, it gets pictures. The server gives up the old film before it draws the first page in a
   new theme, so a page never comes in the colours of one theme and with the snow of another. After a full hour, pages
   keep what the theme put on them until the new film is ready.
-- **The wall keeps two films** and makes room by dropping the one that it did not wear last. A film counts only once its
-  label is written, which is the last step, so a power cut leaves the old film or none, never half of one.
+- **The wall keeps two films** and makes room by dropping the one that it did not wear last. It remembers which one that
+  was when its power is off, and writes that down only when it changes. While it makes room, the server takes it for a
+  wall without films, and streams until the wall says what it has. A film counts only once its label is written, which
+  is the last step, so a power cut leaves the old film or none, never half of one.
 - **Flash wears out,** so a wall writes at most three films after a start, then one for each hour, and saves up at most
   four. The count starts again with the wall. When it runs out, pages stream.
 - **Same picture.** Without a page, the dots are exactly those that the server would draw, on a dim display as well.
   Around a page, 199 of 200 are, within one step of colour. The rest are dots of the page that are lit to a tenth or
   less: the wall leaves them out. That is a few dots at the edge of a letter, or a whole page for one or two pictures in
   the middle of a fade. Pictures instead would make the snow jump twice at every change of page. What a theme puts on
-  letters, such as settled snow, comes with the page. The loop repeats after 30 seconds; its last second dissolves into
-  the start.
+  letters, such as settled snow, comes with the page.
+- **The loop starts over every 30 seconds,** and its last second is not the picture that the server would draw. In that
+  second every dot changes once, from the picture of that moment to the one of 30 seconds earlier. So the snow goes on
+  without a jump where the loop starts again.
 - **Some themes cannot be stored:** one that changes with the minute, that moves or changes colour on letters, or whose
   film is over 764 KB. The server looks at every minute of an hour to find out. The log names the theme, and the server
-  streams it. A theme that fails three times in a row on a page rests for ten minutes, on every wall.
+  streams it. A theme rests for ten minutes, on every wall, when it fails in three pictures in a row. A picture counts
+  once, no matter how many ways it is drawn for different walls, and one without a failure starts the count again.
 - **While the server is away,** the theme keeps moving for as long as the page stays up. The wall's own clock and its
   setup screens have no theme.
 - The **Walls** page says whether the theme is kept on the wall, and the longest time that one picture took to draw since

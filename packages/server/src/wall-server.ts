@@ -318,7 +318,7 @@ function answer(
       reply(res, 401, 'unauthorized');
       return;
     }
-    const body = hub.filmFor(parsedId.data, paramsOf(signed).get('f') ?? '');
+    const body = hub.giveFilm(parsedId.data, paramsOf(signed).get('f') ?? '');
     if (body) sendFile(res, body);
     else reply(res, 404, 'not found');
     return;

@@ -104,6 +104,7 @@ class ModelWall {
   private edition = 0;
   private lastWorn = '';
   shown = { kind: '', dress: '' };
+  readonly cards: { readonly colour: number; readonly dress: string }[] = [];
 
   constructor(id: string, caps: readonly WallCap[], signed: boolean, looks: Map<string, Look>) {
     [this.id, this.caps, this.signed, this.looks] = [id, caps, signed, looks];
@@ -146,6 +147,9 @@ class ModelWall {
     const look = this.looks.get(this.next.slice(0, 8));
     if (kind === 'F' && look && dot(this.wall.picture, 4, 4) !== colours[look])
       this.faults.push(`A page in another look came with the theme "${look}".`);
+    if (kind === 'P') this.cards.push({ colour: body.readUInt16LE(6) & 0xffdf, dress: this.next });
+    if (kind === 'P' && look && this.cards.at(-1)?.colour !== colours[look])
+      this.faults.push(`A card in another look came with the theme "${look}".`);
     if (kind === 'P' || dot(this.wall.picture, 4, 4) === 0) return;
     const number = editionOf(this.wall.picture);
     if (number < this.edition) this.faults.push(`Page ${number} came after page ${this.edition}.`);
@@ -155,7 +159,7 @@ class ModelWall {
   load(hub: WallHub): void {
     const { wanted } = this;
     if (!wanted) return;
-    if (hub.filmFor(this.id, wanted) && !this.shelves.includes(wanted))
+    if (hub.giveFilm(this.id, wanted) && !this.shelves.includes(wanted))
       this.shelves = [...this.shelves.filter((film) => film === this.lastWorn).slice(0, 1), wanted];
     this.wanted = undefined;
   }
@@ -455,6 +459,24 @@ describe('what everybody sees', () => {
       old.leave(hub);
       settle();
     }
+  });
+
+  it.each([
+    ['another theme', 'demo/green', colours.green],
+    ['no theme', 'none', 0xffdf],
+  ])('never comes as a card in the colours of the last theme after a change to %s', (_what, name, colour) => {
+    const { hub, live, old, film, theme, settle } = kept();
+    old.leave(hub);
+    live.engine.showNow('demo/clock', { seconds: 86_400 });
+    settle();
+    expect(film.cards.at(-1)).toMatchObject({ colour: colours.red });
+    const count = film.cards.length;
+    theme(name);
+    settle();
+    const after = film.cards.slice(count);
+    expect(after.length).toBeGreaterThan(0);
+    expect(new Set(after.map((card) => card.colour))).toEqual(new Set([colour]));
+    expect(film.faults).toEqual([]);
   });
 
   it('gets the theme of the hour, also when the wall has it already and the page stays the same', () => {

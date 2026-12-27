@@ -671,7 +671,10 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
 
       const { pictures } = first(home) ?? {};
       const from = wall.shown.length;
+      const reports = () => wires.paths().filter((path) => path.startsWith('/alive')).length;
+      const told = reports();
       await pass(wall, minute);
+      expect(reports()).toBe(told);
       const moved = wall.shown.slice(from);
       expect(moved.length).toBeGreaterThan(700);
       expect(moved.length).toBeLessThan(730);
@@ -710,6 +713,33 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       expect(wall.state.panel).toBe(sum(green));
       expect(first(home)).toMatchObject({ connected: true, theme: null });
     });
+
+    it.each([0, 1])(
+      'still knows after the power was off which theme it wore last, and keeps that (worn: %i)',
+      async (index) => {
+        paired(home, home.address);
+        const set = wear(home);
+        const both = [liveFilm(1, 30), liveFilm(2, 30)];
+        const [worn, next] = [both[index] ?? null, liveFilm(3, 30)];
+        const wall = await boot(true);
+        for (const film of [...both, worn]) {
+          set(film);
+          await load(wall);
+        }
+        expect(films()).toHaveLength(2);
+        set(null);
+        await load(wall, second);
+        await wall.off();
+
+        const again = await boot(true);
+        await pass(again, 5 * second);
+        expect(again.state.panel).toBe(sum(green));
+        set(next);
+        await load(again);
+        expect(films()).toHaveLength(3);
+        expect(shelved()).toEqual([worn?.id, next.id].sort());
+      },
+    );
 
     it('goes on after the power was cut in the middle of a load, and shows no half theme', async () => {
       paired(home, home.address);
@@ -830,11 +860,13 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       await stores(two);
       set(three);
       while (films().length < 3) await pass(wall, 50, 50);
+      const from = wall.shown.length;
       set(one);
-      expect(first(home)).toMatchObject({ theme: 'stored' });
-      await load(wall);
+      expect(first(home)).toMatchObject({ theme: 'streamed' });
+      await pass(wall, 11 * second, 50);
       expect(first(home)).toMatchObject({ connected: true, theme: 'streamed' });
       expect(wall.state.panel).toBe(sum(green));
+      expect(wall.shown.slice(from).filter((each) => each.sum !== sum(green))).toEqual([]);
       await load(wall, 61 * minute);
       expect(films()).toHaveLength(4);
       expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
@@ -880,7 +912,7 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       const wall = await boot(true);
       await pass(wall, second);
       set(film);
-      const missing = vi.spyOn(home.hub, 'filmFor').mockReturnValue(undefined);
+      const missing = vi.spyOn(home.hub, 'giveFilm').mockReturnValue(undefined);
       await pass(wall, 5 * minute);
       expect(films()).toEqual(['/film 404']);
       expect(first(home)).toMatchObject({ connected: true, theme: 'streamed' });

@@ -313,13 +313,16 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (!known) return;
     known.report = report;
     known.seen = this.now();
-    const before = this.wearing(known);
-    known.films = report.films ?? known.films;
-    if (this.wearing(known) !== before) {
-      this.present(known);
-      this.nameFilm(known);
-    }
+    this.stock(known, report.films ?? known.films);
     this.changed();
+  }
+
+  private stock(known: Known, films: readonly string[]): void {
+    const before = this.wearing(known);
+    known.films = films;
+    if (this.wearing(known) === before) return;
+    this.present(known);
+    this.nameFilm(known);
   }
 
   private changed(): void {
@@ -384,16 +387,19 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     this.film = film ?? undefined;
     this.forgetDrawn();
     for (const known of this.known.values()) {
-      if (before.includes(known) || this.wearing(known)) this.present(known);
+      if (film && (before.includes(known) || this.wearing(known))) this.present(known);
       this.nameFilm(known);
     }
     this.changed();
   }
 
-  filmFor(id: string, film: string): Uint8Array | undefined {
+  giveFilm(id: string, film: string): Uint8Array | undefined {
     const known = this.known.get(id);
     if (!known?.link || !known.approved || !this.stores(known) || this.film?.id !== film) return undefined;
-    return this.film.body;
+    const { body } = this.film;
+    this.stock(known, []);
+    this.changed();
+    return body;
   }
 
   get isStarved(): boolean {

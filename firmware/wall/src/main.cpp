@@ -337,8 +337,8 @@ static Dress* dressed() {
   if (film != dress.film) { dress.film = film; dress.frame = 0; pace = Pace(); canvas.changed = ~0ull; }
   dress.bare = feed.worn.bare;
   dress.drawn = feed.local;
-  if (film) lastWorn = feed.worn.id;
-  else if (feed.worn.id) unsureFilms = true;
+  if (!film && feed.worn.id) unsureFilms = true;
+  if (film && lastWorn != feed.worn.id) { lastWorn = feed.worn.id; storeNote("worn", String(lastWorn, HEX)); }
   return film ? &dress : nullptr;
 }
 
@@ -393,6 +393,7 @@ static void carryFilm(uint32_t now, uint8_t* buf, size_t room, int ms) {
     long length = -1;
     snprintf(path, sizeof path, "/film?id=%06x&f=%08x", wallId(), (unsigned)filmId(feed.filmHash));
     int code = sign(path, sizeof path) ? netOpen(carrier, serving, path, ms, &length) : -1;
+    unsureFilms = true;
     if (code != 200 || length != (long)feed.filmSize || !allowance.take() || !shelfBegin(feed.filmHash, feed.filmSize, lastWorn)) {
       carrier.stop();
       failedLoad(now);
@@ -553,6 +554,7 @@ void setup() {
   storeLoad();
   updateBoot();
   shelvesReady = shelfStart();
+  lastWorn = strtoul(storeNote("worn").c_str(), nullptr, 16);
   bool asked = storeThirdQuickStart();
   canvas.clear();
   if (!panelStart()) Serial.println("the panel didn't start: not enough memory?");

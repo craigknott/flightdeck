@@ -133,7 +133,7 @@ class Studio {
     });
     return bench.draw(this.film, drawings).map((drawn, index) => {
       const { live = drawn, page } = seen[index] ?? {};
-      return { drawn, ...difference(drawn, live, page?.picture ?? drawn) };
+      return { drawn, live, ...difference(drawn, live, page?.picture ?? drawn) };
     });
   }
 }
@@ -153,6 +153,24 @@ function difference(one: Buffer, two: Buffer, page: Uint8Array = one) {
   return { strange, wrong, most: most / 63 };
 }
 
+function dissolve(studio: Studio) {
+  const seam = Array.from({ length: filmRate }, (_, step) => filmFrames - filmRate + step);
+  const earlier = seam.map((frame) => studio.look(frame - filmFrames)?.live);
+  const turned = new Set<number>();
+  let [strange, back, left] = [0, 0, 0];
+  studio.compare(seam.map((frame) => studio.look(frame))).forEach(({ drawn, live }, step) => {
+    for (let dot = 0; dot < dots; dot += 1) {
+      const [is, now, then] = [drawn, live, earlier[step]].map((picture) => picture?.readUInt16LE(dot * 2));
+      if (is !== now && is !== then) strange += 1;
+      if (now === then) continue;
+      if (is === then) turned.add(dot);
+      else if (turned.has(dot)) back += 1;
+      else if (step === filmRate - 1) left += 1;
+    }
+  });
+  return { strange, back, left };
+}
+
 const barely = 0.13;
 const [blackDot, looseDot] = [1, 0x20];
 
@@ -167,6 +185,7 @@ describe('a theme that the wall keeps', () => {
       studio.show('pages/empty', 0, 0);
       const empty = studio.compare(frames.map((frame) => studio.look(frame)));
       expect(empty.map(({ most }) => most)).toEqual(frames.map(() => 0));
+      expect(dissolve(studio)).toEqual({ strange: 0, back: 0, left: 0 });
       const turn = themes.indexOf(theme);
       const chosen = studio.screens.filter(
         ([screen], index) => theme === 'christmas' || screen === 'pages/full' || (index + turn) % 9 === 0,

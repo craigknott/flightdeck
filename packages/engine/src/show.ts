@@ -132,6 +132,7 @@ export class Show {
   private on = true;
   private themeCache: { date: string; choice: string; id: string | undefined } | undefined;
   private readonly started: number;
+  private fault: string | undefined;
   private plain:
     { content: Bitmap; spec: ThemeSpec; hour: number; strength: number; picture: Uint8Array } | undefined;
 
@@ -231,12 +232,14 @@ export class Show {
         this.content = content;
         const strength = dim ? 0 : this.context.display.themeStrength;
         const isFinished = audience.pictures || (!card && (audience.cards || !worn));
-        const picture = isFinished ? this.dress(mixed, spec, theme.active, now, strength) : undefined;
-        const plain = () =>
-          spec
-            ? this.undress(mixed, spec, theme.active, strength, filmed)
-            : toRgb565(this.dress(mixed, spec, theme.active, now));
-        return { picture, page: worn && !card ? { picture: plain(), wears } : undefined, card };
+        return this.painting(spec && theme.active, () => {
+          const picture = isFinished ? this.dress(mixed, spec, theme.active, now, strength) : undefined;
+          const plain = () =>
+            spec
+              ? this.undress(mixed, spec, theme.active, strength, filmed)
+              : toRgb565(this.dress(mixed, spec, theme.active, now));
+          return { picture, page: worn && !card ? { picture: plain(), wears } : undefined, card };
+        });
       }
       this.current = undefined;
     }
@@ -259,11 +262,9 @@ export class Show {
     const canvas = new Canvas(this.context.panel.width, this.context.panel.height);
     const scene = this.scene(data, options.t, options.seconds, active, options.now);
     this.context.watch.during(pluginOf(screen), () => found.render(canvas, scene));
-    return this.dress(
-      canvas.bitmap,
-      found.background === 'none' ? undefined : spec,
-      active,
-      this.started + options.t * 1000,
+    const worn = found.background === 'none' ? undefined : spec;
+    return this.painting(worn && active, () =>
+      this.dress(canvas.bitmap, worn, active, this.started + options.t * 1000),
     );
   }
 
@@ -282,7 +283,9 @@ export class Show {
       align: 'center',
       max: canvas.width - 6,
     });
-    return this.dress(canvas.bitmap, spec, active, this.started + t * 1000);
+    return this.painting(spec && active, () =>
+      this.dress(canvas.bitmap, spec, active, this.started + t * 1000),
+    );
   }
 
   private clear(): void {
@@ -552,6 +555,14 @@ export class Show {
     }
   }
 
+  private painting<T>(theme: ActiveTheme | undefined, paint: () => T): T {
+    this.fault = undefined;
+    const painted = paint();
+    if (theme && this.fault !== undefined) this.stumble(themeKey(theme.id), this.fault);
+    else if (theme) this.recover(themeKey(theme.id));
+    return painted;
+  }
+
   private dress(
     content: Bitmap,
     spec: ThemeSpec | undefined,
@@ -562,7 +573,6 @@ export class Show {
     const { panel, place, format } = this.context;
     if (!spec) return compose({ content, strength: 0 });
     const scene = { t: (now - this.started) / 1000, now: new Date(now), place, format, theme: active };
-    let isWell = true;
     const layer = (paint: ((canvas: Canvas) => void) | undefined) => {
       if (!paint) return undefined;
       const canvas = new Canvas(panel.width, panel.height);
@@ -570,8 +580,7 @@ export class Show {
         this.context.watch.during(pluginOf(active.id), () => paint(canvas));
         return canvas.bitmap;
       } catch (cause) {
-        isWell = false;
-        this.stumble(themeKey(active.id), messageOf(cause));
+        this.fault ??= messageOf(cause);
         return undefined;
       }
     };
@@ -585,7 +594,6 @@ export class Show {
         spec.decorate && ((canvas) => spec.decorate?.(canvas, { ...scene, content: maskOf(content) })),
       ),
     };
-    if (isWell) this.recover(themeKey(active.id));
     return compose(layers);
   }
 
@@ -661,7 +669,7 @@ export class Show {
       background = scenery.background(firstSecond);
       decoration = spec.decorate && addedBy(content, scenery, firstSecond);
     } catch (cause) {
-      this.stumble(themeKey(active.id), messageOf(cause));
+      this.fault ??= messageOf(cause);
       return plainPage({ content, background, strength });
     }
     const picture = plainPage({ content, background, decoration, strength });

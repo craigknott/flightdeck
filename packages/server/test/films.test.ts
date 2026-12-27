@@ -173,10 +173,43 @@ describe('a theme that a wall keeps', () => {
     pass();
     expect(wall.heard.map(({ kind }) => kind).slice(-8)).toEqual(['D', 'T', 'P', 'T', 'P', 'D', 'T', 'P']);
     expect(dresses(wall)).toEqual([`${snow.id} 00`, `${snow.id} 01`]);
+  });
+
+  it('is taken off a card together with the colours that it gave the card', () => {
+    const { hub, join } = setUp();
+    hub.setFilm(snow);
+    const { wall } = join({ films: [snow.id] });
+    hub.showCard({ ...clockCard(), wears: 'theme' });
+    pass();
+    const [red] = wall.of('P');
     hub.setFilm(null);
     pass();
-    expect(dresses(wall).at(-1)).toBe(nothing);
-    expect(wall.of('P')).toHaveLength(4);
+    expect(wall.of('P')).toHaveLength(1);
+    const blue = { ...clockCard(), palette: { ...clockCard().palette, text: [0, 0, 255] as const } };
+    hub.showCard({ ...blue, wears: 'none' });
+    pass();
+    expect(kinds(wall)).toEqual(['D', 'P', 'D', 'P']);
+    expect(dresses(wall)).toEqual([`${snow.id} 00`, nothing]);
+    expect(wall.of('P')[1]?.equals(red ?? Buffer.alloc(0))).toBe(false);
+  });
+
+  it('is not on the next page of a wall that just fetched another one, until the wall says what it has', () => {
+    const { hub, join } = setUp();
+    hub.setFilm(hearts);
+    const { wall } = join({ films: [snow.id] });
+    hub.show(plainPicture(1));
+    pass();
+    expect(hub.giveFilm(id, hearts.id)).toBe(hearts.body);
+    hub.setFilm(snow);
+    expect(hub.audience.films).toEqual({ worn: false });
+    hub.show(plainPicture(2));
+    pass();
+    expect(dresses(wall)).toEqual([nothing]);
+    expect(wall.of('N').at(-1)?.toString('hex')).toContain(snow.sha256);
+    hub.report(id, { ...quiet, films: [snow.id] });
+    hub.showPage({ picture: plainPicture(3), wears: 'theme' });
+    pass();
+    expect(dresses(wall)).toEqual([nothing, `${snow.id} 00`]);
   });
 
   it('never delays or changes what a wall gets that cannot keep it', () => {
@@ -230,16 +263,16 @@ describe('a theme that a wall keeps', () => {
   it('is handed only to a wall that signed, is connected, and asks for the one in use', () => {
     const { hub, join } = setUp();
     hub.setFilm(snow);
-    expect(hub.filmFor(id, snow.id)).toBeUndefined();
+    expect(hub.giveFilm(id, snow.id)).toBeUndefined();
     const { link } = join();
     join({ id: other, caps: able }, false);
-    expect(hub.filmFor(id, snow.id)).toBe(snow.body);
-    expect(hub.filmFor(id, hearts.id)).toBeUndefined();
-    expect(hub.filmFor(other, snow.id)).toBeUndefined();
+    expect(hub.giveFilm(id, snow.id)).toBe(snow.body);
+    expect(hub.giveFilm(id, hearts.id)).toBeUndefined();
+    expect(hub.giveFilm(other, snow.id)).toBeUndefined();
     hub.setFilm(hearts);
-    expect(hub.filmFor(id, snow.id)).toBeUndefined();
+    expect(hub.giveFilm(id, snow.id)).toBeUndefined();
     hub.gone(id, link);
-    expect(hub.filmFor(id, hearts.id)).toBeUndefined();
+    expect(hub.giveFilm(id, hearts.id)).toBeUndefined();
   });
 
   it('leaves no late name behind when it changes while the wall is busy', () => {

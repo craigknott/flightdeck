@@ -431,6 +431,55 @@ describe('a page for a wall that keeps the theme', () => {
     expect(dot(at(30), 100, 50)).toBe(0);
   });
 
+  it.each([
+    ['for walls that keep the theme', worn],
+    ['for all walls', { ...worn, pictures: true }],
+    ['for walls that get pictures', { pictures: true, cards: false }],
+  ])('keeps a theme whose decoration fails only now and then, %s', (_who, audience) => {
+    const text = { x: 0 };
+    const { films, logs, at, wear } = build([
+      word(always, { render: (canvas) => void canvas.rect(text.x, 0, 9, 9, 'white') }),
+      themes({
+        drift: {
+          background: drift,
+          decorate: (canvas, { content }) => {
+            if (content.has(20, 1)) throw new Error('no snow');
+            canvas.pixel(127, 63, '#00ff00');
+          },
+        },
+      }),
+    ]);
+    expect(wear(audience)).toBeTruthy();
+    for (let time = 1; time < 30; time += 1) {
+      text.x = time % 3 === 0 ? 0 : 15;
+      at(time);
+    }
+    expect(logs.filter((line) => line.includes('no snow'))).toHaveLength(20);
+    expect(logs.filter((line) => line.includes('It rests'))).toEqual([]);
+    expect(films.at(-1)).toBeTruthy();
+  });
+
+  it('loses a theme that fails only on the pages of the walls that keep it, whoever else is there', () => {
+    const { films, logs, at, wear } = build([
+      word(always, { render: (canvas) => void canvas.rect(0, 0, 9, 9, 'white') }),
+      themes({
+        drift: {
+          background: drift,
+          decorate: (canvas, { t, content }) => {
+            if (t === 10 && content.has(1, 1)) throw new Error('no snow');
+            canvas.pixel(127, 63, '#00ff00');
+          },
+        },
+      }),
+    ]);
+    expect(wear({ ...worn, pictures: true })).toBeTruthy();
+    for (let time = 11; time < 30; time += 1) at(time);
+    const failures = logs.filter((line) => line.includes('no snow'));
+    expect(failures).toHaveLength(3);
+    expect(failures[2]).toContain('It rests for 10 minutes.');
+    expect(films.at(-1)).toBeNull();
+  });
+
   it('is the finished picture where a screen wants no theme, down to its faintest dots', () => {
     const faint: Partial<ScreenSpec<unknown>> = {
       background: 'none',
