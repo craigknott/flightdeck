@@ -1,4 +1,4 @@
-import type { Plugin, ScreenSpec, ThemeSpec } from '@flightdeck/sdk';
+import type { Mask, Plugin, ScreenSpec, ThemeSpec } from '@flightdeck/sdk';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Engine } from '../src/engine.ts';
 import type { Film } from '../src/film.ts';
@@ -90,6 +90,19 @@ function build(plugins: readonly Plugin[], display: Record<string, unknown> = {}
 
 const dot = (picture: Uint8Array | undefined, x: number, y: number) =>
   Buffer.from(picture ?? []).readUInt16LE((y * 128 + x) * 2);
+
+const isBeside = (content: Mask, x: number, y: number, reach: number) => {
+  const ways = Array.from({ length: 2 * reach + 1 }, (_, index) => index - reach);
+  return ways.some((down) => ways.some((across) => content.has(x + across, y + down)));
+};
+
+const hasBlock = (content: Mask) => content.has(3, 4) && content.has(4, 4);
+
+const blinking =
+  (columns: readonly number[], row: number): ThemeSpec['decorate'] =>
+  (canvas, { t }) => {
+    for (const x of columns) canvas.pixel(x, row, Math.floor(t) % 2 === 0 ? '#ffffff' : '#ff0000');
+  };
 
 describe('a theme that a wall can keep', () => {
   it('is made only while a wall wants it, in small steps', () => {
@@ -238,7 +251,7 @@ describe('a theme that a wall can keep', () => {
     let seed = 1 + Math.floor(t * 100);
     for (let at = 0; at < 128 * 64; at += 1) {
       seed = (seed * 48_271) % 2_147_483_647;
-      canvas.pixel(at % 128, Math.floor(at / 128), [seed & 255, (seed >> 8) & 255, (seed >> 16) & 255]);
+      canvas.pixel(at % 128, Math.floor(at / 128), [seed & 63, (seed >> 8) & 63, (seed >> 16) & 63]);
     }
   };
   const broken: ThemeSpec['background'] = () => {
@@ -273,7 +286,7 @@ describe('a theme that a wall can keep', () => {
     [
       'blinks on the letters ten times a second',
       { decorate: lettersBy(({ t }) => Math.round(t * 10)) },
-      'moves around the letters of a page.',
+      'would look different around the letters of a page.',
     ],
     [
       'colours letters by the minute',
@@ -283,14 +296,34 @@ describe('a theme that a wall can keep', () => {
     [
       'blinks on the letters',
       { decorate: lettersBy(({ t }) => Math.floor(t)) },
-      'moves around the letters of a page.',
+      'would look different around the letters of a page.',
     ],
-    ['moves on the letters', { decorate: falling }, 'moves around the letters of a page.'],
-    [
-      'moves where other pages have letters, and does not keep clear of them',
-      { decorate: (canvas, { t }) => void canvas.pixel(Math.floor(t) % 9, 1, '#ffffff') },
-      'moves around the letters of a page.',
-    ],
+    ['moves on the letters', { decorate: falling }, 'would look different around the letters of a page.'],
+    ...Object.entries<Partial<ThemeSpec>>({
+      'moves where other pages have letters, and does not keep clear of them': {
+        decorate: (canvas, { t }) => void canvas.pixel(Math.floor(t) % 9, 1, '#ffffff'),
+      },
+      'blinks along the last row': { decorate: blinking([...Array(128).keys()], 63) },
+      'has lights that blink on every third dot': { decorate: blinking([1, 4, 7, 10, 13], 1) },
+      'has lights that blink on every fifth dot': { decorate: blinking([2, 7, 12, 17], 2) },
+      'has a single light that blinks': { decorate: blinking([5], 2) },
+      'keeps a still line two dots away from letters': {
+        decorate: (canvas, { content }) => {
+          for (let x = 0; x < 128; x += 1) if (!isBeside(content, x, 32, 2)) canvas.pixel(x, 32, '#ffffff');
+        },
+      },
+      'keeps a still line at the edge two dots away from letters': {
+        decorate: (canvas, { content }) => {
+          for (let y = 3; y < 60; y += 1) if (!isBeside(content, 1, y, 2)) canvas.pixel(1, y, '#ffffff');
+        },
+      },
+      'flashes behind faint letters': {
+        background: (canvas, { t }) =>
+          void canvas.rect(0, 22, 128, 8, Math.floor(t) % 2 === 0 ? '#ffffff' : '#000000'),
+      },
+    }).map(([what, spec]): [string, Partial<ThemeSpec>, string] => {
+      return [what, spec, 'would look different around the letters of a page.'];
+    }),
     ['is too big', { background: noise }, 'is too big to keep on a wall.'],
     ['fails', { background: broken }, 'warn look: The theme "The drift" failed: no paint'],
   ])('is streamed when it %s, and says so once an hour', (_what, spec, message) => {
@@ -311,8 +344,7 @@ describe('a theme that a wall can keep', () => {
 it('is kept when what moves stays clear of letters by itself', () => {
   const shy: ThemeSpec['decorate'] = (canvas, { t, content }) => {
     const x = Math.floor(t) % 9;
-    const beside = [-1, 0, 1].flatMap((down) => [-1, 0, 1].map((across) => [x + across, 1 + down] as const));
-    if (!beside.some(([column, row]) => content.has(column, row))) canvas.pixel(x, 1, '#ffffff');
+    if (!isBeside(content, x, 1, 1)) canvas.pixel(x, 1, '#ffffff');
   };
   const { engine, shoot, logs } = build([word(always), themes({ drift: { decorate: shy } })]);
   engine.setAudience(wanted);
@@ -443,7 +475,7 @@ describe('a page for a wall that keeps the theme', () => {
     ['for walls that get pictures', { pictures: true, cards: false }],
   ])('loses a theme whose decoration fails on it three times, %s', (_who, audience) => {
     const decorate: ThemeSpec['decorate'] = (canvas, { content }) => {
-      if (content.has(2, 2)) throw new Error('no snow');
+      if (hasBlock(content)) throw new Error('no snow');
       canvas.pixel(127, 63, '#00ff00');
     };
     const { films, pages, logs, at, wear } = build([
@@ -495,7 +527,7 @@ describe('a page for a wall that keeps the theme', () => {
         drift: {
           background: drift,
           decorate: (canvas, { t, content }) => {
-            if (t === 10 && content.has(2, 2)) throw new Error('no snow');
+            if (t === 10 && hasBlock(content)) throw new Error('no snow');
             canvas.pixel(127, 63, '#00ff00');
           },
         },

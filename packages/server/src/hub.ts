@@ -392,7 +392,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (!film) this.cardEnds = 0;
     this.forgetDrawn();
     for (const known of this.known.values()) {
-      if (film && (before.includes(known) || this.wearing(known))) this.present(known);
+      if (before.includes(known) || this.wearing(known)) this.present(known);
       this.nameFilm(known);
     }
     this.changed();

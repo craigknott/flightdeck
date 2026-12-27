@@ -1,6 +1,15 @@
 import { createHash } from 'node:crypto';
-import { type Bitmap, bitmap, Canvas, toRgb565 } from '@flightdeck/canvas';
-import { compose, isNear, type Layers, maskOf } from './compositor.ts';
+import {
+  addedBy,
+  columns,
+  firstSecond,
+  fits,
+  type Frame,
+  frameOf,
+  lettering,
+  rows,
+  type Scenery,
+} from './worn.ts';
 
 export const filmRate = 12;
 export const filmFrames = 30 * filmRate;
@@ -8,14 +17,9 @@ export const filmRoom = 764 * 1024;
 
 const version = 1;
 const seam = filmRate;
-const loose = 0x20;
-const [columns, rows] = [128, 64];
 const dots = columns * rows;
 const tooBig = `is too big to keep on a wall.`;
 const minutes = Array.from({ length: 60 }, (_, minute) => minute);
-const moments = [0, 0.1, 0.35, 0.8, 1.7, 3.1, 4.9, 7.3, 10.6, 14.2, 19.4, 24.7, 29.9];
-
-export const firstSecond = 10;
 
 export type Wears = 'none' | 'theme' | 'decoration';
 
@@ -25,76 +29,9 @@ export interface Film {
   readonly body: Uint8Array;
 }
 
-export interface Scenery {
-  readonly background: (t: number) => Bitmap | undefined;
-  readonly paint: (t: number, minute?: number) => Sight;
-  readonly decorate: (t: number, content?: Bitmap, minute?: number) => Bitmap | undefined;
-}
-
-export interface Sight {
-  readonly behind: Bitmap;
-  readonly dressed: Bitmap;
-  readonly bare: Bitmap;
-}
-
 type Values = Uint8Array | Uint8ClampedArray;
-type Frame = Readonly<Record<keyof Sight, Uint16Array>>;
-
-const words = (picture: Bitmap): Uint16Array => new Uint16Array(toRgb565(picture).buffer);
-
-const frameOf = ({ behind, dressed, bare }: Sight): Frame => ({
-  behind: words(behind),
-  dressed: words(dressed),
-  bare: words(bare),
-});
-
 const same = (one: Values, two: Values): boolean =>
   one.length === two.length && Array.prototype.every.call(one, (value, index) => value === two[index]);
-
-export function addedBy(content: Bitmap, scenery: Scenery, t: number, minute?: number): Bitmap | undefined {
-  const [with_, without] = [scenery.decorate(t, content, minute), scenery.decorate(t, undefined, minute)];
-  if (!with_ || !without) return undefined;
-  const mask = maskOf(content);
-  const added = bitmap(content.width, content.height);
-  let count = 0;
-  for (let dot = 0; dot < content.width * content.height; dot += 1) {
-    const at = dot * 4;
-    const color = with_.pixels.subarray(at, at + 4);
-    const [x, y] = [dot % content.width, Math.floor(dot / content.width)];
-    if ((color[3] ?? 0) === 0 || mask.has(x, y)) continue;
-    const isInFilm = color.every((value, channel) => value === without.pixels[at + channel]);
-    if (isInFilm && !isNear(mask, x, y)) continue;
-    added.pixels.set(color, at);
-    count += 1;
-  }
-  return count > 0 ? added : undefined;
-}
-
-export function plainPage(layers: Layers): Uint8Array {
-  const { content, decoration } = layers;
-  const mask = maskOf(content);
-  const page = words(compose(layers));
-  page.forEach((value, dot) => {
-    const isContent = mask.has(dot % content.width, Math.floor(dot / content.width));
-    const isAdded = !isContent && (decoration?.pixels[dot * 4 + 3] ?? 0) > 0;
-    if (isContent) page[dot] = value & ~loose || 1;
-    else page[dot] = isAdded ? value | loose : 0;
-  });
-  return new Uint8Array(page.buffer);
-}
-
-function lettering(): Bitmap {
-  const canvas = new Canvas(columns, rows);
-  canvas.text('12:45', 64, 12, { font: '3xl', color: 'white', align: 'center' });
-  canvas.text('SETTLED', 64, 46, { font: 'md', color: 'white', align: 'center' });
-  return canvas.bitmap;
-}
-
-function lettersEverywhere(): Bitmap {
-  const canvas = new Canvas(columns, rows);
-  for (let y = 1; y < rows; y += 3) for (let x = 1; x < columns; x += 3) canvas.pixel(x, y, 'white');
-  return canvas.bitmap;
-}
 
 function* differs(count: number, look: (index: number) => Values): Generator<undefined, boolean> {
   const first = look(0);
@@ -108,8 +45,8 @@ function* differs(count: number, look: (index: number) => Values): Generator<und
 }
 
 function* trouble(scenery: Scenery): Generator<undefined, string | undefined> {
-  const [letters, everywhere] = [lettering(), lettersEverywhere()];
-  const onLetters = (t: number, minute?: number, page = letters) =>
+  const page = lettering();
+  const onLetters = (t: number, minute?: number) =>
     addedBy(page, scenery, t, minute)?.pixels ?? new Uint8Array();
   for (const [t, some] of [
     [firstSecond + 1.5, minutes],
@@ -121,10 +58,7 @@ function* trouble(scenery: Scenery): Generator<undefined, string | undefined> {
     ];
     for (const look of looks) if (yield* differs(some.length, look)) return 'changes with the minute.';
   }
-  for (const page of [letters, everywhere]) {
-    const look = (index: number) => onLetters(firstSecond + (moments[index] ?? 0), undefined, page);
-    if (yield* differs(moments.length, look)) return 'moves around the letters of a page.';
-  }
+  if (!(yield* fits(scenery))) return 'would look different around the letters of a page.';
   return undefined;
 }
 

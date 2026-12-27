@@ -16,7 +16,7 @@ import {
 } from '@flightdeck/sdk';
 import type { z } from 'zod';
 import { blank, compose, maskOf } from './compositor.ts';
-import { addedBy, firstSecond, plainPage, type Scenery, type Wears } from './film.ts';
+import type { Wears } from './film.ts';
 import { Line } from './line.ts';
 import { activeTheme, fade, idlePicture, plainTheme, themeOfTheDay } from './looks.ts';
 import type { AlertRequest, PluginInstance } from './plugins.ts';
@@ -24,6 +24,7 @@ import { allHold, type DisplayState, type RuleContext } from './rules.ts';
 import type { DisplaySettings, PlaylistEntry } from './settings.ts';
 import type { Watch } from './watch.ts';
 import { messageOf } from './work.ts';
+import { firstSecond, plainPage, type Scenery, undressed } from './worn.ts';
 
 export type ShowingKind = 'turn' | 'alert' | 'asked' | 'idle';
 
@@ -636,6 +637,7 @@ export class Show {
     const backgroundAt = (scene: ReturnType<typeof sceneAt>) =>
       strength > 0 ? layer(spec.background && ((canvas) => spec.background?.(canvas, scene))) : undefined;
     return {
+      strength,
       background: (t) => backgroundAt(sceneAt(t)),
       decorate: (t, content = empty, wanted = minute) => decorationAt(sceneAt(t, wanted), content),
       paint: (t, wanted) => {
@@ -662,17 +664,16 @@ export class Show {
     const isSame = plain?.spec === spec && plain.hour === hour && plain.strength === strength;
     if (isSame && plain.content.pixels.every((value, index) => value === content.pixels[index]))
       return plain.picture;
+    const scenery = this.scenery(spec, active, filmed, strength);
     let background: Bitmap | undefined;
-    let decoration: Bitmap | undefined;
+    let picture: Uint8Array;
     try {
-      const scenery = this.scenery(spec, active, filmed, strength);
       background = scenery.background(firstSecond);
-      decoration = spec.decorate && addedBy(content, scenery, firstSecond);
+      picture = undressed(content, scenery, background);
     } catch (cause) {
       this.fault ??= messageOf(cause);
       return plainPage({ content, background, strength });
     }
-    const picture = plainPage({ content, background, decoration, strength });
     this.plain = { content, spec, hour, strength, picture };
     return picture;
   }

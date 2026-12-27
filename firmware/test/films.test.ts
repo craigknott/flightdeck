@@ -4,14 +4,15 @@ import { fileURLToPath } from 'node:url';
 import { definePlugin, type Plugin, z } from '@flightdeck/sdk';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Engine } from '../../packages/engine/src/engine.ts';
-import { type Film, filmFrames, filmRate, filmRoom, firstSecond } from '../../packages/engine/src/film.ts';
+import { type Film, filmFrames, filmRate, filmRoom } from '../../packages/engine/src/film.ts';
 import { settings } from '../../packages/engine/src/settings.ts';
 import type { PlainPage } from '../../packages/engine/src/show.ts';
 import { openStore } from '../../packages/engine/src/store.ts';
 import { hostPlugin } from '../../packages/engine/src/testing.ts';
+import { asWorn, firstSecond } from '../../packages/engine/src/worn.ts';
 import { pictureBytes } from '../../packages/server/src/wire.ts';
 import holidays from '../../plugins/holidays/index.ts';
-import { type Drawing, FilmBench, filmBody, filmOf, tinyFilm } from './film.ts';
+import { type Drawing, FilmBench, filmBody, filmOf, frameIn, tinyFilm } from './film.ts';
 
 const dots = pictureBytes / 2;
 const now = Date.parse('2026-12-25T18:10:00Z');
@@ -140,8 +141,12 @@ class Studio {
       return { page: page.picture, frame, bare: page.wears === 'decoration' };
     });
     return bench.draw(this.film, drawings).map((drawn, index) => {
-      const { live = drawn, page } = seen[index] ?? {};
-      return { drawn, live, ...difference(drawn, live, page?.picture ?? drawn) };
+      const { live = drawn, page, frame = 0 } = seen[index] ?? {};
+      const worn =
+        page?.wears === 'theme'
+          ? Buffer.from(asWorn(page.picture, frameIn(this.film, frame)).buffer)
+          : undefined;
+      return { drawn, live, worn, ...difference(drawn, live, page?.picture ?? drawn) };
     });
   }
 }
@@ -205,6 +210,8 @@ describe('a theme that the wall keeps', () => {
         return studio.look(frame);
       });
       const full = studio.compare(looks);
+      const foreseen = full.flatMap(({ drawn, worn }) => (worn ? [worn.equals(drawn)] : []));
+      expect(foreseen).toEqual(Array.from({ length: brightness > 50 ? full.length : 0 }, () => true));
       expect(full.length).toBeGreaterThan(chosen.length / 2);
       expect(Math.max(...full.map(({ strange }) => strange))).toBeLessThanOrEqual(dots / 200);
       expect(Math.max(...full.map(({ most }) => most))).toBeLessThanOrEqual(barely);

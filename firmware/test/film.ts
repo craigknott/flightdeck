@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Film } from '../../packages/engine/src/film.ts';
+import type { Frame } from '../../packages/engine/src/worn.ts';
 import { pictureBytes } from '../../packages/server/src/wire.ts';
 import { buildFilmBench } from './build.ts';
 import { runWith, tryWith } from './run.ts';
@@ -38,6 +39,30 @@ export class FilmBench {
   close(): void {
     rmSync(this.folder, { recursive: true, force: true });
   }
+}
+
+export function frameIn(film: Film, frame: number): Frame {
+  const body = Buffer.from(film.body);
+  const table = 4 + pictureBytes;
+  const from = table + 4 * (body.readUInt16LE(2) + 1);
+  const behind = Uint16Array.from({ length: pictureBytes / 2 }, (_, dot) => body.readUInt16LE(4 + dot * 2));
+  const [front, dim] = [new Map<number, number>(), new Map<number, number>()];
+  let at = from + body.readUInt32LE(table + 4 * frame);
+  const end = from + body.readUInt32LE(table + 4 * frame + 4);
+  while (at < end) {
+    const [row = 0, ...counts] = body.subarray(at, at + 4);
+    at += 4;
+    counts.forEach((count, layer) => {
+      for (let index = 0; index < count; index += 1, at += 3) {
+        const [dot, color] = [row * 128 + body.readUInt8(at), body.readUInt16LE(at + 1)];
+        if (layer === 0) behind[dot] = color;
+        else (layer === 1 ? front : dim).set(dot, color);
+      }
+    });
+  }
+  const dressed = behind.map((color, dot) => front.get(dot) ?? color);
+  const bare = behind.map((_, dot) => dim.get(dot) ?? front.get(dot) ?? 0);
+  return { behind, dressed, bare };
 }
 
 export function filmOf(body: Buffer): Film {
