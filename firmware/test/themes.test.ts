@@ -209,26 +209,31 @@ describe('a theme on the wall', () => {
     same(none, scene);
   });
 
-  it('leaves the page that is up in its own theme when the next card comes too late, and moves on after it', () => {
-    const server = new Server();
-    const next = plainPicture(3);
-    const script = stocked()
-      .bytes(0, server.show(scene, snow))
-      .look(6010)
-      .bytes(6010, server.play(weatherCard({ until: start + 6000 }), hearts))
-      .look(6010)
-      .look(7000)
-      .bytes(7100, server.show(next, hearts))
-      .look(7100)
-      .look(7500);
-    const [up, kept, still, fresh, moved] = wall.play(script, true);
-    same(up, draw(snow, scene, up?.frame ?? 0));
-    same(kept, up?.panel);
-    same(still, up?.panel);
-    same(fresh, draw(hearts, next, fresh?.frame ?? 0));
-    same(moved, draw(hearts, next, moved?.frame ?? 0));
-    expect(moved?.frame).not.toBe(fresh?.frame);
-  });
+  it.each([true, false])(
+    'moves on under the page that is up when the next card comes too late, and under the one after it (card: %s)',
+    (isCard) => {
+      const server = new Server();
+      const [next, old] = [plainPicture(3), weatherCard({ until: later, words: 'Before' })];
+      const page = isCard ? cardPage(old, 0) : scene;
+      const script = stocked()
+        .bytes(0, isCard ? server.play(old, snow, 'decoration') : server.show(scene, snow, 'decoration'))
+        .look(6010)
+        .bytes(6010, server.play(weatherCard({ until: start + 6000 }), hearts))
+        .look(6010)
+        .look(7000)
+        .bytes(7100, server.show(next, hearts))
+        .look(7100)
+        .look(7500);
+      const seen = wall.play(script, true);
+      expect(seen).toHaveLength(5);
+      seen.forEach((each, index) => {
+        const { frame } = each;
+        same(each, index < 3 ? draw(snow, page, frame, { bare: true, isCard }) : draw(hearts, next, frame));
+      });
+      expect(seen[2]?.frame).not.toBe(seen[1]?.frame);
+      expect(seen[4]?.frame).not.toBe(seen[3]?.frame);
+    },
+  );
 
   it('does not put on a theme whose message has a wrong tag', () => {
     const server = new Server();
@@ -283,7 +288,7 @@ describe('a theme on the wall', () => {
       const script = stocked().bytes(0, server.said());
       const steps: { page: () => Uint8Array; film: Film | undefined; bare: boolean; isCard: boolean }[] = [];
       let picture = scene;
-      let now = 0;
+      let [now, isLate] = [0, false];
       for (let step = 0; step < 25; step += 1) {
         const film = [snow, hearts, lost, undefined][random(4)];
         const wears = (['theme', 'decoration'] as const)[random(2)] ?? 'theme';
@@ -294,18 +299,26 @@ describe('a theme on the wall', () => {
         const bytes = drawn ? server.play(card, film, wears) : server.show(shown, film, wears);
         for (let at = 0; at < bytes.length;) {
           const piece = 1 + random(random(2) === 0 ? 2048 : 60);
-          now += random(150);
+          now += isLate ? 0 : random(150);
           script.bytes(now, bytes.subarray(at, at + piece));
           at += piece;
         }
         const time = now;
         script.look(now);
-        steps.push({
-          page: () => (drawn ? cardPage(card, time) : shown),
+        const worn = {
           film: film === lost ? undefined : film,
           bare: wears === 'decoration',
           isCard: drawn,
-        });
+        };
+        steps.push({ ...worn, page: () => (drawn ? cardPage(card, time) : shown) });
+        isLate = random(4) === 0;
+        if (!isLate) continue;
+        const came = (now += 20 + random(900));
+        const other = [snow, hearts, undefined][random(3)];
+        script
+          .bytes(now, server.play(weatherCard({ until: start - 5000 }), other))
+          .look((now += random(100)));
+        steps.push({ ...worn, page: () => (drawn ? cardPage(card, came) : shown) });
       }
       const seen = wall.play(script, true);
       expect(seen).toHaveLength(steps.length);

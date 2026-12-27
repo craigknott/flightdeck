@@ -13,7 +13,7 @@
 
 struct Worn {
   uint32_t id = 0;
-  bool bare = false;
+  bool bare = false, drawn = false;
 };
 
 struct Feed {
@@ -32,7 +32,7 @@ struct Feed {
   Card card;
   uint32_t cards = 0;
   bool local = false, gotCard = false;
-  Worn worn, next;
+  Worn worn, next, was;
   bool torn = false;
   uint8_t filmHash[FILM_HASH_BYTES];
   uint32_t filmSize = 0;
@@ -41,13 +41,13 @@ struct Feed {
   explicit Feed(Canvas& c) : canvas(c) {}
   void restart();
   void expect(const uint8_t proof[32], const uint8_t session[KEY_BYTES]);
-  // Takes bytes as they come. Stops after a whole picture so it can be shown; gives back how many bytes it used, or -1 when the stream makes no sense.
+  // Takes bytes as they come. Stops after a time and after a whole picture or card so that it counts for what follows; gives back how many bytes it used, or -1 when the stream makes no sense.
   int take(const uint8_t* data, size_t n);
   void cut();
   void drop() { local = interrupted = gotCard = false; }
+  void refuse() { drop(); worn = was; }
   bool waiting() const { return local && gotCard; }
-  bool replacing() const { return interrupted; }
-  bool painting() const { uint8_t k = awaiting ? heldKind : kind; return k == 'F' || k == 'R'; }
+  bool painting() const { uint8_t k = awaiting ? heldKind : kind ? kind : have ? head[0] : 0; return k == 'F' || k == 'R'; }
 
  private:
   uint8_t head[3], small[136], kind = 0;

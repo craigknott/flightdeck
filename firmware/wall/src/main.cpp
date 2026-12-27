@@ -336,7 +336,7 @@ static Dress* dressed() {
   const Film* film = shelfFind(feed.worn.id);
   if (film != dress.film) { dress.film = film; dress.frame = 0; pace = Pace(); canvas.changed = ~0ull; }
   dress.bare = feed.worn.bare;
-  dress.drawn = feed.local;
+  dress.drawn = feed.worn.drawn;
   if (!film && feed.worn.id) unsureFilms = true;
   if (film && lastWorn != feed.worn.id) { lastWorn = feed.worn.id; storeNote("worn", String(lastWorn, HEX)); }
   return film ? &dress : nullptr;
@@ -357,7 +357,7 @@ static void showServed() {
 }
 
 static void playFilm(uint32_t now) {
-  if (!fromServer || feed.torn || feed.waiting()) return;
+  if (!fromServer || feed.torn) return;
   Dress* over = dressed();
   if (!over || !pace.due(now, over->film->rate)) return;
   over->frame = (over->frame + 1) % over->film->frames;
@@ -430,9 +430,11 @@ static void runLive() {
 
   static uint8_t buf[2048];
   if (server.connected() || server.available()) {
+    if (player.overdue(now)) { dropFeed(); lastTry = 0; return; }
+    if (fromServer || !server.available()) showPage(now, true, false);
     int n = server.available() ? server.read(buf, sizeof buf) : 0;
     if (n > 0) lastData = now;
-    bool pictured = false;
+    bool pictured = false, timed = false;
     uint32_t words = feed.words, cards = feed.cards;
     for (int at = 0; at < n;) {
       uint32_t before = feed.pictures;
@@ -444,9 +446,9 @@ static void runLive() {
         return;
       }
       at += used;
-      if (feed.pictures == before) continue;
-      showServed();
-      pictured = true;
+      if (feed.gotTime) { feed.gotTime = false; timed = true; player.hear(feed.epoch, now); }  // comes every 5 seconds
+      if (feed.pictures != before) { showServed(); pictured = true; }
+      showPage(now, true, false);
     }
     if (feed.cards != cards) pictured = true;
     feed.gotStyle = false;
@@ -458,12 +460,7 @@ static void runLive() {
       if (!startsTold) { startsTold = true; storeNote("why", ""); }
     }
     if (signedIn && feed.proven) { misses = 0; stranger = false; }
-    if (feed.gotTime) player.hear(feed.epoch, now);
-    showPage(now, true, false);
-    if (feed.gotTime) {      // comes every 5 seconds
-      feed.gotTime = false;
-      if (fromServer && serving == saved.server) updateWorks();
-    }
+    if (timed && fromServer && serving == saved.server) updateWorks();
     if (shouldAskAgain(signedIn, askedKey, updateState()) || shouldOfferShelves(signedIn, feed.proven, offeredShelves, updateState(), shelvesReady)) { dropFeed(); lastTry = 0; return; }
     if (feed.gotLight) { feed.gotLight = false; panelLight(feed.light); }
     Command command = nextCommand(feed.gotKey, feed.forget, feed.gotOffer);
@@ -486,7 +483,6 @@ static void runLive() {
       uint8_t unused[KEY_BYTES];
       if (mayEnrol(storeKey(unused), updateState(), serving == saved.server) && storeKeySet(feed.key)) { keepServer(); dropFeed(); lastTry = 0; return; }
     }
-    if (player.overdue(now)) { dropFeed(); lastTry = 0; return; }
     uint32_t left = player.cardLeft(now);
     if (left > 1) lastRoom = now;
     int ms = callTime(left, now - lastRoom);

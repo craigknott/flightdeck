@@ -143,14 +143,16 @@ int Feed::apply(uint8_t k, uint16_t size) {
     if (proven || size != 32 || !sameBytes(small, wanted, 32)) return -1;
     proven = true;
   }
-  if (k == 'T' && size == 8) { epoch = u32(small); zone = (int32_t)u32(small + 4); gotTime = true; }
+  if (k == 'T' && size == 8) { epoch = u32(small); zone = (int32_t)u32(small + 4); gotTime = true; return 1; }
   if (k == 'L' && size == 1) { light = small[0] > 100 ? 100 : small[0]; gotLight = true; }
   if (k == 'C' && size == 1) { style = small[0]; gotStyle = styled = true; }
   if (k == 'P' && size <= sizeof small && readCard(small, size, card)) {
     cards++;
     local = gotCard = true;
     covered = false;
-    worn = next;
+    was = worn;
+    worn = next; worn.drawn = true;
+    return 1;
   }
   if (k == 'D' && proven && size == 5) { next.id = filmId(small); next.bare = small[4] & 1; }
   if (k == 'N' && proven && size == FILM_HASH_BYTES + 4) {

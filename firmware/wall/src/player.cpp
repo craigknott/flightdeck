@@ -42,13 +42,14 @@ Player::View Player::look(uint32_t now, bool linked, bool quiet) {
   if (feed.pictures != pictures) put(PAGE);
   pictures = feed.pictures;
   if (feed.local && !knows) { feed.gotCard = true; put(CLOCK); return AWAY; }
-  uint32_t until = feed.card.until;
-  bool undrawn = feed.gotCard && (feed.local || feed.replacing()), over = knows && epoch(now) >= until;
-  if (undrawn && over && !late) { late = true; lateAt = now; }
-  if (undrawn && !over && feed.replacing()) { ends = expires && ends < until ? ends : until; expires = true; }
-  if (feed.local && (undrawn ? !over : !spent(now, linked))) {
+  if (feed.waiting() && epoch(now) >= feed.card.until) {
+    feed.refuse();
+    if (!late) lateAt = now;
+    late = true;
+  }
+  if (feed.local && (feed.gotCard || !spent(now, linked))) {
     put(PAGE);
-    expires = true; ends = until;
+    expires = true; ends = feed.card.until;
     uint32_t t = local(now), page = feed.card.kind != Card::TIME ? 0 : feed.card.seconds ? t : t / 60;
     if (feed.gotCard || page != drawn) {
       feed.gotCard = false;
@@ -59,8 +60,8 @@ Player::View Player::look(uint32_t now, bool linked, bool quiet) {
     return SERVED;
   }
   bool gone = !feed.painting() && spent(now, linked);
-  if (gone) feed.drop();
   if (!gone && !quiet && (panel != CLOCK || feed.painting())) return SAME;
-  put(CLOCK);
+  if (gone) feed.drop();
+  if (gone || panel != CLOCK) put(CLOCK);
   return AWAY;
 }
