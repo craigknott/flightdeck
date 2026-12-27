@@ -124,7 +124,10 @@ int main(int count, char** words) {
         for (uint32_t left : lefts) std::printf("seek %d %d%d%d %u %d\n", misses, bits >> 2 & 1, bits >> 1 & 1, bits & 1, left, shouldSeek(bits >> 2 & 1, misses, bits >> 1 & 1, bits & 1, left));
       }
     }
-    for (uint32_t left : lefts) std::printf("dial %u %d\ncall %u %d\n", left, mayDial(left), left, mayCall(left));
+    for (uint32_t left : lefts) {
+      std::printf("dial %u %d\n", left, mayDial(left));
+      for (uint32_t held : {0u, 5000u, 5001u}) std::printf("call %u %u %d\n", left, held, callTime(left, held));
+    }
     for (int boot = 0; boot < 3; boot++) {
       for (int bits = 0; bits < 4; bits++) std::printf("again %s %d%d %d\n", names[boot], bits >> 1 & 1, bits & 1, shouldAskAgain(bits >> 1 & 1, bits & 1, static_cast<Boot>(boot)));
     }

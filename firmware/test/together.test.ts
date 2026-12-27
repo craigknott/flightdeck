@@ -390,7 +390,7 @@ async function run(seed: number): Promise<{ fault?: string; cards: number }> {
   };
 
   const known = new Map<string, Mark & { readonly until: number }>();
-  let [cards, behind, before, overdue] = [0, 0, '', 0];
+  let [cards, behind, before, overdue, replacedFrom] = [0, 0, '', 0, 0];
   const judge = (seen: Seen & { readonly gaveUp: boolean }): string | undefined => {
     const now = Date.now();
     if (seen.busy || chip.isBehind) disturb(1001);
@@ -408,7 +408,12 @@ async function run(seed: number): Promise<{ fault?: string; cards: number }> {
     before = panel;
     if (isNew) cards += 1;
     if (isNew && over(card.until) >= 0) return 'draws a card that had ended';
-    const isOverdue = (card && over(card.until) >= patience) || (seen.late && over(ends) >= patience);
+    if (!seen.replacing) replacedFrom = now - behind;
+    const isReplaced = seen.replacing && seen.source === 'server';
+    const isOverdue =
+      (card && over(card.until) >= patience) ||
+      (seen.late && over(ends) >= patience) ||
+      (isReplaced && over(Math.max(ends, replacedFrom)) >= patience);
     overdue = isOverdue ? overdue + 1 : 0;
     if (overdue > 1) return 'keeps a card that ended';
     if (card && now - card.until > 1000 + chip.latency + chip.longestLag + step + patience)

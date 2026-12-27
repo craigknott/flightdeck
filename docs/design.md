@@ -254,12 +254,14 @@ pictures a second. Two pages have one: the digital clock and the weather now. Al
   a page as soon as its plugin has nothing to show on it any more, also when somebody asked for the page.
 - **A card that arrives too late is never drawn.** The page that is up stays for those two seconds, and a wall that
   already shows its own clock keeps it. What counts for the panel is the end of the card on it, not of a newer one that
-  is still waiting. The server does not send a card that ran out to a wall that connects.
+  is still waiting. A picture that follows such a late card has two seconds from the moment that the card came. The server
+  does not send a card that ran out to a wall that connects.
 - **A wall starts nothing that could outlast its card.** One try to connect can keep the wall busy for up to 13 seconds,
   and a search for another server for up to 52. When the card ends sooner than that, the wall first takes it down and
   then tries. A wall that lost the server right before the end of a card can therefore come back up to 13 seconds later.
   A report or a button press that comes up in the last second of a card or during the hand-over goes out once the next page is
-  there, also when what ended is a card that came too late. An update takes the page down before its download starts.
+  there, also when what ended is a card that came too late. When nothing but pages of one second came for five seconds,
+  it goes out anyway, and waits half as long for its answer. An update takes the page down before its download starts.
 - **A new wall waits for the first page that was drawn for it.** The engine says from which moment on it draws for walls
   that know cards. Until then such a wall gets no picture, because the same page may follow as a card.
 - **A card gives way to news.** When the server refuses the wall, says that it is busy, or no longer holds its key, or

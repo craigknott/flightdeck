@@ -33,7 +33,7 @@ static Player player(canvas, feed);
 static WiFiClient server;
 static Mode mode;
 static Why why;
-static uint32_t since, lastData, lastGood, lastWord, lastTry, lastWifi, lastTold, noteAt, noteFor;
+static uint32_t since, lastData, lastGood, lastWord, lastRoom, lastTry, lastWifi, lastTold, noteAt, noteFor;
 static Phone shown = NOBODY;                 // what the setup screen says about a phone
 static bool phoneLeft = false;
 static bool fromServer = false;              // the picture on the wall came from the server
@@ -217,17 +217,17 @@ static bool sign(char* path, size_t room) {
 }
 
 // How the wall is doing: signal, free memory and the least there ever was. On its own connection, because the feed only goes one way.
-static void tellServer() {
+static void tellServer(int ms) {
   char path[SIGNED_MOST];
   snprintf(path, sizeof path, "/alive?id=%06x&rssi=%d&heap=%u&low=%u&blk=%u&ch=%d&rc=%u&dr=%d&up=%u", wallId(), (int)WiFi.RSSI(), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getMaxAllocHeap(), (int)WiFi.channel(), (unsigned)rejoins, (int)reason, (unsigned)(millis() / 1000));
-  if (sign(path, sizeof path)) netGet(serving, path, nullptr, 0, 1000);
+  if (sign(path, sizeof path)) netGet(serving, path, nullptr, 0, ms);
 }
 
-static void tellButton(Press p) {
+static void tellButton(Press p, int ms) {
   if (!signedIn || !feed.proven) return;
   char path[SIGNED_MOST];
   snprintf(path, sizeof path, "/button?id=%06x&e=%d", wallId(), p == DOUBLE_PRESS ? 2 : 1);
-  if (sign(path, sizeof path)) netGet(serving, path, nullptr, 0, 1000);
+  if (sign(path, sizeof path)) netGet(serving, path, nullptr, 0, ms);
 }
 
 static Trouble openFeed(const String& address) {
@@ -259,7 +259,7 @@ static Trouble openFeed(const String& address) {
   signedIn = keyed; counter = 0;
   askedKey = keyed || updateState() == SETTLED;
   if (keyed) { feed.expect(proof, session); memcpy(sessionKey, session, KEY_BYTES); }
-  lastData = lastWord = opened = millis(); lastTold = 0;
+  lastData = lastWord = lastRoom = opened = millis(); lastTold = 0;
   startsTold = false;
   return FINE;
 }
@@ -382,12 +382,14 @@ static void runLive() {
       if (mayEnrol(storeKey(unused), updateState(), serving == saved.server) && storeKeySet(feed.key)) { keepServer(); dropFeed(); lastTry = 0; return; }
     }
     if (player.overdue(now)) { dropFeed(); lastTry = 0; return; }
-    bool calls = mayCall(player.cardLeft(now));
-    if (pressed != NO_PRESS && calls) { tellButton(pressed); pressed = NO_PRESS; return; }
+    uint32_t left = player.cardLeft(now);
+    if (left > 1) lastRoom = now;
+    int ms = callTime(left, now - lastRoom);
+    if (pressed != NO_PRESS && ms) { tellButton(pressed, ms); pressed = NO_PRESS; return; }
     Link link = linkStep(signedIn, feed.proven, now - lastData, now - opened, now - lastWord);
     if (link != LINK_STAYS) { if (link == LINK_UNPROVEN && serving == saved.server) trouble = UNPAIRED; dropFeed(); return; }
     bool due = lastTold ? now - lastTold > 5 * MINUTE : now - opened > 3000;
-    if (calls && mayReport(link, signedIn, feed.proven, !n, due)) { lastTold = now ? now : 1; tellServer(); }
+    if (ms && mayReport(link, signedIn, feed.proven, !n, due)) { lastTold = now ? now : 1; tellServer(ms); }
     if (!n) delay(2);
     return;
   }

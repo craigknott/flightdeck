@@ -17,6 +17,7 @@ export interface Seen {
   readonly source: 'server' | 'wall';
   readonly drawn: boolean;
   readonly late: boolean;
+  readonly replacing: boolean;
   readonly busy: boolean;
   readonly opens: number;
   readonly epoch: number;
