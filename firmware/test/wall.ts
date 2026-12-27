@@ -51,7 +51,7 @@ export class Script {
 
   private add(
     at: number,
-    event: 'O' | 'B' | 'X' | 'N' | 'R' | 'S' | 'H',
+    event: 'O' | 'B' | 'X' | 'N' | 'R' | 'S' | 'H' | 'G',
     bytes: Uint8Array = Buffer.alloc(0),
   ): this {
     const head = Buffer.alloc(9);
@@ -84,6 +84,10 @@ export class Script {
 
   server(at: number, does: Host): this {
     return this.add(at, 'R', Buffer.from([hosts.indexOf(does)]));
+  }
+
+  press(at: number): this {
+    return this.add(at, 'G');
   }
 
   look(at: number): this {

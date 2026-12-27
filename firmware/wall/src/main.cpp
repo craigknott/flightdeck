@@ -122,7 +122,7 @@ static void enterSetup(Why w) {
   stopCarrying();
   server.stop();
   mode = SETUP; why = w; since = lastTry = millis();
-  feed.drop();
+  feed.drop(); player.covered();
   phoneLeft = false;
   WiFi.disconnect();
   panelLight(SETUP_LIGHT);
@@ -357,7 +357,7 @@ static void showServed() {
 }
 
 static void playFilm(uint32_t now) {
-  if (!fromServer || feed.torn) return;
+  if (!fromServer || feed.torn || feed.waiting()) return;
   Dress* over = dressed();
   if (!over || !pace.due(now, over->film->rate)) return;
   over->frame = (over->frame + 1) % over->film->frames;
@@ -388,7 +388,7 @@ static void carryFilm(uint32_t now, uint8_t* buf, size_t room) {
   if (!carrying) {
     if (shelfFind(filmId(feed.filmHash))) { feed.filmSize = 0; return; }
     bool resting = lastLoad && now - lastLoad < MINUTE;
-    if (resting || feed.next.id != feed.worn.id || feed.filmSize > FILM_MOST || !allowance.left) return;
+    if (resting || !mayCall(player.cardLeft(now)) || feed.next.id != feed.worn.id || feed.filmSize > FILM_MOST || !allowance.left) return;
     char path[SIGNED_MOST];
     long length = -1;
     snprintf(path, sizeof path, "/film?id=%06x&f=%08x", wallId(), (unsigned)filmId(feed.filmHash));
@@ -476,7 +476,7 @@ static void runLive() {
         server.stop();
         stopCarrying();
         if (ok) updateInstall(feed.offer, canvas, serving, path);
-        dropFeed(); feed.drop(); lastTry = 0; fromServer = false;
+        dropFeed(); feed.drop(); player.covered(); lastTry = 0; fromServer = false;
         return;
       }
     }
@@ -485,13 +485,14 @@ static void runLive() {
       uint8_t unused[KEY_BYTES];
       if (mayEnrol(storeKey(unused), updateState(), serving == saved.server) && storeKeySet(feed.key)) { keepServer(); dropFeed(); lastTry = 0; return; }
     }
-    if (pressed != NO_PRESS) { tellButton(pressed); pressed = NO_PRESS; }
     if (player.overdue(now)) { dropFeed(); lastTry = 0; return; }
+    bool calls = mayCall(player.cardLeft(now));
+    if (pressed != NO_PRESS && calls) { tellButton(pressed); pressed = NO_PRESS; return; }
     Link link = linkStep(signedIn, feed.proven, now - lastData, now - opened, now - lastWord);
     if (link != LINK_STAYS) { if (link == LINK_UNPROVEN && serving == saved.server) trouble = UNPAIRED; dropFeed(); return; }
     bool news = offeredShelves && (unsureFilms || strcmp(toldFilms, shelfList()));
     bool due = lastTold ? now - lastTold > (news ? 5000 : 5 * MINUTE) : now - opened > 3000;
-    if (mayReport(link, signedIn, feed.proven, !n, due)) { lastTold = now ? now : 1; tellServer(); }
+    if (calls && mayReport(link, signedIn, feed.proven, !n, due)) { lastTold = now ? now : 1; tellServer(); return; }
     if (!n) carryFilm(now, buf, sizeof buf);
     if (!n) delay(2);
     return;

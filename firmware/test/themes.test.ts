@@ -209,6 +209,27 @@ describe('a theme on the wall', () => {
     same(none, scene);
   });
 
+  it('leaves the page that is up in its own theme when the next card comes too late, and moves on after it', () => {
+    const server = new Server();
+    const next = plainPicture(3);
+    const script = stocked()
+      .bytes(0, server.show(scene, snow))
+      .look(6010)
+      .bytes(6010, server.play(weatherCard({ until: start + 6000 }), hearts))
+      .look(6010)
+      .look(7000)
+      .bytes(7100, server.show(next, hearts))
+      .look(7100)
+      .look(7500);
+    const [up, kept, still, fresh, moved] = wall.play(script, true);
+    same(up, draw(snow, scene, up?.frame ?? 0));
+    same(kept, up?.panel);
+    same(still, up?.panel);
+    same(fresh, draw(hearts, next, fresh?.frame ?? 0));
+    same(moved, draw(hearts, next, moved?.frame ?? 0));
+    expect(moved?.frame).not.toBe(fresh?.frame);
+  });
+
   it('does not put on a theme whose message has a wrong tag', () => {
     const server = new Server();
     const lead = server.show(scene, snow);

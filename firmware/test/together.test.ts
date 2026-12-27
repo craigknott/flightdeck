@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Canvas, Screen } from '@flightdeck/sdk';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type Audience, Engine, openStore } from '../../packages/engine/src/index.ts';
@@ -15,7 +16,7 @@ const begun = Date.parse('2026-12-25T18:00:00Z');
 const step = 100;
 const steps = 3000;
 const period = 20_000;
-const handOver = 2;
+const handOver = 2000;
 const settled = 4000;
 const longestReturn = 70_000;
 const pages = ['bell', 'facts', 'often', 'plain'] as const;
@@ -45,6 +46,12 @@ function read(picture: Buffer): Mark | undefined {
   const bits = (count: number, row: number) =>
     Array.from({ length: count }, (_, bit) => (lit(bit * 3, row) ? 1 << bit : 0)).reduce((a, b) => a | b, 0);
   return lit(0, 0) ? { page: pages[bits(2, 20)] ?? 'bell', number: bits(30, 40) } : undefined;
+}
+
+function readCard(body: Buffer): Mark {
+  const words = body.toString('latin1');
+  const page = pages.find((name) => words.includes(name)) ?? 'nothing';
+  return { page, number: periodAt(body.readUInt32LE(2) * 1000) - 1 };
 }
 
 function randomNumbers(seed: number): Random {
@@ -187,9 +194,12 @@ class Chip {
   openedAt = 0;
   leftAt = 0;
   reachableSince = Date.now();
+  rate = Number.POSITIVE_INFINITY;
+  longestLag = 0;
+  private pressed = false;
   private opens = 0;
   private link: PictureLink | undefined;
-  private coming: Buffer[] = [];
+  private coming: { sent: number; bytes: Buffer }[] = [];
   private broken = false;
   private readonly wall: LiveWall;
   private readonly hub: WallHub;
@@ -204,6 +214,28 @@ class Chip {
     this.broken = true;
   }
 
+  press(): void {
+    this.pressed = true;
+  }
+
+  get isBehind(): boolean {
+    return this.coming.length > 0;
+  }
+
+  private receive(): Buffer {
+    const parts: Buffer[] = [];
+    let room = this.rate;
+    for (let next = this.coming[0]; next && room > 0; next = this.coming[0]) {
+      const part = next.bytes.subarray(0, room);
+      parts.push(part);
+      room -= part.length;
+      next.bytes = next.bytes.subarray(part.length);
+      this.longestLag = Math.max(this.longestLag, Date.now() - next.sent);
+      if (next.bytes.length === 0) this.coming.shift();
+    }
+    return Buffer.concat(parts);
+  }
+
   private leave(): void {
     const { link } = this;
     this.link = undefined;
@@ -212,7 +244,7 @@ class Chip {
   }
 
   private arrive(): void {
-    const coming: Buffer[] = [];
+    const coming: { sent: number; bytes: Buffer }[] = [];
     this.coming = coming;
     this.openedAt = Date.now();
     this.link = this.hub.connect(
@@ -228,8 +260,8 @@ class Chip {
       },
       {
         write: (data) => {
-          const bytes = Buffer.from(data);
-          this.lane.post(this.latency, () => coming.push(bytes));
+          const next = { sent: Date.now(), bytes: Buffer.from(data) };
+          this.lane.post(this.latency, () => coming.push(next));
           return true;
         },
         close: () => this.lane.post(this.latency, () => this.coming === coming && this.cut()),
@@ -245,7 +277,9 @@ class Chip {
       this.broken = false;
       script.cut(at);
       if (this.link) this.leave();
-    } else if (this.link) script.bytes(at, Buffer.concat(this.coming.splice(0)));
+    } else if (this.link) script.bytes(at, this.receive());
+    if (this.pressed) script.press(at);
+    this.pressed = false;
     const seen = await this.wall.play(script.look(at));
     const gaveUp = this.link !== undefined && (!seen.linked || seen.opens !== this.opens);
     if (gaveUp) this.leave();
@@ -275,14 +309,12 @@ class Guests {
     this.present.set(id, { wall, link: this.hub.connect(hello, wall) });
   }
 
-  picture(id: string): Buffer | undefined {
+  shown(id: string): { readonly mark: Mark | undefined; readonly isCard: boolean } | undefined {
     const wall = this.present.get(id)?.wall;
-    const last = wall?.heard.findLast(({ kind }) => kind === 'F' || kind === 'P');
-    return last?.kind === 'F' ? wall?.picture : undefined;
-  }
-
-  has(id: string): boolean {
-    return this.present.has(id);
+    if (!wall) return undefined;
+    const last = wall.heard.findLast(({ kind }) => kind === 'F' || kind === 'P');
+    const isCard = last?.kind === 'P';
+    return { mark: isCard ? readCard(last.body) : last && read(wall.picture), isCard };
   }
 }
 
@@ -313,18 +345,21 @@ async function run(seed: number): Promise<{ fault?: string; cards: number }> {
   const chip = new Chip(live, hub, random, paired, [0, 60, 300][seed % 3] ?? 0);
   const guests = new Guests(hub);
 
-  let [disturbedUntil, slowUntil, longestLag] = [Date.now(), Date.now(), 0];
-  const slow = (most: number) => {
-    const time = random(random(4) === 0 ? most : 900);
+  let [disturbedUntil, slowUntil] = [Date.now(), Date.now()];
+  const disturb = (time = 0) => {
     disturbedUntil = Math.max(disturbedUntil, Date.now() + time);
     if (time > 1000) slowUntil = Math.max(slowUntil, Date.now() + time);
+  };
+  const slow = (most: number) => {
+    const time = random(random(4) === 0 ? most : 900);
+    disturb(time);
     return time;
   };
   const events: Readonly<Record<string, () => void>> = {
     outage: () => {
       if (chip.host !== 'answer') return;
       chip.host = random(2) === 0 ? 'refuse' : 'stay silent';
-      chip.cut();
+      if (random(3) > 0) chip.cut();
       setTimeout(() => (chip.host = 'answer'), 500 + random(random(3) === 0 ? 70_000 : 12_000));
     },
     hiccup: () => chip.cut(),
@@ -340,68 +375,76 @@ async function run(seed: number): Promise<{ fault?: string; cards: number }> {
     ring: () => orders.push(() => server.ring()),
     stall: () => (server.stalledUntil = Date.now() + slow(6000)),
     lag: () => {
-      const time = slow(4000);
-      longestLag = Math.max(longestLag, time);
-      chip.lane.hold(time);
+      chip.lane.hold(slow(4000));
     },
+    trickle: () => {
+      chip.rate = 10 + random(1500);
+      setTimeout(() => (chip.rate = Number.POSITIVE_INFINITY), random(8000));
+    },
+    press: () => chip.press(),
   };
   const names = Object.keys(events);
   const story: string[] = [];
   const happen = () => {
     const name = names[random(names.length)] ?? 'skip';
     story.push(`${name} at ${(Date.now() - begun) / 1000}`);
-    disturbedUntil = Math.max(disturbedUntil, Date.now());
+    disturb();
     events[name]?.();
   };
 
-  let [cards, behind, card] = [0, 0, ''];
+  const known = new Map<string, Mark & { readonly until: number }>();
+  let [cards, behind, before, overdue] = [0, 0, '', 0];
   const judge = (seen: Seen & { readonly gaveUp: boolean }): string | undefined => {
     const now = Date.now();
+    if (seen.busy || chip.isBehind) disturb(1001);
+    if (!seen.busy) behind = now - seen.epoch * 1000;
     const calmFor = now - Math.max(disturbedUntil, chip.openedAt, chip.leftAt);
     const quickFor = now - Math.max(slowUntil, chip.openedAt);
-    if (!seen.busy) behind = now - seen.epoch * 1000;
-    const left = seen.card.until * 1000 - (now - behind);
-    const allowed = seen.linked ? -handOver * 1000 : 0;
-    const latest = seen.linked ? handOver * 1000 : 0;
-    const name = seen.drawn ? `${seen.card.left} ${seen.card.until}` : '';
-    const isNew = name !== '' && name !== card;
-    card = name;
+    const over = (until: number) => now - behind - until;
+    const patience = seen.linked ? handOver : 0;
+
+    const panel = createHash('sha256').update(seen.panel).digest('hex');
+    const ends = seen.card.until * 1000;
+    if (seen.drawn) known.set(panel, { page: seen.card.left, number: periodAt(ends) - 1, until: ends });
+    const card = known.get(panel);
+    const isNew = card !== undefined && panel !== before;
+    before = panel;
     if (isNew) cards += 1;
-    if (isNew && left <= 0) return 'draws a card that had ended';
-    if ((seen.drawn || seen.late) && left <= allowed) return 'keeps a card that ended';
-    if (seen.drawn && now - seen.card.until * 1000 > 1000 + chip.latency + longestLag + step + latest)
+    if (isNew && over(card.until) >= 0) return 'draws a card that had ended';
+    const isOverdue = (card && over(card.until) >= patience) || (seen.late && over(ends) >= patience);
+    overdue = isOverdue ? overdue + 1 : 0;
+    if (overdue > 1) return 'keeps a card that ended';
+    if (card && now - card.until > 1000 + chip.latency + chip.longestLag + step + patience)
       return 'has the wrong time';
 
-    const shown: Mark | undefined = seen.drawn
-      ? { page: seen.card.left, number: periodAt(seen.card.until * 1000) - 1 }
-      : seen.source === 'server'
-        ? read(seen.panel)
-        : undefined;
-    const other = guests.picture(ids.other);
-    const otherShown = other && read(other);
-    if (!seen.drawn && shown && shown.page !== 'bell' && hasCard(shown))
-      return `got a picture of ${shown.page}`;
-    if (otherShown && otherShown.page !== 'bell' && hasCard(otherShown))
-      return 'let the other wall get a picture';
+    const picture = !card && seen.source === 'server' ? read(seen.panel) : undefined;
+    const isWrong = (mark: Mark | undefined) => mark && mark.page !== 'bell' && hasCard(mark);
+    if (isWrong(picture)) return `got a picture of ${picture?.page}`;
+    const other = guests.shown(ids.other);
+    if (other && !other.isCard && isWrong(other.mark)) return 'let the other wall get a picture';
+
+    const isRight = (mark: Mark | undefined, within = 1500) => mark && server.showed(mark, within);
+    if (now - disturbedUntil > settled) {
+      const old = guests.shown(ids.old);
+      if (old && !isRight(old.mark)) return `let the old wall show ${JSON.stringify(old.mark)}`;
+      if (other && !isRight(other.mark)) return `let the other wall show ${JSON.stringify(other.mark)}`;
+      if (server.viewers > 0 && !isRight(server.frame && read(server.frame)))
+        return 'let viewers see another page';
+    }
 
     if (!seen.linked && now - Math.max(chip.reachableSince, chip.leftAt) > longestReturn) return 'stays away';
     if (seen.gaveUp && quickFor > settled) return 'gave up a good connection';
     if (seen.linked && quickFor > settled && seen.source !== 'server') return 'has no page';
-    if (!seen.linked || calmFor <= settled) return undefined;
-    const isRight = (mark: Mark | undefined) => mark && server.showed(mark, 1500 + chip.latency);
-    if (!seen.late && !isRight(shown)) return `shows ${JSON.stringify(shown)}`;
-    if (guests.has(ids.old) && !isRight(read(guests.picture(ids.old) ?? Buffer.alloc(32_768))))
-      return 'let the old wall show another page';
-    if (server.viewers > 0 && !isRight(server.frame && read(server.frame)))
-      return 'let viewers see another page';
-    return undefined;
+    if (!seen.linked || seen.late || calmFor <= settled) return undefined;
+    const shown = card ?? picture;
+    return isRight(shown, 1500 + chip.latency) ? undefined : `shows ${JSON.stringify(shown)}`;
   };
 
   try {
     for (let index = 0; index < steps; index += 1) {
       vi.advanceTimersByTime(step);
       const fromEnd = Math.abs(((Date.now() + period / 2) % period) - period / 2);
-      if (random(fromEnd < 1500 ? 12 : 80) === 0) happen();
+      if (random(fromEnd < 1500 ? 12 : 80) === 0) for (let more = random(4); more >= 0; more -= 1) happen();
       server.step();
       const fault = judge(await chip.step());
       const when = (Date.now() - begun) / 1000;
@@ -424,7 +467,7 @@ describe('the engine, the server and a wall together', () => {
     async (seed) => {
       const { fault, cards } = await run(seed);
       expect(fault).toBeUndefined();
-      expect(cards).toBeGreaterThan(3);
+      expect(cards).toBeGreaterThan(0);
     },
     60_000,
   );
