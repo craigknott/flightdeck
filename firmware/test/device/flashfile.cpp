@@ -7,6 +7,7 @@
 #include <map>
 #include "hash.h"
 #include "bench.h"
+#include "cellar.h"
 
 namespace flash {
 
@@ -322,6 +323,7 @@ esp_err_t esp_ota_mark_app_invalid_rollback_and_reboot() {
 
 const esp_partition_t* esp_partition_find_first(esp_partition_type_t type, esp_partition_subtype_t subtype, const char*) {
   if (type == ESP_PARTITION_TYPE_DATA && subtype == ESP_PARTITION_SUBTYPE_DATA_OTA) return &records;
+  if (type == ESP_PARTITION_TYPE_DATA && subtype == ESP_PARTITION_SUBTYPE_DATA_SPIFFS) return cellar::partition();
   if (type != ESP_PARTITION_TYPE_APP) return nullptr;
   if (subtype == ESP_PARTITION_SUBTYPE_APP_OTA_0) return &apps[0];
   return subtype == ESP_PARTITION_SUBTYPE_APP_OTA_1 ? &apps[1] : nullptr;

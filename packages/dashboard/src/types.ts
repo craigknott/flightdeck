@@ -77,6 +77,8 @@ export interface WallInfo {
   readonly rejoins: number | null;
   readonly dropReason: number | null;
   readonly uptime: number | null;
+  readonly slowest: number | null;
+  readonly theme: 'stored' | 'streamed' | null;
   readonly starts: string | null;
   readonly update: string | null;
   readonly pictures: number;

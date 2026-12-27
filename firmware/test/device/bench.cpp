@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <map>
 #include "hash.h"
+#include "cellar.h"
 #include "flashfile.h"
 #include "screens.h"
 
@@ -270,6 +271,7 @@ int main(int count, char** words) {
   if (mode == "screen") return draw(count, words);
   if (count < 3) return 2;
   flash::open(words[2]);
+  cellar::open(std::string(words[2]) + ".films");
   if (mode == "keep") return keep(count, words);
   if (mode == "dump") { dump(); return 0; }
   if (mode == "boot") {

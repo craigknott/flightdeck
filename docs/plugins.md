@@ -282,8 +282,12 @@ wall.theme('harvest-moon', {
 });
 ```
 
-- A page that a wall [draws itself](design.md#cards) takes only the `palette`. `background` and `decorate` are
-  for pages that are sent as pictures.
+- A wall with a key can [keep a theme](design.md#stored-themes) and draw it itself. For that, a theme must look right
+  as a loop of 30 seconds, look the same for a whole hour, and leave what it puts on letters in place, as settled
+  snow does. It may use `t` for movement, `now` only for the hour or the day, and few enough moving dots to fit in 764 KB.
+  The log says when a theme does not qualify. It still works: the server then sends the finished pictures.
+- A page that a wall [draws itself](design.md#cards) gets the `palette`, and the theme around it when the wall keeps
+  that theme. Nothing settles on its letters, because the server does not know where the wall draws them.
 - `background` is drawn behind the page. The engine dims it and clears a dark edge around letters. Dark, calm, and nearly
   still works best.
 - `decorate` is drawn on top, but never over the page's own pixels. `content.has(x, y)` tells where they are, so snow can

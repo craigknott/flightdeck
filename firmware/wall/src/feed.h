@@ -8,7 +8,13 @@
 #include <stddef.h>
 #include "canvas.h"
 #include "card.h"
+#include "film.h"
 #include "sign.h"
+
+struct Worn {
+  uint32_t id = 0;
+  bool bare = false;
+};
 
 struct Feed {
   Canvas& canvas;
@@ -26,6 +32,11 @@ struct Feed {
   Card card;
   uint32_t cards = 0;
   bool local = false, gotCard = false;
+  Worn worn, next;
+  bool torn = false;
+  uint8_t filmHash[FILM_HASH_BYTES];
+  uint32_t filmSize = 0;
+  bool gotFilm = false;
 
   explicit Feed(Canvas& c) : canvas(c) {}
   void restart();

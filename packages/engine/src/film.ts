@@ -1,0 +1,189 @@
+import { createHash } from 'node:crypto';
+import { type Bitmap, bitmap, Canvas, toRgb565 } from '@flightdeck/canvas';
+import { maskOf } from './compositor.ts';
+
+export const filmRate = 12;
+export const filmFrames = 30 * filmRate;
+export const filmRoom = 764 * 1024;
+
+const version = 1;
+const seam = filmRate;
+const firstSecond = 10;
+const [columns, rows] = [128, 64];
+const dots = columns * rows;
+const tooBig = `is too big to keep on a wall.`;
+
+export type Wears = 'none' | 'theme' | 'decoration';
+
+export interface Film {
+  readonly id: string;
+  readonly sha256: string;
+  readonly body: Uint8Array;
+}
+
+export interface Scenery {
+  readonly paint: (t: number, minute?: number) => { readonly behind: Bitmap; readonly dressed: Bitmap };
+  readonly decorate: (t: number, content?: Bitmap) => Bitmap | undefined;
+}
+
+interface Frame {
+  readonly behind: Uint16Array;
+  readonly dressed: Uint16Array;
+}
+
+const words = (picture: Bitmap): Uint16Array => new Uint16Array(toRgb565(picture).buffer);
+
+const same = (one: Uint16Array, two: Uint16Array): boolean =>
+  one.every((value, index) => value === two[index]);
+
+export function addedBy(content: Bitmap, scenery: Scenery, t: number): Bitmap | undefined {
+  const [with_, without] = [scenery.decorate(t, content), scenery.decorate(t)];
+  if (!with_ || !without) return undefined;
+  const mask = maskOf(content);
+  const added = bitmap(content.width, content.height);
+  let count = 0;
+  for (let dot = 0; dot < content.width * content.height; dot += 1) {
+    const at = dot * 4;
+    const color = with_.pixels.subarray(at, at + 4);
+    if ((color[3] ?? 0) === 0 || mask.has(dot % content.width, Math.floor(dot / content.width))) continue;
+    if (color.every((value, channel) => value === without.pixels[at + channel])) continue;
+    added.pixels.set(color, at);
+    count += 1;
+  }
+  return count > 0 ? added : undefined;
+}
+
+export function plainPage(content: Bitmap, added?: Bitmap): Uint8Array {
+  const { width, height } = content;
+  const mask = maskOf(content);
+  const page = toRgb565(content);
+  const extra = added && toRgb565(added);
+  for (let dot = 0; dot < width * height; dot += 1) {
+    const at = dot * 2;
+    const isContent = mask.has(dot % width, Math.floor(dot / width));
+    const isExtra = !isContent && (added?.pixels[dot * 4 + 3] ?? 0) > 0;
+    if (isExtra) page.set(extra?.subarray(at, at + 2) ?? [], at);
+    if (!isContent && !isExtra) page.fill(0, at, at + 2);
+    else if (page[at] === 0 && page[at + 1] === 0) page[at] = 1;
+  }
+  return page;
+}
+
+function lettering(): Bitmap {
+  const canvas = new Canvas(columns, rows);
+  canvas.text('12:45', 64, 12, { font: '3xl', color: 'white', align: 'center' });
+  canvas.text('SETTLED', 64, 46, { font: 'md', color: 'white', align: 'center' });
+  return canvas.bitmap;
+}
+
+const placesOf = (added: Bitmap | undefined): string =>
+  added
+    ? Array.from({ length: dots }, (_, dot) => ((added.pixels[dot * 4 + 3] ?? 0) > 0 ? '1' : '0')).join('')
+    : '';
+
+function* trouble(scenery: Scenery): Generator<undefined, string | undefined> {
+  for (const t of [firstSecond + 1.5, firstSecond + 17.25]) {
+    const [early, late] = [scenery.paint(t, 0), scenery.paint(t, 59)];
+    yield;
+    if (!same(words(early.dressed), words(late.dressed))) return 'changes with the minute.';
+  }
+  const page = lettering();
+  let first: string | undefined;
+  for (let part = 0; part < 6; part += 1) {
+    const places = placesOf(addedBy(page, scenery, firstSecond + part * 4.6));
+    yield;
+    if (first !== undefined && places !== first) return 'moves around the letters of a page.';
+    first = places;
+  }
+  return undefined;
+}
+
+function commonest(values: Uint16Array): number {
+  const seen = new Map<number, number>();
+  let best = values[0] ?? 0;
+  for (const value of values) {
+    const count = (seen.get(value) ?? 0) + 1;
+    seen.set(value, count);
+    if (count > (seen.get(best) ?? 0)) best = value;
+  }
+  return best;
+}
+
+const turnOf = (dot: number) => (Math.imul(dot + 1, 2_654_435_761) >>> 16) % seam;
+
+function* framesOf(scenery: Scenery): Generator<undefined, Frame[]> {
+  const frames: Frame[] = [];
+  for (let index = 0; index < filmFrames; index += 1) {
+    const t = firstSecond + index / filmRate;
+    const { behind, dressed } = scenery.paint(t);
+    const frame = { behind: words(behind), dressed: words(dressed) };
+    const step = index - (filmFrames - seam);
+    if (step >= 0) {
+      yield;
+      const before = scenery.paint(t - filmFrames / filmRate);
+      const [early, earlyDressed] = [words(before.behind), words(before.dressed)];
+      for (let dot = 0; dot < dots; dot += 1) {
+        if (turnOf(dot) > step) continue;
+        frame.behind[dot] = early[dot] ?? 0;
+        frame.dressed[dot] = earlyDressed[dot] ?? 0;
+      }
+    }
+    frames.push(frame);
+    yield;
+  }
+  return frames;
+}
+
+function* stillOf(frames: readonly Frame[]): Generator<undefined, Uint16Array> {
+  const still = new Uint16Array(dots);
+  const values = new Uint16Array(frames.length);
+  for (let dot = 0; dot < dots; dot += 1) {
+    frames.forEach(({ behind }, index) => {
+      values[index] = behind[dot] ?? 0;
+    });
+    still[dot] = values.every((value) => value === values[0]) ? (values[0] ?? 0) : commonest(values);
+    if (dot % columns === columns - 1) yield;
+  }
+  return still;
+}
+
+function packFrame({ behind, dressed }: Frame, still: Uint16Array): number[] {
+  const packed: number[] = [];
+  for (let row = 0; row < rows; row += 1) {
+    const [back, front]: [number[], number[]] = [[], []];
+    for (let column = 0; column < columns; column += 1) {
+      const dot = row * columns + column;
+      const [under, over] = [behind[dot] ?? 0, dressed[dot] ?? 0];
+      if (under !== still[dot]) back.push(column, under & 255, under >> 8);
+      if (over !== under) front.push(column, over & 255, over >> 8);
+    }
+    if (back.length + front.length > 0)
+      packed.push(row, back.length / 3, front.length / 3, ...back, ...front);
+  }
+  return packed;
+}
+
+export function* makeFilm(scenery: Scenery): Generator<undefined, Film | string> {
+  const reason = yield* trouble(scenery);
+  if (reason !== undefined) return reason;
+  const frames = yield* framesOf(scenery);
+  const still = yield* stillOf(frames);
+  const head = Buffer.alloc(4 + dots * 2 + (frames.length + 1) * 4);
+  head.writeUInt8(version, 0);
+  head.writeUInt8(filmRate, 1);
+  head.writeUInt16LE(frames.length, 2);
+  still.forEach((value, dot) => head.writeUInt16LE(value, 4 + dot * 2));
+  const packed: Buffer[] = [];
+  let size = 0;
+  for (const [index, frame] of frames.entries()) {
+    const bytes = Buffer.from(packFrame(frame, still));
+    packed.push(bytes);
+    size += bytes.length;
+    head.writeUInt32LE(size, 4 + dots * 2 + (index + 1) * 4);
+    if (head.length + size > filmRoom) return tooBig;
+    yield;
+  }
+  const body = Buffer.concat([head, ...packed]);
+  const sha256 = createHash('sha256').update(body).digest('hex');
+  return { id: sha256.slice(0, 8), sha256, body };
+}

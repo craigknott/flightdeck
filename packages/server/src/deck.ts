@@ -347,6 +347,10 @@ export class Deck extends EventEmitter<DeckEvents> {
       this.lastFrame = undefined;
       this.hub.showCard(card);
     });
+    this.host.on('film', (film) => this.hub.setFilm(film));
+    this.host.on('page', (page) => {
+      if (page.picture.length === pictureBytes) this.hub.showPage(page);
+    });
     this.host.on('frame', (frame) => {
       this.lastFrame = frame;
       if (frame.length === pictureBytes) this.hub.show(frame);
@@ -454,7 +458,8 @@ export class Deck extends EventEmitter<DeckEvents> {
   }
 
   liveFrame(): Uint8Array | undefined {
-    return this.host.audience.pictures || !this.onCard ? this.lastFrame : undefined;
+    const { pictures, cards, films } = this.host.audience;
+    return pictures || (!this.onCard && (cards || !films?.worn)) ? this.lastFrame : undefined;
   }
 
   async picture(): Promise<Uint8Array> {
@@ -733,12 +738,13 @@ export class Deck extends EventEmitter<DeckEvents> {
   }
 
   private syncAudience(): void {
-    const { cards, pictures: streaming } = this.hub.audience;
+    const { cards, films, pictures: streaming } = this.hub.audience;
     const pictures = streaming || this.viewers > 0;
     const before = this.host.audience;
-    if (before.cards === cards && before.pictures === pictures) return;
-    if (pictures && !before.pictures && this.onCard) this.lastFrame = undefined;
-    this.host.setAudience({ cards, pictures });
+    const isSame = before.cards === cards && before.pictures === pictures;
+    if (isSame && before.films?.worn === films?.worn) return;
+    if (this.liveFrame() === undefined) this.lastFrame = undefined;
+    this.host.setAudience({ cards, pictures, films });
   }
 
   private syncLight(state: EngineState): void {

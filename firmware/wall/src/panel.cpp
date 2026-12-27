@@ -24,16 +24,20 @@ bool panelStart() {
   return panel->begin();
 }
 
-void panelShow(Canvas& c) {
+void panelShow(Canvas& c, Dress* dress) {
   if (!c.changed) return;
   waiting[0] |= c.changed; waiting[1] |= c.changed;
   c.changed = 0;
   // the panel finishes the picture it is on before it switches; don't draw into it until then
   while (millis() - flipped < 12) delay(1);
-  for (int y = 0; y < H; y++) if (waiting[back] >> y & 1) for (int x = 0; x < W; x++) {
-    uint16_t p = c.px[y][x];
-    uint8_t r = p >> 11, g = p >> 5 & 63, b = p & 31;
-    panel->drawPixelRGB888(x, y, r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2);
+  if (dress) dress->open(c);
+  for (int y = 0; y < H; y++) if (waiting[back] >> y & 1) {
+    const uint16_t* line = dress ? dress->row(y) : c.px[y];
+    for (int x = 0; x < W; x++) {
+      uint16_t p = line[x];
+      uint8_t r = p >> 11, g = p >> 5 & 63, b = p & 31;
+      panel->drawPixelRGB888(x, y, r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2);
+    }
   }
   waiting[back] = 0;
   panel->flipDMABuffer();

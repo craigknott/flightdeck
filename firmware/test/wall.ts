@@ -20,6 +20,8 @@ export interface Seen {
   readonly proven: boolean;
   readonly credits: number;
   readonly asked: string;
+  readonly films: string;
+  readonly frame: number;
   readonly card: {
     readonly kind: number;
     readonly until: number;
@@ -39,7 +41,11 @@ export interface Seen {
 export class Script {
   readonly parts: Buffer[] = [];
 
-  private add(at: number, event: 'O' | 'B' | 'X' | 'N' | 'S', bytes: Uint8Array = Buffer.alloc(0)): this {
+  private add(
+    at: number,
+    event: 'O' | 'B' | 'X' | 'N' | 'S' | 'H',
+    bytes: Uint8Array = Buffer.alloc(0),
+  ): this {
     const head = Buffer.alloc(9);
     head.writeUInt32LE(at, 0);
     head.write(event, 4, 'latin1');
@@ -62,6 +68,10 @@ export class Script {
 
   wifi(at: number, near: boolean): this {
     return this.add(at, 'N', Buffer.from([near ? 1 : 0]));
+  }
+
+  hold(at: number, film: Uint8Array): this {
+    return this.add(at, 'H', film);
   }
 
   look(at: number): this {

@@ -380,6 +380,20 @@ export function WallsView({ walls, firmware, onWallsChanged, onRefresh, onError 
                         <span className="wall-stat-val">{wall.cards}</span>
                       </div>
                     )}
+                    {wall.theme !== null && (
+                      <div>
+                        <span className="wall-stat-label">Theme</span>
+                        <span className="wall-stat-val">
+                          {wall.theme === 'stored' ? 'Kept on the wall' : 'Sent as pictures'}
+                        </span>
+                      </div>
+                    )}
+                    {wall.theme === 'stored' && wall.slowest !== null && (
+                      <div>
+                        <span className="wall-stat-label">Slowest theme picture</span>
+                        <span className="wall-stat-val">{`${wall.slowest} ms`}</span>
+                      </div>
+                    )}
                     <div>
                       <span className="wall-stat-label">Bytes sent</span>
                       <span className="wall-stat-val">{formatBytes(wall.bytes)}</span>

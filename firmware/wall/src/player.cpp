@@ -25,6 +25,7 @@ Player::View Player::look(uint32_t now, bool quiet) {
     feed.gotCard = false;
     drawn = page;
     drawCard(canvas, feed.card, t);
+    feed.torn = false;
   }
   return SERVED;
 }

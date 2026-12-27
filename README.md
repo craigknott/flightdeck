@@ -86,14 +86,15 @@ For `docker-compose.yml`, `systemd`, `launchd`, Tailscale, password resets, and 
 ## Hardware
 
 - **Display:** FlightWall Mini / Huidu HD-WF2 (`esp32-s3-devkitc-1`, 8 MB flash, `dio`, no PSRAM, 128×64 HUB75 panel)
-- **Wall firmware:** Thin MIT firmware 0.3.0 in `firmware/wall`, based on
+- **Wall firmware:** Thin MIT firmware 0.4.0 in `firmware/wall`, based on
   [pbarcio/flightwall-mini](https://github.com/pbarcio/flightwall-mini) v0.1.7. It adds zero-config discovery, a
   signing key for each wall, button presses, packed pictures, an offline clock, and
-  [cards](docs/design.md#cards), pages that the wall draws itself. Walls on the unmodified upstream firmware keep
-  working and can update over Wi-Fi.
+  [cards](docs/design.md#cards), pages that the wall draws itself, and
+  [stored themes](docs/design.md#stored-themes). Walls on the unmodified upstream firmware keep working and can
+  update over Wi-Fi.
 - **Ports:**
-  - `8770` — Plain HTTP/1.0 raw binary wall stream (`/healthz`, `/alive`, `/wall`, `/firmware.bin`, `/challenge`,
-    `/button`; private LAN IPs only, no proxy/tunnel headers, no chunked encoding, `Connection: close`), announced on
+  - `8770` — Plain HTTP/1.0 raw binary wall stream (`/healthz`, `/alive`, `/wall`, `/film`, `/firmware.bin`,
+    `/challenge`, `/button`; private LAN IPs only, no proxy/tunnel headers, no chunked encoding, `Connection: close`), announced on
     the LAN as `_flightdeck._tcp`
   - `8771` — Authenticated dashboard UI, REST API, live RGB565 WebSocket (`/api/live`), and token-gated webhooks
     (`/hooks/:plugin/:action`)

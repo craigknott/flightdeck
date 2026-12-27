@@ -8,9 +8,9 @@ Nayuki, also MIT.
 Left out from upstream: `builder/`, `build.sh`, and `usb.sh`, because they need Linux and Docker. The scripts in
 [`..`](..) replace them.
 
-## What Flightdeck changed (version 0.3.0)
+## What Flightdeck changed (version 0.4.0)
 
-Unchanged: `panel.cpp`, `panel.h` (pinout and HUB75 timing), `canvas.*`, `font.h`, `trial.h`, `lib/`, `platformio.ini`,
+Unchanged: the pinout and HUB75 timing in `panel.cpp`, `canvas.*`, `font.h`, `trial.h`, `lib/`, `platformio.ini`,
 and `version.py`.
 
 | File | Change |
@@ -18,6 +18,9 @@ and `version.py`.
 | `feed.*` | Packed pictures (`R`), clock style (`C`), server proof (`A`), key (`K`), sealed commands (`S`), a checked tag after every message of a signed stream (`M`), cards (`P`); a card gives way to a picture, and comes back when the link breaks before the picture is whole; all state starts again with each connection |
 | `card.*` | New. Reads a card and draws it |
 | `player.*` | New. Keeps the time, also when the chip's timer starts over, and decides whether a card, a picture, or the wall's own clock is on |
+| `film.*` | New. Checks a stored theme, and lays one picture of it behind and around a page, row by row |
+| `shelf.*` | New. Two places of 768 KB for themes in the flash partition `spiffs`, which nothing else uses. A theme counts only once all of it is there and its hash and form are right |
+| `panel.*` | Draws a page with or without a theme around it |
 | `sign.*`, `sha.cpp` | New. HMAC-SHA256 over mbedTLS's SHA-256, also piece by piece for the stream tags; request signing, connection keys, and the hash of a downloaded update, which fails as a whole when any step of it fails |
 | `rules.h` | New. What the wall decides about keys, updates, found servers, and when to close a link or report on it, apart from the chip so that it can be tested |
 | `discovery.*`, `net.*` | New. One mDNS question and its answer, and small HTTP requests next to the stream. Not named `mdns.h`, which the chip's own software already has |
@@ -46,6 +49,33 @@ It uses the same frame as the other messages: the letter, a length of 2 bytes, a
 
 The wall ignores a card that breaks any of these rules. A server sends `P` only to a wall with
 `card` in its `caps`.
+
+## The messages `N` and `D`
+
+A **film** is a theme that the wall keeps: a loop of pictures, made by the server. Its id is the first 4 bytes of its
+SHA-256. A server sends both messages only to a wall with `film` in its `caps`, and the wall takes them only on a
+signed stream.
+
+| Message | Bytes | Meaning |
+|---|---|---|
+| `N` | 0 to 31 | SHA-256 of the film that the wall should fetch from `/film` |
+| | 32 to 35 | Its size |
+| `D` | 0 to 3 | The film around the next page, or zeros for none |
+| | 4 | Bit 0: leave its background out, for a dim display |
+
+`D` takes effect together with the next `F`, `R`, or `P`, so a page never shows with the wrong theme.
+
+## A film
+
+| Part | Bytes | Meaning |
+|---|---|---|
+| Head | 4 | Version `1`, pictures a second (1 to 30), number of pictures (2 bytes, 1 to 1000) |
+| Still | 16,384 | The background that most pictures share, RGB565, row by row |
+| Table | 4 for each picture, and 4 more | Where each picture starts after the table, and where the last one ends |
+| Pictures | | Rows from top to bottom. Each has its number, how many background dots differ, how many decoration dots there are, and then those dots: column and colour (3 bytes), from left to right |
+
+The wall draws dots of the background dimmed next to the page and hides them under it. It leaves out a decoration dot on
+the page or next to it. In a page with a theme, the colour `0` means "nothing here" and `1` means black.
 
 ## Upstream
 

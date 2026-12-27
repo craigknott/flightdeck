@@ -21,6 +21,7 @@ export interface WallServerOptions {
 const lingerMs = 2000;
 const integerPattern = /^-?\d+$/;
 const startsPattern = /^[0-9a-fA-F]{0,24}$/;
+const filmsPattern = /^(?:[0-9a-f]{8}(?:,[0-9a-f]{8})?)?$/;
 const versionPattern = /^[0-9A-Za-z._-]{1,32}$/;
 
 function reply(
@@ -39,6 +40,16 @@ function reply(
     ...extraHeaders,
   });
   res.end(payload);
+}
+
+function sendFile(res: ServerResponse, bytes: Uint8Array): void {
+  res.writeHead(200, {
+    'Content-Type': 'application/octet-stream',
+    'Content-Length': String(bytes.length),
+    'Cache-Control': 'no-store',
+    Connection: 'close',
+  });
+  res.end(bytes);
 }
 
 function parseIntParam(raw: string | null, min: number, max: number): number | null {
@@ -63,6 +74,11 @@ function parseCaps(raw: string | null): WallCap[] {
   return wallCaps.filter((cap) => named.includes(cap));
 }
 
+function parseFilms(raw: string | null): string[] | undefined {
+  if (raw === null || !filmsPattern.test(raw)) return undefined;
+  return raw.split(',').filter(Boolean);
+}
+
 const hasSignature = (target: string): boolean => target.includes('&sig=');
 
 const paramsOf = (target: string): URLSearchParams =>
@@ -78,6 +94,8 @@ function reportOf(params: URLSearchParams): WallReport {
     rejoins: parseIntParam(params.get('rc'), 0, 4_294_967_295),
     dropReason: parseIntParam(params.get('dr'), 0, 255),
     uptime: parseIntParam(params.get('up'), 0, 4_294_967_295),
+    slowest: parseIntParam(params.get('slow'), 0, 60_000),
+    films: parseFilms(params.get('film')),
   };
 }
 
@@ -146,9 +164,10 @@ function handleStream(
     },
   };
 
+  const films = parseFilms(params.get('film')) ?? [];
   const hello = { id, address, version, signal, heap, starts };
   const link = hub.connect(
-    caps.length > 0 || entry ? { ...hello, caps, ...(entry ? { keys: entry.keys } : {}) } : hello,
+    caps.length > 0 || entry ? { ...hello, caps, ...(entry ? { keys: entry.keys, films } : {}) } : hello,
     pipe,
   );
   if (!link) {
@@ -292,6 +311,19 @@ function answer(
     return;
   }
 
+  if (url.pathname === '/film') {
+    const parsedId = wallId.safeParse(url.searchParams.get('id') ?? '');
+    const signed = parsedId.success ? hub.signedBy(parsedId.data, target) : undefined;
+    if (!parsedId.success || signed === undefined) {
+      reply(res, 401, 'unauthorized');
+      return;
+    }
+    const body = hub.filmFor(parsedId.data, paramsOf(signed).get('f') ?? '');
+    if (body) sendFile(res, body);
+    else reply(res, 404, 'not found');
+    return;
+  }
+
   if (url.pathname === '/firmware.bin') {
     let expected: FirmwareOffer | undefined;
     if (hasSignature(target)) {
@@ -320,13 +352,7 @@ function answer(
       reply(res, 409, 'firmware changed');
       return;
     }
-    res.writeHead(200, {
-      'Content-Type': 'application/octet-stream',
-      'Content-Length': String(bundle.bytes.length),
-      'Cache-Control': 'no-store',
-      Connection: 'close',
-    });
-    res.end(bundle.bytes);
+    sendFile(res, bundle.bytes);
     return;
   }
 

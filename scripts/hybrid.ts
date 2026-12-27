@@ -2,10 +2,17 @@ import { parseArgs } from 'node:util';
 import { Engine } from '../packages/engine/src/engine.ts';
 import type { Requester } from '../packages/engine/src/network.ts';
 import { settings } from '../packages/engine/src/settings.ts';
+import type { Film, Wears } from '../packages/engine/src/film.ts';
 import type { Audience } from '../packages/engine/src/show.ts';
 import { openStore } from '../packages/engine/src/store.ts';
 import { PictureLink } from '../packages/server/src/link.ts';
-import { cardMessage, lightMessage, timeMessage } from '../packages/server/src/wire.ts';
+import {
+  cardMessage,
+  dressMessage,
+  filmMessage,
+  lightMessage,
+  timeMessage,
+} from '../packages/server/src/wire.ts';
 import { loadPlugin } from './pictures.ts';
 
 const { values } = parseArgs({
@@ -79,10 +86,22 @@ async function play(audience: Audience, length = minutes) {
     now: () => now,
   });
   const link = new PictureLink({ write: () => true, close: () => undefined }, { gap: 0, packed: true });
+  let film: Film | undefined;
+  let loads = 0;
+  engine.on('film', (next) => {
+    film = next ?? undefined;
+    if (!film) return;
+    link.tell('film', filmMessage(film));
+    loads += film.body.length;
+  });
+  const dress = (wears: Wears) => (audience.films ? dressMessage(film, wears) : undefined);
   engine.on('card', (card) => {
     if (!card) return;
     link.tell('time', timeMessage(now, 'America/Chicago'));
-    link.play([cardMessage(card)]);
+    link.play([cardMessage(card)], dress(card.wears ?? 'none'));
+  });
+  engine.on('page', (page) => {
+    link.show(page.picture, dress(page.wears));
   });
   engine.on('frame', (frame) => {
     link.show(frame);
@@ -112,6 +131,8 @@ async function play(audience: Audience, length = minutes) {
     if (frame === 0) link.tell('light', lightMessage(70));
     if (frame % 60 === 0) link.tell('time', timeMessage(now, 'America/Chicago'));
     const drawn = engine.tick();
+    if (audience.films) engine.shoot(Number.POSITIVE_INFINITY);
+    if (frame === 0 && film) engine.setAudience({ pictures: false, cards: false, films: { worn: true } });
     const screen = engine.state().showing.screen ?? '';
     bytes[screen] = (bytes[screen] ?? 0) + link.bytes - before;
     if (drawn) draws[screen] = (draws[screen] ?? 0) + 1;
@@ -120,36 +141,52 @@ async function play(audience: Audience, length = minutes) {
   const { pictures, cards, bytes: total } = link;
   link.end();
   await engine.stop();
-  return { total, pictures, cards, bytes, draws, cpu: (user + system) / 1000 };
+  return { total: total + loads, loads, pictures, cards, bytes, draws, cpu: (user + system) / 1000 };
 }
 
 const everything = { pictures: true, cards: false };
 const cardsFirst = { pictures: false, cards: true };
-await play(everything, 1);
-await play(cardsFirst, 1);
+const stored = { pictures: false, cards: true, films: { worn: false } };
+for (const audience of [everything, cardsFirst, stored]) await play(audience, 1);
 const streamed = await play(everything);
 const hybrid = await play(cardsFirst);
+const kept = await play(stored);
 const sum = (list: Readonly<Record<string, number>>) =>
   Object.values(list).reduce((all, one) => all + one, 0);
-const row = (name: string, before: number, after: number) => ({
+const change = (before: number, after: number) =>
+  before === 0 ? '' : `${((after / before - 1) * 100).toFixed(2)}%`;
+const row = (name: string, before: number, cards: number, themes: number) => ({
   measure: name,
   streamed: Math.round(before),
-  hybrid: Math.round(after),
-  change: before === 0 ? '' : `${((after / before - 1) * 100).toFixed(2)}%`,
+  cards: Math.round(cards),
+  'cards change': change(before, cards),
+  'cards and stored theme': Math.round(themes),
+  'both change': change(before, themes),
 });
 
 console.log(`${minutes} minutes, theme ${values.theme}, pages ${screens.join(', ')}`);
 console.table([
-  row('bytes to the wall', streamed.total, hybrid.total),
+  row('bytes to the wall', streamed.total, hybrid.total, kept.total),
+  row('  bytes, stored theme', 0, 0, kept.loads),
   ...screens.map((screen) =>
-    row(`  bytes, ${screen}`, streamed.bytes[screen] ?? 0, hybrid.bytes[screen] ?? 0),
+    row(
+      `  bytes, ${screen}`,
+      streamed.bytes[screen] ?? 0,
+      hybrid.bytes[screen] ?? 0,
+      kept.bytes[screen] ?? 0,
+    ),
   ),
-  row('pages drawn by the server', sum(streamed.draws), sum(hybrid.draws)),
+  row('pages drawn by the server', sum(streamed.draws), sum(hybrid.draws), sum(kept.draws)),
   ...screens.map((screen) =>
-    row(`  drawn, ${screen}`, streamed.draws[screen] ?? 0, hybrid.draws[screen] ?? 0),
+    row(
+      `  drawn, ${screen}`,
+      streamed.draws[screen] ?? 0,
+      hybrid.draws[screen] ?? 0,
+      kept.draws[screen] ?? 0,
+    ),
   ),
-  row('pictures sent', streamed.pictures, hybrid.pictures),
-  row('cards sent', streamed.cards, hybrid.cards),
-  row('server CPU, ms', streamed.cpu, hybrid.cpu),
+  row('pictures sent', streamed.pictures, hybrid.pictures, kept.pictures),
+  row('cards sent', streamed.cards, hybrid.cards, kept.cards),
+  row('server CPU, ms', streamed.cpu, hybrid.cpu, kept.cpu),
 ]);
 process.exit(0);
