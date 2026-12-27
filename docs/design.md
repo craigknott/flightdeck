@@ -252,10 +252,10 @@ pictures a second. Two pages have one: the digital clock and the weather now. Al
   when to take it down. A wall with a connection therefore gives the next page two seconds before it shows its own clock.
   When a picture is still on its way after that, the wall gives it up and connects again. The server ends the turn of such
   a page as soon as its plugin has nothing to show on it any more, also when somebody asked for the page.
-- **A card that arrives too late is never drawn.** The page that is up stays for those two seconds, and a wall that
-  already shows its own clock keeps it. What counts for the panel is the end of the card on it, not of a newer one that
-  is still waiting. A picture that follows such a late card has two seconds from the moment that the card came. The server
-  does not send a card that ran out to a wall that connects.
+- **A card that arrives too late is never drawn.** It says that the page on the panel is old, so the next page has two
+  full seconds from the moment that the card came, and then the wall shows its own clock. When the page on the panel is a
+  card that ends sooner, its own two seconds count. A wall that already shows its own clock keeps it and waits for the
+  next page as long as that takes. The server does not send a card that ran out to a wall that connects.
 - **A wall starts nothing that could outlast its card.** One try to connect can keep the wall busy for up to 13 seconds,
   and a search for another server for up to 52. When the card ends sooner than that, the wall first takes it down and
   then tries. A wall that lost the server right before the end of a card can therefore come back up to 13 seconds later.
@@ -350,6 +350,8 @@ One command, `pnpm verify`, runs everything that CI runs:
   that stalls, a card with and without its server, and the watchdog, on a clock that the test moves;
 - a test that plays scripted streams to the same main loop in one process, with and without a key: cards and pictures
   that alternate, a link that breaks in the middle of a message, and weeks without a server;
+- a test that puts every kind of page on that wall, then sends every kind of next card and picture early, on time, late,
+  or never, and compares what is on the panel with the rule for the change between two pages;
 - a test that runs the real engine, the real wall server's hub, and the wall's main loop together, one tenth of a second
   at a time, while links break, servers fall silent, messages come late, other walls and viewers come and go, and people
   ask for pages. No wall may show a card past its end or a picture of a page that it draws itself, and a wall with a

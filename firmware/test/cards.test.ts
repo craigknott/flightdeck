@@ -404,6 +404,30 @@ describe('cards on the wall', () => {
     }
   });
 
+  it('lets a clock go on while it waits for the next page', () => {
+    const clock = clockCard({ until: start + 6000, seconds: true });
+    const script = new Script()
+      .open(0)
+      .bytes(0, Buffer.concat([timeMessage(start, zone), cardMessage(clock)]));
+    const [before, ...after] = wall.play(script.look(5000).look(6000).look(7000).look(7990).look(8000));
+    const running = [6000, 7000].map((at) => alone(clockCard({ until: later, seconds: true }), at));
+    expect(before?.panel.equals(alone(clock, 5000))).toBe(true);
+    expect(after.map(({ source }) => source)).toEqual(['server', 'server', 'server', 'wall']);
+    expect(after.slice(0, 2).map(({ panel }, index) => panel.equals(running[index] ?? panel))).toEqual([
+      true,
+      true,
+    ]);
+  });
+
+  it('lets its own clock go on while a server is there that sends no page', () => {
+    const lead = Buffer.concat([timeMessage(start, zone), cardMessage(weatherCard({ until: start + 6000 }))]);
+    const script = new Script().open(0).bytes(0, lead);
+    for (let at = 5000; at <= 75_000; at += 5000) script.bytes(at, timeMessage(start + at, zone)).look(at);
+    const seen = wall.play(script).slice(1);
+    expect(seen.every(({ source, linked, opens }) => source === 'wall' && linked && opens === 1)).toBe(true);
+    expect(new Set(seen.map(({ panel }) => panel.toString('latin1'))).size).toBe(2);
+  });
+
   it('takes a card down on its last second once the link is gone', () => {
     const lead = Buffer.concat([timeMessage(start, zone), cardMessage(weatherCard({ until: start + 6000 }))]);
     const script = () => new Script().open(0).bytes(0, lead);
@@ -431,9 +455,9 @@ describe('cards on the wall', () => {
   });
 
   it.each([
-    ['a picture', whole(plainPicture(7))],
-    ['a card', cardMessage(weatherCard({ until: start + 6000, words: 'Before' }))],
-  ])('keeps %s up when the next card arrives right after its end, for two seconds at most', (_what, page) => {
+    ['a picture', whole(plainPicture(7)), 8010],
+    ['a card', cardMessage(weatherCard({ until: start + 6000, words: 'Before' })), 8000],
+  ])('keeps %s up when the next card arrives right after its end, for two seconds', (_what, page, goes) => {
     const next = cardMessage(weatherCard({ until: start + 6000, words: 'Late' }));
     const late = () =>
       new Script()
@@ -447,7 +471,11 @@ describe('cards on the wall', () => {
     expect([up, kept, after].map((seen) => seen?.source)).toEqual(['server', 'server', 'server']);
     expect(kept?.panel.equals(up?.panel ?? Buffer.alloc(0))).toBe(true);
     expect(after?.panel.equals(alone(replaced, 7000))).toBe(true);
-    const [, , last, gone] = wall.play(late().look(7990).look(8000));
+    const [, , last, gone] = wall.play(
+      late()
+        .look(goes - 10)
+        .look(goes),
+    );
     expect(last?.panel.equals(up?.panel ?? Buffer.alloc(0))).toBe(true);
     expect(gone?.source).toBe('wall');
     const [, , cut] = wall.play(late().cut(6020).look(6020));
@@ -546,7 +574,7 @@ describe('cards on the wall', () => {
       .bytes(0, Buffer.concat([timeMessage(start, zone), whole(plainPicture(7))]))
       .server(1000, 'stay silent')
       .bytes(2010, cardMessage(weatherCard({ until: start + 2000 })));
-    const seen = wall.play(script.look(3100).look(3990).look(4000));
+    const seen = wall.play(script.look(3100).look(4000).look(4010));
     expect(seen.map(({ source }) => source)).toEqual(['server', 'server', 'wall']);
   });
 
@@ -572,11 +600,10 @@ describe('cards on the wall', () => {
             .look(2010)
             .bytes(2010 + pause, half);
         else script.bytes(2010, Buffer.concat([late, half])).look(2010);
-        script.look(3100).look(3990).look(4000).look(4010).server(4010, 'answer');
+        script.look(3100).look(4000).look(4010).look(4020).server(4020, 'answer');
         const seen = wall.play(script.look(20_000).look(24_000), paired);
         expect(seen.slice(0, 5).map(({ source }) => source)).toEqual([
-          ...Array.from({ length: 4 - 1 }, () => 'server'),
-          'server',
+          ...Array.from({ length: 4 }, () => 'server'),
           'wall',
         ]);
         expect(seen[2]?.panel.equals(plainPicture(7))).toBe(true);

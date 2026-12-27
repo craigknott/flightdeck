@@ -163,6 +163,10 @@ int main(int count, char** words) {
   while (std::fread(head, 1, sizeof head, stdin) == sizeof head) {
     std::string bytes(number(head + 5), '\0');
     if (bytes.size() && std::fread(&bytes[0], 1, bytes.size(), stdin) != bytes.size()) return 2;
+    while (head[4] == 'W' && static_cast<int32_t>(number(head) - clockNow) > 10) {
+      clockNow += 10;
+      loop();
+    }
     bool busy = stuck = stuck && static_cast<int32_t>(number(head) - clockNow) < 0;
     if (!busy) clockNow = number(head);
     switch (head[4]) {

@@ -50,7 +50,7 @@ export class Script {
 
   private add(
     at: number,
-    event: 'O' | 'B' | 'X' | 'N' | 'R' | 'S' | 'G',
+    event: 'O' | 'B' | 'X' | 'N' | 'R' | 'S' | 'G' | 'W',
     bytes: Uint8Array = Buffer.alloc(0),
   ): this {
     const head = Buffer.alloc(9);
@@ -83,6 +83,10 @@ export class Script {
 
   press(at: number): this {
     return this.add(at, 'G');
+  }
+
+  walk(to: number): this {
+    return this.add(to, 'W');
   }
 
   look(at: number): this {
