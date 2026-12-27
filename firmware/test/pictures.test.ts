@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -27,6 +26,7 @@ import {
   timeMessage,
 } from '../../packages/server/src/wire.ts';
 import { buildLegacyPictureReader, buildPictureReader } from './build.ts';
+import { runWith } from './run.ts';
 
 let folder = '';
 const programs = { current: '', legacy: '' };
@@ -87,11 +87,8 @@ function readByTheWall(
   const keys = locked
     ? [locked.proof, locked.session].map((bytes) => Buffer.from(bytes).toString('hex'))
     : [];
-  const text = execFileSync(programs[program], [out, String(seed), ...keys], {
-    input: Buffer.concat(input),
-    encoding: 'utf8',
-    env: { ...process.env, ...(shaFailAt === undefined ? {} : { SHA_FAIL_AT: String(shaFailAt) }) },
-  });
+  const env = shaFailAt === undefined ? {} : { SHA_FAIL_AT: String(shaFailAt) };
+  const text = runWith(Buffer.concat(input), programs[program], [out, String(seed), ...keys], env).toString();
   const raw = readFileSync(out);
   rmSync(out);
   const shown = Array.from({ length: raw.length / pictureBytes }, (_, index) =>
@@ -115,11 +112,8 @@ function readRangeByTheWall(
     return [size, session];
   });
   const keys = [locked.proof, locked.session].map((bytes) => Buffer.from(bytes).toString('hex'));
-  const text = execFileSync(programs.current, [out, String(seed), ...keys], {
-    input: Buffer.concat(input),
-    encoding: 'utf8',
-    env: { ...process.env, SHA_FAIL_RANGE: `${start}:${end}` },
-  });
+  const env = { SHA_FAIL_RANGE: `${start}:${end}` };
+  const text = runWith(Buffer.concat(input), programs.current, [out, String(seed), ...keys], env).toString();
   const raw = readFileSync(out);
   rmSync(out);
   const shown = Array.from({ length: raw.length / pictureBytes }, (_, index) =>

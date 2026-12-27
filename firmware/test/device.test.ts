@@ -13,12 +13,15 @@ import { pairingPicture, WallHub } from '../../packages/server/src/hub.ts';
 import { buildReply, parseQuery } from '../../packages/server/src/mdns.ts';
 import { createWallServer } from '../../packages/server/src/wall-server.ts';
 import {
+  cardMessage,
   keyMessage,
   lightMessage,
   offerMessage,
   pictureBytes,
   pictureMessage,
+  timeMessage,
 } from '../../packages/server/src/wire.ts';
+import { clockCard, weatherCard } from '../../packages/server/test/support/wall.ts';
 import {
   buildDevice,
   chipHeaderList,
@@ -28,6 +31,7 @@ import {
   wallVersion,
 } from './build.ts';
 import { awayScreen, flashOf, keep, settleBench, startUp, until, Wall, Wires } from './device.ts';
+import { Script, VirtualWall } from './wall.ts';
 
 const id = 'a1b2c3';
 const settled = wallVersion();
@@ -185,6 +189,14 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
         },
       },
     });
+    const shown = vi.spyOn(hub, 'show');
+    let asked = false;
+    hub.on('changed', () => {
+      const page = asked || !hub.audience.cards ? undefined : shown.mock.lastCall?.[0];
+      asked = hub.audience.cards;
+      hub.answer(hub.audience);
+      if (page) hub.show(page);
+    });
     hub.start();
     closers.push(() => {
       hub.stop();
@@ -305,7 +317,7 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     await pass(wall, 3 * second);
     const pending = first(home);
     expect(pending).toMatchObject({ id, approved: false, version: settled });
-    expect(pending?.caps).toEqual(['rle', 'state', 'btn', 'hmac']);
+    expect(pending?.caps).toEqual(['rle', 'state', 'btn', 'hmac', 'card']);
     expect(wall.state.panel).toBe(sum(pairingPicture(pending?.number ?? '')));
     expect(flash().kept).not.toHaveProperty('key');
     expect(home.book.size).toBe(0);
@@ -347,6 +359,244 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     expect(wall.left).toBeUndefined();
   });
 
+  describe('with a page that it draws itself', () => {
+    let scripted: VirtualWall;
+    beforeAll(() => {
+      scripted = new VirtualWall();
+    }, 60_000);
+    afterAll(() => scripted.close());
+
+    const page = (life: number) =>
+      clockCard({ until: clock + life, seconds: false, weekday: 'THURSDAY', date: 'JAN 1' });
+    const drawn = (card: ReturnType<typeof clockCard>, at: number) => {
+      const script = new Script().open(0).bytes(0, timeMessage(at, 'America/Chicago'));
+      return sum(scripted.play(script.bytes(0, cardMessage(card)).look(0))[0]?.panel ?? Buffer.alloc(0));
+    };
+
+    it('keeps the clock right over a signed link and without the server, until the page runs out', async () => {
+      paired(home, home.address);
+      const card = page(10 * minute);
+      home.hub.showCard(card);
+      const wall = await boot(true);
+      await pass(wall, 3 * second);
+      expect(first(home)).toMatchObject({ secured: true, connected: true, cards: 1, pictures: 0 });
+      expect(wall.state).toMatchObject({ panel: drawn(card, clock), light: 70 });
+
+      const shows = wall.shown.length;
+      await pass(wall, 2 * minute);
+      expect(wall.shown).toHaveLength(shows + 2);
+      expect(wall.state.panel).toBe(drawn(card, clock));
+      expect(first(home)).toMatchObject({ cards: 1, pictures: 0 });
+
+      home.hub.showCard(null);
+      home.hub.show(green);
+      await until(() => first(home)?.pictures === 1, 'for the picture to leave the server');
+      await pass(wall, second);
+      expect(wall.state.panel).toBe(sum(green));
+      home.hub.showCard(card);
+      await until(() => first(home)?.cards === 2, 'for the page to leave the server');
+      await pass(wall, second);
+      expect(wall.state.panel).toBe(drawn(card, clock));
+
+      wall.order(`cut ${home.address} refused`);
+      home.hub.stop();
+      await pass(wall, 3 * minute);
+      expect(first(home)).toMatchObject({ connected: false });
+      expect(wall.state.panel).toBe(drawn(card, clock));
+      await pass(wall, 5 * minute);
+      expect(wall.state.panel).not.toBe(drawn(card, clock));
+      expect(wall.left).toBeUndefined();
+    });
+
+    it.each([
+      ['plain', false],
+      ['signed', true],
+    ])('takes the page down on time while its server is silent (%s link)', async (_link, isSigned) => {
+      if (isSigned) paired(home, home.address);
+      else {
+        plain();
+        home.access.approveWall(id, 'Office', null);
+      }
+      for (const left of [1300, 7900, 9100, 33_100, 36_100]) {
+        const card = page(40 * second - (clock % second));
+        home.hub.showCard(card);
+        const wall = await boot(true);
+        await pass(wall, 3 * second, 100);
+        const shown = drawn(card, clock);
+        expect(wall.state.panel).toBe(shown);
+        const ends = card.card.until;
+        await pass(wall, ends - clock - left, 100);
+        wall.order(`cut ${home.address} silent`);
+        home.hub.stop();
+        await pass(wall, left - 200, 100);
+        expect([left, wall.state.panel]).toEqual([left, drawn(card, clock)]);
+        await pass(wall, 1300, 100);
+        expect([left, wall.state.panel === shown]).toEqual([left, false]);
+        wall.order(`cut ${home.address} none`);
+        home.hub.start();
+        home.hub.showCard(page(10 * minute));
+        await pass(wall, 20 * second);
+        expect(first(home)).toMatchObject({ connected: true });
+        await wall.off();
+      }
+    });
+
+    it('takes the page down before it fetches an update, also when that download never starts', async () => {
+      paired(home, home.address);
+      offer(home, newer, 0x5a);
+      const card = page(20 * second - (clock % second));
+      home.hub.showCard(card);
+      const wall = await boot(true);
+      await pass(wall, 5 * second);
+      const shown = drawn(card, clock);
+      expect(wall.state.panel).toBe(shown);
+      wall.order(`cut ${home.address} silent`);
+      home.access.changeWall(id, { update: newer });
+      await pass(wall, 500, 100);
+      expect(wall.said.filter((line) => line.startsWith('update'))).toEqual([
+        `update: ${settled} to ${newer}`,
+      ]);
+      expect(wall.state.panel).not.toBe(shown);
+      await pass(wall, 30 * second);
+      expect(wall.state.panel).not.toBe(shown);
+    });
+
+    it('takes the page down on time when somebody presses the button at its end and nobody answers', async () => {
+      paired(home, home.address);
+      const lasts = async (pressed?: number) => {
+        const card = weatherCard({ until: clock + 20 * second - (clock % second) });
+        home.hub.showCard(card);
+        const wall = await boot(true);
+        await pass(wall, 5 * second, 100);
+        const shown = drawn(card, clock);
+        const ends = card.card.until;
+        wall.order(`cut ${home.address} silent`);
+        if (pressed !== undefined) {
+          await pass(wall, ends + pressed - clock, 100);
+          wall.order('button down');
+          await pass(wall, 100, 100);
+          wall.order('button up');
+        }
+        while (wall.state.panel === shown) await pass(wall, 100, 100);
+        await wall.off();
+        return clock - ends;
+      };
+      const usual = await lasts();
+      expect(usual).toBeGreaterThan(1900);
+      expect(usual).toBeLessThan(3100);
+      for (let pressed = -3000; pressed < 1900; pressed += 300)
+        expect([pressed, await lasts(pressed)]).toEqual([pressed, usual]);
+    });
+
+    it('takes the page down on time when its first report is due at the end and nobody answers', async () => {
+      paired(home, home.address);
+      const lasts = async (later: number, isSilent: boolean) => {
+        clock += second - (clock % second) + later;
+        const wall = await boot(true);
+        while (first(home)?.connected !== true) await pass(wall, 100, 100);
+        const ends = Math.ceil((clock + 1200) / second) * second;
+        const card = weatherCard({ until: ends });
+        home.hub.showCard(card);
+        await pass(wall, 300, 100);
+        const shown = drawn(card, ends - second);
+        expect(wall.state.panel).toBe(shown);
+        if (isSilent) wall.order(`cut ${home.address} silent`);
+        while (wall.state.panel === shown) await pass(wall, 100, 100);
+        const lasted = clock - ends;
+        await wall.off();
+        await until(() => first(home)?.connected === false, 'for the server to miss the wall');
+        return lasted;
+      };
+      for (let later = 0; later < second; later += 200)
+        expect([later, await lasts(later, true)]).toEqual([later, await lasts(later, false)]);
+    });
+
+    it('tells about a press at the end of the page once the next page is there', async () => {
+      paired(home, home.address);
+      const presses: number[] = [];
+      home.hub.on('button', (_wall, count) => presses.push(count));
+      const card = page(20 * second - (clock % second));
+      home.hub.showCard(card);
+      const wall = await boot(true);
+      await pass(wall, 5 * second, 100);
+      await pass(wall, card.card.until - 900 - clock, 100);
+      await press(wall, 1);
+      await pass(wall, 1200, 100);
+      expect(presses).toEqual([]);
+      const next = weatherCard({ until: clock + 10 * minute });
+      home.hub.showCard(next);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      while (presses.length === 0 && clock < card.card.until + 2 * second) await pass(wall, 100, 100);
+      expect(presses).toEqual([1]);
+      expect(wall.state.panel).toBe(drawn(next, clock));
+      expect(clock).toBeLessThan(card.card.until + 2 * second);
+    });
+
+    it.each(['answers', 'says nothing'])(
+      'reports, tells about a press, and shows no page too long while each lasts one second and the server %s',
+      async (does) => {
+        paired(home, home.address);
+        const presses: number[] = [];
+        home.hub.on('button', (_wall, count) => presses.push(count));
+        clock += second - (clock % second);
+        const wall = await boot(true);
+        if (does === 'says nothing') {
+          home.hub.showCard(page(minute));
+          await pass(wall, second, 100);
+          wall.order(`cut ${home.address} silent`);
+        }
+        const ends = new Map<string, number>();
+        const longest: number[] = [];
+        for (let turn = 0; turn < 25; turn += 1) {
+          const until = clock - (clock % second) + second;
+          const card = weatherCard({ until, words: `Turn ${turn}` });
+          home.hub.showCard(card);
+          await new Promise((resolve) => setTimeout(resolve, 80));
+          ends.set(drawn(card, clock), until);
+          if (turn === 3) wall.order('button down');
+          for (let step = 0; step < 10; step += 1) {
+            await pass(wall, 100, 100);
+            if (turn === 3 && step === 1) wall.order('button up');
+            if (turn > 2) longest.push(clock - (ends.get(wall.state.panel) ?? 0));
+          }
+        }
+        expect(Math.max(...longest)).toBeLessThanOrEqual(3 * second);
+        expect(streams()).toHaveLength(1);
+        if (does === 'says nothing') return;
+        expect(presses).toEqual([1]);
+        expect(wires.paths()).toContain('/alive 200');
+      },
+    );
+
+    it('gives the page up to say that the server no longer knows the wall', async () => {
+      paired(home, home.address);
+      const card = page(60 * minute);
+      home.hub.showCard(card);
+      const wall = await boot(true);
+      await pass(wall, 3 * second);
+      expect(wall.state.panel).toBe(drawn(card, clock));
+      home.book.clear();
+      home.hub.stop();
+      await pass(wall, 8 * second);
+      expect(wall.state.panel).toBe(drawn(card, clock));
+      await pass(wall, 10 * second);
+      expect(wires.paths().at(-1)).toBe('/challenge 404');
+      expect(wall.state.panel).not.toBe(drawn(card, clock));
+    });
+
+    it('keeps new firmware that only ever drew such a page', async () => {
+      await install();
+      home.hub.showCard(page(60 * minute));
+      const wall = await boot();
+      await pass(wall, 295 * second);
+      expect(first(home)).toMatchObject({ version: newer, pictures: 0, cards: 1 });
+      expect(flash().records[1]).toMatchObject({ state: 'pending', slot: 1 });
+      await pass(wall, 15 * second);
+      expect(flash().records[1]).toMatchObject({ state: 'valid', slot: 1 });
+      expect(wall.left).toBeUndefined();
+    });
+  });
+
   it('shows nothing from a server that answers at the saved address without proof of the key', async () => {
     const bytes = image(0x33);
     const fake = await pretender(
@@ -383,7 +633,7 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
   it('installs an update from its saved server, keeps it after five minutes of hearing that server, and takes a key only then', async () => {
     const bytes = await install();
     expect(wires.paths()).toEqual(['/wall 200', '/firmware.bin 200']);
-    expect(wires.last('/wall')?.target).toContain('&caps=rle,state,btn,hmac');
+    expect(wires.last('/wall')?.target).toContain('&caps=rle,state,btn,hmac,card');
     expect(flash()).toMatchObject({ slot: 0, images: ['usb', sum(bytes)], kept: { trying: newer } });
     expect(flash().records.map((each) => `${each.state} ${String(each.slot)}`)).toEqual(['unset 0', 'new 1']);
     expect(home.book.size).toBe(0);
@@ -391,8 +641,8 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     const wall = await boot();
     await pass(wall, 2 * second);
     expect(wall.said).toContain(`wall ${newer}, 180000 bytes free`);
-    expect(wires.last('/wall')?.target).toMatch(new RegExp(`\\?id=${id}&v=${newer}&.*&caps=rle,state$`));
-    expect(first(home)).toMatchObject({ version: newer, caps: ['rle', 'state'], secured: false });
+    expect(wires.last('/wall')?.target).toMatch(new RegExp(`\\?id=${id}&v=${newer}&.*&caps=rle,state,card$`));
+    expect(first(home)).toMatchObject({ version: newer, caps: ['rle', 'state', 'card'], secured: false });
     expect(wall.state.panel).toBe(sum(green));
 
     const stray = sum(Buffer.from('a key that came too early'));
@@ -415,7 +665,7 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     const key = home.book.get(id) ?? '';
     expect(flash().kept).toMatchObject({ key: { bytes: 32, sum: sum(Buffer.from(key, 'hex')) } });
     expect(besidesReports().slice(3)).toEqual(['/wall 200', '/challenge 200', '/wall 200']);
-    expect(streams()[2]?.target).toContain('&caps=rle,state,btn,hmac');
+    expect(streams()[2]?.target).toContain('&caps=rle,state,btn,hmac,card');
     expect(streams()[3]?.target).toContain('&sig=');
     expect(first(home)).toMatchObject({ version: newer, secured: true, connected: true });
     expect(wall.left).toBeUndefined();

@@ -644,7 +644,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
     const { width, height } = deck.vault.settings.panel;
     const scale = parseBoundedInt(c.req.query('scale'), 4, 1, 12);
     const led = c.req.query('led') !== '0' && c.req.query('led') !== 'false';
-    const png = await rgb565ToPng(deck.currentFrame(), { width, height, scale, led });
+    const png = await rgb565ToPng(await deck.picture(), { width, height, scale, led });
     return new Response(new Uint8Array(png), {
       headers: {
         'Content-Type': 'image/png',
@@ -1212,12 +1212,15 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
         return;
       }
       const entry = { caller, alive: true };
+      const frame = deck.liveFrame();
       clients.set(ws, entry);
+      deck.setViewers(clients.size);
       ws.on('pong', () => {
         entry.alive = true;
       });
       ws.on('close', () => {
         clients.delete(ws);
+        deck.setViewers(clients.size);
       });
       ws.on('error', () => {
         clients.delete(ws);
@@ -1232,7 +1235,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
         epoch: deck.vault.epoch,
         version: deck.vault.version,
       });
-      sendFrame(ws, deck.currentFrame());
+      if (frame) sendFrame(ws, frame);
     });
   });
 

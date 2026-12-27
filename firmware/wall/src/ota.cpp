@@ -108,6 +108,7 @@ void updateInstall(const char* offer, Canvas& c, const String& address, const ch
   uint32_t size;
   if (!readOffer(offer, version, sha, size)) return;
   tries++;
+  screenUpdate(c, 0); panelShow(c);
   Serial.printf("update: %s to %s\n", FW_VERSION, version.c_str());
   if (!install(sha, size, c, address, path)) { Serial.printf("update failed: %s\n", Update.errorString()); return; }
   storeNote("trying", version.c_str());   // only now: a power cut during the download is not the new firmware's fault

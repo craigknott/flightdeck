@@ -44,6 +44,7 @@ export interface StartServerOptions {
   readonly wallPort?: number;
   readonly wallHost?: string;
   readonly allowedHosts?: readonly string[];
+  readonly streamOnly?: boolean;
   readonly passwordCost?: number;
   readonly now?: () => number;
   readonly discovery?: boolean;
@@ -97,11 +98,12 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
     wallPort = 8770,
     wallHost = '0.0.0.0',
     allowedHosts,
+    streamOnly,
     passwordCost,
     now,
     discovery = false,
   } = options;
-  const deck = new Deck({ dataDir, pluginsDir, passwordCost, now });
+  const deck = new Deck({ dataDir, pluginsDir, streamOnly, passwordCost, now });
   const wallServer = createWallServer({ hub: deck.hub, firmware: deck.firmware, allowedHosts });
   const api = createApi({ deck, allowedHosts, dashboardDir });
   let advertiser: MdnsAdvertiser | undefined;

@@ -1,7 +1,10 @@
-import { type Bitmap, Canvas } from '@flightdeck/canvas';
+import { type Bitmap, Canvas, rgb } from '@flightdeck/canvas';
 import {
   type ActiveTheme,
+  type Card,
+  cardShape,
   type Format,
+  type Palette,
   type PanelSize,
   type Place,
   type Scene,
@@ -11,6 +14,7 @@ import {
   toMs,
   type TransitionSpec,
 } from '@flightdeck/sdk';
+import type { z } from 'zod';
 import { blank, compose, maskOf } from './compositor.ts';
 import { Line } from './line.ts';
 import { activeTheme, fade, idlePicture, plainTheme, themeOfTheDay } from './looks.ts';
@@ -27,6 +31,7 @@ interface Showing {
   readonly screen: string;
   readonly entry: string | null;
   readonly urgent: boolean;
+  readonly live: boolean;
   readonly began: number;
   readonly seconds: number;
   item: ScreenItem<unknown>;
@@ -48,6 +53,20 @@ export interface ShowingState {
   readonly began: number;
   readonly until: number | null;
 }
+
+export interface Audience {
+  readonly pictures: boolean;
+  readonly cards: boolean;
+}
+
+export interface WallCard {
+  readonly card: Card;
+  readonly palette: Omit<Palette, 'dim'>;
+}
+
+export type Shown =
+  | { readonly picture: Bitmap; readonly card?: WallCard | undefined }
+  | { readonly picture?: undefined; readonly card: WallCard };
 
 export interface ShowContext {
   readonly panel: PanelSize;
@@ -83,9 +102,13 @@ export class Show {
   private waiting: Waiting[] = [];
   private readonly cooling = new Map<string, number>();
   private readonly trouble = new Map<string, { count: number; until: number }>();
+  private readonly cardless = new Map<string, number>();
+  private readonly explained = new Set<string>();
   private content: Bitmap | undefined;
+  private handedOver = false;
   private leaving: { from: Bitmap; at: number; spec: TransitionSpec; plugin: string } | undefined;
   private refreshedAt = 0;
+  private staleAt = Number.POSITIVE_INFINITY;
   private clock = 0;
   private choice = 'auto';
   private on = true;
@@ -145,8 +168,8 @@ export class Show {
     return true;
   }
 
-  ask(screen: string, item: ScreenItem<unknown>, seconds: number, now: number): void {
-    this.begin({ kind: 'asked', screen, entry: null, urgent: false, item, seconds }, now);
+  ask(screen: string, item: ScreenItem<unknown>, live: boolean, seconds: number, now: number): void {
+    this.begin({ kind: 'asked', screen, entry: null, urgent: false, live, item, seconds }, now);
   }
 
   skip(now: number): void {
@@ -155,29 +178,43 @@ export class Show {
     this.advance(now);
   }
 
-  tick(now: number, state: DisplayState): Bitmap {
+  tick(now: number, state: DisplayState, audience: Audience): Shown {
     this.clock = now;
     this.choice = state.theme;
     this.on = state.on;
     this.waiting = this.waiting.filter((waiting) => waiting.expires > now && (state.on || waiting.urgent));
     if (!state.on && !this.current?.urgent) this.clear();
+    if (this.handedOver && !audience.pictures) this.content = this.leaving = undefined;
     for (let attempt = 0; attempt < mostAttempts; attempt += 1) {
       this.advance(now);
       const { current } = this;
       if (!current) break;
       const theme = this.theme(state.theme, now);
+      this.refresh(current, now);
+      if (now >= current.until) continue;
+      const card = audience.cards ? this.card(current, theme.active, now) : undefined;
+      if (now >= this.staleAt) continue;
+      this.handedOver = card !== undefined;
+      if (card && !audience.pictures) {
+        this.recover(current.screen);
+        this.content = this.leaving = undefined;
+        return { card };
+      }
       const content = this.draw(current, theme.active, now);
       if (content) {
         const mixed = this.mix(content, now);
         this.content = content;
         const plain = this.spec(current.screen)?.background === 'none';
         const strength = state.brightness < dimmestBackground ? 0 : this.context.display.themeStrength;
-        return this.dress(mixed, plain ? undefined : theme.spec, theme.active, now, strength);
+        return {
+          picture: this.dress(mixed, plain ? undefined : theme.spec, theme.active, now, strength),
+          card,
+        };
       }
       this.current = undefined;
     }
     this.clear();
-    return blank(this.context.panel.width, this.context.panel.height);
+    return { picture: blank(this.context.panel.width, this.context.panel.height) };
   }
 
   preview(
@@ -245,6 +282,7 @@ export class Show {
             screen,
             entry: null,
             urgent: next.urgent,
+            live: false,
             item,
             seconds: options.seconds ?? alertSeconds,
           },
@@ -262,12 +300,21 @@ export class Show {
     this.paused = undefined;
     const { showing: before, left } = paused;
     if (left < shortestRest) return;
-    const item = before.kind === 'asked' ? before.item : this.stillWanted(before, now);
+    const item = this.stillWanted(before, now);
     if (item) this.begin({ ...before, item, seconds: left / 1000 }, now);
   }
 
-  private stillWanted({ screen, entry, item }: Showing, now: number): ScreenItem<unknown> | undefined {
-    if (!this.eligible(entry, now) || !this.usable(screen, now)) return undefined;
+  private stillWanted(showing: Showing, now: number): ScreenItem<unknown> | undefined {
+    const { kind, screen, entry, item } = showing;
+    if (kind === 'turn' && !(this.eligible(entry, now) && this.usable(screen, now))) return undefined;
+    return this.follows(showing) ? this.newest(showing) : item;
+  }
+
+  private follows({ kind, live, screen }: Showing): boolean {
+    return kind === 'turn' || (live && this.spec(screen)?.card !== undefined);
+  }
+
+  private newest({ screen, item }: Showing): ScreenItem<unknown> | undefined {
     return this.itemsOf(screen).find(({ id }) => id === item.id);
   }
 
@@ -279,28 +326,40 @@ export class Show {
       .map(({ id, screen, most }) => ({ id, screen, most: most ?? defaultMost }));
     const turn = this.line.next(entries, ({ screen }) => this.itemsOf(screen), now);
     if (!turn) {
-      this.begin({ kind: 'idle', screen: '', entry: null, urgent: false, item: idleItem, seconds: 2 }, now);
+      this.begin(
+        { kind: 'idle', screen: '', entry: null, urgent: false, live: false, item: idleItem, seconds: 2 },
+        now,
+      );
       return;
     }
     const entry = playlist.find(({ id }) => id === turn.entry);
     const seconds = entry?.seconds ?? turn.item.seconds ?? this.spec(turn.screen)?.seconds ?? display.seconds;
     this.begin(
-      { kind: 'turn', screen: turn.screen, entry: turn.entry, urgent: false, item: turn.item, seconds },
+      {
+        kind: 'turn',
+        screen: turn.screen,
+        entry: turn.entry,
+        urgent: false,
+        live: true,
+        item: turn.item,
+        seconds,
+      },
       now,
     );
   }
 
   private begin(
-    next: Pick<Showing, 'kind' | 'screen' | 'entry' | 'urgent' | 'item' | 'seconds'>,
+    next: Pick<Showing, 'kind' | 'screen' | 'entry' | 'urgent' | 'live' | 'item' | 'seconds'>,
     now: number,
   ): void {
     const { current, content } = this;
     const same = current?.kind === 'idle' && next.kind === 'idle';
     if (content && !same) this.leaving = { from: content, at: now, ...this.transition(now) };
-    const { kind, screen, entry, urgent, item, seconds } = next;
+    const { kind, screen, entry, urgent, live, item, seconds } = next;
     const began = same ? current.began : now;
-    this.current = { kind, screen, entry, urgent, item, seconds, began, until: now + seconds * 1000 };
+    this.current = { kind, screen, entry, urgent, live, item, seconds, began, until: now + seconds * 1000 };
     this.refreshedAt = now;
+    this.staleAt = Number.POSITIVE_INFINITY;
   }
 
   private isOver(showing: Showing, now: number): boolean {
@@ -369,6 +428,57 @@ export class Show {
     };
   }
 
+  private sceneOf(showing: Showing, theme: ActiveTheme, now: number): Scene<unknown> {
+    return this.scene(showing.item.data, (now - showing.began) / 1000, showing.seconds, theme, now);
+  }
+
+  private refresh(showing: Showing, now: number): void {
+    if (!this.follows(showing) || (now - this.refreshedAt < 1000 && now < this.staleAt)) return;
+    this.refreshedAt = now;
+    this.staleAt = Number.POSITIVE_INFINITY;
+    const item = this.newest(showing);
+    if (item) showing.item = item;
+    else if (this.spec(showing.screen)?.card) showing.until = now;
+  }
+
+  private card(showing: Showing, theme: ActiveTheme, now: number): WallCard | undefined {
+    const { screen } = showing;
+    const spec = this.spec(screen);
+    if (!spec?.card || (this.cardless.get(screen) ?? 0) > now) return undefined;
+    const scene = this.sceneOf(showing, theme, now);
+    const id = screen.slice(screen.indexOf('/') + 1);
+    let card: Card | undefined;
+    try {
+      const { data, error } = this.context.watch.during(pluginOf(screen), () =>
+        cardShape.optional().safeParse(spec.card?.(scene)),
+      );
+      card = data;
+      if (error) this.explain(screen, id, error);
+    } catch (cause) {
+      this.cardless.set(screen, now + restMs);
+      const message = `${id}: ${messageOf(cause)} The page is streamed for 10 minutes.`;
+      this.context.log(pluginOf(screen), 'error', message);
+      return undefined;
+    }
+    if (!card) return undefined;
+    if (this.follows(showing) && this.refreshedAt < card.until) this.staleAt = card.until;
+    if (card.until <= now) return undefined;
+    this.explained.delete(screen);
+    const { text, accent, second, soft } = theme;
+    return {
+      card,
+      palette: { text: rgb(text), accent: rgb(accent), second: rgb(second), soft: rgb(soft) },
+    };
+  }
+
+  private explain(screen: string, id: string, { issues: [issue] }: z.ZodError): void {
+    if (this.explained.has(screen)) return;
+    this.explained.add(screen);
+    const reason = issue ? `${issue.path.join('.')}: ${issue.message}` : 'it is not a card';
+    const message = `${id}: The wall cannot draw this page itself (${reason}). It gets pictures.`;
+    this.context.log(pluginOf(screen), 'warn', message);
+  }
+
   private draw(showing: Showing, theme: ActiveTheme, now: number): Bitmap | undefined {
     const canvas = new Canvas(this.context.panel.width, this.context.panel.height);
     if (showing.kind === 'idle') {
@@ -377,11 +487,7 @@ export class Show {
     }
     const spec = this.spec(showing.screen);
     if (!spec) return undefined;
-    if (showing.kind === 'turn' && now - this.refreshedAt >= 1000) {
-      this.refreshedAt = now;
-      showing.item = this.itemsOf(showing.screen).find(({ id }) => id === showing.item.id) ?? showing.item;
-    }
-    const scene = this.scene(showing.item.data, (now - showing.began) / 1000, showing.seconds, theme, now);
+    const scene = this.sceneOf(showing, theme, now);
     try {
       this.context.watch.during(pluginOf(showing.screen), () => spec.render(canvas, scene));
       this.recover(showing.screen);

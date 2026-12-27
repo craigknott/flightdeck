@@ -29,6 +29,8 @@ export function taggedPipe(pipe: Pipe, session: Uint8Array, plainFirst = 0): Pip
   return pipe.finish ? { ...tagged, finish: () => pipe.finish?.() } : tagged;
 }
 
+export type Message = Uint8Array | (() => Uint8Array);
+
 export interface LinkOptions {
   readonly gap?: number;
   readonly patience?: number;
@@ -40,14 +42,16 @@ export class PictureLink {
   private readonly gap: number;
   private readonly patience: number;
   private readonly packed: boolean;
-  private readonly notes = new Map<string, Uint8Array>();
+  private readonly notes = new Map<string, Message>();
   private sent: Uint8Array | undefined;
   private newest: Uint8Array | undefined;
+  private card: readonly Message[] | undefined;
   private sentAt = Number.NEGATIVE_INFINITY;
   private stuckSince: number | undefined;
   private timer: NodeJS.Timeout | undefined;
   private closed = false;
   pictures = 0;
+  cards = 0;
   bytes = 0;
 
   constructor(pipe: Pipe, { gap = 75, patience = 12_000, packed = false }: LinkOptions = {}) {
@@ -59,10 +63,17 @@ export class PictureLink {
 
   show(picture: Uint8Array): void {
     this.newest = picture;
+    this.card = undefined;
     this.flush();
   }
 
-  tell(kind: string, message: Uint8Array): void {
+  play(card: readonly Message[] | undefined): void {
+    this.card = card;
+    this.newest = undefined;
+    this.flush();
+  }
+
+  tell(kind: string, message: Message): void {
     this.notes.set(kind, message);
     this.flush();
   }
@@ -106,7 +117,7 @@ export class PictureLink {
       this.notes.delete(kind);
       this.write(note);
     }
-    if (this.closed || this.stuckSince !== undefined || !this.newest) return;
+    if (this.closed || this.stuckSince !== undefined || !(this.newest ?? this.card)) return;
     const wait = this.sentAt + this.gap - performance.now();
     if (wait > 0) {
       this.timer ??= setTimeout(() => {
@@ -115,8 +126,17 @@ export class PictureLink {
       }, wait);
       return;
     }
-    const { newest, sent } = this;
+    const { newest, sent, card } = this;
     this.newest = undefined;
+    this.card = undefined;
+    if (!newest) {
+      if (!card) return;
+      this.sent = undefined;
+      this.sentAt = performance.now();
+      this.cards += 1;
+      for (const part of card) this.write(part);
+      return;
+    }
     const message = this.packed ? smallestPictureMessage(sent, newest) : pictureMessage(sent, newest);
     if (!message) return;
     this.sent = Uint8Array.from(newest);
@@ -125,7 +145,8 @@ export class PictureLink {
     this.write(message);
   }
 
-  private write(data: Uint8Array): void {
+  private write(message: Message): void {
+    const data = typeof message === 'function' ? message() : message;
     this.bytes += this.pipe.size?.(data) ?? data.length;
     if (!this.pipe.write(data)) this.stuckSince = performance.now();
   }

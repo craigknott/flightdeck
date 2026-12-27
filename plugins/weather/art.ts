@@ -1,6 +1,15 @@
-import { type Bitmap, type Canvas, clamp, type Color, hash, mix, sprite, wave } from '@flightdeck/sdk';
+import {
+  type Bitmap,
+  type Canvas,
+  clamp,
+  type Color,
+  hash,
+  mix,
+  sprite,
+  wave,
+  type WeatherLook,
+} from '@flightdeck/sdk';
 import type { Sky } from './feed.ts';
-import type { Look } from './pages.ts';
 
 const tones = {
   sun: '#ffd23c',
@@ -150,7 +159,7 @@ type Painter = (canvas: Canvas, t: number, moon: number, south: boolean) => void
 
 const drift = (t: number, pace: number) => Math.sin(t / pace) * 1.4;
 
-const painters: Readonly<Record<Look, Painter>> = {
+const painters: Readonly<Record<WeatherLook, Painter>> = {
   sun: (canvas, t) => drawSun(canvas, 26, 18, 10, t),
   moon: (canvas, t, moon, south) => {
     drawStars(canvas, t, [
@@ -207,7 +216,7 @@ const painters: Readonly<Record<Look, Painter>> = {
   },
 };
 
-export function drawLook(canvas: Canvas, look: Look, t: number, moon: number, south: boolean): void {
+export function drawLook(canvas: Canvas, look: WeatherLook, t: number, moon: number, south: boolean): void {
   painters[look](canvas, t, moon, south);
 }
 

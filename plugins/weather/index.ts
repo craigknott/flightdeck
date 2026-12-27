@@ -16,6 +16,7 @@ import {
   hoursPage,
   isFresh,
   isRaining,
+  nowCard,
   type NowPage,
   nowPage,
   type RainPage,
@@ -81,6 +82,7 @@ export default definePlugin({
       samples: samples.now,
       items: () => one('now', forecast && nowPage(forecast, time(), format)),
       render: drawNow,
+      card: ({ data }) => nowCard(data, format),
     });
 
     wall.screen<readonly HourPoint[]>('hours', {

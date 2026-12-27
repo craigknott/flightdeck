@@ -153,6 +153,32 @@ describe('plugins in their own thread', () => {
     expect(restarts).toHaveLength(0);
   });
 
+  it('remembers who is watching when the plugins restart', async () => {
+    const drawn = word('x').replace(
+      'render:',
+      `card: ({ now }) => ({
+        kind: 'clock', until: now.getTime() + 3_600_000, weekday: 'FRI', date: 'DEC 25', hour12: true, seconds: true,
+      }), render:`,
+    );
+    const quit = `wall.action('quit', { name: 'Quit', input: z.object({}), run: () => process.exit(1) });`;
+    const { host, restarts, frames } = make({ one: source('one', drawn + quit) });
+    let cards = 0;
+    host.on('card', (card) => {
+      if (card) cards += 1;
+    });
+    host.setAudience({ pictures: false, cards: true });
+    await host.start(configured('one'));
+    await vi.waitFor(() => expect(cards).toBeGreaterThan(0));
+    const before = cards;
+    await expect(host.call('act', 'one/quit', {}, 'dashboard')).rejects.toThrow('restarted');
+    await host.release('one').catch(() => undefined);
+    await vi.waitFor(() => expect(restarts).toHaveLength(1));
+    await vi.waitFor(() => expect(host.holding).toEqual({}), 5000);
+    await vi.waitFor(() => expect(cards).toBeGreaterThan(before), 5000);
+    expect(host.audience).toEqual({ pictures: false, cards: true });
+    expect(frames()).toBeLessThan(20);
+  });
+
   it('answers calls that arrive during a restart as soon as the plugins are back', async () => {
     const { host } = make({ one: source('one', word('hello')) });
     await host.start(configured('one'));

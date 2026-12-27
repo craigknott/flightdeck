@@ -112,6 +112,35 @@ describe('the forecast', () => {
     expect(plugin.signal('freezing-tonight')).toBe(false);
   });
 
+  it('lets the wall draw the highs and lows of a day no longer than that day', async () => {
+    const late = '2026-12-26T05:50:00Z';
+    const next = Date.parse('2026-12-26T06:00:00Z');
+    const plugin = host({ forecast: forecast(late), warnings: { features: [] } }, { now: late });
+    await plugin.run();
+    expect(plugin.card('now')).toMatchObject({ until: next, high: 33, low: 19 });
+  });
+
+  it('lets the wall draw the weather now until the forecast is stale', async () => {
+    const plugin = host({ forecast: forecast(christmas), warnings: { features: [] } });
+    await plugin.run();
+    expect(plugin.card('now')).toEqual({
+      kind: 'weather',
+      until: Date.parse('2026-12-26T01:15:00Z'),
+      look: 'moon',
+      temperature: 29,
+      feels: 20,
+      high: 33,
+      low: 19,
+      words: 'Clear',
+      wind: 'SW 8 mph',
+    });
+    expect(plugin.card('hours')).toBeUndefined();
+    plugin.setNow('2026-12-26T01:14:59.999Z');
+    expect(plugin.items('now')).toHaveLength(1);
+    plugin.setNow('2026-12-26T01:15:00Z');
+    expect(plugin.items('now')).toHaveLength(0);
+  });
+
   it('sends only the rounded place and reports metric degrees in a metric home', async () => {
     const plugin = host(
       { forecast: forecast(christmas), warnings: { features: [] } },
@@ -136,6 +165,7 @@ describe('the forecast', () => {
     expect(first<DayColumn[]>(plugin, 'days')).toHaveLength(6);
     expect(plugin.signal('rain-soon')).toBeUndefined();
     expect(() => plugin.render('now')).not.toThrow();
+    expect(plugin.card('now')).toMatchObject({ feels: null, wind: '' });
   });
 
   it('shows no page for an answer without hours and days', async () => {

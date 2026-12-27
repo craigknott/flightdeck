@@ -1,6 +1,7 @@
 import { type Bitmap, Canvas } from '@flightdeck/canvas';
 import {
   type ActionSource,
+  type Card,
   type Choice,
   createFormat,
   type Format,
@@ -66,6 +67,7 @@ export interface TestHost {
   items(screen: string): readonly ScreenItem<unknown>[];
   signal(id: string): SignalValue | undefined;
   render(screen: string, data?: unknown, options?: RenderOptions): Bitmap;
+  card(screen: string, data?: unknown, options?: RenderOptions): Card | undefined;
   stop(): Promise<void>;
 }
 
@@ -140,6 +142,30 @@ export function hostPlugin(plugin: Plugin, options: TestOptions = {}): TestHost 
   if (instance.error !== null) throw new Error(`setup() of "${plugin.id}" failed: ${instance.error}`);
   instance.start({ schedule: false });
 
+  const stage = (
+    screen: string,
+    data: unknown,
+    { t = 3, now, seconds, theme, clock: shown }: RenderOptions = {},
+  ) => {
+    const spec = instance.screens.get(screen);
+    if (!spec) throw new Error(`"${plugin.id}" has no screen "${screen}".`);
+    const chosen = data === undefined ? instance.items(screen)[0]?.data : data;
+    if (chosen === undefined) throw new Error(`"${screen}" has no items to draw.`);
+    const when = now === undefined ? new Date(clock.now) : new Date(now);
+    const look = theme === undefined ? undefined : instance.themes.get(theme);
+    const scene: Scene<unknown> = {
+      data: chosen,
+      t,
+      seconds: seconds ?? spec.seconds ?? 10,
+      now: when,
+      clock: shown === undefined ? format.clock(when) : shown,
+      place,
+      format,
+      theme: theme !== undefined && look ? activeTheme(`${plugin.id}/${theme}`, look) : plainTheme,
+    };
+    return { spec, scene };
+  };
+
   return {
     instance,
     place,
@@ -158,26 +184,15 @@ export function hostPlugin(plugin: Plugin, options: TestOptions = {}): TestHost 
     search: (id, query = '') => instance.search(id, query),
     items: (screen) => instance.items(screen),
     signal: (id) => signals.get(`${plugin.id}/${id}`),
-    render: (screen, data, { t = 3, now, seconds, theme, clock: shown } = {}) => {
-      const spec = instance.screens.get(screen);
-      if (!spec) throw new Error(`"${plugin.id}" has no screen "${screen}".`);
-      const chosen = data === undefined ? instance.items(screen)[0]?.data : data;
-      if (chosen === undefined) throw new Error(`"${screen}" has no items to draw.`);
+    render: (screen, data, options) => {
+      const { spec, scene } = stage(screen, data, options);
       const canvas = new Canvas(128, 64);
-      const when = now === undefined ? new Date(clock.now) : new Date(now);
-      const look = theme === undefined ? undefined : instance.themes.get(theme);
-      const scene: Scene<unknown> = {
-        data: chosen,
-        t,
-        seconds: seconds ?? spec.seconds ?? 10,
-        now: when,
-        clock: shown === undefined ? format.clock(when) : shown,
-        place,
-        format,
-        theme: theme !== undefined && look ? activeTheme(`${plugin.id}/${theme}`, look) : plainTheme,
-      };
       spec.render(canvas, scene);
       return canvas.bitmap;
+    },
+    card: (screen, data, options) => {
+      const { spec, scene } = stage(screen, data, options);
+      return spec.card?.(scene);
     },
     stop: () => instance.stop(),
   };

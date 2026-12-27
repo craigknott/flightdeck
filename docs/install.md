@@ -38,6 +38,7 @@ On first start, Flightdeck prints a **one-time setup code** in the terminal. Ope
 | `--allow-host <name>` | `FLIGHTDECK_ALLOW_HOSTS` | IP, local names, `*.ts.net` |
 | `--dashboard <dir>` | `FLIGHTDECK_DASHBOARD` | `packages/dashboard/dist` |
 | `--plugins <dir>` | `FLIGHTDECK_PLUGINS` | `plugins/` |
+| `--stream-only` | `FLIGHTDECK_STREAM_ONLY=1` | off: walls that can draw simple pages do so |
 
 ## Install with Docker
 

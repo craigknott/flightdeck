@@ -9,6 +9,7 @@ enum Trouble { FINE, UNREACHABLE, TOO_BUSY, REFUSED, UNPAIRED };
 
 constexpr uint32_t RECORD_BYTES = 32, RECORD_BLANK = 0xFFFFFFFFu, IMAGE_NEW = 0, IMAGE_PENDING = 1, IMAGE_INVALID = 3, IMAGE_ABORTED = 4, IMAGE_UNSET = 0xFFFFFFFFu;
 constexpr int MISSES_TO_SEEK = 6, MISSES_MOST = 1000;
+constexpr uint32_t HANDOVER = 2, HELD_MOST = 5000, DIAL_MOST = 13, SEEK_MOST = 52;
 
 inline uint32_t recordWord(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 
@@ -52,7 +53,7 @@ inline Boot bootState(Lookup lookup, uint32_t state, Boot record) {
 }
 
 inline const char* capsFor(bool keyed, Boot boot) {
-  return keyed || boot == SETTLED ? "rle,state,btn,hmac" : "rle,state";
+  return keyed || boot == SETTLED ? "rle,state,btn,hmac,card" : "rle,state,card";
 }
 
 inline bool mayEnrol(bool keyed, Boot boot, bool atSaved) { return !keyed && boot == SETTLED && atSaved; }
@@ -74,8 +75,12 @@ inline int missesUnproven(int misses, bool signedIn, bool proven) {
   return signedIn && !proven && misses < MISSES_MOST ? misses + 1 : misses;
 }
 
-inline bool shouldSeek(bool keyed, int misses, bool hasAddress, bool rested) {
-  return mayLook(keyed) && rested && (misses >= MISSES_TO_SEEK || !hasAddress);
+inline int callTime(uint32_t cardLeft, uint32_t held) { return cardLeft > 1 ? 1000 : cardLeft && held > HELD_MOST ? 500 : 0; }
+
+inline bool mayDial(uint32_t cardLeft) { return cardLeft > DIAL_MOST; }
+
+inline bool shouldSeek(bool keyed, int misses, bool hasAddress, bool rested, uint32_t cardLeft) {
+  return mayLook(keyed) && rested && cardLeft > SEEK_MOST && (misses >= MISSES_TO_SEEK || !hasAddress);
 }
 
 inline Trouble troubleFor(int code) {
@@ -105,6 +110,8 @@ inline bool namesAddress(bool keyed, bool atSaved) { return keyed && !atSaved; }
 inline bool pairHint(Trouble trouble, bool strangerFound) { return trouble == UNPAIRED || (strangerFound && trouble == UNREACHABLE); }
 
 inline bool pairAgain(Trouble trouble, bool disowned, bool strangerFound) { return (trouble == UNPAIRED && disowned) || (strangerFound && trouble == UNREACHABLE); }
+
+inline bool mayKeepPage(Trouble trouble, bool strangerFound) { return trouble != REFUSED && trouble != TOO_BUSY && !pairHint(trouble, strangerFound); }
 
 inline bool heardWell(bool signedIn, bool proven, bool word) { return word && (!signedIn || proven); }
 

@@ -26,7 +26,14 @@ import {
 } from './plugins.ts';
 import { applyRules, type DisplayState } from './rules.ts';
 import type { Settings } from './settings.ts';
-import { Show, type ShowContext, type ShowingState } from './show.ts';
+import {
+  type Audience,
+  Show,
+  type ShowContext,
+  type ShowingState,
+  type Shown,
+  type WallCard,
+} from './show.ts';
 import { SignalBoard } from './signals.ts';
 import type { Store } from './store.ts';
 import { quietWatch, type Watch } from './watch.ts';
@@ -110,6 +117,8 @@ export interface EngineState {
 }
 
 export interface EngineEvents {
+  audience: [audience: Audience];
+  card: [card: WallCard | null];
   frame: [picture: Uint8Array];
   state: [state: EngineState];
   log: [entry: LogEntry];
@@ -174,7 +183,9 @@ export class Engine extends EventEmitter<EngineEvents> {
   private display: DisplayState = { on: true, brightness: 0, theme: 'auto', by: {} };
   private active: ReadonlySet<string> | undefined;
   private rulesAt = 0;
+  private audience: Audience = { pictures: true, cards: false };
   private last: Uint8Array | undefined;
+  private lastCard: string | undefined;
   private loop: NodeJS.Timeout | undefined;
   private stateTimer: NodeJS.Timeout | undefined;
   private pruner: NodeJS.Timeout | undefined;
@@ -271,17 +282,29 @@ export class Engine extends EventEmitter<EngineEvents> {
     await Promise.all([...this.instances.values()].map((instance) => instance.stop()));
   }
 
-  tick(now = this.clock()): Uint8Array {
+  setAudience(audience: Audience): void {
+    this.last = undefined;
+    this.audience = audience;
+    this.emit('audience', audience);
+  }
+
+  picture(): Uint8Array {
+    const frame = this.tick(this.clock(), { ...this.audience, pictures: true });
+    if (!frame) throw new Error('The engine drew no picture.');
+    return frame;
+  }
+
+  tick(now = this.clock(), audience = this.audience): Uint8Array | undefined {
     const { show, configuration, format } = this;
     if (!show || !configuration || !format) throw new Error('Configure the engine before it runs.');
     if (now - this.rulesAt >= 1000 || now < this.rulesAt) this.applyRules(now);
     const before = show.showing;
     this.watch.idle();
-    const picture = show.tick(now, this.display);
+    const shown = show.tick(now, this.display, audience);
     const after = show.showing;
     if (before.screen !== after.screen || before.item !== after.item || before.began !== after.began)
       this.changed();
-    return this.send(picture);
+    return this.send(shown);
   }
 
   check(plugin: string, config: Readonly<Record<string, unknown>>): ConfigIssue[] {
@@ -309,13 +332,14 @@ export class Engine extends EventEmitter<EngineEvents> {
     const instance = this.instances.get(plugin);
     const spec = instance?.screens.get(id);
     if (!show || !instance || !spec) throw new InputError(`There is no screen "${screen}".`);
+    const now = this.clock();
     const live = options.sample === undefined ? instance.items(id) : [];
     const found = options.item === undefined ? live[0] : live.find((item) => item.id === options.item);
     const sample = spec.samples[options.sample ?? 0];
     const item: ScreenItem<unknown> | undefined =
       found ?? (sample && { id: `sample-${options.sample ?? 0}`, data: sample.data });
     if (!item) throw new InputError(`"${spec.name}" has nothing to show.`);
-    show.ask(screen, item, options.seconds, this.clock());
+    show.ask(screen, item, found !== undefined, options.seconds, now);
     this.changed();
   }
 
@@ -406,7 +430,14 @@ export class Engine extends EventEmitter<EngineEvents> {
     this.note('flightdeck', 'error', `The picture could not be drawn: ${message}`);
   }
 
-  private send(picture: Bitmap): Uint8Array {
+  private send({ picture, card }: Shown): Uint8Array | undefined {
+    const key = JSON.stringify(card ?? null);
+    if (key !== this.lastCard) {
+      this.lastCard = key;
+      this.last = undefined;
+      this.emit('card', card ?? null);
+    }
+    if (!picture) return undefined;
     const frame = toRgb565(picture);
     if (!this.last || Buffer.compare(this.last, frame) !== 0) {
       this.last = frame;

@@ -89,6 +89,23 @@ describe('auditPlugin', () => {
     expect(found(drawing(render))).toMatch(message);
   });
 
+  it('finds a card that a wall cannot read', () => {
+    const plugin = (weekday: string) =>
+      sound({
+        setup: (wall) => {
+          wall.screen('main', {
+            name: 'Main',
+            samples: [{ name: 'Example', data: {} }],
+            items: () => [],
+            render: fine,
+            card: () => ({ kind: 'clock', until: 0, weekday, date: '', hour12: true, seconds: true }),
+          });
+        },
+      });
+    expect(found(plugin('FRIDAY'))).toBe('');
+    expect(found(plugin('\u91d1\u66dc\u65e5'))).toMatch(/screen main, sample "Example": .*card.*weekday/);
+  });
+
   it('finds a drawing that is not the same twice', () => {
     let calls = 0;
     expect(

@@ -100,6 +100,7 @@ int main(int count, char** words) {
       for (int bits = 0; bits < 4; bits++) std::printf("hears %s %d%d %d\n", troubles[trouble], bits >> 1 & 1, bits & 1, trialHears(static_cast<Trouble>(trouble), bits >> 1 & 1, bits & 1));
       for (int none = 0; none < 2; none++) std::printf("nokey %s %d %d\n", troubles[trouble], none, holdsNoKey(static_cast<Trouble>(trouble), none));
       for (int found = 0; found < 2; found++) std::printf("hint %s %d %d\n", troubles[trouble], found, pairHint(static_cast<Trouble>(trouble), found));
+      for (int found = 0; found < 2; found++) std::printf("keeps %s %d %d\n", troubles[trouble], found, mayKeepPage(static_cast<Trouble>(trouble), found));
     }
     for (int bits = 0; bits < 4; bits++) std::printf("names %d%d %d\n", bits >> 1 & 1, bits & 1, namesAddress(bits >> 1 & 1, bits & 1));
     for (int trouble = 0; trouble < 5; trouble++) {
@@ -113,12 +114,19 @@ int main(int count, char** words) {
     static const int codes[] = {-1, 0, 200, 204, 301, 401, 403, 404, 500, 503};
     for (int code : codes) std::printf("code %d %s\n", code, troubles[troubleFor(code)]);
     static const int counts[] = {0, 5, 6, 999, 1000};
+    static const uint32_t lefts[] = {0, 1, 2, 13, 14, 52, 53, UINT32_MAX};
     for (int misses : counts) {
       for (int trouble = 0; trouble < 5; trouble++) {
         for (int keyed = 0; keyed < 2; keyed++) std::printf("misses %d %s %d %d\n", misses, troubles[trouble], keyed, missesAfter(misses, static_cast<Trouble>(trouble), keyed));
       }
       for (int bits = 0; bits < 4; bits++) std::printf("unproven %d %d%d %d\n", misses, bits >> 1 & 1, bits & 1, missesUnproven(misses, bits >> 1 & 1, bits & 1));
-      for (int bits = 0; bits < 8; bits++) std::printf("seek %d %d%d%d %d\n", misses, bits >> 2 & 1, bits >> 1 & 1, bits & 1, shouldSeek(bits >> 2 & 1, misses, bits >> 1 & 1, bits & 1));
+      for (int bits = 0; bits < 8; bits++) {
+        for (uint32_t left : lefts) std::printf("seek %d %d%d%d %u %d\n", misses, bits >> 2 & 1, bits >> 1 & 1, bits & 1, left, shouldSeek(bits >> 2 & 1, misses, bits >> 1 & 1, bits & 1, left));
+      }
+    }
+    for (uint32_t left : lefts) {
+      std::printf("dial %u %d\n", left, mayDial(left));
+      for (uint32_t held : {0u, 5000u, 5001u}) std::printf("call %u %u %d\n", left, held, callTime(left, held));
     }
     for (int boot = 0; boot < 3; boot++) {
       for (int bits = 0; bits < 4; bits++) std::printf("again %s %d%d %d\n", names[boot], bits >> 1 & 1, bits & 1, shouldAskAgain(bits >> 1 & 1, bits & 1, static_cast<Boot>(boot)));

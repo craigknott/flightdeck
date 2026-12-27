@@ -1,6 +1,6 @@
-import type { Sample } from '@flightdeck/sdk';
+import type { Sample, WeatherLook } from '@flightdeck/sdk';
 import type { Sky } from './feed.ts';
-import type { DayColumn, HourPoint, Look, NowPage, RainPage } from './pages.ts';
+import type { DayColumn, HourPoint, NowPage, RainPage } from './pages.ts';
 import type { Warning } from './warnings.ts';
 
 const minute = 60_000;
@@ -9,7 +9,13 @@ const day = 24 * hour;
 const noon = '2026-07-14T18:10:00Z';
 const night = '2026-12-26T03:20:00Z';
 
-const reading = (look: Look, words: string, celsius: number, extra: Partial<NowPage> = {}): NowPage => ({
+const reading = (
+  look: WeatherLook,
+  words: string,
+  celsius: number,
+  extra: Partial<NowPage> = {},
+): NowPage => ({
+  until: Date.parse(night) + 90 * minute,
   temperature: celsius,
   feels: celsius - 1,
   look,

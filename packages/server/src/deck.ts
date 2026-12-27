@@ -110,6 +110,7 @@ export interface DeckEvents {
 export interface DeckOptions {
   readonly dataDir: string;
   readonly pluginsDir: string;
+  readonly streamOnly?: boolean;
   readonly now?: () => number;
   readonly passwordCost?: number;
 }
@@ -282,6 +283,8 @@ export class Deck extends EventEmitter<DeckEvents> {
   private readonly logEntries: LogEntry[] = [];
   private cachedPlugins: readonly PluginInfo[] = [];
   private lastFrame: Uint8Array | undefined;
+  private onCard = false;
+  private viewers = 0;
   private lastState: EngineState | undefined;
   private unlocked = false;
   private stopping = false;
@@ -289,7 +292,7 @@ export class Deck extends EventEmitter<DeckEvents> {
   private queue: Promise<void> = Promise.resolve();
   private pressedAt = Number.NEGATIVE_INFINITY;
 
-  constructor({ dataDir, pluginsDir, now = Date.now, passwordCost }: DeckOptions) {
+  constructor({ dataDir, pluginsDir, streamOnly, now = Date.now, passwordCost }: DeckOptions) {
     super();
     this.now = now;
     this.folder = openDataFolder(dataDir);
@@ -315,6 +318,7 @@ export class Deck extends EventEmitter<DeckEvents> {
         access: this.access,
         timezone: () => this.vault.settings.place.timezone,
         firmware: () => this.firmware.current(),
+        streamOnly,
         now,
         note: (message) => this.pushLog({ at: this.now(), plugin: 'flightdeck', level: 'info', message }),
         keys: {
@@ -338,6 +342,12 @@ export class Deck extends EventEmitter<DeckEvents> {
   }
 
   async start(): Promise<void> {
+    this.host.on('audience', (audience) => this.hub.answer(audience));
+    this.host.on('card', (card) => {
+      this.onCard = card !== null;
+      this.lastFrame = undefined;
+      this.hub.showCard(card);
+    });
     this.host.on('frame', (frame) => {
       this.lastFrame = frame;
       if (frame.length === pictureBytes) this.hub.show(frame);
@@ -358,7 +368,10 @@ export class Deck extends EventEmitter<DeckEvents> {
       });
       void this.refreshSnapshots().catch(() => undefined);
     });
-    this.hub.on('changed', () => this.emit('walls', this.hub.list()));
+    this.hub.on('changed', () => {
+      this.syncAudience();
+      this.emit('walls', this.hub.list());
+    });
     this.hub.on('button', (_id, presses) => void this.pressed(presses));
 
     await this.host.start(this.vault.resolved);
@@ -441,10 +454,23 @@ export class Deck extends EventEmitter<DeckEvents> {
     return lost;
   }
 
-  currentFrame(): Uint8Array {
-    if (this.lastFrame) return this.lastFrame;
-    const { width, height } = this.vault.settings.panel;
-    return new Uint8Array(width * height * 2);
+  liveFrame(): Uint8Array | undefined {
+    return this.host.audience.pictures || !this.onCard ? this.lastFrame : undefined;
+  }
+
+  async picture(): Promise<Uint8Array> {
+    return (
+      this.liveFrame() ??
+      (await this.host.call('picture').catch(() => {
+        const { width, height } = this.vault.settings.panel;
+        return new Uint8Array(width * height * 2);
+      }))
+    );
+  }
+
+  setViewers(count: number): void {
+    this.viewers = count;
+    this.syncAudience();
   }
 
   settingsSnapshot(): SettingsSnapshotResult {
@@ -705,6 +731,15 @@ export class Deck extends EventEmitter<DeckEvents> {
         message: `The wall button did nothing: ${message}`,
       });
     }
+  }
+
+  private syncAudience(): void {
+    const { cards, pictures: streaming } = this.hub.audience;
+    const pictures = streaming || this.viewers > 0;
+    const before = this.host.audience;
+    if (before.cards === cards && before.pictures === pictures && !this.hub.isStarved) return;
+    if (pictures && !before.pictures && this.onCard) this.lastFrame = undefined;
+    this.host.setAudience({ cards, pictures });
   }
 
   private syncLight(state: EngineState): void {

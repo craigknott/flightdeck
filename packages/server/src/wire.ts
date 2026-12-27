@@ -1,3 +1,6 @@
+import type { WallCard } from '@flightdeck/engine';
+import { type Rgb, weatherLooks } from '@flightdeck/sdk';
+
 export const [columns, rows] = [128, 64];
 const rowBytes = columns * 2;
 export const pictureBytes = rows * rowBytes;
@@ -35,6 +38,41 @@ export function timeMessage(now: number, timezone: string): Buffer {
 
 export const lightMessage = (percent: number): Buffer =>
   message('L', Uint8Array.of(Math.min(100, Math.max(0, Math.round(percent)))));
+
+const cardVersion = 1;
+const cardKinds = { clock: 1, weather: 2 } as const;
+
+const bits = (...flags: readonly boolean[]) =>
+  flags.reduce((sum, flag, index) => sum | (flag ? 1 << index : 0), 0);
+
+const rgb565 = ([red, green, blue]: Rgb) => ((red & 0xf8) << 8) | ((green & 0xfc) << 3) | (blue >> 3);
+
+function cardBody(card: WallCard['card']): Buffer {
+  if (card.kind === 'clock') {
+    return Buffer.from([bits(card.hour12, card.seconds)]);
+  }
+  const { feels, high, low } = card;
+  const body = Buffer.alloc(10);
+  body.writeUInt8(weatherLooks.indexOf(card.look), 0);
+  body.writeUInt8(bits(feels !== null, high !== null && low !== null), 1);
+  [card.temperature, feels, high, low].forEach((degrees, index) =>
+    body.writeInt16LE(degrees ?? 0, 2 + index * 2),
+  );
+  return body;
+}
+
+export function cardMessage({ card, palette }: WallCard): Buffer {
+  const head = Buffer.alloc(14);
+  head.writeUInt8(cardVersion, 0);
+  head.writeUInt8(cardKinds[card.kind], 1);
+  head.writeUInt32LE(Math.floor(card.until / 1000), 2);
+  [palette.text, palette.accent, palette.second, palette.soft].forEach((color, index) =>
+    head.writeUInt16LE(rgb565(color), 6 + index * 2),
+  );
+  const labels = card.kind === 'clock' ? [card.weekday, card.date] : [card.words, card.wind];
+  const texts = Buffer.from(labels.map((label) => `${label}\0`).join(''), 'latin1');
+  return message('P', Buffer.concat([head, cardBody(card), texts]));
+}
 
 export interface FirmwareOffer {
   readonly version: string;

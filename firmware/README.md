@@ -1,8 +1,13 @@
 # FlightWall Mini Firmware Guide
 
-This folder contains the thin ESP32-S3 display firmware (`firmware/wall`, version 0.2.0, MIT, based on
+This folder contains the thin ESP32-S3 display firmware (`firmware/wall`, version 0.3.0, MIT, based on
 [pbarcio/flightwall-mini](https://github.com/pbarcio/flightwall-mini) v0.1.7) and safe USB scripts for backing up,
 flashing, and restoring your board. [wall/SOURCE.md](wall/SOURCE.md) lists what differs from upstream.
+
+## What 0.3.0 adds to 0.2.0
+
+- **Cards.** The wall draws the digital clock and the weather now by itself, from a few values that the server sends once.
+  Such a page stays right while the server is away. See [Cards](../docs/design.md#cards).
 
 ## What 0.2.0 adds to 0.1.7
 
@@ -98,11 +103,11 @@ Flightdeck only offers firmware from `<data>/firmware/` when:
 4. byte 0 is `0xE9` and the SHA-256 matches,
 5. you explicitly approve the update for that wall in the **Walls** tab.
 
-### From upstream 0.1.7 to 0.2.0 over Wi-Fi
+### From upstream 0.1.7 over Wi-Fi
 
 1. Build and stage: `./firmware/flash.sh --build-only --stage-ota ~/.flightdeck/firmware` (needs a verified backup and
    PlatformIO, but no USB cable).
-2. In the **Walls** tab, click **Update to 0.2.0** for the wall. It downloads the image, checks its SHA-256, and
+2. In the **Walls** tab, click **Update to 0.3.0** for the wall. It downloads the image, checks its SHA-256, and
    restarts.
 3. The new firmware is on trial for five minutes. If it cannot hear the server for six minutes, or crashes, the chip
    starts 0.1.7 again by itself and the wall does not take that version again.

@@ -1,23 +1,11 @@
-import { addDays, type Format } from '@flightdeck/sdk';
+import { addDays, type Format, type WeatherCard, type WeatherLook } from '@flightdeck/sdk';
 import { type Forecast, isWindy, type Reading, type Sky, skyOf, type Step, wordsOf } from './feed.ts';
 
-export type Look =
-  | 'sun'
-  | 'moon'
-  | 'partly-day'
-  | 'partly-night'
-  | 'cloud'
-  | 'fog'
-  | 'drizzle'
-  | 'rain'
-  | 'snow'
-  | 'storm'
-  | 'wind';
-
 export interface NowPage {
+  readonly until: number;
   readonly temperature: number;
   readonly feels: number | null;
-  readonly look: Look;
+  readonly look: WeatherLook;
   readonly words: string;
   readonly high: number | null;
   readonly low: number | null;
@@ -69,7 +57,7 @@ export const moonPhase = (at: number): number => {
 export const compassOf = (degrees: number): string =>
   compass[Math.round((((degrees % 360) + 360) % 360) / 45) % 8] ?? 'N';
 
-function lookOf(reading: Reading): Look {
+function lookOf(reading: Reading): WeatherLook {
   const sky = skyOf(reading.code);
   const dry = sky === 'clear' || sky === 'partly' || sky === 'cloudy';
   if (dry && isWindy(reading)) return 'wind';
@@ -80,7 +68,7 @@ function lookOf(reading: Reading): Look {
   return sky;
 }
 
-export const isFresh = (forecast: Forecast, now: number): boolean => now - forecast.now.at <= freshFor;
+export const isFresh = (forecast: Forecast, now: number): boolean => now - forecast.now.at < freshFor;
 
 export function nowPage(forecast: Forecast, now: number, format: Format): NowPage | undefined {
   if (!isFresh(forecast, now)) return undefined;
@@ -88,7 +76,9 @@ export function nowPage(forecast: Forecast, now: number, format: Format): NowPag
   const look = lookOf(reading);
   const today = format.local(now).date;
   const day = forecast.days.find(({ at }) => format.local(at).date === today);
+  const midnight = format.instant(addDays(today, 1)).getTime();
   return {
+    until: Math.min(reading.at + freshFor, day ? midnight : Number.POSITIVE_INFINITY),
     temperature: reading.temperature,
     feels: reading.feels,
     look,
@@ -98,6 +88,26 @@ export function nowPage(forecast: Forecast, now: number, format: Format): NowPag
     wind: reading.wind,
     from: reading.direction === null ? '' : compassOf(reading.direction),
     moon: moonPhase(now),
+  };
+}
+
+export const windOf = ({ wind, from }: NowPage, format: Format): string =>
+  wind === null ? '' : `${from} ${format.speed(wind)}`.trim();
+
+export function nowCard(page: NowPage, format: Format): WeatherCard {
+  const { until, look, words, temperature, feels, high, low } = page;
+  const degrees = (celsius: number) => Number.parseInt(format.temperature(celsius), 10);
+  const maybe = (celsius: number | null) => (celsius === null ? null : degrees(celsius));
+  return {
+    kind: 'weather',
+    until,
+    look,
+    temperature: degrees(temperature),
+    feels: maybe(feels),
+    high: maybe(high),
+    low: maybe(low),
+    words,
+    wind: windOf(page, format),
   };
 }
 

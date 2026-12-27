@@ -5,8 +5,9 @@
 [![Node 26+](https://img.shields.io/badge/node-26%2B-38d97c.svg)](.node-version)
 
 Flightdeck is a local-first, extensible plugin platform for the **FlightWall Mini** (a 128×64 RGB HUB75 LED panel driven
-by an ESP32-S3). A single Node 26 server renders every frame, blends seasonal and holiday themes, evaluates
-automations, and streams only changed rows to the wall while keeping home data on your own network.
+by an ESP32-S3). A single Node 26 server decides what is on, renders the pages, blends seasonal and holiday themes,
+evaluates automations, and streams only changed rows to the wall while keeping home data on your own network. A wall with
+the firmware from this repository draws the digital clock and the weather now itself.
 
 ![Animated showcase of Flightdeck plugins on a 128x64 LED matrix](docs/assets/demo.gif)
 
@@ -85,10 +86,11 @@ For `docker-compose.yml`, `systemd`, `launchd`, Tailscale, password resets, and 
 ## Hardware
 
 - **Display:** FlightWall Mini / Huidu HD-WF2 (`esp32-s3-devkitc-1`, 8 MB flash, `dio`, no PSRAM, 128×64 HUB75 panel)
-- **Wall firmware:** Thin MIT firmware 0.2.0 in `firmware/wall`, based on
+- **Wall firmware:** Thin MIT firmware 0.3.0 in `firmware/wall`, based on
   [pbarcio/flightwall-mini](https://github.com/pbarcio/flightwall-mini) v0.1.7. It adds zero-config discovery, a
-  signing key for each wall, button presses, packed pictures, and an offline clock. Walls on the unmodified upstream
-  firmware keep working and can update over Wi-Fi.
+  signing key for each wall, button presses, packed pictures, an offline clock, and
+  [cards](docs/design.md#cards), pages that the wall draws itself. Walls on the unmodified upstream firmware keep
+  working and can update over Wi-Fi.
 - **Ports:**
   - `8770` — Plain HTTP/1.0 raw binary wall stream (`/healthz`, `/alive`, `/wall`, `/firmware.bin`, `/challenge`,
     `/button`; private LAN IPs only, no proxy/tunnel headers, no chunked encoding, `Connection: close`), announced on

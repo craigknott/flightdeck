@@ -33,6 +33,7 @@ import {
   wallSourceNames,
   wallVersion,
 } from './build.ts';
+import { runWith } from './run.ts';
 
 let folder = '';
 let tools = '';
@@ -48,7 +49,7 @@ afterAll(() => {
 });
 
 const run = (words: readonly string[], input: Uint8Array | string = '') =>
-  execFileSync(tools, words, { input, encoding: 'utf8' }).trimEnd();
+  runWith(input, tools, words).toString('utf8').trimEnd();
 const lines = (text: string) => (text === '' ? [] : text.split('\n'));
 
 function randomNumbers(seed: number) {
@@ -736,7 +737,7 @@ describe('what the wall decides by itself', () => {
   });
 
   it('neither asks for a key nor takes an update while a state it does not know leaves it unsure', () => {
-    expect(rows('wall')).toContain('unsure 0 caps=rle,state enrol=00');
+    expect(rows('wall')).toContain('unsure 0 caps=rle,state,card enrol=00');
     expect(rows('update').filter((line) => line.startsWith('unsure ') && line.endsWith(' 1'))).toEqual([]);
   });
 
@@ -762,12 +763,12 @@ describe('what the wall decides by itself', () => {
 
   it('asks for a key only when it has none and its firmware is settled, and takes one only from its saved server', () => {
     expect(rows('wall')).toEqual([
-      'settled 0 caps=rle,state,btn,hmac enrol=01',
-      'settled 1 caps=rle,state,btn,hmac enrol=00',
-      'trying 0 caps=rle,state enrol=00',
-      'trying 1 caps=rle,state,btn,hmac enrol=00',
-      'unsure 0 caps=rle,state enrol=00',
-      'unsure 1 caps=rle,state,btn,hmac enrol=00',
+      'settled 0 caps=rle,state,btn,hmac,card enrol=01',
+      'settled 1 caps=rle,state,btn,hmac,card enrol=00',
+      'trying 0 caps=rle,state,card enrol=00',
+      'trying 1 caps=rle,state,btn,hmac,card enrol=00',
+      'unsure 0 caps=rle,state,card enrol=00',
+      'unsure 1 caps=rle,state,btn,hmac,card enrol=00',
     ]);
   });
 
@@ -873,6 +874,15 @@ describe('what the wall decides by itself', () => {
     ]);
   });
 
+  it('keeps a page that it draws itself only while its server is silent, not when a server turned it away', () => {
+    expect(rows('keeps').filter((line) => line.endsWith(' 1'))).toEqual([
+      'fine 0 1',
+      'fine 1 1',
+      'unreachable 0 1',
+    ]);
+    expect(rows('keeps')).toHaveLength(10);
+  });
+
   it('offers to pair again by itself only when its server said it holds no key, or another server answered that has none', () => {
     const ticked = rows('ticked');
     expect(ticked).toHaveLength(20);
@@ -961,18 +971,32 @@ describe('what the wall decides by itself', () => {
 
   it('looks for another server only with a key, after six misses or with no address, and not more often than it may', () => {
     const seeks = rows('seek');
-    expect(seeks).toHaveLength(40);
+    expect(seeks).toHaveLength(320);
     for (const line of seeks) {
-      const [misses = '', bits = '', seek = ''] = line.split(' ');
+      const [misses = '', bits = '', left = '', seek = ''] = line.split(' ');
       const [keyed, hasAddress, rested] = [...bits].map((bit) => bit === '1');
-      const expected = keyed === true && rested === true && (Number(misses) >= 6 || hasAddress !== true);
-      expect(`${misses} ${bits} ${seek}`).toBe(`${misses} ${bits} ${expected ? 1 : 0}`);
+      const wanted = Number(misses) >= 6 || hasAddress !== true;
+      const expected = keyed === true && rested === true && wanted && Number(left) > 52;
+      expect(`${misses} ${bits} ${left} ${seek}`).toBe(`${misses} ${bits} ${left} ${expected ? 1 : 0}`);
     }
-    expect(seeks).toContain('6 111 1');
-    expect(seeks).toContain('5 111 0');
-    expect(seeks).toContain('0 101 1');
-    expect(seeks).toContain('1000 011 0');
-    expect(seeks).toContain('6 110 0');
+    expect(seeks).toContain('6 111 4294967295 1');
+    expect(seeks).toContain('5 111 4294967295 0');
+    expect(seeks).toContain('0 101 4294967295 1');
+    expect(seeks).toContain('1000 011 4294967295 0');
+    expect(seeks).toContain('6 110 4294967295 0');
+  });
+
+  it('starts nothing that could keep it busy past the end of the card it draws', () => {
+    const lefts = ['0', '1', '2', '13', '14', '52', '53', '4294967295'];
+    const from = (least: number) => lefts.map((left) => `${left} ${Number(left) >= least ? 1 : 0}`);
+    const longest = (left: string, held: number) =>
+      Number(left) > 1 ? 1000 : left === '1' && held > 5000 ? 500 : 0;
+    expect(rows('call')).toEqual(
+      lefts.flatMap((left) => [0, 5000, 5001].map((held) => `${left} ${held} ${longest(left, held)}`)),
+    );
+    expect(rows('dial')).toEqual(from(14));
+    const seeks = rows('seek').filter((line) => line.startsWith('6 111 '));
+    expect(seeks).toEqual(from(53).map((end) => `6 111 ${end}`));
   });
 
   it('never reports on a link that it closes, whatever else is true', () => {

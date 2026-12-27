@@ -1,5 +1,6 @@
 import type { Bitmap, Canvas, IconName, Rgb } from '@flightdeck/canvas';
 import type { z } from 'zod';
+import type { Card } from './card.ts';
 import type { Format, Place } from './format.ts';
 import type { Span } from './time.ts';
 
@@ -71,6 +72,7 @@ export interface ScreenSpec<Data> {
   readonly samples: readonly Sample<Data>[];
   items(): readonly ScreenItem<Data>[];
   render(canvas: Canvas, scene: Scene<Data>): void;
+  card?(scene: Scene<Data>): Card | undefined;
 }
 
 export interface AlertOptions {

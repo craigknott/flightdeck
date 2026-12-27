@@ -198,6 +198,11 @@ games.alert(game, { id: game.id, seconds: 20, cooldown: '10m' });
 - **`samples`** are the previews in the dashboard and the pictures that tests draw. Give at least two: a normal one and
   the worst one, with long names, large numbers, and missing parts. Use invented people and public places.
 - **`background: 'none'`** keeps themes away from pages that fill the whole wall, such as photos.
+- **`card()`** is optional, and only for a page that looks like the clock or the weather now. It returns values that the
+  wall draws itself, or `undefined` to stream the page. `render()` still draws the previews, and the page on walls that
+  do not know cards. Text must be plain ASCII of at most 24 characters. `until` is the moment from which the values are
+  no longer right: from then on, `items()` must return new values or nothing. The page ends when `items()` no longer
+  returns its item. See [Cards](design.md#cards).
 - **`alert()`** interrupts the rotation. Use it for things that matter in this minute: a goal, a doorbell, a storm. The
   same `id` is not shown again during the `cooldown` (10 minutes unless you say otherwise). `priority: 'urgent'` also
   lights up a wall that is off, so keep it for danger.
@@ -278,6 +283,8 @@ wall.theme('harvest-moon', {
 });
 ```
 
+- A page that a wall [draws itself](design.md#cards) takes only the `palette`. `background` and `decorate` are
+  for pages that are sent as pictures.
 - `background` is drawn behind the page. The engine dims it and clears a dark edge around letters. Dark, calm, and nearly
   still works best.
 - `decorate` is drawn on top, but never over the page's own pixels. `content.has(x, y)` tells where they are, so snow can
@@ -309,7 +316,7 @@ it('shows the first names', async () => {
 ```
 
 `answer` replaces the network: return an object, a string, a `Response`, or `undefined` for a 404. The host also has
-`act`, `search`, `signal`, `alerts`, `requests`, `logs`, `setNow`, `store`, `render`, and `stop`.
+`act`, `search`, `signal`, `alerts`, `requests`, `logs`, `setNow`, `store`, `render`, `card`, and `stop`.
 
 Test what can really go wrong: a missing field in the feed, a time zone around midnight, old data, an alert that must
 come once, and a source that fails.

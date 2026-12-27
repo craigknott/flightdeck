@@ -1,3 +1,5 @@
+import type { WallCard } from '@flightdeck/engine';
+import type { ClockCard, WeatherCard } from '@flightdeck/sdk';
 import type { Pipe } from '../../src/link.ts';
 import { streamTag } from '../../src/wall-auth.ts';
 import { pictureBytes } from '../../src/wire.ts';
@@ -124,3 +126,39 @@ export function withRow(picture: Uint8Array, row: number, value: number): Uint8A
   next.fill(value, row * 256, (row + 1) * 256);
   return next;
 }
+
+const palette: WallCard['palette'] = {
+  text: [255, 255, 255],
+  accent: [255, 0, 0],
+  second: [0, 255, 0],
+  soft: [0, 0, 255],
+};
+
+export const clockCard = (changes: Partial<ClockCard> = {}): WallCard => ({
+  palette,
+  card: {
+    kind: 'clock',
+    until: Date.parse('2026-12-26T06:01:00Z'),
+    weekday: 'FRIDAY',
+    date: 'DEC 25',
+    hour12: true,
+    seconds: true,
+    ...changes,
+  },
+});
+
+export const weatherCard = (changes: Partial<WeatherCard> = {}): WallCard => ({
+  palette,
+  card: {
+    kind: 'weather',
+    until: Date.parse('2026-12-25T19:30:00Z'),
+    look: 'snow',
+    temperature: -18,
+    feels: -40,
+    high: -12,
+    low: -25,
+    words: 'Heavy snow',
+    wind: 'NW 73 mph',
+    ...changes,
+  },
+});
