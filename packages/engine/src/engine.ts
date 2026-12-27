@@ -332,13 +332,14 @@ export class Engine extends EventEmitter<EngineEvents> {
     const instance = this.instances.get(plugin);
     const spec = instance?.screens.get(id);
     if (!show || !instance || !spec) throw new InputError(`There is no screen "${screen}".`);
+    const now = this.clock();
     const live = options.sample === undefined ? instance.items(id) : [];
     const found = options.item === undefined ? live[0] : live.find((item) => item.id === options.item);
     const sample = spec.samples[options.sample ?? 0];
     const item: ScreenItem<unknown> | undefined =
       found ?? (sample && { id: `sample-${options.sample ?? 0}`, data: sample.data });
     if (!item) throw new InputError(`"${spec.name}" has nothing to show.`);
-    show.ask(screen, item, found !== undefined, options.seconds, this.clock());
+    show.ask(screen, item, found !== undefined, options.seconds, now);
     this.changed();
   }
 

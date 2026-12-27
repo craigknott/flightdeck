@@ -19,7 +19,7 @@ and `version.py`.
 | `card.*` | New. Reads a card and draws it |
 | `player.*` | New. Keeps the time, also when the chip's timer starts over, and decides whether a card, a picture, or the wall's own clock is on |
 | `sign.*`, `sha.cpp` | New. HMAC-SHA256 over mbedTLS's SHA-256, also piece by piece for the stream tags; request signing, connection keys, and the hash of a downloaded update, which fails as a whole when any step of it fails |
-| `rules.h` | New. What the wall decides about keys, updates, found servers, and when to close a link or report on it, apart from the chip so that it can be tested |
+| `rules.h` | New. What the wall decides about keys, updates, found servers, when a try to connect may start, and when to close a link or report on it, apart from the chip so that it can be tested |
 | `discovery.*`, `net.*` | New. One mDNS question and its answer, and small HTTP requests next to the stream. Not named `mdns.h`, which the chip's own software already has |
 | `button.h` | New. Short, double, and long presses, read from a timer every 5 ms so that a hold counts while the main loop waits for the network |
 | `main.cpp` | Discovery, a link that ends when no whole message came for a minute, the note of its starts kept until a server knows the wall, the signed connection with the dialled address inside the signature at a server not yet saved, an offer before a key, button reports, more in `/alive`, clearer words for what is wrong, a hint to pair again when a new server answers, and `Player` to choose what to show |

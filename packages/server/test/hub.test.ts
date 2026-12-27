@@ -306,6 +306,24 @@ describe('a page that the wall draws itself', () => {
     expect(wall.heard.map(({ kind }) => kind)).toEqual(['T', 'L', 'T', 'P', 'T', 'P']);
   });
 
+  it('does not come once it ran out, also when no other page is there yet', () => {
+    const { access, hub, join } = setUp();
+    access.approveWall(id, 'Hall', null);
+    access.approveWall(other, 'Attic', null);
+    join({ id: other, caps: ['card'] });
+    hub.answer(hub.audience);
+    hub.showCard(weatherCard({ until: Date.now() + 1000 }));
+    vi.advanceTimersByTime(999);
+    expect(join({ caps: ['card'] }).wall.of('P')).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    const { wall } = join({ caps: ['card'] });
+    vi.advanceTimersByTime(100);
+    expect(wall.of('P')).toHaveLength(0);
+    hub.showCard(clockCard());
+    vi.advanceTimersByTime(100);
+    expect(wall.of('P')).toHaveLength(1);
+  });
+
   it.each([500, 3000, 9000])('comes with the right time to a wall that was busy for %i ms', (busy) => {
     const { access, hub, join } = setUp();
     access.approveWall(id, 'Hall', null);

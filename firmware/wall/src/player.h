@@ -10,6 +10,7 @@ struct Player {
   void hear(uint32_t said, uint32_t now);
   void connected() { lag = 0; }
   bool overdue(uint32_t now) const { return feed.replacing() && ranOut(now, true); }
+  uint32_t cardLeft(uint32_t now) const;
   uint32_t epoch(uint32_t now) const { return base + (now - at) / 1000; }
   uint32_t local(uint32_t now) const { return epoch(now) + feed.zone; }
   View look(uint32_t now, bool linked, bool quiet);

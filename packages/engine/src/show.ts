@@ -193,6 +193,7 @@ export class Show {
       this.refresh(current, now);
       if (now >= current.until) continue;
       const card = audience.cards ? this.card(current, theme.active, now) : undefined;
+      if (now >= this.staleAt) continue;
       this.handedOver = card !== undefined;
       if (card && !audience.pictures) {
         this.recover(current.screen);
@@ -459,8 +460,9 @@ export class Show {
       this.context.log(pluginOf(screen), 'error', message);
       return undefined;
     }
-    if (!card || card.until <= now) return undefined;
-    this.staleAt = card.until;
+    if (!card) return undefined;
+    if (this.follows(showing) && this.refreshedAt < card.until) this.staleAt = card.until;
+    if (card.until <= now) return undefined;
     this.explained.delete(screen);
     const { text, accent, second, soft } = theme;
     return {

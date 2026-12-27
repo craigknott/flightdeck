@@ -147,6 +147,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   private readonly challenges: Challenges;
   private picture: Uint8Array | undefined;
   private card: Uint8Array | undefined;
+  private cardEnds = 0;
   private light: Light = { on: true, brightness: 70, alert: false };
   private ticker: NodeJS.Timeout | undefined;
   private timeAt = 0;
@@ -338,6 +339,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
 
   showCard(card: WallCard | null): void {
     this.card = card ? cardMessage(card) : undefined;
+    this.cardEnds = card?.card.until ?? 0;
     this.picture = undefined;
     const messages = this.card && [this.time, this.card];
     for (const known of this.known.values()) {
@@ -531,8 +533,9 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (!approved) {
       const again = this.options.access.wall(hello.id)?.secured === true;
       link.show(pairingPicture(this.numberOf(hello.id), again));
-    } else if (this.card && this.draws(known)) link.play([this.time, this.card]);
-    else if (this.picture && this.getsPictures(known)) link.show(this.picture);
+    } else if (this.card && this.draws(known)) {
+      if (this.now() < this.cardEnds) link.play([this.time, this.card]);
+    } else if (this.picture && this.getsPictures(known)) link.show(this.picture);
     if (approved) {
       this.offer(known);
       this.enrol(known);
