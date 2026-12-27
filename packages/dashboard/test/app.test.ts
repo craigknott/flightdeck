@@ -354,6 +354,8 @@ function makeWall(id: string, name: string): WallInfo {
     rejoins: 0,
     dropReason: 0,
     uptime: 60,
+    slowest: null,
+    theme: null,
     starts: null,
     update: null,
     pictures: 10,

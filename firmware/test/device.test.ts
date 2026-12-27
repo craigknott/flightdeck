@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, type RequestListener, type Server } from 'node:http';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { type AddressInfo, connect, createServer as createPlainServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Film } from '../../packages/engine/src/index.ts';
 import { Access } from '../../packages/server/src/access.ts';
 import type { Disk } from '../../packages/server/src/disk.ts';
 import { FirmwareStore, minFirmwareOfferBytes } from '../../packages/server/src/firmware.ts';
@@ -14,6 +15,7 @@ import { buildReply, parseQuery } from '../../packages/server/src/mdns.ts';
 import { createWallServer } from '../../packages/server/src/wall-server.ts';
 import {
   cardMessage,
+  filmMessage,
   keyMessage,
   lightMessage,
   offerMessage,
@@ -31,6 +33,7 @@ import {
   wallVersion,
 } from './build.ts';
 import { awayScreen, flashOf, keep, settleBench, startUp, until, Wall, Wires } from './device.ts';
+import { bigFilm, FilmBench, filmOf, liveFilm } from './film.ts';
 import { Script, VirtualWall } from './wall.ts';
 
 const id = 'a1b2c3';
@@ -594,6 +597,458 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       await pass(wall, 15 * second);
       expect(flash().records[1]).toMatchObject({ state: 'valid', slot: 1 });
       expect(wall.left).toBeUndefined();
+    });
+  });
+
+  describe('with a theme that it keeps', () => {
+    const blank = Buffer.alloc(pictureBytes);
+    const longestAsk = 320;
+    let bench: FilmBench;
+    beforeAll(() => {
+      bench = new FilmBench();
+    }, 60_000);
+    afterAll(() => bench.close());
+
+    const films = () => wires.paths().filter((path) => path.startsWith('/film'));
+    const kept = () => (existsSync(`${state}.films`) ? readFileSync(`${state}.films`) : Buffer.alloc(0));
+    const looks = (film: Film, page: Uint8Array = blank) => {
+      const frames = Array.from(
+        { length: Buffer.from(film.body.subarray(2, 4)).readUInt16LE() },
+        (_, frame) => ({ page, frame }),
+      );
+      return new Set(bench.draw(film, frames).map(sum));
+    };
+    const load = async (wall: Wall, ms = 10 * second) => {
+      await pass(wall, ms);
+      await new Promise((resolve) => setTimeout(resolve, 90));
+      await pass(wall, second);
+    };
+    const start = async (wall: Wall) => {
+      for (let waited = 0; films().length === 0 && waited < 100; waited += 1) await pass(wall, 50, 50);
+      await pass(wall, 50, 50);
+    };
+
+    const shelved = () =>
+      new URLSearchParams(wires.last('/alive')?.target.split('?')[1]).get('film')?.split(',').sort();
+
+    function wear(at: Station): (film: Film | null) => void {
+      const follow = () => {
+        const { cards, pictures, films: asked } = at.hub.audience;
+        if (asked?.worn === true) at.hub.showPage({ picture: blank, wears: 'theme' });
+        if (cards || pictures) at.hub.show(green);
+      };
+      let last = '';
+      at.hub.on('changed', () => {
+        const now = JSON.stringify(at.hub.audience);
+        if (now === last) return;
+        last = now;
+        follow();
+      });
+      return (film) => {
+        at.hub.setFilm(film);
+        follow();
+      };
+    }
+
+    it('fetches the theme once, moves it without the server, and still has it after the power was off', async () => {
+      paired(home, home.address);
+      const set = wear(home);
+      const film = liveFilm(1, 30);
+      const all = looks(film);
+      set(film);
+      const wall = await boot(true);
+      await pass(wall, second);
+      expect(wall.state.panel).toBe(sum(green));
+      expect(first(home)).toMatchObject({ secured: true, theme: 'streamed' });
+      await load(wall);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+      expect(first(home)?.slowest).toBeTypeOf('number');
+      expect(all.has(wall.state.panel)).toBe(true);
+      expect(films()).toEqual(['/film 200']);
+      expect(wires.last('/film')?.target).toMatch(
+        new RegExp(`^/film\\?id=${id}&f=${film.id}&c=\\d+&sig=[0-9a-f]+$`),
+      );
+
+      const { pictures } = first(home) ?? {};
+      const from = wall.shown.length;
+      const reports = () => wires.paths().filter((path) => path.startsWith('/alive')).length;
+      const [told, written] = [reports(), statSync(state, { bigint: true }).mtimeNs];
+      await pass(wall, minute);
+      expect(reports()).toBe(told);
+      expect(statSync(state, { bigint: true }).mtimeNs).toBe(written);
+      const moved = wall.shown.slice(from);
+      expect(moved.length).toBeGreaterThan(700);
+      expect(moved.length).toBeLessThan(730);
+      expect(moved.every((each) => all.has(each.sum))).toBe(true);
+      expect(first(home)).toMatchObject({ pictures, theme: 'stored' });
+      await wall.off();
+
+      const again = await boot(true);
+      await pass(again, 5 * second);
+      expect(streams().at(-1)?.target).toContain(`&film=${film.id}&n=`);
+      expect(films()).toHaveLength(1);
+      expect(again.shown.map((each) => each.sum)).not.toContain(sum(green));
+      expect(all.has(again.state.panel)).toBe(true);
+    });
+
+    it('streams a new theme until it is there, keeps two, and drops the one it did not wear last', async () => {
+      paired(home, home.address);
+      const set = wear(home);
+      const [one, two, three] = [liveFilm(1, 30), liveFilm(2, 30), liveFilm(3, 30)];
+      const wall = await boot(true);
+      const shows = async (film: Film, loads: number, wait = 10 * second) => {
+        set(film);
+        await load(wall, wait);
+        expect(looks(film).has(wall.state.panel)).toBe(true);
+        expect(films()).toHaveLength(loads);
+        expect(wall.left).toBeUndefined();
+      };
+      await shows(one, 1);
+      await shows(two, 2);
+      await shows(one, 2, second);
+      await shows(three, 3);
+      await shows(one, 3, second);
+      expect(shelved()).toEqual([one.id, three.id].sort());
+      set(null);
+      await load(wall, second);
+      expect(wall.state.panel).toBe(sum(green));
+      expect(first(home)).toMatchObject({ connected: true, theme: null });
+    });
+
+    it.each([0, 1])(
+      'still knows after the power was off which theme it wore last, and keeps that (worn: %i)',
+      async (index) => {
+        paired(home, home.address);
+        const set = wear(home);
+        const both = [liveFilm(1, 30), liveFilm(2, 30)];
+        const [worn, next] = [both[index] ?? null, liveFilm(3, 30)];
+        const wall = await boot(true);
+        for (const film of [...both, worn]) {
+          set(film);
+          await load(wall);
+        }
+        expect(films()).toHaveLength(2);
+        set(null);
+        await load(wall, second);
+        await wall.off();
+
+        const again = await boot(true);
+        await pass(again, 5 * second);
+        expect(again.state.panel).toBe(sum(green));
+        set(next);
+        await load(again);
+        expect(films()).toHaveLength(3);
+        expect(shelved()).toEqual([worn?.id, next.id].sort());
+      },
+    );
+
+    it.each([
+      ['it has already', true],
+      ['it just fetched', false],
+    ])(
+      'wears no theme that %s while it cannot write down which one that is, and forgets none for it',
+      async (_which, isKept) => {
+        paired(home, home.address);
+        const set = wear(home);
+        const [worn, unnoted, next] = [liveFilm(1, 30), liveFilm(2, 30), liveFilm(3, 30)];
+        const wall = await boot(true);
+        for (const film of isKept ? [unnoted, worn] : [worn]) {
+          set(film);
+          await load(wall);
+        }
+        expect(looks(worn).has(wall.state.panel)).toBe(true);
+        wall.order('refuse worn');
+        const from = wall.shown.length;
+        set(unnoted);
+        await load(wall, 20 * second);
+        await load(wall, 2 * minute);
+        expect(films()).toHaveLength(2);
+        expect(wall.shown.slice(from).filter((each) => looks(unnoted).has(each.sum))).toEqual([]);
+        expect(wall.state.panel).toBe(sum(green));
+        expect(first(home)).toMatchObject({ connected: true, theme: 'streamed' });
+        expect(streams()).toHaveLength(1);
+        set(worn);
+        await load(wall);
+        expect(wall.state.panel).toBe(sum(green));
+        await wall.off();
+
+        const again = await boot(true);
+        await load(again);
+        expect(looks(worn).has(again.state.panel)).toBe(true);
+        set(next);
+        await load(again);
+        expect(shelved()).toEqual([worn.id, next.id].sort());
+        expect(looks(next).has(again.state.panel)).toBe(true);
+      },
+    );
+
+    it('goes on after the power was cut in the middle of a load, and shows no half theme', async () => {
+      paired(home, home.address);
+      const set = wear(home);
+      const film = bigFilm(5);
+      set(film);
+      const wall = await boot(true);
+      await start(wall);
+      await wall.off();
+      const partial = kept();
+      expect(partial.includes(film.body.subarray(4, 1000))).toBe(true);
+      expect(partial.includes(film.body.subarray(-1000))).toBe(false);
+
+      const again = await boot(true);
+      await pass(again, second, 100);
+      expect(streams().at(-1)?.target).toContain('&film=&n=');
+      expect(again.state.panel).toBe(sum(green));
+      await load(again);
+      expect(looks(film).has(again.state.panel)).toBe(true);
+      expect(kept().includes(film.body)).toBe(true);
+    });
+
+    it('takes a page down on time when the server names a theme at its end and does not hand it over', async () => {
+      paired(home, home.address);
+      const lasts = async (named?: number) => {
+        const card = weatherCard({ until: clock + 20 * second - (clock % second) });
+        home.hub.setFilm(null);
+        home.hub.showCard(card);
+        const wall = await boot(true);
+        await pass(wall, 5 * second, 100);
+        const shown = wall.state.panel;
+        const ends = card.card.until;
+        wall.order(`cut ${home.address} silent`);
+        if (named !== undefined) {
+          await pass(wall, ends + named - clock, 100);
+          home.hub.setFilm(liveFilm(1, 5));
+        }
+        while (wall.state.panel === shown) await pass(wall, 100, 100);
+        await wall.off();
+        return clock - ends;
+      };
+      const usual = await lasts();
+      expect(usual).toBeGreaterThan(1900);
+      expect(usual).toBeLessThan(3100);
+      for (let named = -3000; named < 1900; named += 300)
+        expect([named, await lasts(named)]).toEqual([named, usual]);
+      expect(films()).toEqual([]);
+    });
+
+    it('writes nothing while new firmware is on trial, and nothing without a key', async () => {
+      const film = liveFilm(1, 30);
+      const set = wear(home);
+      await install();
+      set(film);
+      const wall = await boot();
+      await pass(wall, 295 * second);
+      expect(flash().records[1]).toMatchObject({ state: 'pending', slot: 1 });
+      expect(first(home)?.caps).toEqual(['rle', 'state', 'card']);
+      expect(films()).toEqual([]);
+      expect(kept()).toHaveLength(0);
+      await pass(wall, 30 * second);
+      expect(flash().records[1]).toMatchObject({ state: 'valid', slot: 1 });
+      expect(first(home)).toMatchObject({ secured: true, theme: 'stored' });
+      expect(films()).toEqual(['/film 200']);
+    });
+
+    it('takes a theme on a wall with a key only once its new firmware has settled', async () => {
+      const film = liveFilm(1, 30);
+      const set = wear(home);
+      offer(home, newer, 0x21);
+      paired(home, home.address);
+      home.access.changeWall(id, { update: newer });
+      set(film);
+      const old = await boot(true);
+      await pass(old, 5 * second);
+      expect(old.left).toBe('restart');
+      const before = [kept(), films().length] as const;
+      const wall = await boot();
+      await pass(wall, 295 * second);
+      expect(flash().records[1]).toMatchObject({ state: 'pending' });
+      expect(first(home)?.caps).toEqual(['rle', 'state', 'btn', 'hmac', 'card']);
+      expect(wall.state.panel).toBe(sum(green));
+      expect(kept().equals(before[0])).toBe(true);
+      expect(films()).toHaveLength(before[1]);
+      await load(wall, 30 * second);
+      expect(flash().records[1]).toMatchObject({ state: 'valid' });
+      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+      expect(looks(film).has(wall.state.panel)).toBe(true);
+    });
+
+    it('fetches three themes after a start and one an hour after that, however often they change', async () => {
+      paired(home, home.address);
+      const set = wear(home);
+      const wall = await boot(true);
+      for (let seed = 1; seed <= 8; seed += 1) {
+        set(liveFilm(seed, 5));
+        await pass(wall, 10 * second);
+      }
+      expect(films()).toEqual(['/film 200', '/film 200', '/film 200']);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'streamed' });
+      expect(wall.state.panel).toBe(sum(green));
+      await pass(wall, 61 * minute, 4 * second);
+      expect(films()).toHaveLength(4);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+    });
+
+    it('goes back to a theme that it dropped a moment before the server asked for it again', async () => {
+      paired(home, home.address);
+      const set = wear(home);
+      const [one, two, three] = [liveFilm(1, 30), liveFilm(2, 30), bigFilm(3)];
+      const wall = await boot(true);
+      const stores = async (film: Film) => {
+        set(film);
+        for (let waited = 0; first(home)?.theme !== 'stored' && waited < 200; waited += 1)
+          await pass(wall, 100, 50);
+      };
+      await stores(one);
+      await stores(two);
+      set(three);
+      while (films().length < 3) await pass(wall, 50, 50);
+      const from = wall.shown.length;
+      set(one);
+      expect(first(home)).toMatchObject({ theme: 'streamed' });
+      await pass(wall, 11 * second, 50);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'streamed' });
+      expect(wall.state.panel).toBe(sum(green));
+      expect(wall.shown.slice(from).filter((each) => each.sum !== sum(green))).toEqual([]);
+      await load(wall, 61 * minute);
+      expect(films()).toHaveLength(4);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+      expect(looks(one).has(wall.state.panel)).toBe(true);
+    });
+
+    it('goes back to a theme that it kept while the load of another one did not finish', async () => {
+      paired(home, home.address);
+      const set = wear(home);
+      const [one, two] = [liveFilm(1, 30), bigFilm(3)];
+      const wall = await boot(true);
+      set(one);
+      await load(wall);
+      set(two);
+      while (films().length < 2) await pass(wall, 50, 50);
+      set(one);
+      await pass(wall, 5 * second, 50);
+      expect(films()).toHaveLength(2);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+      expect(looks(one).has(wall.state.panel)).toBe(true);
+    });
+
+    it('goes on with a load when the server names the same theme again', async () => {
+      paired(home, home.address);
+      const set = wear(home);
+      const film = bigFilm(7);
+      set(film);
+      const wall = await boot(true);
+      await start(wall);
+      set(null);
+      set(film);
+      await load(wall, 30 * second);
+      expect(films()).toHaveLength(1);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+    });
+
+    it('takes no theme from a server that did not prove the key', async () => {
+      const film = liveFilm(4, 10);
+      const said = [lightMessage(100), filmMessage(film), pictureMessage(undefined, red) ?? Buffer.alloc(0)];
+      const fake = await listen((request, response) => {
+        response.useChunkedEncodingByDefault = false;
+        const isFilm = request.url?.startsWith('/film') === true;
+        response.writeHead(200, isFilm ? { 'Content-Length': String(film.body.length) } : {});
+        if (isFilm) response.end(film.body);
+        else response.write(Buffer.concat(said));
+      });
+      keep(program(), state, { ssid: 'home', tower: fake.address });
+      const wall = await boot(true);
+      await pass(wall, 30 * second);
+      expect(wall.shown.map((each) => each.sum)).toContain(sum(red));
+      expect(wires.paths(fake.port).filter((path) => path.startsWith('/film'))).toEqual([]);
+      expect(kept()).toHaveLength(0);
+    });
+
+    it('asks only once for a theme that the server does not have any more', async () => {
+      paired(home, home.address);
+      const set = wear(home);
+      const film = liveFilm(1, 30);
+      const wall = await boot(true);
+      await pass(wall, second);
+      set(film);
+      const missing = vi.spyOn(home.hub, 'giveFilm').mockReturnValue(undefined);
+      await pass(wall, 5 * minute);
+      expect(films()).toEqual(['/film 404']);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'streamed' });
+      missing.mockRestore();
+      set(null);
+      set(film);
+      await load(wall);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+    });
+
+    it('does not keep a theme that is not the one it was told about, or that it cannot read', async () => {
+      paired(home, home.address);
+      const set = wear(home);
+      const [good, other] = [liveFilm(1, 30), liveFilm(2, 30)];
+      const broken = Buffer.from(good.body);
+      broken[0] = 2;
+      const wall = await boot(true);
+      for (const film of [{ ...good, body: other.body }, filmOf(broken)]) {
+        set(film);
+        await pass(wall, 20 * second);
+        expect(first(home)).toMatchObject({ connected: true, theme: 'streamed' });
+        expect(wall.state.panel).toBe(sum(green));
+      }
+      expect(films()).toHaveLength(2);
+      await pass(wall, 3 * 60 * minute, 4 * second);
+      expect(films()).toHaveLength(2);
+      set(other);
+      await pass(wall, 10 * second);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+      await wall.off();
+      await pass(await boot(true), 5 * second);
+      expect(streams().at(-1)?.target).toContain(`&film=${other.id}&n=`);
+    });
+
+    it.each([
+      ['stops', (response: ServerResponse) => () => response.destroy()],
+      ['goes quiet', () => undefined],
+    ])('tries again when the server %s in the middle of a theme', async (_what, after) => {
+      const server = createWallServer({ hub: home.hub, firmware: home.firmware });
+      let breaks = 1;
+      server.prependListener('request', (request, response) => {
+        if (request.url?.startsWith('/film') !== true || breaks === 0) return;
+        breaks -= 1;
+        const half = (bytes: Uint8Array) => response.write(bytes.subarray(0, 300_000), after(response));
+        Object.assign(response, { end: half });
+      });
+      paired(home, (await open(server)).address);
+      const film = bigFilm(6);
+      const set = wear(home);
+      set(film);
+      const wall = await boot(true);
+      await pass(wall, 50 * second);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'streamed' });
+      expect(wall.state.panel).toBe(sum(green));
+      expect(films()).toHaveLength(1);
+      await load(wall, 30 * second);
+      expect(films()).toHaveLength(2);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+      expect(looks(film).has(wall.state.panel)).toBe(true);
+    });
+
+    it('asks for its stream in fewer bytes than it has room for, with all there is to say', async () => {
+      paired(home, home.address);
+      const set = wear(home);
+      const wall = await boot(true);
+      for (const seed of [1, 2]) {
+        set(liveFilm(seed, 5));
+        await pass(wall, 10 * second);
+      }
+      await wall.off();
+      keep(program(), state, { why: 'f'.repeat(24) });
+      const again = await boot(true);
+      const moved = await door(home.hub, home.firmware);
+      again.order(`cut ${home.address} refused`);
+      await find(again, moved);
+      const asked = streams().at(-1)?.target ?? '';
+      expect(asked).toMatch(/&film=[0-9a-f]{8},[0-9a-f]{8}&n=.*&at=.*&sig=/);
+      expect(asked).toMatch(/&starts=[0-9a-f]{24}&/);
+      expect(asked.length + '&at=255.255.255.255:65535'.length).toBeLessThan(longestAsk + 1);
     });
   });
 

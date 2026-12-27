@@ -14,6 +14,7 @@
 #include "portal.h"
 #include "rules.h"
 #include "screens.h"
+#include "shelf.h"
 #include "sign.h"
 #include "store.h"
 #include "ota.h"
@@ -50,6 +51,13 @@ static int misses = 0;
 static uint32_t lastSeek = 0, counter = 0, opened = 0;
 static bool signedIn = false, askedKey = false, noKeyThere = false, disowned = false, stranger = false, startsTold = false;
 static uint8_t sessionKey[KEY_BYTES];
+static Dress dress;
+static Pace pace;
+static Allowance allowance;
+static WiFiClient carrier;
+static bool shelvesReady = false, carrying = false, offeredShelves = false, unsureFilms = false;
+static uint32_t carried = 0, carrierHeard = 0, lastLoad = 0, slowest = 0, lastWorn = 0;
+static char toldFilms[24] = "";
 
 static void say(const char* title, const String& line1, const String& line2, uint16_t color, uint32_t ms = 0) {
   screenNote(canvas, title, line1.c_str(), line2.c_str(), color);
@@ -104,8 +112,14 @@ static void drawSetup() {
   noteFor = 0;
 }
 
+static void stopCarrying() {
+  if (carrying) carrier.stop();
+  carrying = false;
+}
+
 static void enterSetup(Why w) {
   bool again = pairAgain(trouble, disowned, stranger);
+  stopCarrying();
   server.stop();
   mode = SETUP; why = w; since = lastTry = millis();
   feed.drop(); player.covered();
@@ -219,8 +233,14 @@ static bool sign(char* path, size_t room) {
 // How the wall is doing: signal, free memory and the least there ever was. On its own connection, because the feed only goes one way.
 static void tellServer(int ms) {
   char path[SIGNED_MOST];
-  snprintf(path, sizeof path, "/alive?id=%06x&rssi=%d&heap=%u&low=%u&blk=%u&ch=%d&rc=%u&dr=%d&up=%u", wallId(), (int)WiFi.RSSI(), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getMaxAllocHeap(), (int)WiFi.channel(), (unsigned)rejoins, (int)reason, (unsigned)(millis() / 1000));
-  if (sign(path, sizeof path)) netGet(serving, path, nullptr, 0, ms);
+  int n = snprintf(path, sizeof path, "/alive?id=%06x&rssi=%d&heap=%u&low=%u&blk=%u&ch=%d&rc=%u&dr=%d&up=%u", wallId(), (int)WiFi.RSSI(), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getMaxAllocHeap(), (int)WiFi.channel(), (unsigned)rejoins, (int)reason, (unsigned)(millis() / 1000));
+  char films[sizeof toldFilms];
+  snprintf(films, sizeof films, "%s", shelfList());
+  if (offeredShelves) snprintf(path + n, sizeof path - n, "&slow=%u&film=%s", (unsigned)slowest, films);
+  if (!sign(path, sizeof path) || netGet(serving, path, nullptr, 0, ms) != 200) return;
+  memcpy(toldFilms, films, sizeof films);
+  unsureFilms = false;
+  slowest = 0;
 }
 
 static void tellButton(Press p, int ms) {
@@ -236,8 +256,12 @@ static Trouble openFeed(const String& address) {
   bool keyed = storeKey(key);
   noKeyThere = false;
   snprintf(id, sizeof id, "%06x", wallId());
-  int n = snprintf(path, sizeof path, "/wall?id=%s&v=%s&rssi=%d&heap=%u&starts=%s&caps=%s", id, FW_VERSION, (int)WiFi.RSSI(), (unsigned)ESP.getFreeHeap(), storeNote("why").c_str(), capsFor(keyed, updateState()));
+  int n = snprintf(path, sizeof path, "/wall?id=%s&v=%s&rssi=%d&heap=%u&starts=%s&caps=%s", id, FW_VERSION, (int)WiFi.RSSI(), (unsigned)ESP.getFreeHeap(), storeNote("why").c_str(), capsFor(keyed, updateState(), shelvesReady));
   if (n < 0 || (size_t)n >= sizeof path) return UNREACHABLE;
+  bool offers = mayStore(keyed, updateState(), shelvesReady);
+  snprintf(toldFilms, sizeof toldFilms, "%s", shelfList());
+  if (offers) n += snprintf(path + n, sizeof path - n, "&film=%s", toldFilms);
+  if ((size_t)n >= sizeof path) return UNREACHABLE;
   if (keyed) {
     String nonce;
     char ask[32];
@@ -257,6 +281,7 @@ static Trouble openFeed(const String& address) {
   feed.restart();
   player.connected();
   signedIn = keyed; counter = 0;
+  offeredShelves = offers; unsureFilms = false;
   askedKey = keyed || updateState() == SETTLED;
   if (keyed) { feed.expect(proof, session); memcpy(sessionKey, session, KEY_BYTES); }
   lastData = lastWord = lastRoom = opened = millis(); lastTold = 0;
@@ -287,6 +312,7 @@ static bool seekServer() {
 
 static void dropFeed() {
   server.stop();
+  stopCarrying();
   feed.cut();
   misses = missesUnproven(misses, signedIn, feed.proven);
   signedIn = false;
@@ -306,9 +332,46 @@ static void drawAway(uint32_t now) {
   fromServer = false;
 }
 
+static const Film* wearable(uint32_t id) {
+  const Film* film = shelfFind(id);
+  if (!film || lastWorn == id) return film;
+  if (storeNote("worn", String(id, HEX))) { lastWorn = id; return film; }
+  stopCarrying();
+  shelfStop();
+  shelvesReady = false;
+  return nullptr;
+}
+
+static Dress* dressed() {
+  const Film* film = wearable(feed.worn.id);
+  if (film != dress.film) { dress.film = film; dress.frame = 0; pace = Pace(); canvas.changed = ~0ull; }
+  dress.bare = feed.worn.bare;
+  dress.drawn = feed.worn.drawn;
+  if (!film && feed.worn.id) unsureFilms = true;
+  return film ? &dress : nullptr;
+}
+
+static void showDressed() {
+  Dress* over = dressed();
+  if (!canvas.changed) return;
+  if (over) canvas.changed = ~0ull;
+  uint32_t began = millis();
+  panelShow(canvas, over);
+  if (over) slowest = max(slowest, (uint32_t)(millis() - began));
+}
+
 static void showServed() {
   if (!fromServer) { fromServer = true; panelLight(feed.light); }
-  panelShow(canvas);
+  showDressed();
+}
+
+static void playFilm(uint32_t now) {
+  if (!fromServer || feed.torn) return;
+  Dress* over = dressed();
+  if (!over || !pace.due(now, over->film->rate)) return;
+  over->frame = (over->frame + 1) % over->film->frames;
+  canvas.changed = ~0ull;
+  showDressed();
 }
 
 static void showPage(uint32_t now, bool linked, bool quiet) {
@@ -316,6 +379,56 @@ static void showPage(uint32_t now, bool linked, bool quiet) {
   Player::View view = player.look(now, linked, quiet);
   if (view == Player::SERVED) showServed();
   if (view == Player::AWAY && (fromServer || now - drawn > 1000)) { drawn = now; drawAway(now); }
+  playFilm(now);
+}
+
+static void failedLoad(uint32_t now) {
+  stopCarrying();
+  lastLoad = now ? now : 1;
+}
+
+static void carryFilm(uint32_t now, uint8_t* buf, size_t room, int ms) {
+  if (feed.gotFilm) {
+    feed.gotFilm = false;
+    stopCarrying();
+    lastLoad = 0;
+  }
+  if (!feed.filmSize || !feed.proven || !offeredShelves || !mayStore(signedIn, updateState(), shelvesReady)) return;
+  if (!carrying) {
+    if (shelfFind(filmId(feed.filmHash))) { feed.filmSize = 0; return; }
+    bool resting = lastLoad && now - lastLoad < MINUTE;
+    if (resting || !ms || feed.next.id != feed.worn.id || feed.filmSize > FILM_MOST || !allowance.left) return;
+    char path[SIGNED_MOST];
+    long length = -1;
+    snprintf(path, sizeof path, "/film?id=%06x&f=%08x", wallId(), (unsigned)filmId(feed.filmHash));
+    int code = sign(path, sizeof path) ? netOpen(carrier, serving, path, ms, &length) : -1;
+    unsureFilms = true;
+    if (code != 200 || length != (long)feed.filmSize || !allowance.take() || !shelfBegin(feed.filmHash, feed.filmSize, lastWorn)) {
+      carrier.stop();
+      failedLoad(now);
+      if (code == 404) feed.filmSize = 0;
+      return;
+    }
+    carrying = true;
+    carried = 0;
+    carrierHeard = now;
+    return;
+  }
+  int waiting = carrier.available();
+  if (waiting <= 0) {
+    if (!carrier.connected() || now - carrierHeard > 10000) failedLoad(now);
+    return;
+  }
+  size_t most = min((size_t)waiting, min(room, (size_t)(feed.filmSize - carried)));
+  int n = carrier.read(buf, min(most, (size_t)1024));
+  if (n <= 0) return;
+  carrierHeard = now;
+  carried += n;
+  if (!shelfAdd(buf, n)) { failedLoad(now); return; }
+  if (carried < feed.filmSize) return;
+  stopCarrying();
+  if (shelfEnd() == DAMAGED) lastLoad = now ? now : 1;
+  else feed.filmSize = 0;
 }
 
 static void runLive() {
@@ -357,7 +470,7 @@ static void runLive() {
     }
     if (signedIn && feed.proven) { misses = 0; stranger = false; }
     if (timed && fromServer && serving == saved.server) updateWorks();
-    if (shouldAskAgain(signedIn, askedKey, updateState())) { dropFeed(); lastTry = 0; return; }
+    if (shouldAskAgain(signedIn, askedKey, updateState()) || shouldOfferShelves(signedIn, feed.proven, offeredShelves, updateState(), shelvesReady)) { dropFeed(); lastTry = 0; return; }
     if (feed.gotLight) { feed.gotLight = false; panelLight(feed.light); }
     Command command = nextCommand(feed.gotKey, feed.forget, feed.gotOffer);
     if (command == FORGET_KEY) { feed.gotKey = false; storeKeyClear(); dropFeed(); lastTry = 0; return; }
@@ -368,6 +481,7 @@ static void runLive() {
         if (signedIn) snprintf(path, sizeof path, "/firmware.bin?id=%06x", wallId()); else snprintf(path, sizeof path, "/firmware.bin");
         bool ok = sign(path, sizeof path);
         server.stop();
+        stopCarrying();
         if (ok) updateInstall(feed.offer, canvas, serving, path);
         dropFeed(); feed.drop(); player.covered(); lastTry = 0; fromServer = false;
         return;
@@ -384,8 +498,10 @@ static void runLive() {
     if (pressed != NO_PRESS && ms) { tellButton(pressed, ms); pressed = NO_PRESS; return; }
     Link link = linkStep(signedIn, feed.proven, now - lastData, now - opened, now - lastWord);
     if (link != LINK_STAYS) { if (link == LINK_UNPROVEN && serving == saved.server) trouble = UNPAIRED; dropFeed(); return; }
-    bool due = lastTold ? now - lastTold > 5 * MINUTE : now - opened > 3000;
-    if (ms && mayReport(link, signedIn, feed.proven, !n, due)) { lastTold = now ? now : 1; tellServer(ms); }
+    bool news = offeredShelves && (unsureFilms || strcmp(toldFilms, shelfList()));
+    bool due = lastTold ? now - lastTold > (news ? 5000 : 5 * MINUTE) : now - opened > 3000;
+    if (ms && mayReport(link, signedIn, feed.proven, !n, due)) { lastTold = now ? now : 1; tellServer(ms); return; }
+    if (!n) carryFilm(now, buf, sizeof buf, ms);
     if (!n) delay(2);
     return;
   }
@@ -442,6 +558,8 @@ void setup() {
   sampling = esp_timer_create(&every, &timer) == ESP_OK && esp_timer_start_periodic(timer, BUTTON_EVERY) == ESP_OK;
   storeLoad();
   updateBoot();
+  shelvesReady = shelfStart();
+  lastWorn = strtoul(storeNote("worn").c_str(), nullptr, 16);
   bool asked = storeThirdQuickStart();
   canvas.clear();
   if (!panelStart()) Serial.println("the panel didn't start: not enough memory?");
@@ -479,6 +597,7 @@ void setup() {
 void loop() {
   esp_task_wdt_reset();
   player.keep(millis());
+  allowance.pass(millis());
   watchButton();
   static bool calm = false;
   if (!calm && millis() > 10000) { calm = true; storeCalm(); }

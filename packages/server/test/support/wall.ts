@@ -81,6 +81,7 @@ export class FakeWall implements Pipe {
   slow = false;
   closed = 0;
   check: TagCheck | undefined;
+  onHeard: (message: Heard) => void = () => undefined;
 
   expect(session: Uint8Array): void {
     this.check = new TagCheck(session);
@@ -92,10 +93,12 @@ export class FakeWall implements Pipe {
       const message = this.check ? this.check.take(each) : each;
       if (!message) continue;
       this.heard.push(message);
-      if (message.kind !== 'F') continue;
-      rowsIn(message.body).forEach((row, index) => {
-        message.body.copy(this.picture, row * 256, 8 + index * 256, 8 + (index + 1) * 256);
-      });
+      if (message.kind === 'F') {
+        rowsIn(message.body).forEach((row, index) => {
+          message.body.copy(this.picture, row * 256, 8 + index * 256, 8 + (index + 1) * 256);
+        });
+      }
+      this.onHeard(message);
     }
     return !this.slow;
   }

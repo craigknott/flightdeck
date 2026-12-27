@@ -25,6 +25,9 @@ export interface Seen {
   readonly proven: boolean;
   readonly credits: number;
   readonly asked: string;
+  readonly films: string;
+  readonly fetched: number;
+  readonly frame: number;
   readonly card: {
     readonly kind: number;
     readonly until: number;
@@ -49,7 +52,7 @@ export class Script {
 
   private add(
     at: number,
-    event: 'O' | 'B' | 'X' | 'N' | 'R' | 'S' | 'G' | 'W',
+    event: 'O' | 'B' | 'X' | 'N' | 'R' | 'S' | 'H' | 'G' | 'W',
     bytes: Uint8Array = Buffer.alloc(0),
   ): this {
     const head = Buffer.alloc(9);
@@ -74,6 +77,10 @@ export class Script {
 
   wifi(at: number, near: boolean): this {
     return this.add(at, 'N', Buffer.from([near ? 1 : 0]));
+  }
+
+  hold(at: number, film: Uint8Array): this {
+    return this.add(at, 'H', film);
   }
 
   server(at: number, does: Host): this {

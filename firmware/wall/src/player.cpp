@@ -43,8 +43,8 @@ Player::View Player::look(uint32_t now, bool linked, bool quiet) {
   pictures = feed.pictures;
   if (feed.local && !knows) { feed.gotCard = true; put(CLOCK); return AWAY; }
   if (feed.waiting() && epoch(now) >= feed.card.until) {
-    feed.drop();
-    if (!late) lateAt = now;
+    feed.refuse();
+    if (!late || now - lateAt >= HANDOVER * 1000) lateAt = now;
     late = true;
   }
   if (feed.local && (feed.gotCard || !spent(now, linked))) {
@@ -55,6 +55,7 @@ Player::View Player::look(uint32_t now, bool linked, bool quiet) {
       feed.gotCard = false;
       drawn = page;
       drawCard(canvas, feed.card, t);
+      feed.torn = false;
     }
     return SERVED;
   }

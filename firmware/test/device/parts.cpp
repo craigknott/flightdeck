@@ -11,13 +11,16 @@ static bool portal = false;
 
 bool panelStart() { return true; }
 
-void panelShow(Canvas& c) {
+void panelShow(Canvas& c, Dress* dress) {
+  static uint16_t lamps[H][W];
   if (!c.changed) return;
+  if (dress) dress->open(c);
+  for (int y = 0; y < H; y++) if (c.changed >> y & 1) memcpy(lamps[y], dress ? dress->row(y) : c.px[y], sizeof lamps[y]);
   c.changed = 0;
   while (millis() - flipped < 12) delay(1);
   flipped = millis();
   shows++;
-  std::string now = bench::sum((const uint8_t*)c.px, sizeof c.px);
+  std::string now = bench::sum((const uint8_t*)lamps, sizeof lamps);
   if (now == shown) return;
   shown = now;
   bench::say("show " + std::to_string(bench::now()) + " " + shown);

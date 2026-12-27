@@ -12,6 +12,7 @@ import {
   z,
 } from '@flightdeck/sdk';
 import { Lanes } from './fetcher.ts';
+import { type Film, makeFilm } from './film.ts';
 import type { JobState } from './jobs.ts';
 import type { BrokenPlugin, Library, LoadedPlugin } from './loader.ts';
 import { createRequester, type Requester } from './network.ts';
@@ -28,6 +29,8 @@ import { applyRules, type DisplayState } from './rules.ts';
 import type { Settings } from './settings.ts';
 import {
   type Audience,
+  type Backdrop,
+  type PlainPage,
   Show,
   type ShowContext,
   type ShowingState,
@@ -119,7 +122,9 @@ export interface EngineState {
 export interface EngineEvents {
   audience: [audience: Audience];
   card: [card: WallCard | null];
+  film: [film: Film | null];
   frame: [picture: Uint8Array];
+  page: [page: PlainPage];
   state: [state: EngineState];
   log: [entry: LogEntry];
 }
@@ -142,9 +147,18 @@ export interface PreviewRequest {
   readonly rate?: number;
 }
 
+interface Filming {
+  readonly look: string;
+  readonly hour: number;
+  readonly owner: PluginInstance | undefined;
+  maker: ReturnType<typeof makeFilm> | undefined;
+}
+
+const noCard = 'none';
 const stateGap = 250;
 const complaintGap = 60_000;
 const roughDigits = 100;
+const filmShare = 15;
 
 const placeOf = ({ place }: Settings): Place => ({
   name: place.name,
@@ -161,7 +175,11 @@ const placeOf = ({ place }: Settings): Place => ({
   locale: place.locale,
 });
 
+const pluginOf = (key: string) => key.split('/')[0] ?? '';
+
 const asJson = (value: unknown) => JSON.parse(JSON.stringify(value ?? null)) as Json;
+
+const streamed = (name: string, reason: string) => `The theme "${name}" ${reason} Walls get it as pictures.`;
 
 const formOf = (schema: z.ZodType) => asJson(z.toJSONSchema(schema, { io: 'input', unrepresentable: 'any' }));
 
@@ -186,6 +204,10 @@ export class Engine extends EventEmitter<EngineEvents> {
   private audience: Audience = { pictures: true, cards: false };
   private last: Uint8Array | undefined;
   private lastCard: string | undefined;
+  private lastPage: PlainPage | undefined;
+  private film: Film | null | undefined;
+  private filming: Filming | undefined;
+  private filmedAt: number | undefined;
   private loop: NodeJS.Timeout | undefined;
   private stateTimer: NodeJS.Timeout | undefined;
   private pruner: NodeJS.Timeout | undefined;
@@ -264,6 +286,7 @@ export class Engine extends EventEmitter<EngineEvents> {
       const began = performance.now();
       try {
         this.tick();
+        this.shoot(began + filmShare);
       } catch (cause) {
         this.complain(cause);
       }
@@ -284,8 +307,60 @@ export class Engine extends EventEmitter<EngineEvents> {
 
   setAudience(audience: Audience): void {
     this.last = undefined;
+    this.lastPage = undefined;
     this.audience = audience;
     this.emit('audience', audience);
+  }
+
+  shoot(until: number, now = this.clock()): void {
+    const backdrop = this.show && this.backdrop(this.show, now);
+    if (!backdrop || !this.audience.films) return;
+    const { look, hour, owner, name, scenery } = backdrop;
+    if (this.filming?.hour !== hour) this.filming = { look, hour, owner, maker: makeFilm(scenery) };
+    const { maker } = this.filming;
+    if (!maker) return;
+    const end = (film: Film | null, level: 'info' | 'warn', reason?: string) => {
+      this.filming = { look, hour, owner, maker: undefined };
+      this.filmedAt = now;
+      this.keepFilm(film);
+      if (reason !== undefined) this.note(pluginOf(look), level, streamed(name, reason));
+    };
+    try {
+      do {
+        const { done, value } = maker.next();
+        if (!done) continue;
+        if (typeof value === 'string') end(null, 'info', value);
+        else end(value, 'info');
+        return;
+      } while (performance.now() < until);
+    } catch (cause) {
+      end(null, 'warn', `failed: ${messageOf(cause)}`);
+    }
+  }
+
+  private backdrop(show: Show, now: number): Backdrop | undefined {
+    const backdrop = show.backdrop(this.display, now);
+    const isSame = this.filming?.look === backdrop?.look && this.filming?.owner === backdrop?.owner;
+    if (!isSame || this.film === undefined) {
+      this.filming = undefined;
+      this.keepFilm(null);
+    }
+    return backdrop;
+  }
+
+  private keepFilm(film: Film | null): void {
+    if (this.film !== undefined && this.film?.id === film?.id) return;
+    this.film = film;
+    if (!film) {
+      this.last = this.lastPage = undefined;
+      if (this.lastCard !== noCard) this.lastCard = undefined;
+    }
+    this.emit('film', film);
+  }
+
+  private reached(audience: Audience): Audience {
+    if (this.film || !audience.films?.worn) return audience;
+    return { cards: true, pictures: audience.pictures, films: { worn: false } };
   }
 
   picture(): Uint8Array {
@@ -298,9 +373,10 @@ export class Engine extends EventEmitter<EngineEvents> {
     const { show, configuration, format } = this;
     if (!show || !configuration || !format) throw new Error('Configure the engine before it runs.');
     if (now - this.rulesAt >= 1000 || now < this.rulesAt) this.applyRules(now);
+    this.backdrop(show, now);
     const before = show.showing;
     this.watch.idle();
-    const shown = show.tick(now, this.display, audience);
+    const shown = show.tick(now, this.display, this.reached(audience), this.filmedAt);
     const after = show.showing;
     if (before.screen !== after.screen || before.item !== after.item || before.began !== after.began)
       this.changed();
@@ -430,12 +506,18 @@ export class Engine extends EventEmitter<EngineEvents> {
     this.note('flightdeck', 'error', `The picture could not be drawn: ${message}`);
   }
 
-  private send({ picture, card }: Shown): Uint8Array | undefined {
-    const key = JSON.stringify(card ?? null);
+  private send({ picture, page, card }: Shown): Uint8Array | undefined {
+    const key = card ? JSON.stringify(card) : noCard;
     if (key !== this.lastCard) {
       this.lastCard = key;
       this.last = undefined;
+      this.lastPage = undefined;
       this.emit('card', card ?? null);
+    }
+    const { lastPage } = this;
+    if (page && (lastPage?.wears !== page.wears || Buffer.compare(lastPage.picture, page.picture) !== 0)) {
+      this.lastPage = page;
+      this.emit('page', page);
     }
     if (!picture) return undefined;
     const frame = toRgb565(picture);

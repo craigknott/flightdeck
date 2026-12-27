@@ -35,9 +35,10 @@ import { FirmwareStore } from './firmware.ts';
 import { isPrivateIp, normalizeAddress } from './hosts.ts';
 import { WallHub, type WallInfo } from './hub.ts';
 import { lockFolder } from './lock.ts';
+import { Relay } from './relay.ts';
 import type { FormNode } from './secrets.ts';
 import { Vault, VaultError } from './vault.ts';
-import { type ClockStyle, columns, pictureBytes, rows } from './wire.ts';
+import { type ClockStyle, columns, rows } from './wire.ts';
 
 export const maxMediaBytes = 10 * 1024 * 1024;
 const maxLogs = 500;
@@ -278,14 +279,12 @@ export class Deck extends EventEmitter<DeckEvents> {
   readonly firmware: FirmwareStore;
   readonly hub: WallHub;
   readonly host: PluginHost;
+  private readonly relay: Relay;
   private readonly now: () => number;
   private readonly unlockFolder: () => void;
   private readonly isFresh: boolean;
   private readonly logEntries: LogEntry[] = [];
   private cachedPlugins: readonly PluginInfo[] = [];
-  private lastFrame: Uint8Array | undefined;
-  private onCard = false;
-  private viewers = 0;
   private lastState: EngineState | undefined;
   private configuredPlace: Settings['place'] | undefined;
   private unlocked = false;
@@ -337,6 +336,7 @@ export class Deck extends EventEmitter<DeckEvents> {
         store: this.folder.store,
         media: this.folder.media,
       });
+      this.relay = new Relay(this.host, this.hub);
     } catch (cause) {
       this.unlock();
       throw cause;
@@ -344,15 +344,12 @@ export class Deck extends EventEmitter<DeckEvents> {
   }
 
   async start(): Promise<void> {
-    this.host.on('audience', (audience) => this.hub.answer(audience));
-    this.host.on('card', (card) => {
-      this.onCard = card !== null;
-      this.lastFrame = undefined;
-      this.hub.showCard(card);
-    });
+    this.host.on('audience', (audience) => this.relay.takeAudience(audience));
+    this.host.on('card', (card) => this.relay.takeCard(card));
+    this.host.on('film', (film) => this.relay.takeFilm(film));
+    this.host.on('page', (page) => this.relay.takePage(page));
     this.host.on('frame', (frame) => {
-      this.lastFrame = frame;
-      if (frame.length === pictureBytes) this.hub.show(frame);
+      this.relay.takeFrame(frame);
       this.emit('frame', frame);
     });
     this.host.on('state', (state) => {
@@ -370,10 +367,7 @@ export class Deck extends EventEmitter<DeckEvents> {
       });
       void this.refreshSnapshots().catch(() => undefined);
     });
-    this.hub.on('changed', () => {
-      this.syncAudience();
-      this.emit('walls', this.hub.list());
-    });
+    this.hub.on('changed', () => this.emit('walls', this.hub.list()));
     this.hub.on('button', (_id, presses) => void this.pressed(presses));
 
     const place = this.showPlace();
@@ -459,7 +453,7 @@ export class Deck extends EventEmitter<DeckEvents> {
   }
 
   liveFrame(): Uint8Array | undefined {
-    return this.host.audience.pictures || !this.onCard ? this.lastFrame : undefined;
+    return this.relay.liveFrame;
   }
 
   async picture(): Promise<Uint8Array> {
@@ -473,8 +467,7 @@ export class Deck extends EventEmitter<DeckEvents> {
   }
 
   setViewers(count: number): void {
-    this.viewers = count;
-    this.syncAudience();
+    this.relay.setViewers(count);
   }
 
   settingsSnapshot(): SettingsSnapshotResult {
@@ -738,15 +731,6 @@ export class Deck extends EventEmitter<DeckEvents> {
         message: `The wall button did nothing: ${message}`,
       });
     }
-  }
-
-  private syncAudience(): void {
-    const { cards, pictures: streaming } = this.hub.audience;
-    const pictures = streaming || this.viewers > 0;
-    const before = this.host.audience;
-    if (before.cards === cards && before.pictures === pictures && !this.hub.isStarved) return;
-    if (pictures && !before.pictures && this.onCard) this.lastFrame = undefined;
-    this.host.setAudience({ cards, pictures });
   }
 
   private syncLight(state: EngineState): void {

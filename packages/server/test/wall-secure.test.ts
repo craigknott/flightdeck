@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { Server } from 'node:http';
 import { type AddressInfo, connect as tcpConnect } from 'node:net';
@@ -253,6 +254,39 @@ describe('the wall server and a wall with a key', () => {
     expect((await rawGet(port, replayed)).status).toBe(401);
     expect((await rawGet(port, replayed.replace('/button', '/alive'))).status).toBe(401);
     expect(pressed).toEqual([2, 1, 1]);
+  });
+
+  it('hands the theme to a signed request while the wall is connected, and to no other one', async () => {
+    const body = Buffer.alloc(300_000, 0x5a);
+    const sha256 = createHash('sha256').update(body).digest('hex');
+    const film = { id: sha256.slice(0, 8), sha256, body };
+    const path = `/film?id=${id}&f=${film.id}`;
+    hub.setFilm(film);
+    await enrol();
+    const feed = await wall.open(`${caps},card,film&film=`);
+    await feed.until(() => feed.of('N').length === 1);
+    const signed = wall.sign(path);
+    const reply = await rawGet(port, signed);
+    expect(reply.status).toBe(200);
+    expect(reply.headers).toMatchObject({ 'content-length': '300000', connection: 'close' });
+    expect(reply.headers['transfer-encoding']).toBeUndefined();
+    expect(reply.body.equals(body)).toBe(true);
+    for (const wrong of [signed, path, `${wall.sign(path).slice(0, -64)}${'0'.repeat(64)}`]) {
+      expect((await rawGet(port, wrong)).status).toBe(401);
+    }
+    expect((await rawGet(port, wall.sign(`/film?id=${id}&f=00000000`))).status).toBe(404);
+    expect((await rawGet(port, wall.sign(path), ['X-Forwarded-For: 203.0.113.1'])).status).toBe(403);
+    expect((await rawGet(port, wall.sign(path), ['Origin: http://evil.example'])).status).toBe(403);
+    await wall.get(`/alive?id=${id}&slow=40&film=${film.id}`);
+    expect(hub.list()[0]).toMatchObject({ theme: 'stored', slowest: 40 });
+    await wall.get(`/alive?id=${id}&film=${film.id},${film.id},${film.id}`);
+    expect(hub.list()[0]).toMatchObject({ theme: 'stored' });
+    await wall.get(`/alive?id=${id}&film=`);
+    expect(hub.list()[0]).toMatchObject({ theme: 'streamed' });
+    const late = wall.sign(path);
+    await feed.close();
+    await pause(30);
+    expect((await rawGet(port, late)).status).toBe(404);
   });
 
   it('serves firmware to a signed request after the stream closed, and to no unsigned one', async () => {

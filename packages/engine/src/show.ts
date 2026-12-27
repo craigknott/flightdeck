@@ -1,4 +1,4 @@
-import { type Bitmap, Canvas, rgb } from '@flightdeck/canvas';
+import { type Bitmap, bitmap, Canvas, rgb, toRgb565 } from '@flightdeck/canvas';
 import {
   type ActiveTheme,
   type Card,
@@ -16,6 +16,7 @@ import {
 } from '@flightdeck/sdk';
 import type { z } from 'zod';
 import { blank, compose, maskOf } from './compositor.ts';
+import type { Wears } from './film.ts';
 import { Line } from './line.ts';
 import { activeTheme, fade, idlePicture, plainTheme, themeOfTheDay } from './looks.ts';
 import type { AlertRequest, PluginInstance } from './plugins.ts';
@@ -23,6 +24,7 @@ import { allHold, type DisplayState, type RuleContext } from './rules.ts';
 import type { DisplaySettings, PlaylistEntry } from './settings.ts';
 import type { Watch } from './watch.ts';
 import { messageOf } from './work.ts';
+import { addedBy, firstSecond, plainPage, type Scenery } from './worn.ts';
 
 export type ShowingKind = 'turn' | 'alert' | 'asked' | 'idle';
 
@@ -57,16 +59,33 @@ export interface ShowingState {
 export interface Audience {
   readonly pictures: boolean;
   readonly cards: boolean;
+  readonly films?: { readonly worn: boolean } | undefined;
 }
 
 export interface WallCard {
   readonly card: Card;
   readonly palette: Omit<Palette, 'dim'>;
+  readonly wears?: Wears;
 }
 
-export type Shown =
-  | { readonly picture: Bitmap; readonly card?: WallCard | undefined }
-  | { readonly picture?: undefined; readonly card: WallCard };
+export interface PlainPage {
+  readonly picture: Uint8Array;
+  readonly wears: Wears;
+}
+
+export interface Shown {
+  readonly picture?: Bitmap | undefined;
+  readonly page?: PlainPage | undefined;
+  readonly card?: WallCard | undefined;
+}
+
+export interface Backdrop {
+  readonly look: string;
+  readonly hour: number;
+  readonly owner: PluginInstance | undefined;
+  readonly name: string;
+  readonly scenery: Scenery;
+}
 
 export interface ShowContext {
   readonly panel: PanelSize;
@@ -114,6 +133,9 @@ export class Show {
   private on = true;
   private themeCache: { date: string; choice: string; id: string | undefined } | undefined;
   private readonly started: number;
+  private fault: string | undefined;
+  private plain:
+    { content: Bitmap; spec: ThemeSpec; hour: number; strength: number; picture: Uint8Array } | undefined;
 
   constructor(context: ShowContext, now: number) {
     this.context = context;
@@ -123,6 +145,7 @@ export class Show {
   update(context: ShowContext): void {
     this.context = context;
     this.themeCache = undefined;
+    this.plain = undefined;
     if (this.current?.kind === 'idle') this.current.until = 0;
   }
 
@@ -178,7 +201,7 @@ export class Show {
     this.advance(now);
   }
 
-  tick(now: number, state: DisplayState, audience: Audience): Shown {
+  tick(now: number, state: DisplayState, audience: Audience, filmed = now): Shown {
     this.clock = now;
     this.choice = state.theme;
     this.on = state.on;
@@ -192,7 +215,11 @@ export class Show {
       const theme = this.theme(state.theme, now);
       this.refresh(current, now);
       if (now >= current.until) continue;
-      const card = audience.cards ? this.card(current, theme.active, now) : undefined;
+      const worn = audience.films?.worn === true;
+      const spec = this.spec(current.screen)?.background === 'none' ? undefined : theme.spec;
+      const dim = state.brightness < dimmestBackground;
+      const wears: Wears = !spec ? 'none' : dim ? 'decoration' : 'theme';
+      const card = audience.cards || worn ? this.card(current, theme.active, wears, now) : undefined;
       if (now >= this.staleAt) continue;
       this.handedOver = card !== undefined;
       if (card && !audience.pictures) {
@@ -204,17 +231,25 @@ export class Show {
       if (content) {
         const mixed = this.mix(content, now);
         this.content = content;
-        const plain = this.spec(current.screen)?.background === 'none';
-        const strength = state.brightness < dimmestBackground ? 0 : this.context.display.themeStrength;
-        return {
-          picture: this.dress(mixed, plain ? undefined : theme.spec, theme.active, now, strength),
-          card,
-        };
+        const strength = dim ? 0 : this.context.display.themeStrength;
+        const isFinished = audience.pictures || (!card && (audience.cards || !worn));
+        return this.painting(spec && theme.active, () => {
+          const picture = isFinished ? this.dress(mixed, spec, theme.active, now, strength) : undefined;
+          const plain = () =>
+            spec
+              ? this.undress(mixed, spec, theme.active, strength, filmed)
+              : toRgb565(this.dress(mixed, spec, theme.active, now));
+          return { picture, page: worn && !card ? { picture: plain(), wears } : undefined, card };
+        });
       }
       this.current = undefined;
     }
     this.clear();
-    return { picture: blank(this.context.panel.width, this.context.panel.height) };
+    const picture = blank(this.context.panel.width, this.context.panel.height);
+    const page: PlainPage | undefined = audience.films?.worn
+      ? { picture: toRgb565(picture), wears: 'none' }
+      : undefined;
+    return { picture, page };
   }
 
   preview(
@@ -228,11 +263,9 @@ export class Show {
     const canvas = new Canvas(this.context.panel.width, this.context.panel.height);
     const scene = this.scene(data, options.t, options.seconds, active, options.now);
     this.context.watch.during(pluginOf(screen), () => found.render(canvas, scene));
-    return this.dress(
-      canvas.bitmap,
-      found.background === 'none' ? undefined : spec,
-      active,
-      this.started + options.t * 1000,
+    const worn = found.background === 'none' ? undefined : spec;
+    return this.painting(worn && active, () =>
+      this.dress(canvas.bitmap, worn, active, this.started + options.t * 1000),
     );
   }
 
@@ -251,7 +284,9 @@ export class Show {
       align: 'center',
       max: canvas.width - 6,
     });
-    return this.dress(canvas.bitmap, spec, active, this.started + t * 1000);
+    return this.painting(spec && active, () =>
+      this.dress(canvas.bitmap, spec, active, this.started + t * 1000),
+    );
   }
 
   private clear(): void {
@@ -441,7 +476,7 @@ export class Show {
     else if (this.spec(showing.screen)?.card) showing.until = now;
   }
 
-  private card(showing: Showing, theme: ActiveTheme, now: number): WallCard | undefined {
+  private card(showing: Showing, theme: ActiveTheme, wears: Wears, now: number): WallCard | undefined {
     const { screen } = showing;
     const spec = this.spec(screen);
     if (!spec?.card || (this.cardless.get(screen) ?? 0) > now) return undefined;
@@ -468,6 +503,7 @@ export class Show {
     return {
       card,
       palette: { text: rgb(text), accent: rgb(accent), second: rgb(second), soft: rgb(soft) },
+      wears,
     };
   }
 
@@ -520,6 +556,14 @@ export class Show {
     }
   }
 
+  private painting<T>(theme: ActiveTheme | undefined, paint: () => T): T {
+    this.fault = undefined;
+    const painted = paint();
+    if (theme && this.fault !== undefined) this.stumble(themeKey(theme.id), this.fault);
+    else if (theme) this.recover(themeKey(theme.id));
+    return painted;
+  }
+
   private dress(
     content: Bitmap,
     spec: ThemeSpec | undefined,
@@ -535,14 +579,13 @@ export class Show {
       const canvas = new Canvas(panel.width, panel.height);
       try {
         this.context.watch.during(pluginOf(active.id), () => paint(canvas));
-        this.recover(themeKey(active.id));
         return canvas.bitmap;
       } catch (cause) {
-        this.stumble(themeKey(active.id), messageOf(cause));
+        this.fault ??= messageOf(cause);
         return undefined;
       }
     };
-    return compose({
+    const layers = {
       content,
       strength,
       background: layer(
@@ -551,7 +594,89 @@ export class Show {
       decoration: layer(
         spec.decorate && ((canvas) => spec.decorate?.(canvas, { ...scene, content: maskOf(content) })),
       ),
+    };
+    return compose(layers);
+  }
+
+  backdrop(state: DisplayState, now: number): Backdrop | undefined {
+    const { active, spec } = this.theme(state.theme, now);
+    if (!spec) return undefined;
+    const strength = this.context.display.themeStrength;
+    return {
+      look: `${active.id} ${strength}`,
+      hour: this.hourOf(now),
+      owner: this.context.instances.get(pluginOf(active.id)),
+      name: active.name,
+      scenery: this.scenery(spec, active, now, strength),
+    };
+  }
+
+  private hourOf(now: number): number {
+    return Math.floor(now / 60_000) - this.context.format.local(now).minute;
+  }
+
+  private scenery(spec: ThemeSpec, active: ActiveTheme, now: number, strength: number): Scenery {
+    const { panel, place, format, watch } = this.context;
+    const hour = this.hourOf(now);
+    const empty = bitmap(panel.width, panel.height);
+    const sceneAt = (t: number, minute?: number) => ({
+      t,
+      now: new Date(minute === undefined ? now : (hour + minute) * 60_000),
+      place,
+      format,
+      theme: active,
     });
+    const layer = (paint: ((canvas: Canvas) => void) | undefined) => {
+      if (!paint) return undefined;
+      const canvas = new Canvas(panel.width, panel.height);
+      watch.during(pluginOf(active.id), () => paint(canvas));
+      return canvas.bitmap;
+    };
+    const decorationAt = (scene: ReturnType<typeof sceneAt>, content: Bitmap) =>
+      layer(spec.decorate && ((canvas) => spec.decorate?.(canvas, { ...scene, content: maskOf(content) })));
+    const backgroundAt = (scene: ReturnType<typeof sceneAt>) =>
+      strength > 0 ? layer(spec.background && ((canvas) => spec.background?.(canvas, scene))) : undefined;
+    return {
+      strength,
+      background: (t) => backgroundAt(sceneAt(t)),
+      decorate: (t, content = empty, minute) => decorationAt(sceneAt(t, minute), content),
+      paint: (t, minute) => {
+        const scene = sceneAt(t, minute);
+        const background = backgroundAt(scene);
+        const behind = compose({ content: empty, strength, background });
+        const decoration = decorationAt(scene, empty);
+        const bare = compose({ content: empty, strength: 0, decoration });
+        const dressed = decoration ? compose({ content: empty, strength, background, decoration }) : behind;
+        return { behind, dressed, bare };
+      },
+    };
+  }
+
+  private undress(
+    content: Bitmap,
+    spec: ThemeSpec,
+    active: ActiveTheme,
+    strength: number,
+    filmed: number,
+  ): Uint8Array {
+    const { plain } = this;
+    const hour = this.hourOf(filmed);
+    const isSame = plain?.spec === spec && plain.hour === hour && plain.strength === strength;
+    if (isSame && plain.content.pixels.every((value, index) => value === content.pixels[index]))
+      return plain.picture;
+    const scenery = this.scenery(spec, active, filmed, strength);
+    let background: Bitmap | undefined;
+    let decoration: Bitmap | undefined;
+    try {
+      background = scenery.background(firstSecond);
+      decoration = addedBy(content, scenery, firstSecond);
+    } catch (cause) {
+      this.fault ??= messageOf(cause);
+      return plainPage({ content, background, strength });
+    }
+    const picture = plainPage({ content, background, decoration, strength });
+    this.plain = { content, spec, hour, strength, picture };
+    return picture;
   }
 
   private allThemes(): Map<string, ThemeSpec> {

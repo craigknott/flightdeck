@@ -883,6 +883,19 @@ describe('what the wall decides by itself', () => {
     expect(rows('keeps')).toHaveLength(10);
   });
 
+  it('stores themes only with a key, on firmware that is settled, and with a place for them', () => {
+    const films = rows('films');
+    expect(films).toHaveLength(12);
+    expect(films.filter((line) => line.includes(' 1 ') || line.includes('film'))).toEqual([
+      'settled 11 1 rle,state,btn,hmac,card,film',
+    ]);
+    expect(rows('reopen').filter((line) => line.endsWith(' 1'))).toEqual(['settled 1101 1']);
+  });
+
+  it('writes three themes after a start and one an hour after that, and saves up at most four', () => {
+    expect(rows('loads')).toEqual(['0 1', '59 3', '60 4', '179 5', '3000 6', '3009 9', '5999 58']);
+  });
+
   it('offers to pair again by itself only when its server said it holds no key, or another server answered that has none', () => {
     const ticked = rows('ticked');
     expect(ticked).toHaveLength(20);

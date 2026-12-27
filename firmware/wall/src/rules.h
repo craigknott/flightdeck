@@ -52,9 +52,29 @@ inline Boot bootState(Lookup lookup, uint32_t state, Boot record) {
   return UNSURE;
 }
 
-inline const char* capsFor(bool keyed, Boot boot) {
+inline bool mayStore(bool keyed, Boot boot, bool shelves) { return keyed && boot == SETTLED && shelves; }
+
+inline const char* capsFor(bool keyed, Boot boot, bool shelves) {
+  if (mayStore(keyed, boot, shelves)) return "rle,state,btn,hmac,card,film";
   return keyed || boot == SETTLED ? "rle,state,btn,hmac,card" : "rle,state,card";
 }
+
+struct Allowance {
+  static constexpr uint32_t EVERY = 3600000, MOST = 4;
+  uint32_t left = 3, since = 0;
+
+  void pass(uint32_t now) {
+    while (now - since >= EVERY) {
+      since += EVERY;
+      if (left < MOST) left++;
+    }
+  }
+  bool take() {
+    if (!left) return false;
+    left--;
+    return true;
+  }
+};
 
 inline bool mayEnrol(bool keyed, Boot boot, bool atSaved) { return !keyed && boot == SETTLED && atSaved; }
 
@@ -90,6 +110,10 @@ inline Trouble troubleFor(int code) {
 }
 
 inline bool shouldAskAgain(bool keyed, bool askedForKey, Boot boot) { return !keyed && !askedForKey && boot == SETTLED; }
+
+inline bool shouldOfferShelves(bool signedIn, bool proven, bool offered, Boot boot, bool shelves) {
+  return signedIn && proven && !offered && mayStore(signedIn, boot, shelves);
+}
 
 inline bool shouldSearch(bool hasAddress, bool sameAsSaved, bool answers) { return !answers && (!hasAddress || sameAsSaved); }
 

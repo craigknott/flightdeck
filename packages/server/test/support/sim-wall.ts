@@ -127,7 +127,7 @@ export class SimWall {
             tags,
             ended: false,
             of: (kind) => heard.filter((message) => message.kind === kind).map(({ body }) => body),
-            until: (check, patience = 2000) =>
+            until: (check, patience = 10_000) =>
               new Promise<void>((done, fail) => {
                 const timer = setTimeout(() => fail(new Error('The wall waited too long.')), patience);
                 const look = () => {

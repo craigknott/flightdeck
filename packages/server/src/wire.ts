@@ -1,4 +1,4 @@
-import type { WallCard } from '@flightdeck/engine';
+import type { Film, WallCard, Wears } from '@flightdeck/engine';
 import { type Rgb, weatherLooks } from '@flightdeck/sdk';
 
 export const [columns, rows] = [128, 64];
@@ -73,6 +73,20 @@ export function cardMessage({ card, palette }: WallCard): Buffer {
   const texts = Buffer.from(labels.map((label) => `${label}\0`).join(''), 'latin1');
   return message('P', Buffer.concat([head, cardBody(card), texts]));
 }
+
+export function filmMessage({ sha256, body }: Film): Buffer {
+  const size = Buffer.alloc(4);
+  size.writeUInt32LE(body.length);
+  return message('N', Buffer.concat([Buffer.from(sha256, 'hex'), size]));
+}
+
+export const dressMessage = (film: Film | undefined, wears: Wears): Buffer =>
+  message(
+    'D',
+    film && wears !== 'none'
+      ? Buffer.concat([Buffer.from(film.id, 'hex'), Buffer.from([bits(wears === 'decoration')])])
+      : Buffer.alloc(5),
+  );
 
 export interface FirmwareOffer {
   readonly version: string;

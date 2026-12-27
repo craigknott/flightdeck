@@ -46,6 +46,8 @@ export class PictureLink {
   private sent: Uint8Array | undefined;
   private newest: Uint8Array | undefined;
   private card: readonly Message[] | undefined;
+  private dress: Uint8Array | undefined;
+  private worn: Uint8Array | undefined;
   private sentAt = Number.NEGATIVE_INFINITY;
   private stuckSince: number | undefined;
   private timer: NodeJS.Timeout | undefined;
@@ -61,15 +63,17 @@ export class PictureLink {
     this.packed = packed;
   }
 
-  show(picture: Uint8Array): void {
+  show(picture: Uint8Array, dress?: Uint8Array): void {
     this.newest = picture;
     this.card = undefined;
+    this.dress = dress;
     this.flush();
   }
 
-  play(card: readonly Message[] | undefined): void {
+  play(card: readonly Message[] | undefined, dress?: Uint8Array): void {
     this.card = card;
     this.newest = undefined;
+    this.dress = dress;
     this.flush();
   }
 
@@ -126,7 +130,7 @@ export class PictureLink {
       }, wait);
       return;
     }
-    const { newest, sent, card } = this;
+    const { newest, card } = this;
     this.newest = undefined;
     this.card = undefined;
     if (!newest) {
@@ -134,15 +138,31 @@ export class PictureLink {
       this.sent = undefined;
       this.sentAt = performance.now();
       this.cards += 1;
+      this.change();
       for (const part of card) this.write(part);
       return;
     }
-    const message = this.packed ? smallestPictureMessage(sent, newest) : pictureMessage(sent, newest);
+    if (this.changes) this.sent = undefined;
+    const message = this.packed
+      ? smallestPictureMessage(this.sent, newest)
+      : pictureMessage(this.sent, newest);
     if (!message) return;
     this.sent = Uint8Array.from(newest);
     this.sentAt = performance.now();
     this.pictures += 1;
+    this.change();
     this.write(message);
+  }
+
+  private get changes(): boolean {
+    const { dress, worn } = this;
+    return dress !== undefined && (worn === undefined || Buffer.compare(dress, worn) !== 0);
+  }
+
+  private change(): void {
+    if (!this.dress || !this.changes) return;
+    this.worn = this.dress;
+    this.write(this.dress);
   }
 
   private write(message: Message): void {
