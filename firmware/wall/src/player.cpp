@@ -44,7 +44,7 @@ Player::View Player::look(uint32_t now, bool linked, bool quiet) {
   if (feed.local && !knows) { feed.gotCard = true; put(CLOCK); return AWAY; }
   if (feed.waiting() && epoch(now) >= feed.card.until) {
     feed.refuse();
-    if (!late) lateAt = now;
+    if (!late || now - lateAt >= HANDOVER * 1000) lateAt = now;
     late = true;
   }
   if (feed.local && (feed.gotCard || !spent(now, linked))) {

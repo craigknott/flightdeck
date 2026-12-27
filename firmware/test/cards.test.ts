@@ -453,6 +453,39 @@ describe('cards on the wall', () => {
     },
   );
 
+  it.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ])(
+    'holds a report back again for a late card that comes when the last one stops counting (paired: %s, in one piece: %s)',
+    (paired, isWhole) => {
+      const parts: Buffer[] = [];
+      const raw = { write: (data: Uint8Array) => parts.push(Buffer.from(data)) > 0, close: () => undefined };
+      const pipe = paired ? taggedPipe(raw, wallSession.session) : raw;
+      if (paired) raw.write(proofMessage(wallSession.proof));
+      const say = (...messages: Uint8Array[]) => {
+        for (const message of messages) pipe.write(message);
+        return Buffer.concat(parts.splice(0));
+      };
+      const until = (time: number) => cardMessage(weatherCard({ until: start + time }));
+      const script = new Script().open(0).bytes(0, say(timeMessage(start, zone), until(1000)));
+      script
+        .walk(2900)
+        .server(2900, 'stay silent')
+        .walk(3000)
+        .bytes(3000, say(until(1000)));
+      script.walk(4990).bytes(4990, say(timeMessage(start + 4000, zone)));
+      const late = say(until(1000));
+      script.walk(5000);
+      for (const part of isWhole ? [late] : [late.subarray(0, 1), late.subarray(1)]) script.bytes(5000, part);
+      script.walk(5100).bytes(5100, say(until(6000)));
+      const seen = only(wall.play(script.look(5100), paired));
+      expect(seen).toMatchObject({ source: 'server', drawn: true, unread: 0 });
+    },
+  );
+
   it('counts from the first card that came too late, however many follow', () => {
     const late = cardMessage(weatherCard({ until: start + 1000 }));
     const script = new Script()
