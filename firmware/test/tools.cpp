@@ -100,6 +100,7 @@ int main(int count, char** words) {
       for (int bits = 0; bits < 4; bits++) std::printf("hears %s %d%d %d\n", troubles[trouble], bits >> 1 & 1, bits & 1, trialHears(static_cast<Trouble>(trouble), bits >> 1 & 1, bits & 1));
       for (int none = 0; none < 2; none++) std::printf("nokey %s %d %d\n", troubles[trouble], none, holdsNoKey(static_cast<Trouble>(trouble), none));
       for (int found = 0; found < 2; found++) std::printf("hint %s %d %d\n", troubles[trouble], found, pairHint(static_cast<Trouble>(trouble), found));
+      for (int found = 0; found < 2; found++) std::printf("keeps %s %d %d\n", troubles[trouble], found, mayKeepPage(static_cast<Trouble>(trouble), found));
     }
     for (int bits = 0; bits < 4; bits++) std::printf("names %d%d %d\n", bits >> 1 & 1, bits & 1, namesAddress(bits >> 1 & 1, bits & 1));
     for (int trouble = 0; trouble < 5; trouble++) {

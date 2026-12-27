@@ -873,6 +873,15 @@ describe('what the wall decides by itself', () => {
     ]);
   });
 
+  it('keeps a page that it draws itself only while its server is silent, not when a server turned it away', () => {
+    expect(rows('keeps').filter((line) => line.endsWith(' 1'))).toEqual([
+      'fine 0 1',
+      'fine 1 1',
+      'unreachable 0 1',
+    ]);
+    expect(rows('keeps')).toHaveLength(10);
+  });
+
   it('offers to pair again by itself only when its server said it holds no key, or another server answered that has none', () => {
     const ticked = rows('ticked');
     expect(ticked).toHaveLength(20);

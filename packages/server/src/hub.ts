@@ -164,7 +164,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
       if (this.forget(id)) link?.finish();
       else link?.close();
       this.known.delete(id);
-      this.emit('changed');
+      this.changed();
     });
     options.access.on('changed', () => {
       if (!this.securing) this.refresh();
@@ -267,7 +267,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     try {
       if (!before?.link) note?.(this.welcomeOf(hello.id, approved));
       this.greet(known);
-      this.emit('changed');
+      this.changed();
     } catch (cause) {
       link.close();
       this.release(hello.id, link);
@@ -277,7 +277,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   }
 
   gone(id: string, link: PictureLink): void {
-    if (this.release(id, link)) this.emit('changed');
+    if (this.release(id, link)) this.changed();
   }
 
   private release(id: string, link: PictureLink): boolean {
@@ -299,11 +299,21 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (!known) return;
     known.report = report;
     known.seen = this.now();
+    this.changed();
+  }
+
+  private changed(): void {
+    if (!this.needsPictures) this.picture = undefined;
     this.emit('changed');
   }
 
+  private get needsPictures(): boolean {
+    const { pictures, cards } = this.audience;
+    return pictures || (cards && !this.card);
+  }
+
   show(picture: Uint8Array): void {
-    this.picture = picture;
+    this.picture = this.needsPictures ? picture : undefined;
     for (const known of this.known.values()) {
       if (known.approved && !(this.card && this.draws(known))) known.link?.show(picture);
     }
@@ -386,7 +396,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (!known || known.approved) return;
     known.link?.close();
     this.known.delete(id);
-    this.emit('changed');
+    this.changed();
   }
 
   lostKey(id: string): boolean {
@@ -492,7 +502,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
         known.offered = undefined;
       }
     }
-    this.emit('changed');
+    this.changed();
   }
 
   private greet(known: Known): void {

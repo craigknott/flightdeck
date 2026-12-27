@@ -106,7 +106,7 @@ inline bool pairHint(Trouble trouble, bool strangerFound) { return trouble == UN
 
 inline bool pairAgain(Trouble trouble, bool disowned, bool strangerFound) { return (trouble == UNPAIRED && disowned) || (strangerFound && trouble == UNREACHABLE); }
 
-inline bool mayKeepPage(Trouble trouble, bool strangerFound) { return trouble != REFUSED && !pairHint(trouble, strangerFound); }
+inline bool mayKeepPage(Trouble trouble, bool strangerFound) { return trouble != REFUSED && trouble != TOO_BUSY && !pairHint(trouble, strangerFound); }
 
 inline bool heardWell(bool signedIn, bool proven, bool word) { return word && (!signedIn || proven); }
 

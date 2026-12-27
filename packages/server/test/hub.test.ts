@@ -358,6 +358,24 @@ describe('a page that the wall draws itself', () => {
     expect(hub.audience).toEqual({ pictures: true, cards: false });
   });
 
+  it('never greets a wall with a picture from a time when no wall needed pictures', () => {
+    const { access, hub, join } = setUp();
+    access.approveWall(id, 'Hall', null);
+    access.approveWall(other, 'Attic', null);
+    join({ caps: ['card'] });
+    hub.showCard(clockCard());
+    hub.show(plainPicture(1));
+    const first = join({ id: other });
+    expect(first.wall.of('F')).toHaveLength(0);
+    hub.show(plainPicture(2));
+    expect(first.wall.picture).toEqual(Buffer.from(plainPicture(2)));
+    hub.gone(other, first.link);
+    const second = join({ id: other });
+    expect(second.wall.of('F')).toHaveLength(0);
+    hub.show(plainPicture(3));
+    expect(second.wall.picture).toEqual(Buffer.from(plainPicture(3)));
+  });
+
   it('reaches a wall that signs its stream as messages with one tag each', () => {
     const { access, hub } = setUp();
     access.approveWall(id, 'Hall', null, true);

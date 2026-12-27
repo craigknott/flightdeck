@@ -243,6 +243,27 @@ describe('cards on the wall', () => {
     expect(bare).toMatchObject({ source: 'wall', linked: false, card: { kind: 0 } });
   });
 
+  it('goes back to the card when the picture after it has a wrong tag', () => {
+    const parts: Buffer[] = [];
+    const raw = { write: (data: Uint8Array) => parts.push(Buffer.from(data)) > 0, close: () => undefined };
+    const pipe = taggedPipe(raw, wallSession.session);
+    raw.write(proofMessage(wallSession.proof));
+    pipe.write(timeMessage(start, zone));
+    pipe.write(cardMessage(clockCard({ until: later })));
+    const lead = Buffer.concat(parts.splice(0));
+    pipe.write(whole(plainPicture(9)));
+    const picture = Buffer.concat(parts);
+    const shown = only(wall.play(new Script().open(0).bytes(0, lead).look(0), true));
+    const forged = Buffer.from(picture);
+    forged[forged.length - 1] = (forged.at(-1) ?? 0) ^ 1;
+    const script = new Script().open(0).bytes(0, lead).bytes(0, forged).look(0);
+    const seen = only(wall.play(script, true));
+    expect(seen).toMatchObject({ source: 'server', linked: false });
+    expect(seen.panel.equals(shown.panel)).toBe(true);
+    const right = only(wall.play(new Script().open(0).bytes(0, lead).bytes(0, picture).look(0), true));
+    expect(right.panel.equals(plainPicture(9))).toBe(true);
+  });
+
   it('counts for new firmware only while the server is heard and its page is up', () => {
     const clock = cardMessage(clockCard({ until: later }));
     const picture = whole(plainPicture(5));
@@ -277,6 +298,28 @@ describe('cards on the wall', () => {
     }
     const wanted = times.flatMap((time) => [time, time + 4000].map((at) => Math.floor((start + at) / 1000)));
     expect(wall.play(script).map(({ epoch }) => epoch)).toEqual(wanted);
+  });
+
+  it('moves a card on and lets it run out while its timer starts over', () => {
+    const [wrap, hour] = [2 ** 32, 3_600_000];
+    const [sent, until] = [wrap - 30_000, start + wrap + 90_000];
+    const script = new Script().open(0);
+    for (let time = 0; time < sent; time += hour) script.bytes(time, timeMessage(start + time, zone));
+    script
+      .bytes(sent, timeMessage(start + sent, zone))
+      .bytes(sent, cardMessage(clockCard({ until, seconds: false })));
+    script.look(sent).cut(sent + 1000);
+    for (const after of [40_000, 80_000, 89_000, 91_000]) script.look(after);
+    const seen = wall.play(script);
+    expect(seen.map(({ source }) => source)).toEqual(['server', 'server', 'server', 'server', 'wall']);
+    const minutes = [sent, wrap + 40_000, wrap + 80_000, wrap + 89_000].map((time) =>
+      Math.floor((start + time) / 60_000),
+    );
+    seen.slice(1, 4).forEach(({ panel }, index) => {
+      const same = minutes[index + 1] === minutes[index];
+      expect(panel.equals(seen[index]?.panel ?? Buffer.alloc(0))).toBe(same);
+    });
+    expect(new Set(minutes).size).toBeGreaterThan(1);
   });
 
   it('keeps time when the server is away for longer than its timer lasts', () => {
