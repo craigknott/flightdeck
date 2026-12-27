@@ -1,5 +1,7 @@
 import {
+  addDays,
   type Canvas,
+  type ClockCard,
   createFormat,
   definePlugin,
   dim,
@@ -49,6 +51,21 @@ function digital(canvas: Canvas, { now, format, theme }: Scene<null>, seconds: b
   if (!seconds) return;
   canvas.rect(4, 57, 120, 2, dim(theme.accent, 0.22));
   canvas.rect(4, 57, Math.max(1, second * 2), 2, theme.accent);
+}
+
+function digitalCard({ now, format, place }: Scene<null>, seconds: boolean): ClockCard {
+  const midnight = format.instant(addDays(format.local(now).date, 1)).getTime();
+  const change = Temporal.Instant.fromEpochMilliseconds(now.getTime())
+    .toZonedDateTimeISO(place.timezone)
+    .getTimeZoneTransition('next');
+  return {
+    kind: 'clock',
+    until: Math.min(midnight + 60_000, change?.epochMilliseconds ?? Number.POSITIVE_INFINITY),
+    weekday: format.weekday(now, 'long').toUpperCase(),
+    date: format.date(now).toUpperCase(),
+    hour12: format.place.hour12,
+    seconds,
+  };
 }
 
 function analog(canvas: Canvas, { now, format, theme }: Scene<null>): void {
@@ -127,6 +144,7 @@ export default definePlugin({
       ],
       items: () => always,
       render: (canvas, scene) => digital(canvas, scene, seconds),
+      card: (scene) => digitalCard(scene, seconds),
     });
 
     wall.screen<null>('analog', {

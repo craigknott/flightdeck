@@ -62,6 +62,23 @@ describe('the link to a wall', () => {
     expect(wall.picture).toEqual(Buffer.from(withRow(first, 9, 30)));
   });
 
+  it('makes a note and a card when they leave, not when they were asked for', () => {
+    const wall = new FakeWall();
+    const link = new PictureLink(wall);
+    let value = 1;
+    wall.slow = true;
+    link.show(plainPicture(1));
+    link.tell('light', () => note('L', value));
+    link.play([() => note('P', value)]);
+    vi.advanceTimersByTime(500);
+    value = 2;
+    wall.slow = false;
+    link.drained();
+    vi.advanceTimersByTime(500);
+    expect(wall.lights).toEqual([2]);
+    expect(wall.of('P')).toEqual([Buffer.from([2])]);
+  });
+
   it('counts from the picture that the wall really has, not from the ones it never got', () => {
     const wall = new FakeWall();
     const link = new PictureLink(wall);
@@ -129,5 +146,42 @@ describe('the link to a wall', () => {
     link.show(shared);
     vi.advanceTimersByTime(100);
     expect(wall.picture).toEqual(Buffer.from(plainPicture(2)));
+  });
+
+  it('sends the whole picture after a card, because the wall drew over the old one', () => {
+    const wall = new FakeWall();
+    const link = new PictureLink(wall);
+    const picture = plainPicture(1);
+    link.show(picture);
+    vi.advanceTimersByTime(100);
+    link.play([() => note('P', 9)]);
+    vi.advanceTimersByTime(100);
+    wall.picture.fill(0xaa);
+    link.show(picture);
+    expect(wall.heard.map(({ kind }) => kind)).toEqual(['F', 'P', 'F']);
+    expect(rowsIn(wall.of('F')[1] ?? Buffer.alloc(8))).toHaveLength(64);
+    expect(wall.picture).toEqual(Buffer.from(picture));
+    expect(link).toMatchObject({ pictures: 2, cards: 1 });
+  });
+
+  it('sends only the newest of a card and a picture to a wall that was busy', () => {
+    const wall = new FakeWall();
+    const link = new PictureLink(wall);
+    wall.slow = true;
+    link.show(plainPicture(1));
+    link.play([() => note('P', 1)]);
+    link.show(plainPicture(2));
+    link.play([() => note('P', 2)]);
+    vi.advanceTimersByTime(500);
+    wall.slow = false;
+    link.drained();
+    vi.advanceTimersByTime(500);
+    expect(wall.heard.map(({ kind }) => kind)).toEqual(['F', 'P']);
+    expect(wall.of('P')).toEqual([Buffer.from([2])]);
+    link.play([() => note('P', 3)]);
+    link.show(plainPicture(3));
+    vi.advanceTimersByTime(500);
+    expect(wall.heard.at(-1)?.kind).toBe('F');
+    expect(wall.picture).toEqual(Buffer.from(plainPicture(3)));
   });
 });

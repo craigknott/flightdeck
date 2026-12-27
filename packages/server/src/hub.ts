@@ -1,5 +1,6 @@
 import { randomInt } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import type { Audience, WallCard } from '@flightdeck/engine';
 import { Canvas, header, toRgb565 } from '@flightdeck/sdk';
 import type { Access } from './access.ts';
 import { PictureLink, taggedPipe, type Pipe } from './link.ts';
@@ -14,6 +15,7 @@ import {
   signedPart,
 } from './wall-auth.ts';
 import {
+  cardMessage,
   type ClockStyle,
   type FirmwareOffer,
   keyMessage,
@@ -26,7 +28,7 @@ import {
   timeMessage,
 } from './wire.ts';
 
-export const wallCaps = ['rle', 'state', 'btn', 'hmac'] as const;
+export const wallCaps = ['rle', 'state', 'btn', 'hmac', 'card'] as const;
 export type WallCap = (typeof wallCaps)[number];
 
 export interface WallHello {
@@ -72,6 +74,7 @@ export interface WallInfo {
   readonly starts: string | null;
   readonly update: string | null;
   readonly pictures: number;
+  readonly cards: number | null;
   readonly bytes: number;
   readonly caps: readonly WallCap[];
   readonly secured: boolean;
@@ -115,6 +118,7 @@ export interface HubOptions {
   readonly access: Access;
   readonly timezone: () => string;
   readonly firmware?: () => FirmwareOffer | undefined;
+  readonly streamOnly?: boolean;
   readonly now?: () => number;
   readonly note?: (message: string) => void;
   readonly keys?: WallKeys;
@@ -142,10 +146,12 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   private readonly numbers = new Map<string, string>();
   private readonly challenges: Challenges;
   private picture: Uint8Array | undefined;
+  private card: Uint8Array | undefined;
   private light: Light = { on: true, brightness: 70, alert: false };
   private ticker: NodeJS.Timeout | undefined;
   private timeAt = 0;
   private securing = false;
+  private readonly time = (): Uint8Array => timeMessage(this.now(), this.options.timezone());
 
   constructor(options: HubOptions) {
     super();
@@ -298,7 +304,24 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
 
   show(picture: Uint8Array): void {
     this.picture = picture;
-    for (const { link, approved } of this.known.values()) if (approved) link?.show(picture);
+    for (const known of this.known.values()) {
+      if (known.approved && !(this.card && this.draws(known))) known.link?.show(picture);
+    }
+  }
+
+  showCard(card: WallCard | null): void {
+    this.card = card ? cardMessage(card) : undefined;
+    this.picture = undefined;
+    const messages = this.card && [this.time, this.card];
+    for (const known of this.known.values()) {
+      if (known.approved && this.draws(known)) known.link?.play(messages);
+    }
+  }
+
+  get audience(): Audience {
+    const watching = [...this.known.values()].filter(({ approved, link }) => approved && link);
+    const cards = watching.some((known) => this.draws(known));
+    return { cards, pictures: !cards || watching.some((known) => !this.draws(known)) };
   }
 
   setLight(light: Light): void {
@@ -402,6 +425,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
         starts: known?.hello.starts ?? null,
         update: wall?.update ?? null,
         pictures: known?.link?.pictures ?? 0,
+        cards: known && this.draws(known) ? (known.link?.cards ?? 0) : null,
         bytes: known?.link?.bytes ?? 0,
         caps: known?.hello.caps ?? [],
         secured: known ? known.verified : wall?.secured === true,
@@ -409,6 +433,10 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
         bound: wall !== undefined && known !== undefined && wall.address === known.hello.address,
       };
     });
+  }
+
+  private draws({ hello }: Known): boolean {
+    return this.options.streamOnly !== true && hello.caps?.includes('card') === true;
   }
 
   private get percent(): number {
@@ -435,7 +463,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (time) this.timeAt = now;
     for (const [id, known] of this.known) {
       const { link, approved, seen } = known;
-      if (time) link?.tell('time', timeMessage(now, this.options.timezone()));
+      if (time) link?.tell('time', this.time);
       this.restyle(known);
       link?.check();
       if (!link && !approved && now - seen > strangerLife) {
@@ -470,13 +498,14 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   private greet(known: Known): void {
     const { link, hello, approved } = known;
     if (!link) return;
-    link.tell('time', timeMessage(this.now(), this.options.timezone()));
+    link.tell('time', this.time);
     link.tell('light', lightMessage(approved ? this.percent : pairingLight));
     this.restyle(known);
     if (!approved) {
       const again = this.options.access.wall(hello.id)?.secured === true;
       link.show(pairingPicture(this.numberOf(hello.id), again));
-    } else if (this.picture) link.show(this.picture);
+    } else if (this.card && this.draws(known)) link.play([this.time, this.card]);
+    else if (this.picture) link.show(this.picture);
     if (approved) {
       this.offer(known);
       this.enrol(known);

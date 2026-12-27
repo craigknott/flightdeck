@@ -21,6 +21,40 @@ describe('clock', () => {
     expect(at(true)).not.toBe(at(false));
   });
 
+  it('lets the wall draw the digital clock until just past midnight', () => {
+    const host = hostPlugin(clock, { now: '2026-12-26T01:42:27Z' });
+    expect(host.card('digital')).toEqual({
+      kind: 'clock',
+      until: Date.parse('2026-12-26T06:01:00Z'),
+      weekday: 'FRIDAY',
+      date: 'DEC 25',
+      hour12: true,
+      seconds: true,
+    });
+    const london = hostPlugin(clock, {
+      config: { seconds: false },
+      place: { hour12: false, timezone: 'Europe/London', locale: 'en-GB' },
+      now: '2027-03-27T12:00:00Z',
+    });
+    expect(london.card('digital')).toMatchObject({
+      until: Date.parse('2027-03-28T00:01:00Z'),
+      weekday: 'SATURDAY',
+      date: '27 MAR',
+      hour12: false,
+      seconds: false,
+    });
+    expect(host.card('analog')).toBeUndefined();
+  });
+
+  it('lets the wall draw the clock no longer than its time zone stays the same', () => {
+    const until = (now: string, timezone = 'America/Chicago') =>
+      hostPlugin(clock, { now, place: { timezone } }).card('digital')?.until;
+    expect(until('2027-03-14T06:30:00Z')).toBe(Date.parse('2027-03-14T08:00:00Z'));
+    expect(until('2027-03-14T08:00:00Z')).toBe(Date.parse('2027-03-15T05:01:00Z'));
+    expect(until('2026-11-01T05:30:00Z')).toBe(Date.parse('2026-11-01T07:00:00Z'));
+    expect(until('2026-12-26T12:00:00Z', 'Asia/Tokyo')).toBe(Date.parse('2026-12-26T15:01:00Z'));
+  });
+
   it('finds time zones by the way people write them', async () => {
     const found = await hostPlugin(clock).search('zones', 'new york');
     expect(found).toEqual([{ value: 'America/New_York', label: 'America/New York' }]);

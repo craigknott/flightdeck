@@ -80,6 +80,7 @@ export interface WallInfo {
   readonly starts: string | null;
   readonly update: string | null;
   readonly pictures: number;
+  readonly cards: number | null;
   readonly bytes: number;
   readonly caps: readonly string[];
   readonly secured: boolean;

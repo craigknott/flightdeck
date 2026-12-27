@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { lightMessage, offerMessage, pictureBytes, pictureMessage, timeMessage } from '../src/wire.ts';
-import { listen, plainPicture, rowsIn, withRow } from './support/wall.ts';
+import {
+  cardMessage,
+  lightMessage,
+  offerMessage,
+  pictureBytes,
+  pictureMessage,
+  timeMessage,
+} from '../src/wire.ts';
+import { clockCard, listen, plainPicture, rowsIn, weatherCard, withRow } from './support/wall.ts';
 
 describe('messages to the wall', () => {
   it('sends the whole picture first and only the changed rows after it', () => {
@@ -47,5 +54,32 @@ describe('messages to the wall', () => {
     const [heard] = listen(offerMessage({ version: '10.20.300', sha256: 'a'.repeat(64), size: 3_000_000 }));
     expect(heard?.body.toString('latin1')).toBe(`10.20.300 ${'a'.repeat(64)} 3000000`);
     expect(heard?.body.length).toBeLessThan(112);
+  });
+
+  it('describes a clock in a few bytes instead of a picture', () => {
+    const [heard] = listen(cardMessage(clockCard()));
+    const body = heard?.body ?? Buffer.alloc(0);
+    expect(heard?.kind).toBe('P');
+    expect([...body.subarray(0, 2)]).toEqual([1, 1]);
+    expect(body.readUInt32LE(2)).toBe(Date.parse('2026-12-26T06:01:00Z') / 1000);
+    expect([6, 8, 10, 12].map((at) => body.readUInt16LE(at))).toEqual([0xffff, 0xf800, 0x07e0, 0x001f]);
+    expect(body.readUInt8(14)).toBe(3);
+    expect(body.subarray(15).toString('latin1')).toBe('FRIDAY\0DEC 25\0');
+  });
+
+  it('describes the weather, and says which numbers are missing', () => {
+    const whole = listen(cardMessage(weatherCard()))[0]?.body ?? Buffer.alloc(0);
+    expect([...whole.subarray(0, 2)]).toEqual([1, 2]);
+    expect(whole.readUInt8(14)).toBe(8);
+    expect(whole.readUInt8(15)).toBe(3);
+    expect([16, 18, 20, 22].map((at) => whole.readInt16LE(at))).toEqual([-18, -40, -12, -25]);
+    expect(whole.subarray(24).toString('latin1')).toBe('Heavy snow\0NW 73 mph\0');
+    const bare = listen(cardMessage(weatherCard({ feels: null, high: null, low: null })))[0]?.body;
+    expect(bare?.readUInt8(15)).toBe(0);
+  });
+
+  it('keeps the longest card inside the 111 bytes that the wall can read', () => {
+    const long = weatherCard({ words: 'w'.repeat(24), wind: 'x'.repeat(24) });
+    expect(listen(cardMessage(long))[0]?.body.length).toBeLessThanOrEqual(111);
   });
 });

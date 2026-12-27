@@ -3,8 +3,14 @@
 
 static uint32_t u32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 
-void Feed::restart() {
+void Feed::cut() {
   have = 0; kind = 0; length = done = 0;
+  if (interrupted) local = gotCard = true;
+  interrupted = false;
+}
+
+void Feed::restart() {
+  cut();
   mask = 0; row = col = left = 0; run = op = half = low = 0;
   locked = proven = covered = awaiting = styled = false;
   gotTime = gotLight = gotOffer = gotStyle = gotKey = forget = false;
@@ -32,6 +38,7 @@ int Feed::take(const uint8_t* data, size_t n) {
       }
       if (kind == 'F' && (length < 8 || (length - 8) % 256)) return -1;
       if (kind == 'R' && length < 8) return -1;
+      if ((kind == 'F' || kind == 'R') && local) { interrupted = true; local = false; }
       if (length) continue;
     }
     size_t from = i;
@@ -124,6 +131,7 @@ int Feed::apply(uint8_t k, uint16_t size) {
   if (k == 'F' || k == 'R') {
     if (!~mask) covered = true;
     pictures++;
+    interrupted = false;
     return 1;
   }
   if (k == 'A' && locked) {
@@ -133,6 +141,11 @@ int Feed::apply(uint8_t k, uint16_t size) {
   if (k == 'T' && size == 8) { epoch = u32(small); zone = (int32_t)u32(small + 4); gotTime = true; }
   if (k == 'L' && size == 1) { light = small[0] > 100 ? 100 : small[0]; gotLight = true; }
   if (k == 'C' && size == 1) { style = small[0]; gotStyle = styled = true; }
+  if (k == 'P' && size <= sizeof small && readCard(small, size, card)) {
+    cards++;
+    local = gotCard = true;
+    covered = false;
+  }
   if (k == 'U' && size < sizeof offer && !locked) { memcpy(offer, small, size); offer[size] = 0; gotOffer = true; }
   if (k == 'K' && size == KEY_BYTES && !locked) { memcpy(key, small, KEY_BYTES); forget = false; gotKey = true; }
   if (k == 'S' && proven && size > 32 && size <= sizeof small) {

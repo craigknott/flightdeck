@@ -736,7 +736,7 @@ describe('what the wall decides by itself', () => {
   });
 
   it('neither asks for a key nor takes an update while a state it does not know leaves it unsure', () => {
-    expect(rows('wall')).toContain('unsure 0 caps=rle,state enrol=00');
+    expect(rows('wall')).toContain('unsure 0 caps=rle,state,card enrol=00');
     expect(rows('update').filter((line) => line.startsWith('unsure ') && line.endsWith(' 1'))).toEqual([]);
   });
 
@@ -762,12 +762,12 @@ describe('what the wall decides by itself', () => {
 
   it('asks for a key only when it has none and its firmware is settled, and takes one only from its saved server', () => {
     expect(rows('wall')).toEqual([
-      'settled 0 caps=rle,state,btn,hmac enrol=01',
-      'settled 1 caps=rle,state,btn,hmac enrol=00',
-      'trying 0 caps=rle,state enrol=00',
-      'trying 1 caps=rle,state,btn,hmac enrol=00',
-      'unsure 0 caps=rle,state enrol=00',
-      'unsure 1 caps=rle,state,btn,hmac enrol=00',
+      'settled 0 caps=rle,state,btn,hmac,card enrol=01',
+      'settled 1 caps=rle,state,btn,hmac,card enrol=00',
+      'trying 0 caps=rle,state,card enrol=00',
+      'trying 1 caps=rle,state,btn,hmac,card enrol=00',
+      'unsure 0 caps=rle,state,card enrol=00',
+      'unsure 1 caps=rle,state,btn,hmac,card enrol=00',
     ]);
   });
 

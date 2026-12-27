@@ -374,6 +374,12 @@ export function WallsView({ walls, firmware, onWallsChanged, onRefresh, onError 
                       <span className="wall-stat-label">Frames sent</span>
                       <span className="wall-stat-val">{wall.pictures}</span>
                     </div>
+                    {wall.cards !== null && (
+                      <div>
+                        <span className="wall-stat-label">Cards sent</span>
+                        <span className="wall-stat-val">{wall.cards}</span>
+                      </div>
+                    )}
                     <div>
                       <span className="wall-stat-label">Bytes sent</span>
                       <span className="wall-stat-val">{formatBytes(wall.bytes)}</span>

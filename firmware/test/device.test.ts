@@ -13,12 +13,15 @@ import { pairingPicture, WallHub } from '../../packages/server/src/hub.ts';
 import { buildReply, parseQuery } from '../../packages/server/src/mdns.ts';
 import { createWallServer } from '../../packages/server/src/wall-server.ts';
 import {
+  cardMessage,
   keyMessage,
   lightMessage,
   offerMessage,
   pictureBytes,
   pictureMessage,
+  timeMessage,
 } from '../../packages/server/src/wire.ts';
+import { clockCard } from '../../packages/server/test/support/wall.ts';
 import {
   buildDevice,
   chipHeaderList,
@@ -28,6 +31,7 @@ import {
   wallVersion,
 } from './build.ts';
 import { awayScreen, flashOf, keep, settleBench, startUp, until, Wall, Wires } from './device.ts';
+import { Script, VirtualWall } from './wall.ts';
 
 const id = 'a1b2c3';
 const settled = wallVersion();
@@ -305,7 +309,7 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     await pass(wall, 3 * second);
     const pending = first(home);
     expect(pending).toMatchObject({ id, approved: false, version: settled });
-    expect(pending?.caps).toEqual(['rle', 'state', 'btn', 'hmac']);
+    expect(pending?.caps).toEqual(['rle', 'state', 'btn', 'hmac', 'card']);
     expect(wall.state.panel).toBe(sum(pairingPicture(pending?.number ?? '')));
     expect(flash().kept).not.toHaveProperty('key');
     expect(home.book.size).toBe(0);
@@ -347,6 +351,84 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     expect(wall.left).toBeUndefined();
   });
 
+  describe('with a page that it draws itself', () => {
+    let scripted: VirtualWall;
+    beforeAll(() => {
+      scripted = new VirtualWall();
+    }, 60_000);
+    afterAll(() => scripted.close());
+
+    const page = (life: number) =>
+      clockCard({ until: clock + life, seconds: false, weekday: 'THURSDAY', date: 'JAN 1' });
+    const drawn = (card: ReturnType<typeof clockCard>, at: number) => {
+      const script = new Script().open(0).bytes(0, timeMessage(at, 'America/Chicago'));
+      return sum(scripted.play(script.bytes(0, cardMessage(card)).look(0))[0]?.panel ?? Buffer.alloc(0));
+    };
+
+    it('keeps the clock right over a signed link and without the server, until the page runs out', async () => {
+      paired(home, home.address);
+      const card = page(10 * minute);
+      home.hub.showCard(card);
+      const wall = await boot(true);
+      await pass(wall, 3 * second);
+      expect(first(home)).toMatchObject({ secured: true, connected: true, cards: 1, pictures: 0 });
+      expect(wall.state).toMatchObject({ panel: drawn(card, clock), light: 70 });
+
+      const shows = wall.shown.length;
+      await pass(wall, 2 * minute);
+      expect(wall.shown).toHaveLength(shows + 2);
+      expect(wall.state.panel).toBe(drawn(card, clock));
+      expect(first(home)).toMatchObject({ cards: 1, pictures: 0 });
+
+      home.hub.showCard(null);
+      home.hub.show(green);
+      await until(() => first(home)?.pictures === 1, 'for the picture to leave the server');
+      await pass(wall, second);
+      expect(wall.state.panel).toBe(sum(green));
+      home.hub.showCard(card);
+      await until(() => first(home)?.cards === 2, 'for the page to leave the server');
+      await pass(wall, second);
+      expect(wall.state.panel).toBe(drawn(card, clock));
+
+      wall.order(`cut ${home.address} refused`);
+      home.hub.stop();
+      await pass(wall, 3 * minute);
+      expect(first(home)).toMatchObject({ connected: false });
+      expect(wall.state.panel).toBe(drawn(card, clock));
+      await pass(wall, 5 * minute);
+      expect(wall.state.panel).not.toBe(drawn(card, clock));
+      expect(wall.left).toBeUndefined();
+    });
+
+    it('gives the page up to say that the server no longer knows the wall', async () => {
+      paired(home, home.address);
+      const card = page(60 * minute);
+      home.hub.showCard(card);
+      const wall = await boot(true);
+      await pass(wall, 3 * second);
+      expect(wall.state.panel).toBe(drawn(card, clock));
+      home.book.clear();
+      home.hub.stop();
+      await pass(wall, 8 * second);
+      expect(wall.state.panel).toBe(drawn(card, clock));
+      await pass(wall, 10 * second);
+      expect(wires.paths().at(-1)).toBe('/challenge 404');
+      expect(wall.state.panel).not.toBe(drawn(card, clock));
+    });
+
+    it('keeps new firmware that only ever drew such a page', async () => {
+      await install();
+      home.hub.showCard(page(60 * minute));
+      const wall = await boot();
+      await pass(wall, 295 * second);
+      expect(first(home)).toMatchObject({ version: newer, pictures: 0, cards: 1 });
+      expect(flash().records[1]).toMatchObject({ state: 'pending', slot: 1 });
+      await pass(wall, 15 * second);
+      expect(flash().records[1]).toMatchObject({ state: 'valid', slot: 1 });
+      expect(wall.left).toBeUndefined();
+    });
+  });
+
   it('shows nothing from a server that answers at the saved address without proof of the key', async () => {
     const bytes = image(0x33);
     const fake = await pretender(
@@ -383,7 +465,7 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
   it('installs an update from its saved server, keeps it after five minutes of hearing that server, and takes a key only then', async () => {
     const bytes = await install();
     expect(wires.paths()).toEqual(['/wall 200', '/firmware.bin 200']);
-    expect(wires.last('/wall')?.target).toContain('&caps=rle,state,btn,hmac');
+    expect(wires.last('/wall')?.target).toContain('&caps=rle,state,btn,hmac,card');
     expect(flash()).toMatchObject({ slot: 0, images: ['usb', sum(bytes)], kept: { trying: newer } });
     expect(flash().records.map((each) => `${each.state} ${String(each.slot)}`)).toEqual(['unset 0', 'new 1']);
     expect(home.book.size).toBe(0);
@@ -391,8 +473,8 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     const wall = await boot();
     await pass(wall, 2 * second);
     expect(wall.said).toContain(`wall ${newer}, 180000 bytes free`);
-    expect(wires.last('/wall')?.target).toMatch(new RegExp(`\\?id=${id}&v=${newer}&.*&caps=rle,state$`));
-    expect(first(home)).toMatchObject({ version: newer, caps: ['rle', 'state'], secured: false });
+    expect(wires.last('/wall')?.target).toMatch(new RegExp(`\\?id=${id}&v=${newer}&.*&caps=rle,state,card$`));
+    expect(first(home)).toMatchObject({ version: newer, caps: ['rle', 'state', 'card'], secured: false });
     expect(wall.state.panel).toBe(sum(green));
 
     const stray = sum(Buffer.from('a key that came too early'));
@@ -415,7 +497,7 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     const key = home.book.get(id) ?? '';
     expect(flash().kept).toMatchObject({ key: { bytes: 32, sum: sum(Buffer.from(key, 'hex')) } });
     expect(besidesReports().slice(3)).toEqual(['/wall 200', '/challenge 200', '/wall 200']);
-    expect(streams()[2]?.target).toContain('&caps=rle,state,btn,hmac');
+    expect(streams()[2]?.target).toContain('&caps=rle,state,btn,hmac,card');
     expect(streams()[3]?.target).toContain('&sig=');
     expect(first(home)).toMatchObject({ version: newer, secured: true, connected: true });
     expect(wall.left).toBeUndefined();

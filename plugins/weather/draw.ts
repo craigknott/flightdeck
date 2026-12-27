@@ -19,7 +19,7 @@ import {
   wrap,
 } from '@flightdeck/sdk';
 import { drawLook, drawUmbrella, smallSky } from './art.ts';
-import type { DayColumn, HourPoint, NowPage, RainPage } from './pages.ts';
+import { type DayColumn, type HourPoint, type NowPage, type RainPage, windOf } from './pages.ts';
 import type { Level, Warning } from './warnings.ts';
 
 const heat: readonly Color[] = ['#7fb8ff', '#a8dcff', '#ffffff', '#ffe08a', '#ffb347', '#ff7a3c'];
@@ -65,12 +65,7 @@ export function drawNow(canvas: Canvas, { data, t, format, theme, place }: Scene
     marker(canvas, 16 + width, 55, false, 'sky');
     canvas.text(format.temperature(data.low), 24 + width, 53, { font: 'thin', color: theme.soft });
   }
-  if (data.wind !== null)
-    canvas.text(`${data.from} ${format.speed(data.wind)}`.trim(), 126, 53, {
-      font: 'thin',
-      color: theme.soft,
-      align: 'right',
-    });
+  canvas.text(windOf(data, format), 126, 53, { font: 'thin', color: theme.soft, align: 'right' });
 }
 
 const chart = { left: 4, right: 123, top: 12, bottom: 31, bars: 54, barRoom: 9 };

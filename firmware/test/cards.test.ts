@@ -1,0 +1,514 @@
+import { cardShape, weatherLooks } from '@flightdeck/sdk';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { WallCard } from '../../packages/engine/src/index.ts';
+import { PictureLink, taggedPipe } from '../../packages/server/src/link.ts';
+import {
+  cardMessage,
+  offerMessage,
+  pictureMessage,
+  proofMessage,
+  timeMessage,
+} from '../../packages/server/src/wire.ts';
+import { clockCard, plainPicture, weatherCard, withRow } from '../../packages/server/test/support/wall.ts';
+import { Script, type Seen, VirtualWall, wallSession } from './wall.ts';
+
+const zone = 'America/Chicago';
+const start = Date.parse('2026-12-25T18:00:00Z');
+const later = start + 3_600_000;
+
+let wall: VirtualWall;
+let untouched: Buffer;
+
+beforeAll(() => {
+  wall = new VirtualWall();
+  untouched = only(wall.play(new Script().open(0).look(0))).panel;
+}, 60_000);
+afterAll(() => wall.close());
+
+function randomNumbers(seed: number) {
+  let state = seed + 1;
+  return (below: number) => {
+    state = (state * 48_271) % 2_147_483_647;
+    return state % below;
+  };
+}
+
+const only = (seen: Seen[]): Seen => {
+  const [first] = seen;
+  if (!first || seen.length !== 1) throw new Error(`Looked ${seen.length} times.`);
+  return first;
+};
+
+const whole = (picture: Uint8Array): Buffer => pictureMessage(undefined, picture) ?? Buffer.alloc(0);
+
+const alone = (card: WallCard, at = 0): Buffer =>
+  only(
+    wall.play(new Script().open(0).bytes(0, timeMessage(start, zone)).bytes(at, cardMessage(card)).look(at)),
+  ).panel;
+
+const cardAt = (random: (below: number) => number): WallCard =>
+  random(2) === 0
+    ? clockCard({
+        until: later,
+        hour12: random(2) === 0,
+        seconds: random(2) === 0,
+        weekday: ['MONDAY', 'WEDNESDAY', ''][random(3)] ?? '',
+      })
+    : weatherCard({
+        until: later,
+        look: weatherLooks[random(weatherLooks.length)] ?? 'sun',
+        temperature: random(240) - 120,
+        feels: random(3) === 0 ? null : random(240) - 120,
+        high: random(3) === 0 ? null : random(240) - 120,
+        words: ['Clear', 'Thunderstorm, hail', 'W'.repeat(24), ''][random(4)] ?? '',
+        wind: ['', 'NW 73 mph', 'W'.repeat(24)][random(3)] ?? '',
+      });
+
+interface Step {
+  readonly bytes: Buffer;
+  readonly picture?: Uint8Array;
+  readonly card?: WallCard;
+}
+
+interface Program {
+  readonly lead: Buffer;
+  readonly steps: Step[];
+}
+
+function program(seed: number, count: number, paired: boolean, at = 0): Program {
+  const random = randomNumbers(seed);
+  let picture = plainPicture(random(256));
+  let parts: Buffer[] = [];
+  const raw = { write: (data: Uint8Array) => parts.push(Buffer.from(data)) > 0, close: () => undefined };
+  const pipe = paired ? taggedPipe(raw, wallSession.session) : raw;
+  if (paired) raw.write(proofMessage(wallSession.proof));
+  pipe.write(timeMessage(start + at, zone));
+  const lead = Buffer.concat(parts);
+  const link = new PictureLink(pipe, { gap: 0, packed: random(4) > 0 });
+  const steps = Array.from({ length: count }, (): Step => {
+    parts = [];
+    if (random(5) < 2) {
+      const card = cardAt(random);
+      link.play([cardMessage(card)]);
+      return { bytes: Buffer.concat(parts), card };
+    }
+    picture = withRow(picture, random(64), random(256));
+    link.show(picture);
+    return { bytes: Buffer.concat(parts), picture };
+  });
+  link.end();
+  return { lead, steps };
+}
+
+describe('cards on the wall', () => {
+  it('reads every field of a card as the server wrote it', () => {
+    const looks = weatherLooks.map((look) => weatherCard({ look, until: later }));
+    const cards = [clockCard({ until: later }), ...looks, weatherCard({ feels: null, high: null })];
+    for (const card of cards) {
+      expect(cardShape.safeParse(card.card).success).toBe(true);
+      const seen = only(wall.play(new Script().open(0).bytes(0, cardMessage(card)).look(0)));
+      expect(seen.linked).toBe(true);
+      expect(seen.card).toMatchObject({
+        until: card.card.until / 1000,
+        colors: [0xffff, 0xf800, 0x07e0, 0x001f],
+        ...(card.card.kind === 'clock'
+          ? { kind: 1, hour12: true, seconds: true, left: 'FRIDAY', right: 'DEC 25' }
+          : {
+              kind: 2,
+              look: weatherLooks.indexOf(card.card.look),
+              degrees: [-18, card.card.feels ?? 0, card.card.high ?? 0, -25],
+              feels: card.card.feels !== null,
+              range: card.card.high !== null,
+              left: 'Heavy snow',
+              right: 'NW 73 mph',
+            }),
+      });
+    }
+  });
+
+  it.each(Array.from({ length: 24 }, (_, seed) => seed))(
+    'leaves nothing behind when pages change between cards and pictures (seed %i)',
+    (seed) => {
+      const random = randomNumbers(seed + 500);
+      const paired = seed % 2 === 1;
+      const { lead, steps } = program(seed, 30, paired);
+      const script = new Script().open(0).bytes(0, lead);
+      const times: number[] = [];
+      let now = 0;
+      for (const { bytes } of steps) {
+        for (let at = 0; at < bytes.length;) {
+          const piece = 1 + random(random(2) === 0 ? 2048 : 40);
+          now += random(400);
+          script.bytes(now, bytes.subarray(at, at + piece));
+          at += piece;
+        }
+        script.look(now);
+        times.push(now);
+      }
+      const seen = wall.play(script, paired);
+      expect(seen).toHaveLength(steps.length);
+      expect(seen.every(({ proven }) => proven === paired)).toBe(true);
+      steps.forEach(({ picture, card }, index) => {
+        const wanted = card ? alone(card, times[index]) : Buffer.from(picture ?? []);
+        expect(seen[index]?.panel.equals(wanted), `step ${index}`).toBe(true);
+        expect(seen[index]?.linked).toBe(true);
+      });
+    },
+  );
+
+  it.each(Array.from({ length: 24 }, (_, seed) => seed))(
+    'recovers from a link that breaks in the middle of a message (seed %i)',
+    (seed) => {
+      const random = randomNumbers(seed + 900);
+      const paired = seed % 2 === 1;
+      const { lead, steps: before } = program(seed, 6, paired);
+      const stream = Buffer.concat(before.map(({ bytes }) => bytes));
+      const { lead: again, steps: after } = program(seed + 77, 6, paired, 14_000);
+      const size = 1 + random(stream.length - 1);
+      let end = 0;
+      const last = before.filter(({ bytes }) => (end += bytes.length) <= size).at(-1);
+      const kept = (at: number) =>
+        last?.card ? alone(last.card, at) : Buffer.from(last?.picture ?? untouched);
+      const script = new Script().open(0).bytes(0, lead);
+      let sent = 0;
+      for (const { bytes } of before) {
+        script.bytes(0, stream.subarray(sent, Math.min(size, (sent += bytes.length))));
+        if (sent >= size) break;
+      }
+      script.look(0);
+      script.cut(0).look(500).look(11_000).look(14_000);
+      script.open(14_000).bytes(14_000, again);
+      for (const { bytes } of after) script.bytes(14_000, bytes).look(14_000);
+      const [broken, waiting, longer, away, ...rest] = wall.play(script, paired);
+      expect(broken?.panel.equals(kept(0))).toBe(true);
+      expect(waiting?.panel.equals(kept(500))).toBe(true);
+      expect(longer?.panel.equals(kept(11_000))).toBe(true);
+      expect(away?.source).toBe(last?.card ? 'server' : 'wall');
+      if (last?.card) expect(away?.panel.equals(kept(14_000))).toBe(true);
+      after.forEach(({ picture, card }, index) => {
+        const wanted = card ? alone(card, 14_000) : Buffer.from(picture ?? []);
+        expect(rest[index]?.panel.equals(wanted), `step ${index}`).toBe(true);
+      });
+    },
+  );
+
+  it('goes on with the clock when the picture after it never arrives', () => {
+    const card = clockCard({ until: later });
+    const picture = whole(plainPicture(5));
+    const script = new Script()
+      .open(0)
+      .bytes(0, timeMessage(start, zone))
+      .bytes(0, cardMessage(card))
+      .bytes(2000, picture.subarray(0, 600))
+      .look(3000)
+      .cut(4000)
+      .look(20_000)
+      .open(21_000)
+      .bytes(21_000, picture)
+      .look(21_000);
+    const [half, resumed, complete] = wall.play(script);
+    expect(half?.panel.equals(alone(card, 0))).toBe(true);
+    expect(resumed?.source).toBe('server');
+    expect(resumed?.panel.equals(alone(card, 20_000))).toBe(true);
+    expect(complete?.panel.equals(plainPicture(5))).toBe(true);
+  });
+
+  it.each([true, false])('tells the server that it draws cards (paired: %s)', (paired) => {
+    const { asked } = only(wall.play(new Script().open(0).look(0), paired));
+    expect(asked).toMatch(/^\/wall\?id=[0-9a-f]{6}&v=[^& ]+&/);
+    expect(new URLSearchParams(asked.split('?')[1]).get('caps')?.split(',')).toContain('card');
+  });
+
+  it('draws no card that a paired wall cannot check', () => {
+    const parts: Buffer[] = [];
+    const raw = { write: (data: Uint8Array) => parts.push(Buffer.from(data)) > 0, close: () => undefined };
+    const pipe = taggedPipe(raw, wallSession.session);
+    raw.write(proofMessage(wallSession.proof));
+    pipe.write(timeMessage(start, zone));
+    pipe.write(cardMessage(clockCard({ until: later })));
+    const stream = Buffer.concat(parts);
+    const good = only(wall.play(new Script().open(0).bytes(0, stream).look(0), true));
+    expect(good).toMatchObject({ source: 'server', linked: true });
+    const untagged = stream.subarray(0, stream.length - 19);
+    const held = only(wall.play(new Script().open(0).bytes(0, untagged).look(0), true));
+    expect(held).toMatchObject({ source: 'wall', linked: true, card: { kind: 0 } });
+    for (const at of [stream.length - 1, stream.length - 25]) {
+      const forged = Buffer.from(stream);
+      forged[at] = (forged[at] ?? 0) ^ 1;
+      const seen = only(wall.play(new Script().open(0).bytes(0, forged).look(0), true));
+      expect(seen).toMatchObject({ source: 'wall', linked: false, card: { kind: 0 } });
+    }
+    const plain = Buffer.concat([timeMessage(start, zone), cardMessage(clockCard({ until: later }))]);
+    const bare = only(wall.play(new Script().open(0).bytes(0, plain).look(0), true));
+    expect(bare).toMatchObject({ source: 'wall', linked: false, card: { kind: 0 } });
+  });
+
+  it('counts for new firmware only while the server is heard and its page is up', () => {
+    const clock = cardMessage(clockCard({ until: later }));
+    const picture = whole(plainPicture(5));
+    const time = (at: number) => timeMessage(start + at, zone);
+    const script = new Script()
+      .open(0)
+      .bytes(0, Buffer.concat([time(0), clock]))
+      .look(0)
+      .bytes(5000, time(5000))
+      .look(5000)
+      .cut(6000)
+      .look(291_000)
+      .open(292_000)
+      .bytes(292_000, Buffer.concat([time(292_000), clock, picture.subarray(0, 600)]))
+      .look(292_000)
+      .bytes(297_000, Buffer.concat([picture.subarray(600), time(297_000)]))
+      .look(297_000);
+    expect(wall.play(script).map(({ credits }) => credits)).toEqual([1, 2, 2, 3, 4]);
+    const blank = new Script().open(0).bytes(0, time(0)).look(0).bytes(5000, time(5000)).look(5000);
+    expect(wall.play(blank).map(({ credits }) => credits)).toEqual([0, 0]);
+  });
+
+  it('keeps time when its timer starts over after 49 days', () => {
+    const [wrap, hour] = [2 ** 32, 3_600_000];
+    const script = new Script().open(0);
+    const times = Array.from({ length: 51 * 24 }, (_, index) => index * hour);
+    times.push(wrap - 3000, wrap + 1000, wrap + 6000);
+    times.sort((one, two) => one - two);
+    for (const time of times) {
+      script.bytes(time % wrap, timeMessage(start + time, zone));
+      script.look(time % wrap).look((time + 4000) % wrap);
+    }
+    const wanted = times.flatMap((time) => [time, time + 4000].map((at) => Math.floor((start + at) / 1000)));
+    expect(wall.play(script).map(({ epoch }) => epoch)).toEqual(wanted);
+  });
+
+  it('keeps time when the server is away for longer than its timer lasts', () => {
+    const [wrap, hour] = [2 ** 32, 3_600_000];
+    const script = new Script().open(0).bytes(0, timeMessage(start, zone)).cut(0);
+    const times = Array.from({ length: 101 * 24 }, (_, index) => index * hour);
+    for (const time of times) script.look(time % wrap);
+    const wanted = times.map((time) => (start + time) / 1000);
+    expect(wall.play(script).map(({ epoch }) => epoch)).toEqual(wanted);
+  });
+
+  it('keeps time on its setup screen for longer than its timer lasts', () => {
+    const [wrap, hour] = [2 ** 32, 3_600_000];
+    const script = new Script().open(0).bytes(0, timeMessage(start, zone)).wifi(1000, false);
+    const times = Array.from({ length: 51 * 24 }, (_, index) => index * hour + 1000);
+    for (const time of times) script.look(time % wrap);
+    const back = 51 * 24 * hour;
+    script
+      .wifi(back % wrap, true)
+      .look((back + 1000) % wrap)
+      .look((back + 20_000) % wrap);
+    const wanted = [...times, back + 1000, back + 20_000].map((time) => Math.floor((start + time) / 1000));
+    expect(wall.play(script).map(({ epoch }) => epoch)).toEqual(wanted);
+  });
+
+  it('keeps a card on the wall while the server is away, then shows its own clock', () => {
+    const until = start + 90_000;
+    const script = new Script()
+      .open(0)
+      .bytes(0, timeMessage(start, zone))
+      .bytes(0, cardMessage(weatherCard({ until })))
+      .look(0)
+      .cut(1000)
+      .look(60_000)
+      .look(89_000)
+      .look(90_000)
+      .look(150_000);
+    const seen = wall.play(script);
+    expect(seen.map(({ source }) => source)).toEqual(['server', 'server', 'server', 'wall', 'wall']);
+    expect(seen[2]?.panel.equals(seen[0]?.panel ?? Buffer.alloc(0))).toBe(true);
+    expect(seen[3]?.panel.equals(seen[0]?.panel ?? Buffer.alloc(0))).toBe(false);
+    expect(seen[4]?.panel.equals(seen[3]?.panel ?? Buffer.alloc(0))).toBe(false);
+  });
+
+  it('shows its own clock when a card runs out even though the link is up', () => {
+    const script = new Script()
+      .open(0)
+      .bytes(0, timeMessage(start, zone))
+      .bytes(0, cardMessage(weatherCard({ until: start + 6000 })))
+      .look(5000)
+      .bytes(5000, timeMessage(start + 5000, zone))
+      .look(6000)
+      .bytes(7000, whole(plainPicture(7)))
+      .look(7000);
+    const seen = wall.play(script);
+    expect(seen.map(({ source }) => source)).toEqual(['server', 'wall', 'server']);
+    expect(seen[2]?.panel.equals(plainPicture(7))).toBe(true);
+  });
+
+  it('gives up on a picture that stops halfway, and never goes back to weather that ran out', () => {
+    const card = weatherCard({ until: start + 6000 });
+    const script = new Script()
+      .open(0)
+      .bytes(0, Buffer.concat([timeMessage(start, zone), cardMessage(card)]))
+      .bytes(5000, whole(plainPicture(7)).subarray(0, 600))
+      .look(5000)
+      .look(20_000)
+      .look(20_001)
+      .look(20_010);
+    const seen = wall.play(script);
+    expect(seen.map(({ source }) => source)).toEqual(['server', 'server', 'server', 'wall']);
+    expect(seen.map(({ linked }) => linked)).toEqual([true, true, false, false]);
+    expect(seen[1]?.panel.equals(alone(card))).toBe(true);
+  });
+
+  it.each([1000, 14_000])(
+    'gives up on a picture that trickles in every %i ms once its weather ran out',
+    (gap) => {
+      const card = weatherCard({ until: start + 6000 });
+      const picture = whole(plainPicture(7));
+      const script = new Script()
+        .open(0)
+        .bytes(0, Buffer.concat([timeMessage(start, zone), cardMessage(card)]))
+        .bytes(5000, picture.subarray(0, 600));
+      const times = Array.from({ length: 120 }, (_, index) => 6000 + index * 500);
+      for (const time of times) {
+        if (time % gap === 0) script.bytes(time, picture.subarray(600 + time / gap, 601 + time / gap));
+        script.look(time);
+      }
+      const seen = wall.play(script);
+      const own = times.filter((_, index) => seen[index]?.source === 'wall');
+      expect(own[0]).toBeLessThanOrEqual(61_000);
+      expect(own).toHaveLength(times.length - times.indexOf(own[0] ?? 0));
+    },
+  );
+
+  it('waits for a slow picture as long as the card before it is still right', () => {
+    const picture = whole(plainPicture(7));
+    const script = new Script()
+      .open(0)
+      .bytes(0, Buffer.concat([timeMessage(start, zone), cardMessage(weatherCard({ until: later }))]));
+    for (let part = 0; part < 17; part += 1)
+      script.bytes(1000 + part * 2000, picture.subarray(part * 1000, (part + 1) * 1000));
+    const seen = only(wall.play(script.look(34_000)));
+    expect(seen.linked).toBe(true);
+    expect(seen.panel.equals(plainPicture(7))).toBe(true);
+  });
+
+  it('gives a picture its full time after a long time without a server', () => {
+    const picture = whole(plainPicture(7));
+    const hour = 3_600_000;
+    const script = new Script()
+      .open(0)
+      .bytes(0, Buffer.concat([timeMessage(start, zone), cardMessage(weatherCard({ until: start + 6000 }))]))
+      .cut(1000)
+      .look(hour)
+      .open(hour)
+      .bytes(hour, Buffer.concat([timeMessage(start + hour, zone), picture.subarray(0, 600)]))
+      .bytes(hour + 14_000, picture.subarray(600))
+      .look(hour + 14_000);
+    const [, seen] = wall.play(script);
+    expect(seen?.linked).toBe(true);
+    expect(seen?.panel.equals(plainPicture(7))).toBe(true);
+  });
+
+  it('forgets the card when the setup screen or an update takes the wall', () => {
+    const card = clockCard({ until: later });
+    const lead = (at: number) => Buffer.concat([timeMessage(start + at, zone), cardMessage(card)]);
+    const offer = offerMessage({ version: '0.2.0', sha256: 'c'.repeat(64), size: 900_000 });
+    const lost = new Script().open(0).bytes(0, lead(0)).wifi(1000, false).look(120_000).look(121_001);
+    lost.wifi(130_000, true).look(181_002).look(181_100).open(182_000).bytes(182_000, lead(182_000));
+    const setup = wall.play(lost.look(182_000));
+    expect(setup.map(({ source }) => source)).toEqual(['server', 'wall', 'wall', 'wall', 'server']);
+    expect(setup[2]?.panel.equals(setup[1]?.panel ?? Buffer.alloc(0))).toBe(true);
+    expect(setup[4]?.panel.equals(alone(card, 182_000))).toBe(true);
+    const failed = new Script().open(0).bytes(0, lead(0)).bytes(1000, offer).look(1000).look(5000);
+    const update = wall.play(failed.open(6000).bytes(6000, lead(6000)).look(6000));
+    expect(update.map(({ source }) => source)).toEqual(['wall', 'wall', 'server']);
+    expect(update[2]?.panel.equals(alone(card, 6000))).toBe(true);
+  });
+
+  it('leaves the last picture up for twelve seconds without a server, as before', () => {
+    const script = new Script()
+      .open(0)
+      .bytes(0, timeMessage(start, zone))
+      .bytes(0, whole(plainPicture(9)))
+      .cut(0)
+      .look(12_000)
+      .look(12_001);
+    expect(wall.play(script).map(({ source }) => source)).toEqual(['server', 'wall']);
+  });
+
+  it.each(Array.from({ length: 12 }, (_, seed) => seed))(
+    'never runs its clock backwards when the time arrives late (seed %i)',
+    (seed) => {
+      const random = randomNumbers(seed);
+      const [drift, delay] = seed % 2 === 0 ? [1, 1400] : [20, 950];
+      const script = new Script().open(0);
+      const times: number[] = [];
+      let heard = 0;
+      for (let sent = random(1000); sent < 600_000; sent += 5000 + random(drift)) {
+        heard = Math.max(heard, sent + random(delay));
+        for (let at = times.at(-1) ?? heard; at < heard; at += 250) {
+          script.look(at);
+          times.push(at);
+        }
+        script.bytes(heard, timeMessage(start + sent, zone)).look(heard);
+        times.push(heard);
+      }
+      const seen = wall.play(script);
+      seen.forEach(({ epoch }, index) => {
+        const right = Math.floor((start + (times[index] ?? 0)) / 1000);
+        expect(epoch).toBeGreaterThanOrEqual(seen[index - 1]?.epoch ?? 0);
+        expect(Math.abs(epoch - right)).toBeLessThanOrEqual(3);
+      });
+    },
+  );
+
+  it('follows the server when its clock is set', () => {
+    const script = new Script()
+      .open(0)
+      .bytes(0, timeMessage(start, zone))
+      .bytes(5000, timeMessage(start - 3_600_000, zone))
+      .look(5000)
+      .bytes(10_000, timeMessage(start + 7_200_000, zone))
+      .look(10_000);
+    expect(wall.play(script).map(({ epoch }) => epoch)).toEqual([start / 1000 - 3600, start / 1000 + 7200]);
+  });
+
+  it('ignores a card that it cannot read and keeps what it shows', () => {
+    const picture = plainPicture(3);
+    const lead = Buffer.concat([timeMessage(start, zone), whole(picture)]);
+    const message = (body: Uint8Array) => {
+      const head = Buffer.from('P\0\0', 'latin1');
+      head.writeUInt16LE(body.length, 1);
+      return Buffer.concat([head, body]);
+    };
+    const bad: Buffer[] = [];
+    for (const card of [clockCard({ until: later }), weatherCard({ until: later })]) {
+      const body = cardMessage(card).subarray(3);
+      const change = (at: number, value: number) => {
+        const next = Buffer.from(body);
+        next.writeUInt8(value, at);
+        return next;
+      };
+      for (let size = 0; size < body.length; size += 1) bad.push(message(body.subarray(0, size)));
+      bad.push(message(Buffer.concat([body, Buffer.from('x\0', 'latin1')])));
+      bad.push(message(change(0, 2)), message(change(1, 0)), message(change(1, 3)));
+      bad.push(message(change(body.length - 1, 65)), message(change(body.length - 2, 7)));
+      bad.push(message(Buffer.concat([body, Buffer.alloc(400, 65)])));
+    }
+    bad.push(
+      message(
+        cardMessage(weatherCard({ until: later }))
+          .subarray(3)
+          .fill(11, 14, 15),
+      ),
+    );
+    const script = new Script().open(0).bytes(0, lead);
+    for (const bytes of bad) script.bytes(0, bytes).look(0);
+    const seen = wall.play(script);
+    expect(seen).toHaveLength(bad.length);
+    expect(
+      seen.every(({ source, linked, panel }) => source === 'server' && linked && panel.equals(picture)),
+    ).toBe(true);
+  });
+
+  it('draws the seconds and the minute as they pass', () => {
+    const card = clockCard({ until: later, seconds: true });
+    const quiet = clockCard({ until: later, seconds: false });
+    expect(alone(card, 0).equals(alone(card, 1000))).toBe(false);
+    expect(alone(quiet, 0).equals(alone(quiet, 1000))).toBe(true);
+    expect(alone(quiet, 0).equals(alone(quiet, 60_000))).toBe(false);
+  });
+});

@@ -52,7 +52,7 @@ inline Boot bootState(Lookup lookup, uint32_t state, Boot record) {
 }
 
 inline const char* capsFor(bool keyed, Boot boot) {
-  return keyed || boot == SETTLED ? "rle,state,btn,hmac" : "rle,state";
+  return keyed || boot == SETTLED ? "rle,state,btn,hmac,card" : "rle,state,card";
 }
 
 inline bool mayEnrol(bool keyed, Boot boot, bool atSaved) { return !keyed && boot == SETTLED && atSaved; }
@@ -105,6 +105,8 @@ inline bool namesAddress(bool keyed, bool atSaved) { return keyed && !atSaved; }
 inline bool pairHint(Trouble trouble, bool strangerFound) { return trouble == UNPAIRED || (strangerFound && trouble == UNREACHABLE); }
 
 inline bool pairAgain(Trouble trouble, bool disowned, bool strangerFound) { return (trouble == UNPAIRED && disowned) || (strangerFound && trouble == UNREACHABLE); }
+
+inline bool mayKeepPage(Trouble trouble, bool strangerFound) { return trouble != REFUSED && !pairHint(trouble, strangerFound); }
 
 inline bool heardWell(bool signedIn, bool proven, bool word) { return word && (!signedIn || proven); }
 

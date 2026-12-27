@@ -8,6 +8,7 @@ import sharp from 'sharp';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { type RunningServer, startServer } from '../src/index.ts';
+import { openStream } from './support/stream.ts';
 
 const password = 'correct horse battery';
 
@@ -910,6 +911,43 @@ describe('live WebSocket', () => {
     );
     expect(revoke.status).toBe(200);
     expect(await closed).toBe(4001);
+  });
+
+  it('shows pictures to viewers while the only wall draws its own clock', async () => {
+    running.deck.access.approveWall('0a1b2c', 'Office', '127.0.0.1');
+    const wall = openStream(running.wallPort, '/wall?id=0a1b2c&v=0.3.0&caps=state,card');
+    const cardsOnly = { pictures: false, cards: true };
+    try {
+      await vi.waitFor(() => {
+        expect(running.deck.host.audience).toEqual(cardsOnly);
+        expect(running.deck.liveFrame()).toBeUndefined();
+      });
+
+      const still = await customRequest(
+        running.apiPort,
+        'GET',
+        '/api/frame.png?scale=1&led=0',
+        sameOriginHeaders(),
+      );
+      const { channels } = await sharp(still.body).stats();
+      expect(Math.max(...channels.map(({ max }) => max))).toBe(255);
+      expect(running.deck.host.audience).toEqual(cardsOnly);
+
+      const ws = new WebSocket(`ws://${hostHeader}/api/live`, {
+        headers: { Host: hostHeader, Origin: baseUrl, Cookie: cookieHeader },
+      });
+      const frames: Buffer[] = [];
+      ws.on('message', (data, isBinary) => {
+        if (isBinary) frames.push(Buffer.from(data as Buffer));
+      });
+      await vi.waitFor(() => expect(frames.at(-1)?.some((byte) => byte !== 0)).toBe(true));
+      expect(running.deck.host.audience).toEqual({ pictures: true, cards: true });
+
+      ws.close();
+      await vi.waitFor(() => expect(running.deck.host.audience).toEqual(cardsOnly));
+    } finally {
+      wall.close();
+    }
   });
 
   it('closes promptly with an unresponsive WebSocket, drains in-flight setup writes, and returns 503 on password queue saturation', async () => {

@@ -7,10 +7,12 @@ export type Method =
   | 'check'
   | 'configure'
   | 'forget'
+  | 'picture'
   | 'preview'
   | 'previewTheme'
   | 'refresh'
   | 'search'
+  | 'setAudience'
   | 'showNow'
   | 'skip'
   | 'state';

@@ -10,6 +10,7 @@
 #include "feed.h"
 #include "net.h"
 #include "panel.h"
+#include "player.h"
 #include "portal.h"
 #include "rules.h"
 #include "screens.h"
@@ -28,10 +29,11 @@ enum Why { NEW, ASKED, NO_WIFI, NO_SERVER };
 
 static Canvas canvas;
 static Feed feed(canvas);
+static Player player(canvas, feed);
 static WiFiClient server;
 static Mode mode;
 static Why why;
-static uint32_t since, lastData, lastGood, lastWord, lastTry, lastWifi, lastTold, noteAt, noteFor, clockAt;
+static uint32_t since, lastData, lastGood, lastWord, lastTry, lastWifi, lastTold, noteAt, noteFor;
 static Phone shown = NOBODY;                 // what the setup screen says about a phone
 static bool phoneLeft = false;
 static bool fromServer = false;              // the picture on the wall came from the server
@@ -106,6 +108,7 @@ static void enterSetup(Why w) {
   bool again = pairAgain(trouble, disowned, stranger);
   server.stop();
   mode = SETUP; why = w; since = lastTry = millis();
+  feed.drop();
   phoneLeft = false;
   WiFi.disconnect();
   panelLight(SETUP_LIGHT);
@@ -283,6 +286,7 @@ static bool seekServer() {
 
 static void dropFeed() {
   server.stop();
+  feed.cut();
   misses = missesUnproven(misses, signedIn, feed.proven);
   signedIn = false;
   if (serving != saved.server) serving = saved.server;
@@ -291,14 +295,26 @@ static void dropFeed() {
 static void drawAway(uint32_t now) {
   bool wifi = WiFi.status() == WL_CONNECTED;
   bool waiting = (trouble == TOO_BUSY || trouble == REFUSED) && (feed.style & STYLE_PENDING);
-  bool known = feed.epoch != 0;
+  bool known = player.knows;
   bool unpaired = trouble == UNPAIRED, hint = pairHint(trouble, stranger);
   const char* status = !wifi ? "Wi-Fi down" : unpaired ? (known ? "Not paired: hold button" : "Not paired") : hint ? (known ? "New server: hold button" : "New server found") : waiting ? (known ? "Waiting for approval" : "Not approved") : trouble == TOO_BUSY ? "Server busy" : trouble == REFUSED ? "Server refused" : known ? "Server unreachable" : "No server";
   String line1 = !wifi ? saved.ssid : hint ? String("Hold the button 3 s") : waiting ? String("Approve this wall") : serving;
   const char* line2 = !wifi ? wifiTrouble(reason) : hint ? "to pair it again" : waiting ? "in Flightdeck" : "Looking for Flightdeck";
-  screenAway(canvas, (int64_t)feed.epoch + feed.zone + (now - clockAt) / 1000, known, feed.style, status, line1.c_str(), line2);
+  screenAway(canvas, player.local(now), known, feed.style, status, line1.c_str(), line2);
   panelShow(canvas);
   fromServer = false;
+}
+
+static void showServed() {
+  if (!fromServer) { fromServer = true; panelLight(feed.light); }
+  panelShow(canvas);
+}
+
+static void showPage(uint32_t now, bool quiet) {
+  static uint32_t drawn = 0;
+  Player::View view = player.look(now, quiet);
+  if (view == Player::SERVED) showServed();
+  if (view == Player::AWAY && (fromServer || now - drawn > 1000)) { drawn = now; drawAway(now); }
 }
 
 static void runLive() {
@@ -312,7 +328,7 @@ static void runLive() {
     int n = server.available() ? server.read(buf, sizeof buf) : 0;
     if (n > 0) lastData = now;
     bool pictured = false;
-    uint32_t words = feed.words;
+    uint32_t words = feed.words, cards = feed.cards;
     for (int at = 0; at < n;) {
       uint32_t before = feed.pictures;
       int used = feed.take(buf + at, n - at);
@@ -324,10 +340,10 @@ static void runLive() {
       }
       at += used;
       if (feed.pictures == before) continue;
-      if (!fromServer) { fromServer = true; panelLight(feed.light); }
-      panelShow(canvas);
+      showServed();
       pictured = true;
     }
+    if (feed.cards != cards) pictured = true;
     feed.gotStyle = false;
     bool gotWord = feed.words != words;
     if (gotWord) lastWord = now;
@@ -337,8 +353,10 @@ static void runLive() {
       if (!startsTold) { startsTold = true; storeNote("why", ""); }
     }
     if (signedIn && feed.proven) { misses = 0; stranger = false; }
+    if (feed.gotTime) player.hear(feed.epoch, now);
+    showPage(now, false);
     if (feed.gotTime) {      // comes every 5 seconds
-      feed.gotTime = false; clockAt = now;
+      feed.gotTime = false;
       if (fromServer && serving == saved.server) updateWorks();
     }
     if (shouldAskAgain(signedIn, askedKey, updateState())) { dropFeed(); lastTry = 0; return; }
@@ -353,7 +371,7 @@ static void runLive() {
         bool ok = sign(path, sizeof path);
         server.stop();
         if (ok) updateInstall(feed.offer, canvas, serving, path);
-        dropFeed(); lastTry = 0; fromServer = false;
+        dropFeed(); feed.drop(); lastTry = 0; fromServer = false;
         return;
       }
     }
@@ -374,11 +392,11 @@ static void runLive() {
   // No link: keep the last picture for a moment, then show our own clock.
   pressed = NO_PRESS;
   if (signedIn || serving != saved.server) dropFeed();
-  if (now - lastGood > 12000) {
-    static uint32_t drawn = 0;
-    if (fromServer || now - drawn > 1000) { drawn = now; drawAway(now); }
-    if (!saved.proven && now - since > 2 * MINUTE) { enterSetup(NO_SERVER); return; }
-  }
+  feed.cut();
+  bool quiet = now - lastGood > 12000;
+  if (quiet && !mayKeepPage(trouble, stranger)) feed.drop();
+  showPage(now, quiet);
+  if (quiet && !saved.proven && now - since > 2 * MINUTE) { enterSetup(NO_SERVER); return; }
   if (WiFi.status() == WL_CONNECTED && (!lastTry || now - lastTry > 3000)) {
     uint8_t unused[KEY_BYTES];
     bool keyed = storeKey(unused);
@@ -458,6 +476,7 @@ void setup() {
 
 void loop() {
   esp_task_wdt_reset();
+  player.keep(millis());
   watchButton();
   static bool calm = false;
   if (!calm && millis() > 10000) { calm = true; storeCalm(); }

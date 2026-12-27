@@ -5,6 +5,7 @@ import type { Configuration, EngineEvents } from './engine.ts';
 import type { PluginFolder } from './loader.ts';
 import { InputError } from './plugins.ts';
 import type { Answer, Arguments, FromWorker, Method, ToWorker, WorkerSetup } from './protocol.ts';
+import type { Audience } from './show.ts';
 import { SharedWatch, watchSize } from './watch.ts';
 import { messageOf } from './work.ts';
 
@@ -53,6 +54,7 @@ export class PluginHost extends EventEmitter<HostEvents> {
   private external: readonly string[] = [];
   private checker: NodeJS.Timeout | undefined;
   private configuration: HostConfiguration | undefined;
+  private watching: Audience = { pictures: true, cards: false };
   private nextCall = 0;
   private failures: number[] = [];
   private trouble = '';
@@ -75,6 +77,15 @@ export class PluginHost extends EventEmitter<HostEvents> {
   async configure(configuration: HostConfiguration): Promise<void> {
     this.configuration = configuration;
     await this.call('configure', this.whole(configuration));
+  }
+
+  get audience(): Audience {
+    return this.watching;
+  }
+
+  setAudience(audience: Audience): void {
+    this.watching = audience;
+    this.tellAudience();
   }
 
   async call<Name extends Method>(method: Name, ...args: Arguments<Name>): Promise<Answer<Name>> {
@@ -137,6 +148,10 @@ export class PluginHost extends EventEmitter<HostEvents> {
     return answer.promise as Promise<Answer<Name>>;
   }
 
+  private tellAudience(): void {
+    if (this.worker) this.send('setAudience', [this.watching]).catch(() => undefined);
+  }
+
   private launch(): void {
     if (this.stopped) return;
     const gen = this.generation;
@@ -153,6 +168,7 @@ export class PluginHost extends EventEmitter<HostEvents> {
     this.worker = worker;
     this.isReady = false;
     this.trouble = '';
+    this.tellAudience();
     const watch = new SharedWatch(memory);
     worker.on('message', (message: FromWorker) => {
       if (worker === this.worker && !this.stopped && gen === this.generation) this.receive(message);
@@ -187,7 +203,8 @@ export class PluginHost extends EventEmitter<HostEvents> {
       return;
     }
     if (message.type === 'event') {
-      if (message.name === 'frame') this.emit('frame', message.value);
+      if (message.name === 'card') this.emit('card', message.value);
+      else if (message.name === 'frame') this.emit('frame', message.value);
       else if (message.name === 'state') this.emit('state', message.value);
       else this.emit('log', message.value);
       return;

@@ -1,7 +1,8 @@
 # Flightdeck design
 
 Flightdeck turns a FlightWall Mini (a 128 by 64 LED panel with an ESP32-S3) into a display that you own. A server in
-your house draws every picture. The wall only shows what it receives. Everything you see is a plugin.
+your house decides what is on and draws the pictures. The wall shows what it receives, and can draw a few simple pages
+itself. Everything you see is a plugin.
 
 ## What it must do
 
@@ -24,8 +25,8 @@ It does not try to be a general home automation system, a multi-tenant service, 
 
 The last one is what we build. The wall runs thin firmware that started as
 [pbarcio/flightwall-mini](https://github.com/pbarcio/flightwall-mini) 0.1.7 (MIT), which other owners already use. Our
-version in `firmware/wall` adds discovery, a key for each wall, button presses, packed pictures, and a better clock for
-when the server is away. The server still speaks the original protocol to a wall that asks for nothing more, so a wall
+version in `firmware/wall` adds discovery, a key for each wall, button presses, packed pictures, a better clock for
+when the server is away, and [cards](#cards), pages that the wall draws itself. The server still speaks the original protocol to a wall that asks for nothing more, so a wall
 with the unchanged upstream firmware works exactly as before. See [The wall protocol](#the-wall-protocol).
 
 ## Parts
@@ -121,12 +122,13 @@ wall gave up on it and opened the stream it now uses.
 | `K` | A key of 32 bytes for a wall that has none | Walls that sent `hmac`, once approved at their address |
 | `A` | The server's proof that it holds the wall's key. Always the first message | Walls that signed their request |
 | `S` | A sealed command: 32 bytes of HMAC, then a letter and its bytes. Carries `U`, or `K` with no bytes for "forget your key" | Walls that signed their request |
+| `P` | A [card](#cards): a page that the wall draws itself | Walls that sent `card` |
 | `M` | A tag of 16 bytes for the message before it | Walls that signed their request, after every message that follows `A` |
 
-What the wall can do it says in `&caps=rle,state,btn,hmac`. A wall that sends no `caps` and no signature gets exactly the
+What the wall can do it says in `&caps=rle,state,btn,hmac,card`. A wall that sends no `caps` and no signature gets exactly the
 stream of 0.1.7, byte for byte; a request that is signed always gets `A` and the tags. The server sends `R` only when it is smaller than `F` for that picture. Until a picture
 with every row has arrived on the connection, as `F` or as `R`, the wall refuses an `R` with kept dots, with some rows,
-or with no rows.
+or with no rows. The same holds after a `P`, because the wall has drawn over the picture.
 
 **Finding the server.** The server announces `_flightdeck._tcp` with its wall port over mDNS (`--no-mdns` turns that
 off), and looks every 15 seconds for a network that appeared after it started. During setup the wall asks for it, so
@@ -225,6 +227,31 @@ a signature anybody on the network could send them.
 **What the wall reports.** Every five minutes: signal strength, free memory, the least free memory since start, the
 largest free block, the Wi-Fi channel, how often it rejoined the Wi-Fi, why it last lost it, and how long it has run.
 
+## Cards
+
+A **card** is a page that the wall draws itself. The server sends the values once, in under 80 bytes, instead of up to 12
+pictures a second. Two pages have one: the digital clock and the weather now. All other pages stream as before.
+
+- **The server still decides** what plays, when, and in which colours. The wall knows no playlist.
+- **Who gets one.** A wall says `card` in its `caps` when it connects. Other walls, and the dashboard, get pictures of the same page.
+  The server draws nothing while every viewer can use the card.
+- **Themes give a card their colours only.** A wall-drawn page has no background or decoration, so a seasonal theme does
+  not make it stream. Streamed pages, the dashboard, and walls that do not know cards still get the whole theme.
+- **When a page streams anyway:** the card holds text the wall's fonts do not have, or it is about to expire.
+- **Changes are hard cuts.** The first picture after a card is always a whole one, so nothing of the card stays behind.
+  Only when somebody else needs pictures too does the server draw its usual fade, and then every wall gets that fade.
+- **Every card expires.** The clock lasts until just after midnight, because it carries the date, or until the clocks
+  change. The weather lasts as long as its forecast is fresh. Until then a wall that lost the server keeps the card up.
+  After that it shows its own clock. A picture that is slow to arrive can hold up that change for at most a minute.
+- **A card gives way to news.** When the server refuses the wall or no longer holds its key, or when another server
+  answers in its place, the wall takes the card down after 12 seconds and says so. A wall that lost the Wi-Fi goes to its
+  setup screen after two minutes, card or not, because that is where you give it a new password.
+- **A card that fails** does not cost the page its turn. The page streams for ten minutes, and the log says why.
+- `--stream-only` turns cards off for every wall. `node scripts/hybrid.ts` compares both ways on one playlist.
+
+The wall-drawn pages are plainer: other fonts, no shaded digits, still weather icons, no moon phase, and nothing painted
+by a theme.
+
 ## Data
 
 Everything lives in one data folder, `~/.flightdeck` unless `FLIGHTDECK_DATA` says otherwise. It is never in the
@@ -299,7 +326,9 @@ One command, `pnpm verify`, runs everything that CI runs:
 - a bench test that builds the wall's own main loop, network, update, and storage code against a stand-in for the chip
   and runs every start of the wall as a process against the real wall server: pairing, the key, signed reports, an
   update with its trial and its roll back, finding the server, a hold of the button while no server answers, a stream
-  that stalls, and the watchdog, on a clock that the test moves;
+  that stalls, a card with and without its server, and the watchdog, on a clock that the test moves;
+- a test that plays scripted streams to the same main loop in one process, with and without a key: cards and pictures
+  that alternate, a link that breaks in the middle of a message, and weeks without a server;
 - a test that runs the script of the wall's setup page against a stand-in page, network, and clock;
 - a browser test of the dashboard against a real server.
 

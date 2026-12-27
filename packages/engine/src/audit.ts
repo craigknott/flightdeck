@@ -1,5 +1,13 @@
 import { type Bitmap, brightness, Canvas, font, measure, type TextOptions } from '@flightdeck/canvas';
-import { isFullDate, type Place, type Plugin, type ThemeSpec, type TransitionSpec, z } from '@flightdeck/sdk';
+import {
+  cardShape,
+  isFullDate,
+  type Place,
+  type Plugin,
+  type ThemeSpec,
+  type TransitionSpec,
+  z,
+} from '@flightdeck/sdk';
 import { compose, maskOf } from './compositor.ts';
 import { activeTheme } from './looks.ts';
 import { checkPlugin } from './plugins.ts';
@@ -233,6 +241,10 @@ function auditScreens(host: TestHost, where: string, slowMs: number): string[] {
           if (!same(picture, draw(t))) problems.push(`${place}: two drawings of the same moment differ`);
         }
         draw(1, null);
+        const card = host.card(id, sample.data, { now: sample.now ?? '2026-12-25T18:00:00Z' });
+        for (const { message, path } of (card && cardShape.safeParse(card).error)?.issues ?? []) {
+          problems.push(`${place}: its card is not right at ${path.join('.')}: ${message}`);
+        }
         if (median(times) > slowMs) problems.push(`${place}: takes ${median(times).toFixed(1)} ms to draw`);
         for (const t of settled) {
           let picture: Bitmap | undefined;

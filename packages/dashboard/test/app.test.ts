@@ -356,6 +356,7 @@ function makeWall(id: string, name: string): WallInfo {
     starts: null,
     update: null,
     pictures: 10,
+    cards: null,
     bytes: 1000,
     caps: ['hmac'],
     secured: true,

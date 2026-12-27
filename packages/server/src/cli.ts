@@ -29,6 +29,8 @@ Options:
   --allow-host <name>  Extra allowed Host header (repeatable, env: FLIGHTDECK_ALLOW_HOSTS)
   --dashboard <dir>    Built dashboard folder (env: FLIGHTDECK_DASHBOARD)
   --plugins <dir>      Built-in plugins folder (env: FLIGHTDECK_PLUGINS)
+  --stream-only        Stream every page as pictures, even to walls that can draw some
+                       pages themselves (env: FLIGHTDECK_STREAM_ONLY=1)
   -h, --help           Show this help
 `;
 
@@ -67,6 +69,7 @@ async function main(): Promise<void> {
       'allow-host': { type: 'string', multiple: true },
       dashboard: { type: 'string' },
       plugins: { type: 'string' },
+      'stream-only': { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -114,6 +117,8 @@ async function main(): Promise<void> {
   const dashboardCandidate = values.dashboard ?? process.env['FLIGHTDECK_DASHBOARD'] ?? defaultDashboardDir;
   const dashboardDir = existsSync(dashboardCandidate) ? resolve(dashboardCandidate) : undefined;
 
+  const streamOnly = values['stream-only'] ?? process.env['FLIGHTDECK_STREAM_ONLY'] === '1';
+
   const running = await startServer({
     dataDir,
     pluginsDir,
@@ -124,6 +129,7 @@ async function main(): Promise<void> {
     wallHost,
     allowedHosts,
     discovery,
+    streamOnly,
   });
 
   let closing = false;

@@ -7,6 +7,7 @@
 #pragma once
 #include <stddef.h>
 #include "canvas.h"
+#include "card.h"
 #include "sign.h"
 
 struct Feed {
@@ -22,12 +23,17 @@ struct Feed {
   bool forget = false;
   bool gotTime = false, gotLight = false, gotOffer = false, gotStyle = false, gotKey = false;  // the reader sets these back
   bool proven = false, styled = false;
+  Card card;
+  uint32_t cards = 0;
+  bool local = false, gotCard = false;
 
   explicit Feed(Canvas& c) : canvas(c) {}
   void restart();
   void expect(const uint8_t proof[32], const uint8_t session[KEY_BYTES]);
   // Takes bytes as they come. Stops after a whole picture so it can be shown; gives back how many bytes it used, or -1 when the stream makes no sense.
   int take(const uint8_t* data, size_t n);
+  void cut();
+  void drop() { local = interrupted = gotCard = false; }
 
  private:
   uint8_t head[3], small[136], kind = 0;
@@ -35,7 +41,7 @@ struct Feed {
   uint64_t mask = 0;
   int row = 0, col = 0, left = 0;
   uint8_t run = 0, op = 0, half = 0, low = 0;
-  bool locked = false, covered = false, awaiting = false;
+  bool locked = false, covered = false, awaiting = false, interrupted = false;
   uint8_t wanted[32], session[KEY_BYTES];
   uint8_t due[16], tag[16], heldKind = 0;
   uint16_t heldLength = 0;
