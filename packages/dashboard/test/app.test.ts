@@ -986,6 +986,9 @@ describe('App session isolation and full-load failure guards', () => {
     const boundedAlerts = findAlerts(container);
     expect(boundedAlerts).toHaveLength(1);
     expect(boundedAlerts[0]?.textContent).toContain('Reload latest');
+    expect(boundedAlerts[0]?.textContent).toContain(
+      'Could not reload latest settings while updates were in flight. Try again.',
+    );
 
     let resolveCancelledReload!: (res: {
       readonly walls: readonly WallInfo[];
@@ -1031,5 +1034,139 @@ describe('App session isolation and full-load failure guards', () => {
 
     expect(state.getSettings.mock.calls.length).toBe(settingsCallsAfterReload2);
     expect(findAlerts(container)).toHaveLength(0);
+  });
+
+  it('cancels a pending conflict reload retry on session replacement and on unmount', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const firmware: FirmwareStatus = { available: null, error: null };
+    let currentEpoch = 'E1';
+    let currentVersion = 1;
+
+    state.getSettings.mockImplementation(async () => ({
+      epoch: currentEpoch,
+      revision: `r${currentVersion}`,
+      version: currentVersion,
+      settings: {
+        ...makeSettings(),
+        display: { ...makeSettings().display, seconds: 10 + currentVersion },
+      },
+      lostSecrets: {},
+    }));
+    state.getPlugins.mockImplementation(async () => ({
+      revision: `r${currentVersion}`,
+      plugins: [],
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-E1',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+
+    const e1Socket = state.sockets[0];
+    if (!e1Socket) throw new Error('Expected E1 socket');
+
+    findButtonByText(container, 'Playlist').click();
+    await flushAll();
+
+    state.playlistProps?.onError('Conflict before session replacement.', 409);
+    await flushAll();
+    expect(findAlerts(container)).toHaveLength(1);
+
+    let resolveE1Reload!: (res: {
+      readonly walls: readonly WallInfo[];
+      readonly firmware: FirmwareStatus;
+    }) => void;
+    const e1ReloadWalls = new Promise<{
+      readonly walls: readonly WallInfo[];
+      readonly firmware: FirmwareStatus;
+    }>((resolve) => {
+      resolveE1Reload = resolve;
+    });
+
+    state.getWalls.mockImplementationOnce(() => e1ReloadWalls);
+    findButtonByText(container, 'Reload latest').click();
+    await flushMicrotasks();
+
+    e1Socket.handlers.onDisplay?.({
+      epoch: 'E1',
+      previous: 'r1',
+      revision: 'r2',
+      version: 2,
+      display: { ...makeSettings().display, seconds: 25 },
+      changed: true,
+    });
+    await flushMicrotasks();
+
+    currentEpoch = 'E2';
+    currentVersion = 1;
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-E2',
+    });
+    e1Socket.handlers.onRevoked?.();
+    await flushAll();
+
+    expect(e1Socket.closed).toBe(true);
+    expect(state.sockets).toHaveLength(2);
+    const e2Socket = state.sockets[1];
+    if (!e2Socket) throw new Error('Expected E2 socket');
+    expect(findAlerts(container)).toHaveLength(0);
+    expect(state.playlistProps?.revision).toBe('r1');
+
+    const settingsCallsAfterE2 = state.getSettings.mock.calls.length;
+    const e2SnapshotVersion = state.playlistProps?.snapshotVersion;
+
+    resolveE1Reload({ walls: [makeWall('w1', 'Stale E1 Wall')], firmware });
+    await flushAll();
+
+    expect(state.getSettings.mock.calls.length).toBe(settingsCallsAfterE2);
+    expect(state.playlistProps?.snapshotVersion).toBe(e2SnapshotVersion);
+    expect(findAlerts(container)).toHaveLength(0);
+
+    state.playlistProps?.onError('Conflict before unmount.', 409);
+    await flushAll();
+    expect(findAlerts(container)).toHaveLength(1);
+
+    let resolveUnmountReload!: (res: {
+      readonly walls: readonly WallInfo[];
+      readonly firmware: FirmwareStatus;
+    }) => void;
+    const unmountReloadWalls = new Promise<{
+      readonly walls: readonly WallInfo[];
+      readonly firmware: FirmwareStatus;
+    }>((resolve) => {
+      resolveUnmountReload = resolve;
+    });
+
+    state.getWalls.mockImplementationOnce(() => unmountReloadWalls);
+    findButtonByText(container, 'Reload latest').click();
+    await flushMicrotasks();
+
+    e2Socket.handlers.onDisplay?.({
+      epoch: 'E2',
+      previous: 'r1',
+      revision: 'r2',
+      version: 2,
+      display: { ...makeSettings().display, seconds: 30 },
+      changed: true,
+    });
+    await flushMicrotasks();
+
+    const settingsCallsBeforeUnmount = state.getSettings.mock.calls.length;
+    const activeRoot = root;
+    root = null;
+    activeRoot.unmount();
+    await flushAll();
+
+    resolveUnmountReload({ walls: [makeWall('w2', 'Unmount Wall')], firmware });
+    await flushAll();
+
+    expect(state.getSettings.mock.calls.length).toBe(settingsCallsBeforeUnmount);
   });
 });
