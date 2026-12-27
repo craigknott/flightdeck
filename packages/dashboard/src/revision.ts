@@ -8,6 +8,14 @@ export function isActiveSession(
   return authenticated && capturedSession === currentSession;
 }
 
+export function authSessionChanged(
+  previousSessionId: string | null,
+  next: { readonly authenticated: boolean; readonly sessionId: string | null },
+): boolean {
+  if (!next.authenticated) return false;
+  return previousSessionId !== null && previousSessionId !== next.sessionId;
+}
+
 export function revisionAfter(current: string, previous: string, next: string): string {
   return current === previous ? next : current;
 }

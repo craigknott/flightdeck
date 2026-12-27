@@ -23,6 +23,7 @@ import {
   applyServerStateSnapshot,
   applySettingsSyncState,
   type AuthCheckRunner,
+  authSessionChanged,
   createAuthCheckRunner,
   createSyncRunner,
   dashboardNeedsSync,
@@ -99,6 +100,7 @@ export function App() {
   const authRef = useRef(false);
   const signingOutRef = useRef(false);
   const authSessionRef = useRef(0);
+  const activeSessionIdRef = useRef<string | null>(null);
   const wasAuthenticatedRef = useRef(false);
   const syncRunnerRef = useRef<SyncRunner | null>(null);
   const authCheckRunnerRef = useRef<AuthCheckRunner | null>(null);
@@ -166,27 +168,10 @@ export function App() {
     [sessionToken],
   );
 
-  if (authCheckRunnerRef.current === null) {
-    authCheckRunnerRef.current = createAuthCheckRunner<AuthStatus>({
-      fetchStatus: getAuthStatus,
-      fallbackStatus: () => ({ setupRequired: false, authenticated: false, role: null, sessionId: null }),
-      onResult: (status, opts) => {
-        setAuth(status);
-        if (!status.authenticated) {
-          if (opts.closeSocketIfUnauthenticated) {
-            socketRef.current?.close();
-            socketRef.current = null;
-          }
-        } else if (opts.reconnectIfAuthenticated && !socketRef.current) {
-          setWsEpoch((prev) => prev + 1);
-        }
-      },
-    });
-  }
-
   const clearSessionState = useCallback(() => {
     wasAuthenticatedRef.current = false;
     authRef.current = false;
+    activeSessionIdRef.current = null;
     const nextSession = authSessionRef.current + 1;
     authSessionRef.current = nextSession;
     setSessionToken(nextSession);
@@ -202,6 +187,33 @@ export function App() {
     setBanner(null);
     mutateDashboard(resetDashboardState);
   }, [mutateDashboard]);
+
+  if (authCheckRunnerRef.current === null) {
+    authCheckRunnerRef.current = createAuthCheckRunner<AuthStatus>({
+      fetchStatus: getAuthStatus,
+      fallbackStatus: () => ({ setupRequired: false, authenticated: false, role: null, sessionId: null }),
+      onResult: (status, opts) => {
+        if (authSessionChanged(activeSessionIdRef.current, status)) {
+          clearSessionState();
+          activeSessionIdRef.current = status.sessionId;
+          authRef.current = !signingOutRef.current;
+          wasAuthenticatedRef.current = !signingOutRef.current;
+          setAuth(status);
+          return;
+        }
+        activeSessionIdRef.current = status.authenticated ? status.sessionId : null;
+        setAuth(status);
+        if (!status.authenticated) {
+          if (opts.closeSocketIfUnauthenticated) {
+            socketRef.current?.close();
+            socketRef.current = null;
+          }
+        } else if (opts.reconnectIfAuthenticated && !socketRef.current) {
+          setWsEpoch((prev) => prev + 1);
+        }
+      },
+    });
+  }
 
   const loadAll = useCallback(async () => {
     const startedEpochSeq = dashboardRef.current.snapshot.epochSeq;
@@ -425,13 +437,13 @@ export function App() {
       live.close();
       if (socketRef.current === live) socketRef.current = null;
     };
-  }, [isAuthenticated, wsEpoch, mutateDashboard]);
+  }, [isAuthenticated, sessionToken, wsEpoch, mutateDashboard]);
 
   useEffect(() => {
     if (isAuthenticated && tab === 'walls') {
       void refreshWalls();
     }
-  }, [isAuthenticated, tab, refreshWalls]);
+  }, [isAuthenticated, sessionToken, tab, refreshWalls]);
 
   const needsSync = dashboardNeedsSync(dashboard);
 
@@ -443,6 +455,7 @@ export function App() {
     }
   }, [
     isAuthenticated,
+    sessionToken,
     needsSync,
     settingsSnapshot.epoch,
     settingsSnapshot.targetVersion,

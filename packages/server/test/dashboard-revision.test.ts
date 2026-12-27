@@ -7,6 +7,7 @@ import {
   applyServerStateSnapshot,
   applySettingsSnapshot,
   applySettingsSyncState,
+  authSessionChanged,
   createAuthCheckRunner,
   createSyncRunner,
   dashboardNeedsSync,
@@ -1713,6 +1714,142 @@ describe('the display snapshot update', () => {
     resolveDeleteB();
     await pendingDeleteB;
     expect(media).toEqual([{ id: 'D' }, { id: 'C' }]);
+  });
+
+  it('resets session state and rejects delayed callbacks when an auth check returns a different sessionId', async () => {
+    interface TestSettings {
+      display: { on: boolean };
+    }
+    interface TestPlugin {
+      id: string;
+      status: 'running' | 'off';
+      message: string | null;
+    }
+
+    let authenticated = false;
+    let authSession = 0;
+    let activeSessionId: string | null = null;
+    let dashboard = emptyDashboardState<TestSettings, TestPlugin>();
+    let walls: readonly { readonly id: string; readonly name: string }[] = [];
+    let media: readonly { readonly id: string }[] = [];
+    let banner: string | null = null;
+
+    const clearSession = () => {
+      authenticated = false;
+      activeSessionId = null;
+      authSession += 1;
+      walls = [];
+      media = [];
+      banner = null;
+      dashboard = resetDashboardState(dashboard);
+    };
+
+    const statuses: { authenticated: boolean; sessionId: string | null }[] = [
+      { authenticated: true, sessionId: 'sess-E1' },
+      { authenticated: true, sessionId: 'sess-E1' },
+      { authenticated: true, sessionId: 'sess-E2' },
+    ];
+    const authRunner = createAuthCheckRunner({
+      fetchStatus: async () => {
+        const next = statuses.shift();
+        if (!next) throw new Error('unexpected status check');
+        return next;
+      },
+      fallbackStatus: () => ({ authenticated: false, sessionId: null }),
+      onResult: (status) => {
+        if (authSessionChanged(activeSessionId, status)) {
+          clearSession();
+          activeSessionId = status.sessionId;
+          authenticated = true;
+          return;
+        }
+        activeSessionId = status.authenticated ? status.sessionId : null;
+        authenticated = status.authenticated;
+      },
+    });
+
+    await authRunner.run();
+    expect(authSession).toBe(0);
+    expect(activeSessionId).toBe('sess-E1');
+
+    dashboard = applySettingsSyncState(
+      dashboard,
+      {
+        epoch: 'E1',
+        revision: 'r0',
+        version: 0,
+        settings: { display: { on: true } },
+        lostSecrets: {},
+        plugins: [{ id: 'clock', status: 'running', message: null }],
+        pluginsRevision: 'r0',
+      },
+      dashboard.snapshot.epochSeq,
+      dashboard.statusSeq,
+      { fullLoad: true },
+    ).state;
+    walls = [{ id: 'w1', name: 'E1 Wall' }];
+    media = [{ id: 'B' }];
+
+    const capturedSession = authSession;
+    const e1WallsChanged = (next: typeof walls) => {
+      if (!isActiveSession(authenticated, capturedSession, authSession)) return;
+      walls = next;
+    };
+    const e1Upload = (item: { readonly id: string }) => {
+      if (!isActiveSession(authenticated, capturedSession, authSession)) return;
+      media = [item, ...media];
+    };
+    const e1Error = (message: string) => {
+      if (!isActiveSession(authenticated, capturedSession, authSession)) return;
+      banner = message;
+    };
+
+    let resolveRename!: (next: typeof walls) => void;
+    const renamePromise = new Promise<typeof walls>((resolve) => {
+      resolveRename = resolve;
+    });
+    const pendingRename = renamePromise.then((next) => e1WallsChanged(next));
+
+    let resolveUpload!: (item: { readonly id: string }) => void;
+    const uploadPromise = new Promise<{ readonly id: string }>((resolve) => {
+      resolveUpload = resolve;
+    });
+    const pendingUpload = uploadPromise.then((item) => e1Upload(item));
+
+    let rejectError!: (reason?: unknown) => void;
+    const errorPromise = new Promise<never>((_resolve, reject) => {
+      rejectError = reject;
+    });
+    const pendingError = errorPromise.catch((cause: unknown) => {
+      e1Error(cause instanceof Error ? cause.message : String(cause));
+    });
+
+    await authRunner.run();
+    expect(authSession).toBe(0);
+    expect(activeSessionId).toBe('sess-E1');
+    expect(dashboard.fullLoadNeeded).toBe(false);
+    expect(walls).toEqual([{ id: 'w1', name: 'E1 Wall' }]);
+
+    await authRunner.run();
+    expect(authSession).toBe(1);
+    expect(activeSessionId).toBe('sess-E2');
+    expect(authenticated).toBe(true);
+    expect(dashboard.fullLoadNeeded).toBe(true);
+    expect(walls).toEqual([]);
+    expect(media).toEqual([]);
+    expect(banner).toBeNull();
+
+    walls = [{ id: 'w2', name: 'E2 Wall' }];
+    media = [{ id: 'C' }, { id: 'B' }];
+
+    resolveRename([{ id: 'w1', name: 'E1 Renamed' }]);
+    resolveUpload({ id: 'X' });
+    rejectError(new Error('E1 error'));
+    await Promise.all([pendingRename, pendingUpload, pendingError]);
+
+    expect(walls).toEqual([{ id: 'w2', name: 'E2 Wall' }]);
+    expect(media).toEqual([{ id: 'C' }, { id: 'B' }]);
+    expect(banner).toBeNull();
   });
 
   it('retires the previous server epoch on restart, rejects late responses, and syncs the new epoch', () => {
