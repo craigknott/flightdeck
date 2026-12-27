@@ -26,7 +26,7 @@ import {
   tagMessage,
   timeMessage,
 } from '../../packages/server/src/wire.ts';
-import { buildLegacyPictureReader, buildPictureReader } from './build.ts';
+import { buildLegacyPictureReader, buildPictureReader, patience } from './build.ts';
 
 let folder = '';
 const programs = { current: '', legacy: '' };
@@ -90,6 +90,7 @@ function readByTheWall(
   const text = execFileSync(programs[program], [out, String(seed), ...keys], {
     input: Buffer.concat(input),
     encoding: 'utf8',
+    timeout: patience,
     env: { ...process.env, ...(shaFailAt === undefined ? {} : { SHA_FAIL_AT: String(shaFailAt) }) },
   });
   const raw = readFileSync(out);
@@ -118,6 +119,7 @@ function readRangeByTheWall(
   const text = execFileSync(programs.current, [out, String(seed), ...keys], {
     input: Buffer.concat(input),
     encoding: 'utf8',
+    timeout: patience,
     env: { ...process.env, SHA_FAIL_RANGE: `${start}:${end}` },
   });
   const raw = readFileSync(out);

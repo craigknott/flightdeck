@@ -401,6 +401,20 @@ describe('what everybody sees', () => {
     expect([old, film].map(({ wall }) => editionOf(wall.picture))).toEqual([2, 2]);
   });
 
+  it('is never an older page when a wall loses its theme between a page and its finished picture', () => {
+    const { hub, old, film, edit, hear, settle } = kept();
+    edit();
+    hear(1);
+    vi.advanceTimersByTime(100);
+    expect([old, film].map(({ wall }) => editionOf(wall.picture))).toEqual([0, 1]);
+    film.shelves = [];
+    film.report(hub);
+    vi.advanceTimersByTime(100);
+    settle();
+    expect(film.faults).toEqual([]);
+    expect([old, film].map(({ wall }) => editionOf(wall.picture))).toEqual([1, 1]);
+  });
+
   it('is asked for once each time, however often the walls report before the answer', () => {
     const { hub, relay, old, film, toEngine, join, draw, hear, settle } = kept();
     old.leave(hub);

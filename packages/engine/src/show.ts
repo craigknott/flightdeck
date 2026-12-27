@@ -79,7 +79,7 @@ export interface Shown {
 export interface Backdrop {
   readonly look: string;
   readonly hour: number;
-  readonly spec: ThemeSpec;
+  readonly owner: PluginInstance | undefined;
   readonly name: string;
   readonly scenery: Scenery;
 }
@@ -517,19 +517,20 @@ export class Show {
     const { panel, place, format } = this.context;
     if (!spec) return compose({ content, strength: 0 });
     const scene = { t: (now - this.started) / 1000, now: new Date(now), place, format, theme: active };
+    let isWell = true;
     const layer = (paint: ((canvas: Canvas) => void) | undefined) => {
       if (!paint) return undefined;
       const canvas = new Canvas(panel.width, panel.height);
       try {
         this.context.watch.during(pluginOf(active.id), () => paint(canvas));
-        this.recover(themeKey(active.id));
         return canvas.bitmap;
       } catch (cause) {
+        isWell = false;
         this.stumble(themeKey(active.id), messageOf(cause));
         return undefined;
       }
     };
-    return compose({
+    const layers = {
       content,
       strength,
       background: layer(
@@ -538,7 +539,9 @@ export class Show {
       decoration: layer(
         spec.decorate && ((canvas) => spec.decorate?.(canvas, { ...scene, content: maskOf(content) })),
       ),
-    });
+    };
+    if (isWell) this.recover(themeKey(active.id));
+    return compose(layers);
   }
 
   backdrop(state: DisplayState, now: number): Backdrop | undefined {
@@ -548,7 +551,7 @@ export class Show {
     return {
       look: `${active.id} ${strength}`,
       hour: this.hourOf(now),
-      spec,
+      owner: this.context.instances.get(pluginOf(active.id)),
       name: active.name,
       scenery: this.scenery(spec, active, now, strength),
     };
@@ -614,6 +617,7 @@ export class Show {
       decoration = spec.decorate && addedBy(content, scenery, firstSecond);
     } catch (cause) {
       this.stumble(themeKey(active.id), messageOf(cause));
+      return plainPage({ content, background, strength });
     }
     const picture = plainPage({ content, background, decoration, strength });
     this.plain = { content, spec, hour, strength, picture };

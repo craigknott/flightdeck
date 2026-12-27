@@ -9,7 +9,6 @@ import {
   type Json,
   type Place,
   type ScreenItem,
-  type ThemeSpec,
   z,
 } from '@flightdeck/sdk';
 import { Lanes } from './fetcher.ts';
@@ -151,7 +150,7 @@ export interface PreviewRequest {
 interface Filming {
   readonly look: string;
   readonly hour: number;
-  readonly spec: ThemeSpec;
+  readonly owner: PluginInstance | undefined;
   maker: ReturnType<typeof makeFilm> | undefined;
 }
 
@@ -316,12 +315,12 @@ export class Engine extends EventEmitter<EngineEvents> {
   shoot(until: number, now = this.clock()): void {
     const backdrop = this.show && this.backdrop(this.show, now);
     if (!backdrop || !this.audience.films) return;
-    const { look, hour, spec, name, scenery } = backdrop;
-    if (this.filming?.hour !== hour) this.filming = { look, hour, spec, maker: makeFilm(scenery) };
+    const { look, hour, owner, name, scenery } = backdrop;
+    if (this.filming?.hour !== hour) this.filming = { look, hour, owner, maker: makeFilm(scenery) };
     const { maker } = this.filming;
     if (!maker) return;
     const end = (film: Film | null, level: 'info' | 'warn', reason?: string) => {
-      this.filming = { look, hour, spec, maker: undefined };
+      this.filming = { look, hour, owner, maker: undefined };
       this.filmedAt = now;
       this.keepFilm(film);
       if (reason !== undefined) this.note(pluginOf(look), level, streamed(name, reason));
@@ -341,7 +340,7 @@ export class Engine extends EventEmitter<EngineEvents> {
 
   private backdrop(show: Show, now: number): Backdrop | undefined {
     const backdrop = show.backdrop(this.display, now);
-    const isSame = this.filming?.look === backdrop?.look && this.filming?.spec === backdrop?.spec;
+    const isSame = this.filming?.look === backdrop?.look && this.filming?.owner === backdrop?.owner;
     if (!isSame || this.film === undefined) {
       this.filming = undefined;
       this.keepFilm(null);

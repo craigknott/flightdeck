@@ -270,8 +270,8 @@ around every page. The server then sends a page only when the page itself change
 - **How it gets there.** The server names the film with `N`. The wall fetches it with a signed `GET /film?id=&f=<film>`,
   next to its stream, so pages keep coming. It checks the SHA-256 and every offset before it uses a byte, and reports
   with `/alive` which films it holds. Until then it gets finished pictures.
-- **When it changes.** The server makes the film again when the theme or its strength changes, and every hour, for themes
-  that follow the time of day. A film that comes out the same keeps its id and is not sent again. While the wall
+- **When it changes.** The server makes the film again when the theme, its settings, its strength, or the place changes,
+  and every hour, for themes that follow the time of day. A film that comes out the same keeps its id and is not sent again. While the wall
   does not have the new one, it gets pictures. The server gives up the old film before it draws the first page in a
   new theme, so a page never comes in the colours of one theme and with the snow of another. After a full hour, pages
   keep what the theme put on them until the new film is ready.
@@ -280,14 +280,14 @@ around every page. The server then sends a page only when the page itself change
 - **Flash wears out,** so a wall writes at most three films after a start, then one for each hour, and saves up at most
   four. The count starts again with the wall. When it runs out, pages stream.
 - **Same picture.** Without a page, the dots are exactly those that the server would draw, on a dim display as well.
-  Around a page, 199 of 200 are, within one step of colour. The rest are dots of the page that are less than a tenth
-  lit: the wall leaves them out. That is a few dots at the edge of a letter, or a whole page for one or two pictures in
+  Around a page, 199 of 200 are, within one step of colour. The rest are dots of the page that are lit to a tenth or
+  less: the wall leaves them out. That is a few dots at the edge of a letter, or a whole page for one or two pictures in
   the middle of a fade. Pictures instead would make the snow jump twice at every change of page. What a theme puts on
   letters, such as settled snow, comes with the page. The loop repeats after 30 seconds; its last second dissolves into
   the start.
 - **Some themes cannot be stored:** one that changes with the minute, that moves or changes colour on letters, or whose
   film is over 764 KB. The server looks at every minute of an hour to find out. The log names the theme, and the server
-  streams it.
+  streams it. A theme that fails three times in a row on a page rests for ten minutes, on every wall.
 - **While the server is away,** the theme keeps moving for as long as the page stays up. The wall's own clock and its
   setup screens have no theme.
 - The **Walls** page says whether the theme is kept on the wall, and the longest time that one picture took to draw since

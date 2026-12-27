@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Film } from '../../packages/engine/src/film.ts';
 import { pictureBytes } from '../../packages/server/src/wire.ts';
-import { buildFilmBench } from './build.ts';
+import { buildFilmBench, patience } from './build.ts';
 
 const roomy = 64 * 1024 * 1024;
 
@@ -21,7 +21,7 @@ export class FilmBench {
   private readonly program = buildFilmBench(this.folder);
 
   run(words: readonly string[], input?: Uint8Array) {
-    return spawnSync(this.program, words, { maxBuffer: roomy, ...(input && { input }) });
+    return spawnSync(this.program, words, { maxBuffer: roomy, timeout: patience, ...(input && { input }) });
   }
 
   draw(film: Film, drawings: readonly Drawing[]): Buffer[] {
@@ -33,7 +33,7 @@ export class FilmBench {
         page,
       ]),
     );
-    const out = execFileSync(this.program, ['draw', file], { input, maxBuffer: roomy });
+    const out = execFileSync(this.program, ['draw', file], { input, maxBuffer: roomy, timeout: patience });
     return drawings.map((_, index) => out.subarray(index * pictureBytes, (index + 1) * pictureBytes));
   }
 

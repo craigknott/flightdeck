@@ -346,6 +346,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   }
 
   showPage(page: PlainPage): void {
+    this.picture = undefined;
     this.page = page;
     this.forgetOld();
     for (const known of this.known.values()) {

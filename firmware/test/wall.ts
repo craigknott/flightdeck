@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sessionKeys } from '../../packages/server/src/wall-auth.ts';
 import { pictureBytes } from '../../packages/server/src/wire.ts';
-import { buildScriptedWall } from './build.ts';
+import { buildScriptedWall, patience } from './build.ts';
 
 export const wallSession = sessionKeys(
   Buffer.alloc(32, 0x5a),
@@ -90,6 +90,7 @@ export class VirtualWall {
       input: Buffer.concat(script.parts),
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
+      timeout: patience,
     });
     const raw = readFileSync(out);
     return text

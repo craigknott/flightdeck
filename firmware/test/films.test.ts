@@ -131,23 +131,26 @@ class Studio {
     const drawings = seen.map(({ frame, page }): Drawing => {
       return { page: page.picture, frame, bare: page.wears === 'decoration' };
     });
-    return bench
-      .draw(this.film, drawings)
-      .map((drawn, index) => ({ drawn, ...difference(drawn, seen[index]?.live ?? Buffer.alloc(0)) }));
+    return bench.draw(this.film, drawings).map((drawn, index) => {
+      const { live = drawn, page } = seen[index] ?? {};
+      return { drawn, ...difference(drawn, live, page?.picture ?? drawn) };
+    });
   }
 }
 
 const channels = (value: number) => [(value >> 11) * 2, (value >> 5) & 63, (value & 31) * 2];
 
-function difference(one: Buffer, two: Buffer): { strange: number; most: number } {
-  let [strange, most] = [0, 0];
+function difference(one: Buffer, two: Buffer, page: Uint8Array = one) {
+  const sent = Buffer.from(page);
+  let [strange, wrong, most] = [0, 0, 0];
   for (let dot = 0; dot < dots; dot += 1) {
     const [here, there] = [one, two].map((picture) => channels(picture.readUInt16LE(dot * 2)));
     const off = Math.max(...(here ?? []).map((value, index) => Math.abs(value - (there?.[index] ?? 0))));
     if (off > 2) strange += 1;
+    if (off > 2 && sent.readUInt16LE(dot * 2) !== 0) wrong += 1;
     most = Math.max(most, off);
   }
-  return { strange, most: most / 63 };
+  return { strange, wrong, most: most / 63 };
 }
 
 const barely = 0.13;
@@ -189,12 +192,13 @@ describe('a theme that the wall keeps', () => {
     const looks = Array.from({ length: 60 }, (_, index) => {
       const frame = index * 3;
       studio.show(from, 0, frame);
-      studio.show(to, 0, frame, 5 + index * 10);
+      studio.show(to, 0, frame, 2 + index * 10);
       return studio.look(frame);
     });
     const seen = studio.compare(looks);
     expect(new Set(looks.map((look) => look?.live.toString('latin1'))).size).toBe(looks.length);
     expect(seen).toHaveLength(looks.length);
+    expect(Math.max(...seen.map(({ wrong }) => wrong))).toBeLessThanOrEqual(3);
     expect(Math.max(...seen.map(({ most }) => most))).toBeLessThanOrEqual(barely);
     expect(Math.max(...seen.slice(-10).map(({ strange }) => strange))).toBeLessThanOrEqual(dots / 200);
   });

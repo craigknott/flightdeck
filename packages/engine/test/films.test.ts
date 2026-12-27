@@ -54,9 +54,14 @@ function build(plugins: readonly Plugin[], display: Record<string, unknown> = {}
   engine.on('page', (page) => pages.push(page));
   engine.on('card', (card) => cards.push(card));
   engine.on('frame', () => (count.frames += 1));
-  const set = (change: Record<string, unknown>, automations: readonly unknown[] = []) =>
+  const set = (
+    change: Record<string, unknown>,
+    automations: readonly unknown[] = [],
+    more: Record<string, unknown> = {},
+  ) =>
     engine.configure(
       configurationOf({
+        ...more,
         automations,
         plugins: Object.fromEntries(plugins.map(({ id }) => [id, { on: true }])),
         playlist: [{ id: 'one', screen: 'one/word' }],
@@ -145,6 +150,26 @@ describe('a theme that a wall can keep', () => {
     set({ theme: 'none' });
     at(3);
     expect(shoot(3)).toBeNull();
+  });
+
+  it('is given up at once when the place changes, also when the theme is one lasting object', () => {
+    const daily: ThemeSpec['background'] = (canvas, { format, now }) =>
+      void canvas.fill(format.local(now).hour === 12 ? '#ff0000' : '#0000ff');
+    const place = (timezone: string) => ({ place: { timezone } });
+    const shared: ThemeSpec = { name: 'The drift', background: daily };
+    const drifting = makePlugin('look', (wall) => void wall.theme('drift', shared));
+    const { engine, films, set, shoot, at } = build([word(always), drifting]);
+    set({}, [], place('America/Chicago'));
+    engine.setAudience(wanted);
+    const first = shoot();
+    expect(first).toBeTruthy();
+    set({}, [], place('America/Chicago'));
+    at(1);
+    expect(films).toEqual([null, first]);
+    set({}, [], place('America/New_York'));
+    at(1);
+    expect(films).toEqual([null, first, null]);
+    expect(shoot(1)?.id).not.toBe(first?.id);
   });
 
   it('is made again in the hour that comes twice when the clocks go back', () => {
@@ -383,20 +408,27 @@ describe('a page for a wall that keeps the theme', () => {
     expect(pages.map(({ wears, picture }) => [wears, new Set(picture).size])).toEqual([['none', 1]]);
   });
 
-  it('goes on when the decoration fails', () => {
-    const calls = { left: Number.POSITIVE_INFINITY };
-    const fails: ThemeSpec['decorate'] = (canvas) => {
-      calls.left -= 1;
-      if (calls.left < 0) throw new Error('no snow');
+  it.each([
+    ['for walls that keep the theme', worn],
+    ['for all walls', { ...worn, pictures: true }],
+    ['for walls that get pictures', { pictures: true, cards: false }],
+  ])('loses a theme whose decoration fails on it three times, %s', (_who, audience) => {
+    const decorate: ThemeSpec['decorate'] = (canvas, { content }) => {
+      if (content.has(1, 1)) throw new Error('no snow');
       canvas.pixel(127, 63, '#00ff00');
     };
-    const { pages, logs, at, wear } = build([word(always), themes({ drift: { decorate: fails } })]);
-    expect(wear()).toBeTruthy();
-    calls.left = 0;
-    at(0);
-    at(1);
-    expect(pages).toHaveLength(1);
-    expect(logs.join()).toContain('no snow');
+    const { films, pages, logs, at, wear } = build([
+      word(always, { render: (canvas) => void canvas.rect(0, 0, 9, 9, 'white') }),
+      themes({ drift: { background: drift, decorate } }),
+    ]);
+    expect(wear(audience)).toBeTruthy();
+    for (let time = 0; time < 30; time += 1) at(time);
+    expect(films.at(-1)).toBeNull();
+    expect(pages.length).toBeLessThanOrEqual(1);
+    const failures = logs.filter((line) => line.includes('no snow'));
+    expect(failures).toHaveLength(3);
+    expect(failures[2]).toContain('It rests for 10 minutes.');
+    expect(dot(at(30), 100, 50)).toBe(0);
   });
 
   it('is the finished picture where a screen wants no theme, down to its faintest dots', () => {
