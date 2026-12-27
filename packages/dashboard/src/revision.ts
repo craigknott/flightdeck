@@ -40,11 +40,19 @@ export interface PluginSummary<Status extends string = string> {
   readonly message: string | null;
 }
 
+export interface LiveStatuses<Status extends string = string> {
+  readonly epoch: string;
+  readonly version: number;
+  readonly seq: number;
+  readonly byPlugin: Readonly<Record<string, PluginStatusEntry<Status>>>;
+}
+
 export interface DashboardSnapshotState<S extends { readonly display: unknown }, P extends PluginSummary> {
   readonly snapshot: SettingsSnapshot<S>;
   readonly plugins: readonly P[];
   readonly lostSecrets: Readonly<Record<string, readonly string[]>>;
-  readonly pendingStatuses?: Readonly<Record<string, PluginStatusEntry<P['status']>>> | undefined;
+  readonly statusSeq: number;
+  readonly liveStatuses: LiveStatuses<P['status']> | null;
 }
 
 export const maxPendingDisplay = 16;
@@ -84,6 +92,8 @@ export function emptyDashboardState<
     snapshot: emptySettingsSnapshot<S>(),
     plugins: [],
     lostSecrets: {},
+    statusSeq: 0,
+    liveStatuses: null,
   };
 }
 
@@ -94,6 +104,42 @@ export function resetDashboardState<S extends { readonly display: unknown }, P e
     snapshot: resetSettingsSnapshot(current.snapshot),
     plugins: [],
     lostSecrets: {},
+    statusSeq: current.statusSeq + 1,
+    liveStatuses: null,
+  };
+}
+
+export interface AuthCheckOptions {
+  readonly reconnectIfAuthenticated?: boolean;
+  readonly closeSocketIfUnauthenticated?: boolean;
+}
+
+export interface AuthCheckRunner {
+  run(options?: AuthCheckOptions): Promise<void>;
+  invalidate(): void;
+}
+
+export function createAuthCheckRunner<Status extends { readonly authenticated: boolean }>(options: {
+  readonly fetchStatus: () => Promise<Status>;
+  readonly fallbackStatus: () => Status;
+  readonly onResult: (status: Status, opts: AuthCheckOptions) => void;
+}): AuthCheckRunner {
+  let seq = 0;
+  return {
+    run: async (opts = {}) => {
+      const mySeq = ++seq;
+      try {
+        const status = await options.fetchStatus();
+        if (mySeq !== seq) return;
+        options.onResult(status, opts);
+      } catch {
+        if (mySeq !== seq) return;
+        options.onResult(options.fallbackStatus(), opts);
+      }
+    },
+    invalidate: () => {
+      seq += 1;
+    },
   };
 }
 
@@ -542,6 +588,16 @@ export function mergePluginStatuses<P extends PluginSummary>(
   return changed ? next : plugins;
 }
 
+function hasNewerLiveStatuses<Status extends string>(
+  live: LiveStatuses<Status> | null,
+  epoch: string,
+  version: number,
+  startedStatusSeq: number,
+): live is LiveStatuses<Status> {
+  if (live === null || !epoch || live.epoch !== epoch) return false;
+  return live.version > version || (live.version === version && live.seq > startedStatusSeq);
+}
+
 export function applyServerStateSnapshot<S extends { readonly display: unknown }, P extends PluginSummary>(
   current: DashboardSnapshotState<S, P>,
   input: {
@@ -562,21 +618,21 @@ export function applyServerStateSnapshot<S extends { readonly display: unknown }
       input.version >= snapshot.version &&
       input.version >= snapshot.targetVersion);
   if (statusFresh && input.statuses) {
-    if (current.plugins.length > 0) {
-      const plugins = mergePluginStatuses(current.plugins, input.statuses);
-      if (
-        snapshot === current.snapshot &&
-        plugins === current.plugins &&
-        current.pendingStatuses === undefined
-      ) {
-        return current;
-      }
-      return { ...current, snapshot, plugins, pendingStatuses: undefined };
-    }
-    return { ...current, snapshot, pendingStatuses: input.statuses };
+    const nextSeq = current.statusSeq + 1;
+    const liveEpoch = input.epoch ?? snapshot.epoch;
+    const liveVersion = input.version ?? Math.max(snapshot.version, snapshot.targetVersion);
+    const liveStatuses: LiveStatuses<P['status']> = {
+      epoch: liveEpoch,
+      version: liveVersion,
+      seq: nextSeq,
+      byPlugin: input.statuses,
+    };
+    const plugins =
+      current.plugins.length > 0 ? mergePluginStatuses(current.plugins, input.statuses) : current.plugins;
+    return { ...current, snapshot, plugins, statusSeq: nextSeq, liveStatuses };
   }
-  if (epochChanged && current.pendingStatuses !== undefined) {
-    return { ...current, snapshot, pendingStatuses: undefined };
+  if (epochChanged) {
+    return { ...current, snapshot, statusSeq: current.statusSeq + 1, liveStatuses: null };
   }
   return snapshot === current.snapshot ? current : { ...current, snapshot };
 }
@@ -590,33 +646,62 @@ export function applySettingsSyncState<S extends { readonly display: unknown }, 
     readonly version: number;
     readonly lostSecrets: Readonly<Record<string, readonly string[]>>;
     readonly plugins?: readonly P[] | undefined;
+    readonly pluginsRevision?: string | undefined;
   },
   startedEpochSeq = current.snapshot.epochSeq,
-): { readonly state: DashboardSnapshotState<S, P>; readonly accepted: boolean } {
-  const { snapshot, accepted } = applySettingsSnapshotResult(current.snapshot, input, startedEpochSeq);
+  startedStatusSeq = current.statusSeq,
+): {
+  readonly state: DashboardSnapshotState<S, P>;
+  readonly accepted: boolean;
+  readonly mismatchedPlugins: boolean;
+} {
+  const { snapshot: baseSnapshot, accepted } = applySettingsSnapshotResult(
+    current.snapshot,
+    input,
+    startedEpochSeq,
+  );
   if (!accepted) {
     return {
-      state: snapshot === current.snapshot ? current : { ...current, snapshot },
+      state: baseSnapshot === current.snapshot ? current : { ...current, snapshot: baseSnapshot },
       accepted: false,
+      mismatchedPlugins: false,
     };
   }
+  const mismatchedPlugins =
+    input.plugins !== undefined &&
+    input.pluginsRevision !== undefined &&
+    input.pluginsRevision !== input.revision;
+  const snapshot =
+    mismatchedPlugins && !baseSnapshot.syncNeeded ? { ...baseSnapshot, syncNeeded: true } : baseSnapshot;
   const atTarget = input.version >= snapshot.targetVersion;
+  const newerLive = hasNewerLiveStatuses(
+    current.liveStatuses,
+    snapshot.epoch,
+    input.version,
+    startedStatusSeq,
+  );
   let nextPlugins = current.plugins;
   if (input.plugins !== undefined) {
-    if (atTarget) nextPlugins = input.plugins;
-    else if (current.plugins.length === 0) {
-      nextPlugins = mergePluginStatuses(input.plugins, current.pendingStatuses);
+    if ((!mismatchedPlugins && atTarget) || current.plugins.length === 0) {
+      nextPlugins = newerLive
+        ? mergePluginStatuses(input.plugins, current.liveStatuses.byPlugin)
+        : input.plugins;
     }
   }
-  const nextPendingStatuses = atTarget && input.plugins !== undefined ? undefined : current.pendingStatuses;
+  const keepLive =
+    current.liveStatuses !== null &&
+    current.liveStatuses.epoch === snapshot.epoch &&
+    current.liveStatuses.version >= snapshot.version;
   return {
     state: {
       snapshot,
       plugins: nextPlugins,
       lostSecrets: input.lostSecrets,
-      pendingStatuses: nextPendingStatuses,
+      statusSeq: current.statusSeq,
+      liveStatuses: keepLive ? current.liveStatuses : null,
     },
     accepted: true,
+    mismatchedPlugins,
   };
 }
 
@@ -632,6 +717,7 @@ export function applyPluginSaveState<S extends { readonly display: unknown }, P 
     readonly lostSecrets: readonly string[];
   },
   startedEpochSeq = current.snapshot.epochSeq,
+  startedStatusSeq = current.statusSeq,
 ): { readonly state: DashboardSnapshotState<S, P>; readonly accepted: boolean } {
   const { snapshot, accepted } = applySettingsSnapshotResult(current.snapshot, input, startedEpochSeq);
   if (!accepted) {
@@ -641,21 +727,68 @@ export function applyPluginSaveState<S extends { readonly display: unknown }, P 
     };
   }
   const atTarget = input.version >= snapshot.targetVersion;
+  const newerLive = hasNewerLiveStatuses(
+    current.liveStatuses,
+    snapshot.epoch,
+    input.version,
+    startedStatusSeq,
+  );
   const updatedPlugin = input.plugin;
-  const nextPlugins =
-    updatedPlugin !== null && atTarget
-      ? current.plugins.map((item) => (item.id === input.pluginId ? updatedPlugin : item))
-      : current.plugins;
+  let nextPlugins = current.plugins;
+  if (updatedPlugin !== null && atTarget) {
+    const liveEntry = newerLive ? current.liveStatuses.byPlugin[input.pluginId] : undefined;
+    const mergedPlugin =
+      liveEntry && (updatedPlugin.status !== liveEntry.status || updatedPlugin.message !== liveEntry.message)
+        ? { ...updatedPlugin, status: liveEntry.status, message: liveEntry.message }
+        : updatedPlugin;
+    nextPlugins = current.plugins.map((item) => (item.id === input.pluginId ? mergedPlugin : item));
+  }
   const nextLost = { ...current.lostSecrets };
   if (input.lostSecrets.length === 0) delete nextLost[input.pluginId];
   else nextLost[input.pluginId] = input.lostSecrets;
+  const keepLive =
+    current.liveStatuses !== null &&
+    current.liveStatuses.epoch === snapshot.epoch &&
+    current.liveStatuses.version >= snapshot.version;
   return {
     state: {
       snapshot,
       plugins: nextPlugins,
       lostSecrets: nextLost,
-      pendingStatuses: atTarget ? undefined : current.pendingStatuses,
+      statusSeq: current.statusSeq,
+      liveStatuses: keepLive ? current.liveStatuses : null,
     },
     accepted: true,
   };
+}
+
+export function applyPluginsReplacedState<S extends { readonly display: unknown }, P extends PluginSummary>(
+  current: DashboardSnapshotState<S, P>,
+  nextPlugins: readonly P[],
+  startedEpochSeq: number,
+  startedStatusSeq = current.statusSeq,
+): DashboardSnapshotState<S, P> {
+  if (startedEpochSeq < current.snapshot.minEpochSeq) return current;
+  const version = Math.max(current.snapshot.version, current.snapshot.targetVersion);
+  const newerLive = hasNewerLiveStatuses(
+    current.liveStatuses,
+    current.snapshot.epoch,
+    version,
+    startedStatusSeq,
+  );
+  const plugins = newerLive ? mergePluginStatuses(nextPlugins, current.liveStatuses.byPlugin) : nextPlugins;
+  const nextSeq = current.statusSeq + 1;
+  let liveStatuses = current.liveStatuses;
+  if (!newerLive) {
+    if (current.snapshot.epoch) {
+      const byPlugin: Record<string, PluginStatusEntry<P['status']>> = {};
+      for (const plugin of plugins) {
+        byPlugin[plugin.id] = { status: plugin.status, message: plugin.message };
+      }
+      liveStatuses = { epoch: current.snapshot.epoch, version, seq: nextSeq, byPlugin };
+    } else {
+      liveStatuses = null;
+    }
+  }
+  return { ...current, plugins, statusSeq: nextSeq, liveStatuses };
 }

@@ -195,6 +195,7 @@ export interface PluginsViewProps {
   readonly settingsEpoch: string;
   readonly settingsVersion: number;
   readonly epochSeq: number;
+  readonly statusSeq: number;
   readonly snapshotVersion: number;
   readonly state: EngineState;
   readonly media: readonly MediaInfo[];
@@ -209,8 +210,13 @@ export interface PluginsViewProps {
     readonly config: PluginConfigEntry | null;
     readonly lostSecrets: readonly string[];
     readonly startedEpochSeq: number;
+    readonly startedStatusSeq: number;
   }) => void;
-  readonly onPluginsReplaced: (plugins: readonly PluginInfo[], startedEpochSeq: number) => void;
+  readonly onPluginsReplaced: (
+    plugins: readonly PluginInfo[],
+    startedEpochSeq: number,
+    startedStatusSeq: number,
+  ) => void;
   readonly onAddToPlaylist: (screenKey: string) => Promise<void>;
   readonly onCreateHookToken: (scope: string, input: unknown, example?: unknown) => void;
   readonly onError: (message: string, status?: number) => void;
@@ -224,6 +230,7 @@ export function PluginsView({
   settingsEpoch,
   settingsVersion,
   epochSeq,
+  statusSeq,
   snapshotVersion,
   state,
   media,
@@ -280,6 +287,7 @@ export function PluginsView({
   const liveRevisionRef = useRef(revision);
   const liveConfigsRef = useRef(configs);
   const epochSeqRef = useRef(epochSeq);
+  const statusSeqRef = useRef(statusSeq);
   const saveSeqRef = useRef(0);
   const lastSyncedRef = useRef<{
     readonly pluginId: string | null;
@@ -299,6 +307,7 @@ export function PluginsView({
   liveRevisionRef.current = revision;
   liveConfigsRef.current = configs;
   epochSeqRef.current = epochSeq;
+  statusSeqRef.current = statusSeq;
 
   const activeSavedConfig = activePlugin ? configs[activePlugin.id] : undefined;
   const activeSavedKey = activeSavedConfig ? JSON.stringify(activeSavedConfig) : '';
@@ -346,6 +355,7 @@ export function PluginsView({
     const startedGen = draftGenerationRef.current;
     const saveBaseRevision = baseRevision;
     const startedEpochSeq = epochSeqRef.current;
+    const startedStatusSeq = statusSeqRef.current;
     const beforeConfig = liveConfigsRef.current[targetId]?.config ?? null;
     const submittedConfig = draftConfig;
     const saveId = ++saveSeqRef.current;
@@ -425,6 +435,7 @@ export function PluginsView({
         config: res.config,
         lostSecrets: res.lostSecrets,
         startedEpochSeq,
+        startedStatusSeq,
       });
     } catch (cause) {
       if (cause instanceof ApiError) {
@@ -441,9 +452,10 @@ export function PluginsView({
   const handleReload = async () => {
     setBusy(true);
     const startedEpochSeq = epochSeqRef.current;
+    const startedStatusSeq = statusSeqRef.current;
     try {
       const res = await reloadPlugins();
-      onPluginsReplaced(res.plugins, startedEpochSeq);
+      onPluginsReplaced(res.plugins, startedEpochSeq, startedStatusSeq);
       setNotice('Plugins reloaded.');
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);
@@ -457,9 +469,10 @@ export function PluginsView({
     if (!activePlugin) return;
     setBusy(true);
     const startedEpochSeq = epochSeqRef.current;
+    const startedStatusSeq = statusSeqRef.current;
     try {
       const res = await releasePlugin(activePlugin.id);
-      onPluginsReplaced(res.plugins, startedEpochSeq);
+      onPluginsReplaced(res.plugins, startedEpochSeq, startedStatusSeq);
       setNotice(`Released ${activePlugin.name}.`);
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);

@@ -19,9 +19,11 @@ import { Icon, type IconName } from './components/Icon.tsx';
 import {
   applyDisplayUpdate,
   applyPluginSaveState,
+  applyPluginsReplacedState,
   applyServerStateSnapshot,
-  applySettingsSnapshotResult,
   applySettingsSyncState,
+  type AuthCheckRunner,
+  createAuthCheckRunner,
   createSyncRunner,
   type DashboardSnapshotState,
   emptyDashboardState,
@@ -62,6 +64,8 @@ const navItems: readonly { readonly id: NavTab; readonly label: string; readonly
 
 const emptyConfigs: Readonly<Record<string, PluginConfigEntry>> = {};
 
+class RetrySyncSignal extends Error {}
+
 export function App() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [tab, setTab] = useState<NavTab>('live');
@@ -92,65 +96,60 @@ export function App() {
   const authSessionRef = useRef(0);
   const wasAuthenticatedRef = useRef(false);
   const epochSeqRef = useRef(0);
+  const statusSeqRef = useRef(0);
   const syncNeededRef = useRef(false);
+  const fullLoadNeededRef = useRef(true);
   const syncRunnerRef = useRef<SyncRunner | null>(null);
+  const authCheckRunnerRef = useRef<AuthCheckRunner | null>(null);
   dashboardRef.current = dashboard;
   authRef.current = auth?.authenticated === true;
   epochSeqRef.current = settingsSnapshot.epochSeq;
+  statusSeqRef.current = dashboard.statusSeq;
   syncNeededRef.current = settingsSnapshot.syncNeeded;
 
   const reportError = useCallback((message: string, status?: number) => {
     setBanner({ message, conflict: status === 409 });
   }, []);
 
-  const clearSessionState = useCallback(() => {
-    wasAuthenticatedRef.current = false;
-    authRef.current = false;
-    authSessionRef.current += 1;
-    socketRef.current?.close();
-    socketRef.current = null;
-    syncRunnerRef.current?.cancel();
-    setEngineState(null);
-    setBanner(null);
-    setDashboard((prev) => resetDashboardState(prev));
-  }, []);
-
-  if (syncRunnerRef.current === null) {
-    syncRunnerRef.current = createSyncRunner({
-      run: async () => {
-        const startedEpochSeq = epochSeqRef.current;
-        const startedAuthSession = authSessionRef.current;
-        const [res, pluginsRes] = await Promise.all([getSettings(), getPlugins()]);
-        if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
-        setDashboard(
-          (prev) =>
-            applySettingsSyncState(
-              prev,
-              {
-                settings: res.settings,
-                revision: res.revision,
-                epoch: res.epoch,
-                version: res.version,
-                lostSecrets: res.lostSecrets,
-                plugins: pluginsRes.plugins,
-              },
-              startedEpochSeq,
-            ).state,
-        );
-      },
-      isNeeded: () => authRef.current && syncNeededRef.current,
-      onError: (cause) => {
-        if (cause instanceof ApiError) reportError(cause.message, cause.status);
+  if (authCheckRunnerRef.current === null) {
+    authCheckRunnerRef.current = createAuthCheckRunner<AuthStatus>({
+      fetchStatus: getAuthStatus,
+      fallbackStatus: () => ({ setupRequired: false, authenticated: false, role: null, sessionId: null }),
+      onResult: (status, opts) => {
+        setAuth(status);
+        if (!status.authenticated) {
+          if (opts.closeSocketIfUnauthenticated) {
+            socketRef.current?.close();
+            socketRef.current = null;
+          }
+        } else if (opts.reconnectIfAuthenticated && !socketRef.current) {
+          setWsEpoch((prev) => prev + 1);
+        }
       },
     });
   }
 
-  const clearPrefill = useCallback(() => {
-    setPrefillToken(null);
+  const clearSessionState = useCallback(() => {
+    wasAuthenticatedRef.current = false;
+    authRef.current = false;
+    authSessionRef.current += 1;
+    fullLoadNeededRef.current = true;
+    authCheckRunnerRef.current?.invalidate();
+    socketRef.current?.close();
+    socketRef.current = null;
+    syncRunnerRef.current?.cancel();
+    setEngineState(null);
+    setLogs([]);
+    setMedia([]);
+    setWalls([]);
+    setFirmware({ available: null, error: null });
+    setBanner(null);
+    setDashboard((prev) => resetDashboardState(prev));
   }, []);
 
   const loadAll = useCallback(async () => {
     const startedEpochSeq = epochSeqRef.current;
+    const startedStatusSeq = statusSeqRef.current;
     const startedAuthSession = authSessionRef.current;
     const [stateRes, logsRes, settingsRes, pluginsRes, wallsRes, mediaRes] = await Promise.all([
       getState(),
@@ -160,40 +159,90 @@ export function App() {
       getWalls(),
       listMedia(),
     ]);
-    if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
-    const accepted = applySettingsSnapshotResult(
-      dashboardRef.current.snapshot,
-      {
-        settings: settingsRes.settings,
-        revision: settingsRes.revision,
-        epoch: settingsRes.epoch,
-        version: settingsRes.version,
-      },
+    if (!authRef.current || startedAuthSession !== authSessionRef.current) {
+      return { accepted: false, mismatchedPlugins: false, cancelled: true };
+    }
+    const syncPayload = {
+      settings: settingsRes.settings,
+      revision: settingsRes.revision,
+      epoch: settingsRes.epoch,
+      version: settingsRes.version,
+      lostSecrets: settingsRes.lostSecrets,
+      plugins: pluginsRes.plugins,
+      pluginsRevision: pluginsRes.revision,
+    };
+    const preview = applySettingsSyncState(
+      dashboardRef.current,
+      syncPayload,
       startedEpochSeq,
-    ).accepted;
-    setDashboard(
-      (prev) =>
-        applySettingsSyncState(
-          prev,
-          {
-            settings: settingsRes.settings,
-            revision: settingsRes.revision,
-            epoch: settingsRes.epoch,
-            version: settingsRes.version,
-            lostSecrets: settingsRes.lostSecrets,
-            plugins: pluginsRes.plugins,
-          },
-          startedEpochSeq,
-        ).state,
+      startedStatusSeq,
     );
-    if (!accepted) return;
-    setEngineState(stateRes);
+    setDashboard(
+      (prev) => applySettingsSyncState(prev, syncPayload, startedEpochSeq, startedStatusSeq).state,
+    );
+    if (!preview.accepted) {
+      return { accepted: false, mismatchedPlugins: false, cancelled: false };
+    }
+    fullLoadNeededRef.current = false;
+    setEngineState((prev) => (prev !== null && statusSeqRef.current > startedStatusSeq ? prev : stateRes));
     setLogs(logsRes.logs);
     setWalls(wallsRes.walls);
     setFirmware(wallsRes.firmware);
     setMedia(mediaRes.media);
     setSnapshotVersion((prev) => prev + 1);
     setBanner(null);
+    return { accepted: true, mismatchedPlugins: preview.mismatchedPlugins, cancelled: false };
+  }, []);
+
+  if (syncRunnerRef.current === null) {
+    syncRunnerRef.current = createSyncRunner({
+      run: async () => {
+        if (fullLoadNeededRef.current) {
+          const result = await loadAll();
+          if (!authRef.current || result.cancelled) return;
+          if (!result.accepted || result.mismatchedPlugins) {
+            syncNeededRef.current = true;
+            throw new RetrySyncSignal();
+          }
+          return;
+        }
+        const startedEpochSeq = epochSeqRef.current;
+        const startedStatusSeq = statusSeqRef.current;
+        const startedAuthSession = authSessionRef.current;
+        const [res, pluginsRes] = await Promise.all([getSettings(), getPlugins()]);
+        if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
+        const syncPayload = {
+          settings: res.settings,
+          revision: res.revision,
+          epoch: res.epoch,
+          version: res.version,
+          lostSecrets: res.lostSecrets,
+          plugins: pluginsRes.plugins,
+          pluginsRevision: pluginsRes.revision,
+        };
+        const preview = applySettingsSyncState(
+          dashboardRef.current,
+          syncPayload,
+          startedEpochSeq,
+          startedStatusSeq,
+        );
+        setDashboard(
+          (prev) => applySettingsSyncState(prev, syncPayload, startedEpochSeq, startedStatusSeq).state,
+        );
+        if (preview.mismatchedPlugins || preview.state.snapshot.syncNeeded) {
+          syncNeededRef.current = true;
+          throw new RetrySyncSignal();
+        }
+      },
+      isNeeded: () => authRef.current && (syncNeededRef.current || fullLoadNeededRef.current),
+      onError: (cause) => {
+        if (cause instanceof ApiError) reportError(cause.message, cause.status);
+      },
+    });
+  }
+
+  const clearPrefill = useCallback(() => {
+    setPrefillToken(null);
   }, []);
 
   const refreshWalls = useCallback(async () => {
@@ -211,31 +260,15 @@ export function App() {
   }, [reportError]);
 
   const checkAuth = useCallback(async () => {
-    try {
-      const status = await getAuthStatus();
-      setAuth(status);
-    } catch {
-      setAuth({ setupRequired: false, authenticated: false, role: null, sessionId: null });
-    }
+    await authCheckRunnerRef.current?.run();
   }, []);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
-      void getAuthStatus()
-        .then((status) => {
-          setAuth(status);
-          if (!status.authenticated) {
-            socketRef.current?.close();
-            socketRef.current = null;
-          } else if (!socketRef.current) {
-            setWsEpoch((prev) => prev + 1);
-          }
-        })
-        .catch(() => {
-          socketRef.current?.close();
-          socketRef.current = null;
-          setAuth({ setupRequired: false, authenticated: false, role: null, sessionId: null });
-        });
+      void authCheckRunnerRef.current?.run({
+        reconnectIfAuthenticated: true,
+        closeSocketIfUnauthenticated: true,
+      });
     });
     void checkAuth();
     return () => setUnauthorizedHandler(null);
@@ -253,10 +286,20 @@ export function App() {
 
   useEffect(() => {
     if (!auth?.authenticated) return;
-    void loadAll().catch((cause: unknown) => {
-      if (cause instanceof ApiError) reportError(cause.message, cause.status);
-      else reportError('Could not load Flightdeck data.');
-    });
+    void loadAll()
+      .then((result) => {
+        if (authRef.current && !result.cancelled && (fullLoadNeededRef.current || result.mismatchedPlugins)) {
+          syncNeededRef.current = true;
+          syncRunnerRef.current?.trigger();
+        }
+      })
+      .catch((cause: unknown) => {
+        if (cause instanceof ApiError) reportError(cause.message, cause.status);
+        else reportError('Could not load Flightdeck data.');
+        if (authRef.current && fullLoadNeededRef.current) {
+          syncRunnerRef.current?.trigger();
+        }
+      });
   }, [auth?.authenticated, loadAll, reportError]);
 
   useEffect(() => {
@@ -293,16 +336,7 @@ export function App() {
       onConnection: (status) => setConnection(status),
       onRevoked: () => {
         socketRef.current = null;
-        void getAuthStatus()
-          .then((status) => {
-            setAuth(status);
-            if (status.authenticated) {
-              setWsEpoch((prev) => prev + 1);
-            }
-          })
-          .catch(() => {
-            setAuth({ setupRequired: false, authenticated: false, role: null, sessionId: null });
-          });
+        void authCheckRunnerRef.current?.run({ reconnectIfAuthenticated: true });
       },
     });
     socketRef.current = live;
@@ -561,6 +595,7 @@ export function App() {
                 settingsEpoch={settingsSnapshot.epoch}
                 settingsVersion={settingsSnapshot.version}
                 epochSeq={settingsSnapshot.epochSeq}
+                statusSeq={dashboard.statusSeq}
                 snapshotVersion={snapshotVersion}
                 state={engineState}
                 media={media}
@@ -574,6 +609,7 @@ export function App() {
                   plugin,
                   lostSecrets: nextLost,
                   startedEpochSeq,
+                  startedStatusSeq,
                 }) => {
                   setDashboard(
                     (prev) =>
@@ -589,14 +625,13 @@ export function App() {
                           lostSecrets: nextLost,
                         },
                         startedEpochSeq,
+                        startedStatusSeq,
                       ).state,
                   );
                 }}
-                onPluginsReplaced={(nextPlugins, startedEpochSeq) =>
+                onPluginsReplaced={(nextPlugins, startedEpochSeq, startedStatusSeq) =>
                   setDashboard((prev) =>
-                    startedEpochSeq < prev.snapshot.minEpochSeq
-                      ? prev
-                      : { ...prev, plugins: nextPlugins, pendingStatuses: undefined },
+                    applyPluginsReplacedState(prev, nextPlugins, startedEpochSeq, startedStatusSeq),
                   )
                 }
                 onAddToPlaylist={handleAddToPlaylist}
