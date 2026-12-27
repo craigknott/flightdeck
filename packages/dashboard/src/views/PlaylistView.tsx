@@ -11,15 +11,17 @@ function newEntryId(): string {
 export interface PlaylistViewProps {
   readonly settings: Settings;
   readonly revision: string;
+  readonly epochSeq: number;
   readonly snapshotVersion: number;
   readonly plugins: readonly PluginInfo[];
-  readonly onSaved: (res: SettingsResponse) => void;
+  readonly onSaved: (res: SettingsResponse, startedEpochSeq: number) => void;
   readonly onError: (message: string, status?: number) => void;
 }
 
 export function PlaylistView({
   settings,
   revision,
+  epochSeq,
   snapshotVersion,
   plugins,
   onSaved,
@@ -90,18 +92,22 @@ export function PlaylistView({
   const save = async () => {
     setBusy(true);
     setNotice(null);
+    const startedEpochSeq = epochSeq;
     try {
       const res = await patchSettings({ revision: baseRevision, playlist: draft });
       setBaseRevision(res.revision);
       setDirty(false);
       setNotice('Playlist saved.');
-      onSaved({
-        epoch: res.epoch,
-        revision: res.revision,
-        version: res.version,
-        settings: res.settings,
-        lostSecrets: res.lostSecrets,
-      });
+      onSaved(
+        {
+          epoch: res.epoch,
+          revision: res.revision,
+          version: res.version,
+          settings: res.settings,
+          lostSecrets: res.lostSecrets,
+        },
+        startedEpochSeq,
+      );
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);
       else onError('Could not save playlist.');

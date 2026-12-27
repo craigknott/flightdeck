@@ -1,10 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   applyDisplayUpdate,
   applySettingsSnapshot,
+  createSyncRunner,
   emptySettingsSnapshot,
   maxPendingDisplay,
   observeServerState,
+  reconcilePluginSave,
   revisionAfter,
   shouldResetPluginDraft,
 } from '../../dashboard/src/revision.ts';
@@ -43,8 +45,9 @@ describe('the display snapshot update', () => {
         display: { seconds: 15 },
         changed: true,
       }),
-    ).toEqual({
+    ).toMatchObject({
       epoch: 'E1',
+      epochSeq: 1,
       revision: 'r1',
       version: 1,
       targetVersion: 1,
@@ -128,6 +131,7 @@ describe('the display snapshot update', () => {
 
     const expected = {
       epoch: 'E1',
+      epochSeq: 1,
       revision: 'r2',
       version: 2,
       targetVersion: 2,
@@ -167,6 +171,7 @@ describe('the display snapshot update', () => {
       changed: true,
     });
     expect(afterThird.version).toBe(0);
+    expect(afterThird.syncNeeded).toBe(true);
     expect(afterThird.pending).toHaveLength(2);
     const settled = applySettingsSnapshot(afterThird, {
       epoch: 'E1',
@@ -184,11 +189,175 @@ describe('the display snapshot update', () => {
     });
   });
 
-  it('guards plugin draft resets to the initiating plugin and draft generation', () => {
+  it('rejects a delayed initial response from an older epoch without retiring the live epoch', () => {
+    const initial = emptySettingsSnapshot<{ display: { on: boolean } }>();
+    const startedEpochSeq = initial.epochSeq;
+    const sawLive = observeServerState(initial, 'E2', 0);
+    const liveDisplay = applyDisplayUpdate(sawLive, {
+      epoch: 'E2',
+      previous: 'r0',
+      revision: 'r1',
+      version: 1,
+      display: { on: false },
+      changed: true,
+    });
+    const afterLateSnapshot = applySettingsSnapshot(
+      liveDisplay,
+      {
+        epoch: 'E1',
+        revision: 'r9',
+        version: 9,
+        settings: { display: { on: true } },
+      },
+      startedEpochSeq,
+    );
+    expect(afterLateSnapshot.epoch).toBe('E2');
+    expect(afterLateSnapshot.retiredEpochs).not.toContain('E2');
+    expect(afterLateSnapshot.pending).toHaveLength(1);
+    expect(afterLateSnapshot.syncNeeded).toBe(true);
+
+    const afterLateDisplay = applyDisplayUpdate(
+      afterLateSnapshot,
+      {
+        epoch: 'E1',
+        previous: 'r8',
+        revision: 'r9',
+        version: 9,
+        display: { on: true },
+        changed: true,
+      },
+      startedEpochSeq,
+    );
+    expect(afterLateDisplay).toBe(afterLateSnapshot);
+
+    const synced = applySettingsSnapshot(
+      afterLateDisplay,
+      {
+        epoch: 'E2',
+        revision: 'r0',
+        version: 0,
+        settings: { display: { on: true } },
+      },
+      afterLateDisplay.epochSeq,
+    );
+    expect(synced).toMatchObject({
+      epoch: 'E2',
+      revision: 'r1',
+      version: 1,
+      settings: { display: { on: false } },
+      pending: [],
+      syncNeeded: false,
+    });
+  });
+
+  it('retries failed synchronization with bounded backoff and preserves queued requests', async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      let needed = true;
+      const holder: { runner?: ReturnType<typeof createSyncRunner> } = {};
+      holder.runner = createSyncRunner({
+        baseDelayMs: 500,
+        maxDelayMs: 2000,
+        isNeeded: () => needed,
+        run: async () => {
+          calls += 1;
+          if (calls === 1) {
+            holder.runner?.trigger();
+            throw new Error('offline');
+          }
+          if (calls === 2) throw new Error('still offline');
+          needed = false;
+        },
+      });
+      holder.runner.trigger();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(calls).toBe(1);
+      await vi.advanceTimersByTimeAsync(499);
+      expect(calls).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(calls).toBe(2);
+      await vi.advanceTimersByTimeAsync(999);
+      expect(calls).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(calls).toBe(3);
+      expect(needed).toBe(false);
+
+      needed = true;
+      let cancelCalls = 0;
+      const cancellable = createSyncRunner({
+        baseDelayMs: 500,
+        isNeeded: () => needed,
+        run: async () => {
+          cancelCalls += 1;
+          throw new Error('boom');
+        },
+      });
+      cancellable.trigger();
+      await Promise.resolve();
+      await Promise.resolve();
+      cancellable.cancel();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(cancelCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('guards plugin draft resets and reconciles edits and stale responses safely', () => {
     expect(shouldResetPluginDraft('weather', 'weather', 3, 3)).toBe(true);
     expect(shouldResetPluginDraft('clock', 'weather', 3, 3)).toBe(false);
     expect(shouldResetPluginDraft('weather', 'weather', 4, 3)).toBe(false);
     expect(shouldResetPluginDraft(null, 'weather', 3, 3)).toBe(false);
+
+    expect(
+      reconcilePluginSave({
+        activePluginId: 'weather',
+        targetPluginId: 'weather',
+        currentGeneration: 2,
+        startedGeneration: 1,
+        saveBaseRevision: 'r0',
+        currentBaseRevision: 'r0',
+        responseEpoch: 'E1',
+        responseVersion: 1,
+        responseRevision: 'r1',
+        liveEpoch: 'E1',
+        liveVersion: 0,
+      }),
+    ).toEqual({ kind: 'advance-base', revision: 'r1' });
+
+    expect(
+      reconcilePluginSave({
+        activePluginId: 'weather',
+        targetPluginId: 'weather',
+        currentGeneration: 1,
+        startedGeneration: 1,
+        saveBaseRevision: 'r0',
+        currentBaseRevision: 'r0',
+        responseEpoch: 'E1',
+        responseVersion: 1,
+        responseRevision: 'r1',
+        liveEpoch: 'E1',
+        liveVersion: 2,
+      }),
+    ).toEqual({ kind: 'sync-live' });
+
+    expect(
+      reconcilePluginSave({
+        activePluginId: 'weather',
+        targetPluginId: 'weather',
+        currentGeneration: 2,
+        startedGeneration: 1,
+        saveBaseRevision: 'r0',
+        currentBaseRevision: 'r0',
+        responseEpoch: 'E1',
+        responseVersion: 1,
+        responseRevision: 'r1',
+        liveEpoch: 'E1',
+        liveVersion: 2,
+      }),
+    ).toEqual({ kind: 'ignore' });
   });
 
   it('retires the previous server epoch on restart, rejects late responses, and syncs the new epoch', () => {
@@ -242,21 +411,6 @@ describe('the display snapshot update', () => {
       pending: [],
       syncNeeded: false,
     });
-    const next = applyDisplayUpdate(synced, {
-      epoch: 'E2',
-      previous: 'r6',
-      revision: 'r5',
-      version: 2,
-      display: { on: true },
-      changed: true,
-    });
-    expect(next).toMatchObject({
-      epoch: 'E2',
-      revision: 'r5',
-      version: 2,
-      settings: { display: { on: true } },
-      syncNeeded: false,
-    });
   });
 
   it('keeps buffered transitions intact across no-op and duplicate same-version display events', () => {
@@ -274,6 +428,7 @@ describe('the display snapshot update', () => {
       display: { on: true },
       changed: true,
     });
+    expect(buffered.syncNeeded).toBe(true);
     expect(
       applyDisplayUpdate(buffered, {
         epoch: 'E1',
@@ -310,17 +465,9 @@ describe('the display snapshot update', () => {
     });
   });
 
-  it('reconciles a delayed initial load against newer WebSocket display updates and state versions', () => {
+  it('requests synchronization on ordinary version gaps under the queue limit', () => {
     const withState = observeServerState(emptySettingsSnapshot<{ display: { seconds: number } }>(), 'E1', 5);
-    const afterSix = applyDisplayUpdate(withState, {
-      epoch: 'E1',
-      previous: 'r5',
-      revision: 'r6',
-      version: 6,
-      display: { seconds: 20 },
-      changed: true,
-    });
-    const afterSeven = applyDisplayUpdate(afterSix, {
+    const afterSeven = applyDisplayUpdate(withState, {
       epoch: 'E1',
       previous: 'r6',
       revision: 'r7',
@@ -328,64 +475,33 @@ describe('the display snapshot update', () => {
       display: { seconds: 30 },
       changed: true,
     });
+    const lateFive = applySettingsSnapshot(afterSeven, {
+      epoch: 'E1',
+      revision: 'r5',
+      version: 5,
+      settings: { display: { seconds: 10 } },
+    });
+    expect(lateFive).toMatchObject({
+      epoch: 'E1',
+      revision: 'r5',
+      version: 5,
+      targetVersion: 7,
+      syncNeeded: true,
+    });
+    expect(lateFive.pending).toHaveLength(1);
     expect(
-      applySettingsSnapshot(afterSeven, {
+      applySettingsSnapshot(lateFive, {
         epoch: 'E1',
-        revision: 'r5',
-        version: 5,
-        settings: { display: { seconds: 10 } },
+        revision: 'r7',
+        version: 7,
+        settings: { display: { seconds: 30 } },
       }),
     ).toMatchObject({
       epoch: 'E1',
       revision: 'r7',
       version: 7,
-      settings: { display: { seconds: 30 } },
       pending: [],
       syncNeeded: false,
-    });
-
-    const withoutState = applyDisplayUpdate(emptySettingsSnapshot<{ display: { seconds: number } }>(), {
-      epoch: 'E1',
-      previous: 'r5',
-      revision: 'r6',
-      version: 6,
-      display: { seconds: 20 },
-      changed: true,
-    });
-    expect(
-      applySettingsSnapshot(withoutState, {
-        epoch: 'E1',
-        revision: 'r5',
-        version: 5,
-        settings: { display: { seconds: 10 } },
-      }),
-    ).toMatchObject({
-      epoch: 'E1',
-      revision: 'r6',
-      version: 6,
-      settings: { display: { seconds: 20 } },
-      pending: [],
-      syncNeeded: false,
-    });
-
-    const gapBeforeLoad = observeServerState(
-      emptySettingsSnapshot<{ display: { seconds: number } }>(),
-      'E1',
-      6,
-    );
-    expect(
-      applySettingsSnapshot(gapBeforeLoad, {
-        epoch: 'E1',
-        revision: 'r5',
-        version: 5,
-        settings: { display: { seconds: 10 } },
-      }),
-    ).toMatchObject({
-      epoch: 'E1',
-      revision: 'r5',
-      version: 5,
-      targetVersion: 6,
-      syncNeeded: true,
     });
   });
 
@@ -408,7 +524,7 @@ describe('the display snapshot update', () => {
       });
     }
     expect(sixteen.pending).toHaveLength(maxPendingDisplay);
-    expect(sixteen.syncNeeded).toBe(false);
+    expect(sixteen.syncNeeded).toBe(true);
     expect(
       applySettingsSnapshot(sixteen, {
         epoch: 'E1',

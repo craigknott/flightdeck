@@ -1023,4 +1023,38 @@ describe('live WebSocket', () => {
     partialSocket.destroy();
     await reloadPromise;
   }, 15_000);
+
+  it('includes epoch, version, and revision on initial and ongoing WebSocket state messages', async () => {
+    const states: Record<string, unknown>[] = [];
+    const ws = new WebSocket(`ws://${hostHeader}/api/live`, {
+      headers: { Host: hostHeader, Origin: baseUrl, Cookie: cookieHeader },
+    });
+    ws.on('message', (data, isBinary) => {
+      if (isBinary || !Buffer.isBuffer(data)) return;
+      const parsed = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
+      if (parsed['type'] === 'state') states.push(parsed);
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', resolve);
+      ws.once('error', reject);
+    });
+    try {
+      await vi.waitFor(() => expect(states.length).toBeGreaterThanOrEqual(1));
+      expect(states[0]).toMatchObject({
+        epoch: running.deck.vault.epoch,
+        version: running.deck.vault.version,
+        revision: running.deck.vault.revision,
+      });
+      const before = states.length;
+      running.deck.emit('state', running.deck.state());
+      await vi.waitFor(() => expect(states.length).toBeGreaterThan(before));
+      expect(states.at(-1)).toMatchObject({
+        epoch: running.deck.vault.epoch,
+        version: running.deck.vault.version,
+        revision: running.deck.vault.revision,
+      });
+    } finally {
+      ws.terminate();
+    }
+  });
 });

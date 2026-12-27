@@ -18,6 +18,7 @@ export interface SettingsSnapshot<S extends { readonly display: unknown }> {
   readonly settings: S | null;
   readonly revision: string;
   readonly epoch: string;
+  readonly epochSeq: number;
   readonly version: number;
   readonly targetVersion: number;
   readonly pending: readonly DisplayEvent<S['display']>[];
@@ -33,6 +34,7 @@ export function emptySettingsSnapshot<S extends { readonly display: unknown }>()
     settings: null,
     revision: '',
     epoch: '',
+    epochSeq: 0,
     version: -1,
     targetVersion: -1,
     pending: [],
@@ -48,6 +50,124 @@ export function shouldResetPluginDraft(
   startedGeneration: number,
 ): boolean {
   return activePluginId === targetPluginId && currentGeneration === startedGeneration;
+}
+
+export type PluginSaveOutcome =
+  | { readonly kind: 'ignore' }
+  | { readonly kind: 'reset-saved'; readonly revision: string }
+  | { readonly kind: 'sync-live' }
+  | { readonly kind: 'advance-base'; readonly revision: string };
+
+export function reconcilePluginSave(input: {
+  readonly activePluginId: string | null;
+  readonly targetPluginId: string;
+  readonly currentGeneration: number;
+  readonly startedGeneration: number;
+  readonly saveBaseRevision: string;
+  readonly currentBaseRevision: string;
+  readonly responseEpoch: string;
+  readonly responseVersion: number;
+  readonly responseRevision: string;
+  readonly liveEpoch: string;
+  readonly liveVersion: number;
+}): PluginSaveOutcome {
+  if (input.activePluginId !== input.targetPluginId) return { kind: 'ignore' };
+  const isFresh =
+    input.liveEpoch === '' ||
+    (input.responseEpoch === input.liveEpoch && input.responseVersion >= input.liveVersion);
+  if (!isFresh) {
+    return input.currentGeneration === input.startedGeneration ? { kind: 'sync-live' } : { kind: 'ignore' };
+  }
+  if (input.currentGeneration === input.startedGeneration) {
+    return { kind: 'reset-saved', revision: input.responseRevision };
+  }
+  if (input.currentBaseRevision === input.saveBaseRevision) {
+    return { kind: 'advance-base', revision: input.responseRevision };
+  }
+  return { kind: 'ignore' };
+}
+
+export interface SyncRunner {
+  trigger(): void;
+  cancel(): void;
+}
+
+export function createSyncRunner(options: {
+  readonly run: () => Promise<void>;
+  readonly isNeeded: () => boolean;
+  readonly baseDelayMs?: number;
+  readonly maxDelayMs?: number;
+  readonly onError?: (cause: unknown) => void;
+}): SyncRunner {
+  const baseDelayMs = options.baseDelayMs ?? 500;
+  const maxDelayMs = options.maxDelayMs ?? 10_000;
+  let inFlight = false;
+  let queued = false;
+  let cancelled = false;
+  let delayMs = baseDelayMs;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const schedule = (ms: number) => {
+    clearTimer();
+    timer = setTimeout(() => {
+      timer = null;
+      if (!cancelled && options.isNeeded()) void execute();
+    }, ms);
+  };
+
+  const execute = async (): Promise<void> => {
+    if (cancelled) return;
+    if (inFlight) {
+      queued = true;
+      return;
+    }
+    clearTimer();
+    inFlight = true;
+    queued = false;
+    try {
+      await options.run();
+      delayMs = baseDelayMs;
+    } catch (cause) {
+      options.onError?.(cause);
+      if (!cancelled && options.isNeeded()) {
+        const wait = queued ? baseDelayMs : delayMs;
+        delayMs = Math.min(maxDelayMs, delayMs * 2);
+        queued = false;
+        schedule(wait);
+      }
+      return;
+    } finally {
+      inFlight = false;
+    }
+    if (!cancelled && queued) {
+      queued = false;
+      void execute();
+    }
+  };
+
+  return {
+    trigger: () => {
+      cancelled = false;
+      if (inFlight) {
+        queued = true;
+        return;
+      }
+      void execute();
+    },
+    cancel: () => {
+      cancelled = true;
+      queued = false;
+      delayMs = baseDelayMs;
+      clearTimer();
+    },
+  };
 }
 
 function retireEpoch(retired: readonly string[], oldEpoch: string): readonly string[] {
@@ -92,12 +212,18 @@ export function observeServerState<S extends { readonly display: unknown }>(
 ): SettingsSnapshot<S> {
   if (!epoch || current.retiredEpochs.includes(epoch)) return current;
   if (current.epoch === '') {
-    return { ...current, epoch, targetVersion: Math.max(current.targetVersion, version) };
+    return {
+      ...current,
+      epoch,
+      epochSeq: current.epochSeq + 1,
+      targetVersion: Math.max(current.targetVersion, version),
+    };
   }
   if (epoch !== current.epoch) {
     return {
       ...current,
       epoch,
+      epochSeq: current.epochSeq + 1,
       version: -1,
       targetVersion: version,
       pending: [],
@@ -123,13 +249,21 @@ export function applySettingsSnapshot<S extends { readonly display: unknown }>(
     readonly epoch: string;
     readonly version: number;
   },
+  startedEpochSeq = current.epochSeq,
 ): SettingsSnapshot<S> {
   if (!next.epoch || current.retiredEpochs.includes(next.epoch)) return current;
   if (current.epoch !== '' && next.epoch !== current.epoch) {
+    if (startedEpochSeq < current.epochSeq) {
+      if (current.settings === null && !current.syncNeeded) {
+        return { ...current, syncNeeded: true };
+      }
+      return current;
+    }
     return {
       settings: next.settings,
       revision: next.revision,
       epoch: next.epoch,
+      epochSeq: current.epochSeq + 1,
       version: next.version,
       targetVersion: next.version,
       pending: [],
@@ -137,11 +271,13 @@ export function applySettingsSnapshot<S extends { readonly display: unknown }>(
       syncNeeded: false,
     };
   }
+  const epochSeq = current.epoch === '' ? current.epochSeq + 1 : current.epochSeq;
   if (current.settings !== null && next.version < current.version) return current;
   if (current.settings !== null && next.version === current.version) {
     return drainPending({
       ...current,
       epoch: next.epoch,
+      epochSeq,
       targetVersion: Math.max(current.targetVersion, next.version),
     });
   }
@@ -149,6 +285,7 @@ export function applySettingsSnapshot<S extends { readonly display: unknown }>(
     settings: next.settings,
     revision: next.revision,
     epoch: next.epoch,
+    epochSeq,
     version: next.version,
     targetVersion: Math.max(current.targetVersion, next.version),
     pending: current.pending.filter((event) => event.epoch === next.epoch && event.version > next.version),
@@ -160,6 +297,7 @@ export function applySettingsSnapshot<S extends { readonly display: unknown }>(
 export function applyDisplayUpdate<S extends { readonly display: D }, D>(
   current: SettingsSnapshot<S>,
   update: DisplayUpdateInput<D>,
+  startedEpochSeq = current.epochSeq,
 ): SettingsSnapshot<S> {
   if (update.changed === false || !update.epoch || current.retiredEpochs.includes(update.epoch)) {
     return current;
@@ -172,9 +310,11 @@ export function applyDisplayUpdate<S extends { readonly display: D }, D>(
     display: update.display,
   };
   if (current.epoch !== '' && update.epoch !== current.epoch) {
+    if (startedEpochSeq < current.epochSeq) return current;
     return {
       ...current,
       epoch: update.epoch,
+      epochSeq: current.epochSeq + 1,
       version: -1,
       targetVersion: update.version,
       pending: [event],
@@ -183,6 +323,7 @@ export function applyDisplayUpdate<S extends { readonly display: D }, D>(
     };
   }
   const epoch = current.epoch || update.epoch;
+  const epochSeq = current.epoch === '' ? current.epochSeq + 1 : current.epochSeq;
   if (update.version <= current.version) return current;
   if (
     current.settings !== null &&
@@ -192,6 +333,7 @@ export function applyDisplayUpdate<S extends { readonly display: D }, D>(
     return drainPending({
       ...current,
       epoch,
+      epochSeq,
       revision: update.revision,
       version: update.version,
       targetVersion: Math.max(current.targetVersion, update.version),
@@ -205,14 +347,26 @@ export function applyDisplayUpdate<S extends { readonly display: D }, D>(
   const merged = [...current.pending.filter((item) => item.epoch === epoch), event].toSorted(
     (left, right) => left.version - right.version,
   );
+  const targetVersion = Math.max(current.targetVersion, update.version);
   if (merged.length > maxPendingDisplay) {
     return {
       ...current,
       epoch,
-      targetVersion: Math.max(current.targetVersion, update.version),
+      epochSeq,
+      targetVersion,
       pending: merged.slice(-maxPendingDisplay),
       syncNeeded: true,
     };
   }
-  return { ...current, epoch, pending: merged };
+  if (current.settings !== null) {
+    return {
+      ...current,
+      epoch,
+      epochSeq,
+      targetVersion,
+      pending: merged,
+      syncNeeded: true,
+    };
+  }
+  return { ...current, epoch, epochSeq, targetVersion, pending: merged };
 }

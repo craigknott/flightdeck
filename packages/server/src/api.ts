@@ -1059,7 +1059,15 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
     for (const ws of clients.keys()) sendFrame(ws, frame);
   };
   const onState = (state: unknown) => {
-    for (const ws of clients.keys()) sendJson(ws, { type: 'state', state });
+    for (const ws of clients.keys()) {
+      sendJson(ws, {
+        type: 'state',
+        state,
+        revision: deck.vault.revision,
+        epoch: deck.vault.epoch,
+        version: deck.vault.version,
+      });
+    }
   };
   const onWalls = (walls: unknown) => {
     for (const ws of clients.keys()) sendJson(ws, { type: 'walls', walls });

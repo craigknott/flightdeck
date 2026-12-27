@@ -459,47 +459,71 @@ test('secret replace/clear safety and revision conflict recovery', async ({ page
     );
 
     const backToPlugins = page.getByRole('button', { name: 'All plugins' });
+    const delayedWeatherSave = async (optionValue?: string) => {
+      if (await backToPlugins.isVisible()) await backToPlugins.click();
+      await page.locator('.plugin-item', { hasText: /^Weather/ }).click();
+      await expect(page.getByRole('heading', { name: 'Weather' })).toBeVisible();
+      if (optionValue !== undefined) {
+        await page.getByLabel('Interrupt the wall for').selectOption(optionValue);
+      }
+      let markWeatherStarted: () => void = () => undefined;
+      const weatherStarted = new Promise<void>((resolve) => {
+        markWeatherStarted = resolve;
+      });
+      let releaseWeather: () => void = () => undefined;
+      const weatherGate = new Promise<void>((resolve) => {
+        releaseWeather = resolve;
+      });
+      let weatherFulfilled: () => void = () => undefined;
+      const weatherDone = new Promise<void>((resolve) => {
+        weatherFulfilled = resolve;
+      });
+      const weatherRoute = '**/api/plugins/weather';
+      await page.route(weatherRoute, async (route) => {
+        const response = await route.fetch();
+        markWeatherStarted();
+        await weatherGate;
+        await route.fulfill({ response });
+        weatherFulfilled();
+      });
+      await page.getByRole('button', { name: 'Save', exact: true }).click();
+      await weatherStarted;
+      if (await backToPlugins.isVisible()) await backToPlugins.click();
+      await page.locator('.plugin-item', { hasText: /^Clock/ }).click();
+      await expect(page.getByRole('heading', { name: 'Clock' })).toBeVisible();
+      releaseWeather();
+      await weatherDone;
+      await page.unroute(weatherRoute);
+      await page.getByRole('button', { name: 'Save', exact: true }).click();
+      await expect(page.getByText('Saved Clock.')).toBeVisible();
+    };
+
     if (await backToPlugins.isVisible()) await backToPlugins.click();
     await page.locator('.plugin-item', { hasText: /^Weather/ }).click();
     await expect(page.getByRole('heading', { name: 'Weather' })).toBeVisible();
+    await page.getByLabel('Interrupt the wall for').selectOption('danger');
     await page.getByRole('button', { name: 'Save', exact: true }).click();
     await expect(page.getByText('Saved Weather.')).toBeVisible();
-    let markWeatherStarted: () => void = () => undefined;
-    const weatherStarted = new Promise<void>((resolve) => {
-      markWeatherStarted = resolve;
-    });
-    let releaseWeather: () => void = () => undefined;
-    const weatherGate = new Promise<void>((resolve) => {
-      releaseWeather = resolve;
-    });
-    let weatherFulfilled: () => void = () => undefined;
-    const weatherDone = new Promise<void>((resolve) => {
-      weatherFulfilled = resolve;
-    });
-    const weatherRoute = '**/api/plugins/weather';
-    await page.route(weatherRoute, async (route) => {
-      const response = await route.fetch();
-      markWeatherStarted();
-      await weatherGate;
-      await route.fulfill({ response });
-      weatherFulfilled();
-    });
-    await page.getByRole('button', { name: 'Save', exact: true }).click();
-    await weatherStarted;
-    if (await backToPlugins.isVisible()) await backToPlugins.click();
-    await page.locator('.plugin-item', { hasText: /^Clock/ }).click();
-    await expect(page.getByRole('heading', { name: 'Clock' })).toBeVisible();
-    releaseWeather();
-    await weatherDone;
-    await page.unroute(weatherRoute);
-    await page.getByRole('button', { name: 'Save', exact: true }).click();
-    await expect(page.getByText('Saved Clock.')).toBeVisible();
-    const savedSettings = JSON.parse(readFileSync(join(server.dataDir, 'settings.json'), 'utf8')) as {
-      plugins: Record<string, { config: Record<string, unknown> }>;
+
+    await delayedWeatherSave();
+    const afterNoop = JSON.parse(readFileSync(join(server.dataDir, 'settings.json'), 'utf8')) as {
+      plugins: Record<string, { on: boolean; config: Record<string, unknown> }>;
     };
-    const clockConfig = savedSettings.plugins['clock']?.config ?? {};
-    expect(clockConfig).not.toHaveProperty('advisories');
-    expect(clockConfig).not.toHaveProperty('interrupt');
+    expect(afterNoop.plugins['clock']?.on).toBe(true);
+    expect(afterNoop.plugins['clock']?.config ?? {}).not.toHaveProperty('interrupt');
+    expect(afterNoop.plugins['clock']?.config ?? {}).not.toHaveProperty('advisories');
+    expect(afterNoop.plugins['weather']?.on).toBe(false);
+    expect(afterNoop.plugins['weather']?.config['interrupt']).toBe('danger');
+
+    await delayedWeatherSave('never');
+    const savedSettings = JSON.parse(readFileSync(join(server.dataDir, 'settings.json'), 'utf8')) as {
+      plugins: Record<string, { on: boolean; config: Record<string, unknown> }>;
+    };
+    expect(savedSettings.plugins['clock']?.on).toBe(true);
+    expect(savedSettings.plugins['clock']?.config ?? {}).not.toHaveProperty('interrupt');
+    expect(savedSettings.plugins['clock']?.config ?? {}).not.toHaveProperty('advisories');
+    expect(savedSettings.plugins['weather']?.on).toBe(false);
+    expect(savedSettings.plugins['weather']?.config['interrupt']).toBe('never');
 
     await nav.getByRole('button', { name: 'Playlist' }).click();
     await expect(page.getByRole('heading', { name: 'Playlist' })).toBeVisible();

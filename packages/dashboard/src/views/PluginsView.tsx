@@ -11,7 +11,7 @@ import {
 } from '../api.ts';
 import { Icon } from '../components/Icon.tsx';
 import { defaultForSchema, SchemaForm } from '../components/SchemaForm.tsx';
-import { shouldResetPluginDraft } from '../revision.ts';
+import { reconcilePluginSave } from '../revision.ts';
 import type {
   ConfigIssue,
   EngineState,
@@ -192,6 +192,9 @@ export interface PluginsViewProps {
   readonly configs: Readonly<Record<string, PluginConfigEntry>>;
   readonly lostSecrets: Readonly<Record<string, readonly string[]>>;
   readonly revision: string;
+  readonly settingsEpoch: string;
+  readonly settingsVersion: number;
+  readonly epochSeq: number;
   readonly snapshotVersion: number;
   readonly state: EngineState;
   readonly media: readonly MediaInfo[];
@@ -205,6 +208,7 @@ export interface PluginsViewProps {
     readonly plugin: PluginInfo | null;
     readonly config: PluginConfigEntry | null;
     readonly lostSecrets: readonly string[];
+    readonly startedEpochSeq: number;
   }) => void;
   readonly onPluginsReplaced: (plugins: readonly PluginInfo[]) => void;
   readonly onAddToPlaylist: (screenKey: string) => Promise<void>;
@@ -217,6 +221,9 @@ export function PluginsView({
   configs,
   lostSecrets,
   revision,
+  settingsEpoch,
+  settingsVersion,
+  epochSeq,
   snapshotVersion,
   state,
   media,
@@ -265,13 +272,30 @@ export function PluginsView({
   const activePluginIdRef = useRef<string | null>(null);
   const draftGenerationRef = useRef(0);
   const dirtyRef = useRef(false);
+  const baseRevisionRef = useRef(revision);
+  const liveEpochRef = useRef(settingsEpoch);
+  const liveVersionRef = useRef(settingsVersion);
+  const liveRevisionRef = useRef(revision);
+  const liveConfigsRef = useRef(configs);
+  const epochSeqRef = useRef(epochSeq);
   const saveSeqRef = useRef(0);
-  const lastSyncedRef = useRef<{ readonly pluginId: string | null; readonly snapshotVersion: number }>({
+  const lastSyncedRef = useRef<{
+    readonly pluginId: string | null;
+    readonly snapshotVersion: number;
+    readonly savedKey: string;
+  }>({
     pluginId: null,
     snapshotVersion: -1,
+    savedKey: '',
   });
   activePluginIdRef.current = activePlugin?.id ?? null;
   dirtyRef.current = dirty;
+  baseRevisionRef.current = baseRevision;
+  liveEpochRef.current = settingsEpoch;
+  liveVersionRef.current = settingsVersion;
+  liveRevisionRef.current = revision;
+  liveConfigsRef.current = configs;
+  epochSeqRef.current = epochSeq;
 
   const activeSavedConfig = activePlugin ? configs[activePlugin.id] : undefined;
   const activeSavedKey = activeSavedConfig ? JSON.stringify(activeSavedConfig) : '';
@@ -282,7 +306,7 @@ export function PluginsView({
       activePlugin.id !== lastSyncedRef.current.pluginId ||
       snapshotVersion !== lastSyncedRef.current.snapshotVersion;
     if (!switchedOrReloaded && dirtyRef.current) return;
-    lastSyncedRef.current = { pluginId: activePlugin.id, snapshotVersion };
+    lastSyncedRef.current = { pluginId: activePlugin.id, snapshotVersion, savedKey: activeSavedKey };
     draftGenerationRef.current += 1;
     const saved = activeSavedConfig;
     setDraftOn(saved?.on ?? false);
@@ -299,8 +323,8 @@ export function PluginsView({
   }, [activePlugin?.id]);
 
   useEffect(() => {
-    if (!dirty) setBaseRevision(revision);
-  }, [dirty, revision]);
+    if (!dirty && lastSyncedRef.current.savedKey === activeSavedKey) setBaseRevision(revision);
+  }, [dirty, revision, activeSavedKey]);
 
   const selectPlugin = (id: string) => {
     setSelectedId(id);
@@ -312,6 +336,8 @@ export function PluginsView({
     const targetId = activePlugin.id;
     const targetName = activePlugin.name;
     const startedGen = draftGenerationRef.current;
+    const saveBaseRevision = baseRevision;
+    const startedEpochSeq = epochSeqRef.current;
     const saveId = ++saveSeqRef.current;
     setBusy(true);
     setIssues([]);
@@ -320,19 +346,50 @@ export function PluginsView({
       const res = await savePlugin(targetId, {
         on: draftOn,
         config: draftConfig,
-        revision: baseRevision,
+        revision: saveBaseRevision,
       });
-      if (
-        shouldResetPluginDraft(activePluginIdRef.current, targetId, draftGenerationRef.current, startedGen)
-      ) {
+      const outcome = reconcilePluginSave({
+        activePluginId: activePluginIdRef.current,
+        targetPluginId: targetId,
+        currentGeneration: draftGenerationRef.current,
+        startedGeneration: startedGen,
+        saveBaseRevision,
+        currentBaseRevision: baseRevisionRef.current,
+        responseEpoch: res.epoch,
+        responseVersion: res.version,
+        responseRevision: res.revision,
+        liveEpoch: liveEpochRef.current,
+        liveVersion: liveVersionRef.current,
+      });
+      if (outcome.kind === 'reset-saved') {
         if (res.config) {
           setDraftOn(res.config.on);
           setDraftConfig(structuredClone(res.config.config));
+          lastSyncedRef.current = {
+            pluginId: targetId,
+            snapshotVersion,
+            savedKey: JSON.stringify(res.config),
+          };
         }
-        setBaseRevision(res.revision);
+        setBaseRevision(outcome.revision);
         setFormEpoch((prev) => prev + 1);
         setDirty(false);
         setNotice(`Saved ${targetName}.`);
+      } else if (outcome.kind === 'sync-live') {
+        const liveConfig = liveConfigsRef.current[targetId];
+        setDraftOn(liveConfig?.on ?? false);
+        setDraftConfig(liveConfig ? structuredClone(liveConfig.config) : {});
+        lastSyncedRef.current = {
+          pluginId: targetId,
+          snapshotVersion,
+          savedKey: liveConfig ? JSON.stringify(liveConfig) : '',
+        };
+        setBaseRevision(liveRevisionRef.current);
+        setFormEpoch((prev) => prev + 1);
+        setDirty(false);
+        setNotice(null);
+      } else if (outcome.kind === 'advance-base') {
+        setBaseRevision(outcome.revision);
       }
       onPluginSaved({
         epoch: res.epoch,
@@ -343,6 +400,7 @@ export function PluginsView({
         plugin: res.plugin,
         config: res.config,
         lostSecrets: res.lostSecrets,
+        startedEpochSeq,
       });
     } catch (cause) {
       if (cause instanceof ApiError) {

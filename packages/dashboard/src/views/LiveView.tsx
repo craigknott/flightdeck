@@ -31,16 +31,20 @@ export interface LiveViewProps {
   readonly state: EngineState;
   readonly displaySettings: DisplaySettings;
   readonly revision: string;
+  readonly epochSeq: number;
   readonly plugins: readonly PluginInfo[];
   readonly logs: readonly LogEntry[];
-  readonly onDisplayUpdated: (update: {
-    readonly epoch: string;
-    readonly previous: string;
-    readonly revision: string;
-    readonly version: number;
-    readonly display: DisplaySettings;
-    readonly changed: boolean;
-  }) => void;
+  readonly onDisplayUpdated: (
+    update: {
+      readonly epoch: string;
+      readonly previous: string;
+      readonly revision: string;
+      readonly version: number;
+      readonly display: DisplaySettings;
+      readonly changed: boolean;
+    },
+    startedEpochSeq: number,
+  ) => void;
   readonly onError: (message: string, status?: number) => void;
 }
 
@@ -50,6 +54,7 @@ export function LiveView({
   state,
   displaySettings,
   revision,
+  epochSeq,
   plugins,
   logs,
   onDisplayUpdated,
@@ -92,16 +97,20 @@ export function LiveView({
 
   const applyDisplay = async (patch: Partial<DisplaySettings>) => {
     setBusy(true);
+    const startedEpochSeq = epochSeq;
     try {
       const result = await updateDisplay({ ...patch, revision });
-      onDisplayUpdated({
-        epoch: result.epoch,
-        previous: result.previous,
-        revision: result.revision,
-        version: result.version,
-        display: result.display,
-        changed: result.changed,
-      });
+      onDisplayUpdated(
+        {
+          epoch: result.epoch,
+          previous: result.previous,
+          revision: result.revision,
+          version: result.version,
+          display: result.display,
+          changed: result.changed,
+        },
+        startedEpochSeq,
+      );
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);
       else onError('Could not update display.');
