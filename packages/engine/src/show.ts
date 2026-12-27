@@ -78,7 +78,7 @@ export interface Shown {
 
 export interface Backdrop {
   readonly look: string;
-  readonly hour: string;
+  readonly hour: number;
   readonly spec: ThemeSpec;
   readonly name: string;
   readonly scenery: Scenery;
@@ -129,7 +129,7 @@ export class Show {
   private on = true;
   private themeCache: { date: string; choice: string; id: string | undefined } | undefined;
   private readonly started: number;
-  private plain: { content: Bitmap; spec: ThemeSpec | undefined; picture: Uint8Array } | undefined;
+  private plain: { content: Bitmap; spec: ThemeSpec; hour: number; picture: Uint8Array } | undefined;
 
   constructor(context: ShowContext, now: number) {
     this.context = context;
@@ -139,6 +139,7 @@ export class Show {
   update(context: ShowContext): void {
     this.context = context;
     this.themeCache = undefined;
+    this.plain = undefined;
     if (this.current?.kind === 'idle') this.current.until = 0;
   }
 
@@ -224,11 +225,12 @@ export class Show {
         this.content = content;
         const strength = dim ? 0 : this.context.display.themeStrength;
         const isFinished = audience.pictures || (!card && (audience.cards || !worn));
-        return {
-          picture: isFinished ? this.dress(mixed, spec, theme.active, now, strength) : undefined,
-          page: worn && !card ? { picture: this.undress(mixed, spec, theme.active, now), wears } : undefined,
-          card,
-        };
+        const picture = isFinished ? this.dress(mixed, spec, theme.active, now, strength) : undefined;
+        const plain = () =>
+          spec
+            ? this.undress(mixed, spec, theme.active, now)
+            : toRgb565(this.dress(mixed, spec, theme.active, now));
+        return { picture, page: worn && !card ? { picture: plain(), wears } : undefined, card };
       }
       this.current = undefined;
     }
@@ -542,14 +544,17 @@ export class Show {
     const { active, spec } = this.theme(state.theme, now);
     if (!spec) return undefined;
     const strength = this.context.display.themeStrength;
-    const { date, hour } = this.context.format.local(now);
     return {
       look: `${active.id} ${strength}`,
-      hour: `${date} ${hour}`,
+      hour: this.hourOf(now),
       spec,
       name: active.name,
       scenery: this.scenery(spec, active, now, strength),
     };
+  }
+
+  private hourOf(now: number): number {
+    return Math.floor(now / 60_000) - this.context.format.local(now).minute;
   }
 
   private scenery(spec: ThemeSpec, active: ActiveTheme, now: number, strength: number): Scenery {
@@ -572,32 +577,27 @@ export class Show {
     const decorationAt = (scene: ReturnType<typeof sceneAt>, content: Bitmap) =>
       layer(spec.decorate && ((canvas) => spec.decorate?.(canvas, { ...scene, content: maskOf(content) })));
     return {
-      decorate: (t, content = empty) => decorationAt(sceneAt(t), content),
+      decorate: (t, content = empty, wanted = minute) => decorationAt(sceneAt(t, wanted), content),
       paint: (t, wanted) => {
         const scene = sceneAt(t, wanted);
         const background =
           strength > 0 ? layer(spec.background && ((canvas) => spec.background?.(canvas, scene))) : undefined;
         const behind = compose({ content: empty, strength, background });
         const decoration = decorationAt(scene, empty);
-        return {
-          behind,
-          dressed: decoration ? compose({ content: empty, strength, background, decoration }) : behind,
-        };
+        const bare = compose({ content: empty, strength: 0, decoration });
+        const dressed = decoration ? compose({ content: empty, strength, background, decoration }) : behind;
+        return { behind, dressed, bare };
       },
     };
   }
 
-  private undress(
-    content: Bitmap,
-    spec: ThemeSpec | undefined,
-    active: ActiveTheme,
-    now: number,
-  ): Uint8Array {
+  private undress(content: Bitmap, spec: ThemeSpec, active: ActiveTheme, now: number): Uint8Array {
     const { plain } = this;
+    const hour = this.hourOf(now);
     const isSame = plain?.content.pixels.every((value, index) => value === content.pixels[index]);
-    if (plain && plain.spec === spec && isSame) return plain.picture;
+    if (plain?.spec === spec && plain.hour === hour && isSame) return plain.picture;
     let added: Bitmap | undefined;
-    if (spec?.decorate) {
+    if (spec.decorate) {
       try {
         const scenery = this.scenery(spec, active, now, 0);
         added = addedBy(content, scenery, (now - this.started) / 1000);
@@ -606,7 +606,7 @@ export class Show {
       }
     }
     const picture = plainPage(content, added);
-    this.plain = { content, spec, picture };
+    this.plain = { content, spec, hour, picture };
     return picture;
   }
 

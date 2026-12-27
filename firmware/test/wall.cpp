@@ -44,7 +44,7 @@ const esp_partition_t* esp_partition_find_first(esp_partition_type_t, esp_partit
 static void hold(const std::string& film) {
   const uint8_t* body = reinterpret_cast<const uint8_t*>(film.data());
   uint8_t sum[FILM_HASH_BYTES];
-  if (!sha256(body, film.size(), sum) || !shelfBegin(sum, film.size(), 0) || !shelfAdd(body, film.size()) || !shelfEnd())
+  if (!sha256(body, film.size(), sum) || !shelfBegin(sum, film.size(), 0) || !shelfAdd(body, film.size()) || shelfEnd() != SHELVED)
     bench::broken("the film could not be stored");
 }
 
@@ -64,6 +64,7 @@ int WiFiClient::read(uint8_t* to, size_t most) {
   return static_cast<int>(size);
 }
 void WiFiClient::stop() {
+  if (this == &carrier) return;
   wire = nullptr;
   line.open = false;
   line.coming.clear();
@@ -89,8 +90,14 @@ String WiFiClass::SSID() { return "Home"; }
 int8_t WiFiClass::RSSI() { return -60; }
 int32_t WiFiClass::channel() { return 6; }
 
+static int fetched = 0;
+
 int netOpen(WiFiClient&, const String&, const char* path, int, long*) {
-  if (!line.accepts || std::strncmp(path, "/film", 5) == 0) return 0;
+  if (std::strncmp(path, "/film", 5) == 0) {
+    fetched++;
+    return 0;
+  }
+  if (!line.accepts) return 0;
   line = {false, true, "", path};
   return 200;
 }
@@ -185,10 +192,10 @@ int main(int count, char** words) {
     const Card& card = feed.card;
     std::printf(
         "{\"source\":\"%s\",\"epoch\":%u,\"linked\":%s,\"proven\":%s,\"credits\":%d,\"asked\":\"%s\","
-        "\"films\":\"%s\",\"frame\":%d,\"card\":{\"kind\":%d,\"until\":%u,\"colors\":[%d,%d,%d,%d],\"hour12\":%s,\"seconds\":%s,\"look\":%d,"
+        "\"films\":\"%s\",\"fetched\":%d,\"frame\":%d,\"card\":{\"kind\":%d,\"until\":%u,\"colors\":[%d,%d,%d,%d],\"hour12\":%s,\"seconds\":%s,\"look\":%d,"
         "\"degrees\":[%d,%d,%d,%d],\"feels\":%s,\"range\":%s,\"left\":\"%s\",\"right\":\"%s\"}}\n",
         fromServer ? "server" : "wall", player.epoch(clockNow), line.open ? "true" : "false",
-        feed.proven ? "true" : "false", credits, line.asked.c_str(), shelfList(), dress.film ? dress.frame : -1, card.kind, card.until, card.text, card.accent,
+        feed.proven ? "true" : "false", credits, line.asked.c_str(), shelfList(), fetched, dress.film ? dress.frame : -1, card.kind, card.until, card.text, card.accent,
         card.second, card.soft, card.hour12 ? "true" : "false", card.seconds ? "true" : "false", card.look,
         card.degrees, card.feelsLike, card.high, card.low, card.feels ? "true" : "false",
         card.range ? "true" : "false", card.left, card.right);

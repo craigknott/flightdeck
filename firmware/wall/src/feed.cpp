@@ -153,9 +153,10 @@ int Feed::apply(uint8_t k, uint16_t size) {
   }
   if (k == 'D' && proven && size == 5) { next.id = filmId(small); next.bare = small[4] & 1; }
   if (k == 'N' && proven && size == FILM_HASH_BYTES + 4) {
+    uint32_t bytes = u32(small + FILM_HASH_BYTES);
+    if (bytes != filmSize || memcmp(filmHash, small, sizeof filmHash)) gotFilm = true;
     memcpy(filmHash, small, sizeof filmHash);
-    filmSize = u32(small + FILM_HASH_BYTES);
-    gotFilm = true;
+    filmSize = bytes;
   }
   if (k == 'U' && size < sizeof offer && !locked) { memcpy(offer, small, size); offer[size] = 0; gotOffer = true; }
   if (k == 'K' && size == KEY_BYTES && !locked) { memcpy(key, small, KEY_BYTES); forget = false; gotKey = true; }

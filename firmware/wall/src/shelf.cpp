@@ -33,10 +33,11 @@ static void relist() {
   }
 }
 
-static bool holds(int shelf, const uint8_t* hash, size_t size, Film& film) {
+static Shelving check(int shelf, const uint8_t* hash, size_t size, Film& film) {
   const uint8_t* body = flash + start(shelf) + SECTOR;
   uint8_t sum[FILM_HASH_BYTES];
-  return size <= FILM_MOST && sha256(body, size, sum) && !memcmp(sum, hash, sizeof sum) && film.read(body, size);
+  if (size > FILM_MOST || !sha256(body, size, sum) || memcmp(sum, hash, sizeof sum)) return DAMAGED;
+  return film.read(body, size) ? SHELVED : UNREADABLE;
 }
 
 static void look(int shelf) {
@@ -45,7 +46,7 @@ static void look(int shelf) {
   each.film = Film();
   memcpy(&label, flash + start(shelf), sizeof label);
   size_t size = label.size[0] | label.size[1] << 8 | label.size[2] << 16 | (size_t)label.size[3] << 24;
-  if (memcmp(label.mark, MARK, sizeof MARK) || !holds(shelf, label.hash, size, each.film)) each.film = Film();
+  if (memcmp(label.mark, MARK, sizeof MARK) || check(shelf, label.hash, size, each.film) != SHELVED) each.film = Film();
   each.id = filmId(label.hash);
 }
 
@@ -98,18 +99,19 @@ bool shelfAdd(const uint8_t* data, size_t n) {
   return true;
 }
 
-bool shelfEnd() {
+Shelving shelfEnd() {
   int shelf = loading;
   Film film;
   Label label;
   loading = -1;
-  if (shelf < 0 || got != wanted || !holds(shelf, expected, wanted, film)) return false;
+  Shelving found = shelf < 0 || got != wanted ? DAMAGED : check(shelf, expected, wanted, film);
+  if (found != SHELVED) return found;
   memcpy(label.mark, MARK, sizeof MARK);
   for (int i = 0; i < 4; i++) label.size[i] = wanted >> (8 * i);
   memcpy(label.hash, expected, sizeof expected);
-  if (esp_partition_write(partition, start(shelf), &label, sizeof label) != ESP_OK) return false;
+  if (esp_partition_write(partition, start(shelf), &label, sizeof label) != ESP_OK) return DAMAGED;
   look(shelf);
   newest = shelf;
   relist();
-  return shelves[shelf].film.body != nullptr;
+  return shelves[shelf].film.body ? SHELVED : DAMAGED;
 }

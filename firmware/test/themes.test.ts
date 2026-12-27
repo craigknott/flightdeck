@@ -221,6 +221,26 @@ describe('a theme on the wall', () => {
     same(seen[0], draw(snow, scene, seen[0]?.frame ?? 0));
   });
 
+  it('asks for a theme only when a message with the right tag named it on this connection', () => {
+    const fetches = (change: (name: Buffer) => Buffer, isCut = false) => {
+      const server = new Server();
+      const script = stocked().bytes(0, server.show(scene, snow));
+      script.bytes(0, change(server.tell(filmMessage(lost))));
+      if (!isCut) return wall.play(script.look(100).look(200), true).at(-1);
+      script.cut(200).open(4000).bytes(4000, new Server(4000).show(scene, snow));
+      return wall.play(script.look(4100).look(4200), true).at(-1);
+    };
+    expect(fetches((name) => name)).toMatchObject({ linked: true, fetched: 1 });
+    expect(fetches((name) => name.subarray(0, 3 + 36))).toMatchObject({ linked: true, fetched: 0 });
+    const forged = fetches((name) => {
+      const bytes = Buffer.from(name);
+      bytes[bytes.length - 1] = (bytes.at(-1) ?? 0) ^ 1;
+      return bytes;
+    });
+    expect(forged).toMatchObject({ linked: false, fetched: 0 });
+    expect(fetches((name) => name.subarray(0, 3 + 36), true)).toMatchObject({ linked: true, fetched: 0 });
+  });
+
   it('does not wear the theme of the last connection on the first page of the next one', () => {
     const plain = Buffer.concat([
       new Server(4000).tell(pictureMessage(undefined, plainPicture(4)) ?? Buffer.alloc(0)),

@@ -2,7 +2,7 @@ import type { Plugin, ScreenSpec, ThemeSpec } from '@flightdeck/sdk';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Engine } from '../src/engine.ts';
 import type { Film } from '../src/film.ts';
-import type { PlainPage, WallCard } from '../src/show.ts';
+import type { Audience, PlainPage, WallCard } from '../src/show.ts';
 import { openStore } from '../src/store.ts';
 import { configurationOf, makePlugin, wordScreen } from './helpers.ts';
 
@@ -72,7 +72,14 @@ function build(plugins: readonly Plugin[], display: Record<string, unknown> = {}
     engine.shoot(Number.POSITIVE_INFINITY);
     return films.at(-1);
   };
-  return { engine, clock, logs, films, pages, cards, count, set, at, shoot };
+  const wear = (audience: Audience = worn) => {
+    engine.setAudience(wanted);
+    const film = shoot();
+    engine.setAudience(audience);
+    pages.length = cards.length = count.frames = 0;
+    return film;
+  };
+  return { engine, clock, logs, films, pages, cards, count, set, at, shoot, wear };
 }
 
 const dot = (picture: Uint8Array | undefined, x: number, y: number) =>
@@ -139,6 +146,51 @@ describe('a theme that a wall can keep', () => {
     expect(shoot(3)).toBeNull();
   });
 
+  it('is made again in the hour that comes twice when the clocks go back', () => {
+    const { engine, clock, films } = build(
+      [
+        word(always),
+        themes({
+          drift: { background: (canvas, { now }) => void canvas.rect(0, 0, now.getUTCHours(), 3, '#ff0000') },
+        }),
+      ],
+      {},
+    );
+    engine.setAudience(wanted);
+    for (const at of ['2026-11-01T06:10:00Z', '2026-11-01T06:50:00Z', '2026-11-01T07:10:00Z']) {
+      clock.now = Date.parse(at);
+      engine.tick();
+      engine.shoot(Number.POSITIVE_INFINITY);
+    }
+    expect(films).toHaveLength(3);
+  });
+
+  it('looks at the clock again after every single painting', () => {
+    const calls = { now: 0, most: 0 };
+    const counted: ThemeSpec['background'] = (canvas, scene) => {
+      calls.now += 1;
+      drift(canvas, scene);
+    };
+    const { engine, films, at } = build([word(always), themes({ drift: { background: counted } })]);
+    engine.setAudience(wanted);
+    at(0);
+    while (films.length === 1) {
+      calls.now = 0;
+      engine.shoot(0);
+      calls.most = Math.max(calls.most, calls.now);
+    }
+    expect(calls.most).toBe(1);
+  });
+
+  it('tells at its first picture that there is no film yet, whatever the theme', () => {
+    for (const theme of ['none', 'look/gone', 'look/drift']) {
+      const { films, at } = build([word(always), themes({ drift: { background: drift } })], { theme });
+      at(0);
+      at(1);
+      expect(films).toEqual([null]);
+    }
+  });
+
   it('looks different at another strength', () => {
     const { engine, set, shoot } = build([word(always), themes({ drift: { background: drift } })]);
     engine.setAudience(wanted);
@@ -169,11 +221,31 @@ describe('a theme that a wall can keep', () => {
   const minutely: ThemeSpec['background'] = (canvas, { now }) =>
     void canvas.rect(0, 0, now.getUTCMinutes() + 1, 1, '#ff0000');
 
+  const halfPast: ThemeSpec['background'] = (canvas, { now }) =>
+    void canvas.fill(now.getUTCMinutes() === 30 ? '#ff0000' : '#0000ff');
+  const lettersBy =
+    (pick: (scene: { t: number; now: Date }) => number): ThemeSpec['decorate'] =>
+    (canvas, scene) => {
+      if (Array.from({ length: 128 }, (_, x) => scene.content.has(x, 20)).some(Boolean))
+        canvas.pixel(1, 1, pick(scene) % 2 ? '#ff0000' : '#00ff00');
+    };
+
   it.each<[string, Partial<ThemeSpec>, string]>([
     [
       'follows the minute',
       { background: minutely },
       'info look: The theme "The drift" changes with the minute.',
+    ],
+    ['looks different at half past', { background: halfPast }, 'changes with the minute.'],
+    [
+      'colours letters by the minute',
+      { decorate: lettersBy(({ now }) => now.getUTCMinutes()) },
+      'changes with the minute.',
+    ],
+    [
+      'blinks on the letters',
+      { decorate: lettersBy(({ t }) => Math.floor(t)) },
+      'moves around the letters of a page.',
     ],
     ['moves on the letters', { decorate: falling }, 'moves around the letters of a page.'],
     ['is too big', { background: noise }, 'is too big to keep on a wall.'],
@@ -200,8 +272,8 @@ describe('a page for a wall that keeps the theme', () => {
   ];
 
   it('is sent once, without the theme, however much the theme moves', () => {
-    const { engine, pages, count, at } = build(plugins());
-    engine.setAudience(worn);
+    const { pages, count, at, wear } = build(plugins());
+    wear();
     for (let time = 0; time < 5; time += 0.1) expect(at(time)).toBeUndefined();
     expect(pages).toHaveLength(1);
     expect(pages[0]?.wears).toBe('theme');
@@ -212,8 +284,8 @@ describe('a page for a wall that keeps the theme', () => {
   });
 
   it('comes next to the finished picture while somebody else needs that', () => {
-    const { engine, pages, count, at } = build(plugins());
-    engine.setAudience({ ...worn, pictures: true });
+    const { engine, pages, count, at, wear } = build(plugins());
+    wear({ ...worn, pictures: true });
     const picture = at(0);
     at(1);
     expect(dot(picture, 127, 63)).toBe(0x07e0);
@@ -231,15 +303,14 @@ describe('a page for a wall that keeps the theme', () => {
 
   it('says what it wears: all of it, only the decoration on a dim display, or nothing', () => {
     const wears = (extra: Partial<ScreenSpec<unknown>>, display: Record<string, unknown>) => {
-      const { engine, pages, at } = build(plugins(extra), display);
-      engine.setAudience(worn);
+      const { pages, at, wear } = build(plugins(extra), display);
+      wear();
       at(0);
       return pages.map((page) => page.wears);
     };
     expect(wears({}, {})).toEqual(['theme']);
     expect(wears({}, { brightness: 10 })).toEqual(['decoration']);
     expect(wears({ background: 'none' }, {})).toEqual(['none']);
-    expect(wears({}, { theme: 'none' })).toEqual(['none']);
   });
 
   it('keeps black parts black, and brings along what the theme puts on its letters', () => {
@@ -247,11 +318,11 @@ describe('a page for a wall that keeps the theme', () => {
       canvas.pixel(100, 2, '#0000ff');
       if (content.has(20, 30)) canvas.pixel(20, 29, '#ffffff');
     };
-    const { engine, pages, at } = build([
+    const { pages, at, wear } = build([
       word(always, { render: (canvas) => void canvas.rect(20, 30, 10, 10, 'black').pixel(40, 40, 'white') }),
       themes({ drift: { background: drift, decorate: snowy } }),
     ]);
-    engine.setAudience(worn);
+    wear();
     at(0);
     const picture = pages[0]?.picture;
     expect([dot(picture, 25, 35), dot(picture, 40, 40), dot(picture, 20, 29)]).toEqual([1, 0xffff, 0xffff]);
@@ -260,11 +331,11 @@ describe('a page for a wall that keeps the theme', () => {
 
   it('fades to the next page as pages', () => {
     const list = [{ id: 'a', data: 'WWWW', seconds: 5 }];
-    const { engine, pages, count, at } = build(
+    const { pages, count, at, wear } = build(
       plugins({}, () => list),
       { transition: 'auto' },
     );
-    engine.setAudience(worn);
+    wear();
     at(0);
     list.splice(0, 1, { id: 'b', data: 'i', seconds: 5 });
     for (let time = 5; time < 7; time += 0.1) at(time);
@@ -282,8 +353,8 @@ describe('a page for a wall that keeps the theme', () => {
       hour12: true,
       seconds: true,
     });
-    const { engine, pages, cards, count, set, at } = build(plugins({ card }));
-    engine.setAudience(worn);
+    const { pages, cards, count, set, at, wear } = build(plugins({ card }));
+    wear();
     at(0);
     set({ brightness: 10 });
     at(1);
@@ -293,21 +364,74 @@ describe('a page for a wall that keeps the theme', () => {
   });
 
   it('is black and bare while the display is off', () => {
-    const { engine, pages, at } = build(plugins(), { on: false });
-    engine.setAudience(worn);
+    const { pages, at, wear } = build(plugins(), { on: false });
+    wear();
     at(0);
     expect(pages.map(({ wears, picture }) => [wears, new Set(picture).size])).toEqual([['none', 1]]);
   });
 
   it('goes on when the decoration fails', () => {
-    const fails: ThemeSpec['decorate'] = () => {
-      throw new Error('no snow');
+    const calls = { left: Number.POSITIVE_INFINITY };
+    const fails: ThemeSpec['decorate'] = (canvas) => {
+      calls.left -= 1;
+      if (calls.left < 0) throw new Error('no snow');
+      canvas.pixel(127, 63, '#00ff00');
     };
-    const { engine, pages, logs, at } = build([word(always), themes({ drift: { decorate: fails } })]);
-    engine.setAudience(worn);
+    const { pages, logs, at, wear } = build([word(always), themes({ drift: { decorate: fails } })]);
+    expect(wear()).toBeTruthy();
+    calls.left = 0;
     at(0);
     at(1);
     expect(pages).toHaveLength(1);
     expect(logs.join()).toContain('no snow');
+  });
+
+  it('is the finished picture where a screen wants no theme, down to its faintest dots', () => {
+    const faint: Partial<ScreenSpec<unknown>> = {
+      background: 'none',
+      render: (canvas) =>
+        void canvas.rect(0, 0, 20, 20, 'white', { alpha: 0.08 }).rect(30, 30, 9, 9, 'black'),
+    };
+    const { pages, at, wear } = build(plugins(faint));
+    wear({ ...worn, pictures: true });
+    const picture = at(0);
+    expect(pages[0]?.wears).toBe('none');
+    expect(Buffer.from(pages[0]?.picture ?? []).equals(Buffer.from(picture ?? []))).toBe(true);
+    expect(dot(picture, 5, 5)).toBeGreaterThan(0);
+  });
+
+  it('never comes in the look of the next theme while the wall still has the last one', () => {
+    const told: string[] = [];
+    const { engine, set, at, shoot, wear } = build([
+      word(always, { render: (canvas, { theme }) => void canvas.rect(0, 0, 9, 9, theme.text) }),
+      themes({
+        drift: { background: drift, palette: { text: [255, 0, 0] } },
+        still: { decorate: corner, palette: { text: [0, 255, 0] } },
+      }),
+    ]);
+    const first = wear();
+    engine.on('film', (film) => told.push(film ? 'film' : 'no film'));
+    engine.on('page', ({ picture }) => told.push(`page ${dot(picture, 4, 4).toString(16)}`));
+    engine.on('frame', (picture) => told.push(`frame ${dot(picture, 4, 4).toString(16)}`));
+    at(1);
+    set({ theme: 'look/still' });
+    at(2);
+    expect(told).toEqual(['page f800', 'no film', 'frame 7e0']);
+    expect(shoot(2)?.id).not.toBe(first?.id);
+    at(3);
+    expect(told.slice(3)).toEqual(['film', 'page 7e0']);
+  });
+
+  it('gets the letters of the new hour when the theme puts something else on them', () => {
+    const hourly: ThemeSpec['decorate'] = (canvas, { now, content }) => {
+      if (content.has(20, 30)) canvas.pixel(20, 29, now.getUTCHours() % 2 ? '#ff0000' : '#00ff00');
+    };
+    const { pages, at, wear } = build([
+      word(always, { render: (canvas) => void canvas.rect(20, 30, 10, 10, 'white') }),
+      themes({ drift: { background: drift, decorate: hourly } }),
+    ]);
+    wear();
+    for (const seconds of [0, 60, hour, hour + 60]) at(seconds);
+    expect(pages.map(({ picture }) => dot(picture, 20, 29))).toEqual([0x07e0, 0xf800]);
   });
 });

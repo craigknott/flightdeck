@@ -63,6 +63,9 @@ signed stream.
 | `D` | 0 to 3 | The film around the next page, or zeros for none |
 | | 4 | Bit 0: leave its background out, for a dim display |
 
+The wall drops an `N` when `/film` answers `404`, or when it has the right film and cannot read it. It does not ask again
+until the server names a film again. An `N` for the film that is already on its way changes nothing.
+
 `D` takes effect together with the next `F`, `R`, or `P`, so a page never shows with the wrong theme.
 
 ## A film
@@ -72,7 +75,7 @@ signed stream.
 | Head | 4 | Version `1`, pictures a second (1 to 30), number of pictures (2 bytes, 1 to 1000) |
 | Still | 16,384 | The background that most pictures share, RGB565, row by row |
 | Table | 4 for each picture, and 4 more | Where each picture starts after the table, and where the last one ends |
-| Pictures | | Rows from top to bottom. Each has its number, how many background dots differ, how many decoration dots there are, and then those dots: column and colour (3 bytes), from left to right |
+| Pictures | | Rows from top to bottom. Each has its number, the lengths of three lists (4 bytes together), and then the lists: background dots that differ from the still, decoration dots, and the dots that need another colour when the background is left out. A dot is its column and colour (3 bytes), from left to right |
 
 The wall draws dots of the background dimmed next to the page and hides them under it. It leaves out a decoration dot on
 the page or next to it. In a page with a theme, the colour `0` means "nothing here" and `1` means black.

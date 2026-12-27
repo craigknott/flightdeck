@@ -11,6 +11,7 @@ struct PowerCut {};
 
 extern long operations, erases, cutAt, failAt;
 extern bool missing;
+extern esp_partition_t place;
 
 void open(const std::string& path);
 const esp_partition_t* partition();

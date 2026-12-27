@@ -170,6 +170,7 @@ describe('a theme that a wall keeps', () => {
       for (let step = 1; step < 40; step += 1) {
         hub.report(hello.id ?? id, { ...quiet, films: [snow.id] });
         if (step === 20) hub.showCard({ ...clockCard(), wears: film ? 'theme' : 'none' });
+        if (step === 22 && film) hub.showCard({ ...clockCard(), wears: 'decoration' });
         if (step === 25) hub.showCard(null);
         if (step === 30) hub.setFilm(film && hearts);
         if (film) hub.showPage({ picture: plainPicture(99), wears: 'theme' });

@@ -390,9 +390,11 @@ static void carryFilm(uint32_t now, uint8_t* buf, size_t room) {
     char path[SIGNED_MOST];
     long length = -1;
     snprintf(path, sizeof path, "/film?id=%06x&f=%08x", wallId(), (unsigned)filmId(feed.filmHash));
-    if (!sign(path, sizeof path) || netOpen(carrier, serving, path, 1500, &length) != 200 || length != (long)feed.filmSize || !allowance.take() || !shelfBegin(feed.filmHash, feed.filmSize, lastWorn)) {
+    int code = sign(path, sizeof path) ? netOpen(carrier, serving, path, 1500, &length) : -1;
+    if (code != 200 || length != (long)feed.filmSize || !allowance.take() || !shelfBegin(feed.filmHash, feed.filmSize, lastWorn)) {
       carrier.stop();
       failedLoad(now);
+      if (code == 404) feed.filmSize = 0;
       return;
     }
     carrying = true;
@@ -413,8 +415,8 @@ static void carryFilm(uint32_t now, uint8_t* buf, size_t room) {
   if (!shelfAdd(buf, n)) { failedLoad(now); return; }
   if (carried < feed.filmSize) return;
   stopCarrying();
-  if (shelfEnd()) feed.filmSize = 0;
-  else lastLoad = now ? now : 1;
+  if (shelfEnd() == DAMAGED) lastLoad = now ? now : 1;
+  else feed.filmSize = 0;
 }
 
 static void runLive() {

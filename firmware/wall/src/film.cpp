@@ -17,11 +17,11 @@ static bool rising(const uint8_t* dots, int count) {
 
 static bool readsWell(const uint8_t* at, const uint8_t* end) {
   for (int last = -1; at < end;) {
-    if (end - at < 3) return false;
-    int y = at[0], back = at[1], front = at[2];
-    size_t size = 3 + 3 * (back + front);
-    if (y >= H || y <= last || back > W || front > W || !(back + front) || (size_t)(end - at) < size) return false;
-    if (!rising(at + 3, back) || !rising(at + 3 + back * 3, front)) return false;
+    if (end - at < 4) return false;
+    int y = at[0], back = at[1], front = at[2], dim = at[3], all = back + front + dim;
+    size_t size = 4 + 3 * all;
+    if (y >= H || y <= last || back > W || front > W || dim > W || !all || (size_t)(end - at) < size) return false;
+    if (!rising(at + 4, back) || !rising(at + 4 + back * 3, front) || !rising(at + 4 + (back + front) * 3, dim)) return false;
     last = y;
     at += size;
   }
@@ -73,23 +73,26 @@ const uint16_t* Dress::row(int y) {
   else rows[2][0] = rows[2][1] = 0;
   const uint8_t* still = film->body + STILL_AT + (size_t)y * W * 2;
   for (int x = 0; x < W; x++) line[x] = bare ? 0 : u16(still + x * 2);
-  const uint8_t* front = nullptr;
-  int fronts = 0;
+  const uint8_t *front = nullptr, *dim = nullptr;
+  int fronts = 0, dims = 0;
   if (next < end && next[0] == y) {
     int backs = next[1];
     fronts = next[2];
-    const uint8_t* back = next + 3;
+    dims = bare ? next[3] : 0;
+    const uint8_t* back = next + 4;
     front = back + backs * 3;
-    next = front + fronts * 3;
+    dim = front + fronts * 3;
+    next = dim + next[3] * 3;
     if (!bare) for (int i = 0; i < backs; i++) line[back[i * 3]] = u16(back + i * 3 + 1);
   }
   uint64_t low = rows[0][0] | rows[1][0] | rows[2][0], high = rows[0][1] | rows[1][1] | rows[2][1];
   uint64_t near[2] = {low | low << 1 | low >> 1 | high << 63, high | high << 1 | high >> 1 | low >> 63};
   const uint16_t* page = under->px[y];
   for (int x = 0; x < W; x++) if (near[x >> 6] >> (x & 63) & 1) line[x] = page[x] ? page[x] == 1 ? 0 : page[x] : shaded(line[x]);
-  for (int i = 0; i < fronts; i++) {
-    int x = front[i * 3];
-    if (!(near[x >> 6] >> (x & 63) & 1)) line[x] = u16(front + i * 3 + 1);
+  for (int i = 0; i < fronts + dims; i++) {
+    const uint8_t* dot = i < fronts ? front + i * 3 : dim + (i - fronts) * 3;
+    int x = dot[0];
+    if (!(near[x >> 6] >> (x & 63) & 1)) line[x] = u16(dot + 1);
   }
   return line;
 }

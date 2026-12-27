@@ -58,7 +58,7 @@ export function filmBody(still: Uint8Array, frames: readonly Uint8Array[], rate 
 }
 
 export function tinyFilm(seed: number): Buffer {
-  const row = Buffer.from([seed % 64, 1, 2, 5, seed, 0, 6, 0, seed, 127, seed, seed]);
+  const row = Buffer.from([seed % 64, 1, 2, 1, 5, seed, 0, 6, 0, seed, 127, seed, seed, 9, seed, 1]);
   return filmBody(Buffer.alloc(pictureBytes, seed), [Buffer.alloc(0), row, row]);
 }
 
@@ -69,6 +69,7 @@ export function liveFilm(seed: number, count: number): Film {
       y,
       1,
       1,
+      0,
       (frame * 3 + y) % 128,
       seed,
       frame,
@@ -86,6 +87,7 @@ export function bigFilm(seed: number): Film {
     y,
     1,
     2,
+    0,
     y,
     seed,
     frame & 255,
@@ -96,7 +98,7 @@ export function bigFilm(seed: number): Film {
     frame >> 2,
     seed,
   ];
-  const frames = Array.from({ length: 940 }, (_, frame) =>
+  const frames = Array.from({ length: 880 }, (_, frame) =>
     Buffer.from(Array.from({ length: 64 }, (_row, y) => row(y, frame)).flat()),
   );
   return filmOf(filmBody(Buffer.alloc(pictureBytes, seed), frames));

@@ -50,7 +50,7 @@ beforeAll(() => {
 }, 60_000);
 afterAll(() => bench.close());
 
-function shoot(theme: string, screen: string, brightness = 70) {
+function shoot(theme: string, screens: readonly string[], display: Record<string, unknown> = {}) {
   const engine = new Engine({
     library: {
       plugins: [holidays, pages].map((plugin) => ({ plugin, folder: plugin.id, builtIn: true })),
@@ -68,31 +68,46 @@ function shoot(theme: string, screen: string, brightness = 70) {
   engine.on('page', (value) => {
     page = value;
   });
-  engine.setAudience({ pictures: false, cards: false, films: { worn: true } });
+  engine.setAudience({ pictures: true, cards: false, films: { worn: true } });
   engine.configure({
     settings: settings.parse({
       place: { latitude: 41.88, longitude: -87.63, timezone: 'America/Chicago' },
-      display: { theme: `holidays/${theme}`, transition: 'none', brightness },
+      display: { theme: `holidays/${theme}`, transition: 'none', brightness: 70, ...display },
       plugins: {
         holidays: { on: true, config: { intensity: 'festive' } },
         pages: { on: true, config: {} },
       },
-      playlist: [{ id: 'page', screen: `pages/${screen}` }],
+      playlist: screens.map((screen) => ({ id: screen, screen: `pages/${screen}` })),
     }),
     secrets: {},
     held: {},
   });
   engine.tick();
   engine.shoot(Number.POSITIVE_INFINITY);
-  const live = (t: number) =>
-    Buffer.from(engine.preview({ screen: `pages/${screen}`, theme: `holidays/${theme}`, t }));
-  return { film: film as Film | null, page, live };
+  if (!film) throw new Error(`The theme ${theme} is not kept by the wall.`);
+  const at = (frame: number) => {
+    const picture = engine.tick(now + firstSecond * 1000 + (frame * 1000) / filmRate);
+    if (!picture || !page) throw new Error('The engine drew no page.');
+    return { live: Buffer.from(picture), page };
+  };
+  return { film: film as Film, at };
 }
 
-const on = (page: PlainPage | undefined, frames: readonly number[]): Drawing[] =>
-  frames.map((frame) => ({ page: page?.picture ?? Buffer.alloc(0), frame }));
+type Shot = ReturnType<typeof shoot>;
 
-const channels = (value: number) => [value >> 11, (value >> 6) & 31, value & 31];
+function onWall({ film, at }: Shot, frames: readonly number[]) {
+  const seen = frames.map((frame) => ({ frame, ...at(frame) }));
+  const drawings = seen.map(({ frame, page }): Drawing => {
+    expect(page.wears).not.toBe('none');
+    return { page: page.picture, frame, bare: page.wears === 'decoration' };
+  });
+  return bench.draw(film, drawings).map((drawn, index) => {
+    const live = seen[index]?.live ?? Buffer.alloc(pictureBytes);
+    return { drawn, live, strange: strangeDots(drawn, live) };
+  });
+}
+
+const channels = (value: number) => [value >> 11, (value >> 5) & 63, value & 31];
 
 function strangeDots(one: Buffer, two: Buffer): number {
   let count = 0;
@@ -104,45 +119,39 @@ function strangeDots(one: Buffer, two: Buffer): number {
 }
 
 describe('a theme that the wall keeps', () => {
-  it.each(themes)('looks like the pictures that the server draws: %s', (theme) => {
-    const frames = [0, 7, 50, 133, 200, 291, filmFrames - filmRate - 1];
-    const empty = shoot(theme, 'empty');
-    const { film } = empty;
-    if (!film || !empty.page) throw new Error(`The theme ${theme} is not kept by the wall.`);
-    expect(film.body.length).toBeLessThanOrEqual(filmRoom / 2);
-    bench.draw(film, on(empty.page, frames)).forEach((drawn, index) => {
-      expect(drawn.equals(empty.live(firstSecond + (frames[index] ?? 0) / filmRate))).toBe(true);
-    });
-    const full = shoot(theme, 'full');
-    expect(full.film?.id).toBe(film.id);
-    expect(full.page?.wears).toBe('theme');
-    bench.draw(film, on(full.page, frames)).forEach((drawn, index) => {
-      const live = full.live(firstSecond + (frames[index] ?? 0) / filmRate);
-      expect(strangeDots(drawn, live)).toBeLessThanOrEqual(dots / 100);
-    });
+  const frames = [0, 7, 50, 133, 200, 291, filmFrames - filmRate - 1];
+
+  it.each(themes.flatMap((theme) => [70, 10].map((brightness) => [theme, brightness] as const)))(
+    'looks like the pictures that the server draws: %s at brightness %i',
+    (theme, brightness) => {
+      const empty = shoot(theme, ['empty'], { brightness });
+      expect(empty.film.body.length).toBeLessThanOrEqual(filmRoom / 2);
+      for (const { drawn, live } of onWall(empty, frames)) expect(drawn.equals(live)).toBe(true);
+      const full = shoot(theme, ['full'], { brightness });
+      expect(full.film.id).toBe(empty.film.id);
+      for (const { strange } of onWall(full, frames)) expect(strange).toBeLessThanOrEqual(dots / 100);
+    },
+  );
+
+  it('stays close to them while one page fades into the next', () => {
+    const fading = shoot('christmas', ['full', 'empty'], { transition: 'auto', seconds: firstSecond });
+    const seen = onWall(fading, [...Array(filmRate).keys()]);
+    const strange = seen.map((each) => each.strange);
+    expect(new Set(seen.map(({ live }) => live.toString('latin1'))).size).toBe(filmRate);
+    expect(Math.max(...strange)).toBeLessThanOrEqual(dots / 10);
+    expect(Math.max(...strange.slice(-filmRate / 2))).toBeLessThanOrEqual(dots / 100);
   });
 
   it('starts over without a jump', () => {
-    const { film, page } = shoot('christmas', 'empty');
-    if (!film || !page) throw new Error('Christmas is not kept by the wall.');
-    const all = bench.draw(film, on(page, [...Array(filmFrames).keys()]));
+    const { film, at } = shoot('christmas', ['empty']);
+    const { page } = at(0);
+    const all = bench.draw(
+      film,
+      Array.from({ length: filmFrames }, (_, frame) => ({ page: page.picture, frame })),
+    );
     const steps = all.map((drawn, index) => strangeDots(drawn, all[(index + 1) % filmFrames] ?? drawn));
     const usual = Math.max(...steps.slice(0, filmFrames - filmRate - 1));
     expect(Math.max(...steps.slice(filmFrames - filmRate - 1))).toBeLessThanOrEqual(usual * 1.25);
-  });
-
-  it('leaves out its background when the display is dim', () => {
-    const { film, page } = shoot('christmas', 'empty', 10);
-    if (!film || !page) throw new Error('Christmas is not kept by the wall.');
-    expect(page.wears).toBe('decoration');
-    const [dim, bright] = bench.draw(
-      film,
-      [true, false].map((bare) => ({ page: page.picture, frame: 5, bare })),
-    );
-    const lit = (picture: Buffer = Buffer.alloc(0)) =>
-      Array.from({ length: dots }, (_, dot) => picture.readUInt16LE(dot * 2)).filter(Boolean).length;
-    expect(lit(dim)).toBeGreaterThan(20);
-    expect(lit(dim)).toBeLessThan(lit(bright) / 2);
   });
 });
 
@@ -180,18 +189,20 @@ describe('a film that is broken', () => {
       'more frames than it has': changed(2, 4),
       'fewer frames than it has': changed(2, 2),
       'a first frame that starts late': changed(table, 1),
-      'a frame that starts after its end': changed(table + 4, 13),
-      'an end behind the film': changed(table + 12, 25),
+      'a frame that starts after its end': changed(table + 4, 17),
+      'an end behind the film': changed(table + 12, 33),
       'a row below the wall': changed(dotsAt, 64),
       'a row without dots': Buffer.concat([
         good.subarray(0, table + 12),
-        Buffer.from([27, 0, 0, 0]),
+        Buffer.from([36, 0, 0, 0]),
         good.subarray(dotsAt),
-        Buffer.from([20, 0, 0]),
+        Buffer.from([20, 0, 0, 0]),
       ]),
       'too many dots': changed(dotsAt + 1, 129),
-      'a dot beside the wall': changed(dotsAt + 3, 128),
-      'dots out of order': changed(dotsAt + 9, 6),
+      'too many dots for a dim display': changed(dotsAt + 3, 129),
+      'a dot beside the wall': changed(dotsAt + 4, 128),
+      'a dot beside the wall on a dim display': changed(dotsAt + 13, 128),
+      'dots out of order': changed(dotsAt + 10, 6),
       'a missing last byte': good.subarray(0, -1),
       'one byte too many': Buffer.concat([good, Buffer.alloc(1)]),
     };
@@ -235,6 +246,15 @@ describe('the place for themes in the flash', () => {
   ])('holds only whole themes when %s at any moment of a load', (_when, job) => {
     const { status, stdout, stderr } = bench.run([job, ...files()]);
     expect(`${stdout.toString()}${stderr.toString()}`).toBe(`${steps}\n${steps}\n`);
+    expect(status).toBe(0);
+  });
+
+  it.each([
+    ['takes no film that is bigger than its shelf, whatever a label says', 'sizes', () => files().slice(1)],
+    ['is used only when all of it is there and readable', 'places', () => []],
+  ])('%s', (_what, job, names) => {
+    const { status, stdout, stderr } = bench.run([job, ...names()]);
+    expect(`${stdout.toString()}${stderr.toString()}`).toBe('');
     expect(status).toBe(0);
   });
 });

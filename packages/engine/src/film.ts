@@ -12,6 +12,7 @@ const firstSecond = 10;
 const [columns, rows] = [128, 64];
 const dots = columns * rows;
 const tooBig = `is too big to keep on a wall.`;
+const minutes = [0, 7, 15, 22, 30, 37, 45, 52, 59];
 
 export type Wears = 'none' | 'theme' | 'decoration';
 
@@ -22,22 +23,32 @@ export interface Film {
 }
 
 export interface Scenery {
-  readonly paint: (t: number, minute?: number) => { readonly behind: Bitmap; readonly dressed: Bitmap };
-  readonly decorate: (t: number, content?: Bitmap) => Bitmap | undefined;
+  readonly paint: (t: number, minute?: number) => Sight;
+  readonly decorate: (t: number, content?: Bitmap, minute?: number) => Bitmap | undefined;
 }
 
-interface Frame {
-  readonly behind: Uint16Array;
-  readonly dressed: Uint16Array;
+export interface Sight {
+  readonly behind: Bitmap;
+  readonly dressed: Bitmap;
+  readonly bare: Bitmap;
 }
+
+type Values = Uint8Array | Uint8ClampedArray;
+type Frame = Readonly<Record<keyof Sight, Uint16Array>>;
 
 const words = (picture: Bitmap): Uint16Array => new Uint16Array(toRgb565(picture).buffer);
 
-const same = (one: Uint16Array, two: Uint16Array): boolean =>
-  one.every((value, index) => value === two[index]);
+const frameOf = ({ behind, dressed, bare }: Sight): Frame => ({
+  behind: words(behind),
+  dressed: words(dressed),
+  bare: words(bare),
+});
 
-export function addedBy(content: Bitmap, scenery: Scenery, t: number): Bitmap | undefined {
-  const [with_, without] = [scenery.decorate(t, content), scenery.decorate(t)];
+const same = (one: Values, two: Values): boolean =>
+  one.length === two.length && Array.prototype.every.call(one, (value, index) => value === two[index]);
+
+export function addedBy(content: Bitmap, scenery: Scenery, t: number, minute?: number): Bitmap | undefined {
+  const [with_, without] = [scenery.decorate(t, content, minute), scenery.decorate(t, undefined, minute)];
   if (!with_ || !without) return undefined;
   const mask = maskOf(content);
   const added = bitmap(content.width, content.height);
@@ -76,25 +87,31 @@ function lettering(): Bitmap {
   return canvas.bitmap;
 }
 
-const placesOf = (added: Bitmap | undefined): string =>
-  added
-    ? Array.from({ length: dots }, (_, dot) => ((added.pixels[dot * 4 + 3] ?? 0) > 0 ? '1' : '0')).join('')
-    : '';
+function* differs(count: number, look: (index: number) => Values): Generator<undefined, boolean> {
+  const first = look(0);
+  yield;
+  for (let index = 1; index < count; index += 1) {
+    const isSame = same(first, look(index));
+    yield;
+    if (!isSame) return true;
+  }
+  return false;
+}
 
 function* trouble(scenery: Scenery): Generator<undefined, string | undefined> {
-  for (const t of [firstSecond + 1.5, firstSecond + 17.25]) {
-    const [early, late] = [scenery.paint(t, 0), scenery.paint(t, 59)];
-    yield;
-    if (!same(words(early.dressed), words(late.dressed))) return 'changes with the minute.';
-  }
   const page = lettering();
-  let first: string | undefined;
-  for (let part = 0; part < 6; part += 1) {
-    const places = placesOf(addedBy(page, scenery, firstSecond + part * 4.6));
-    yield;
-    if (first !== undefined && places !== first) return 'moves around the letters of a page.';
-    first = places;
+  const onLetters = (t: number, minute?: number) =>
+    addedBy(page, scenery, t, minute)?.pixels ?? new Uint8Array();
+  const hourly = (index: number) => minutes[index];
+  for (const t of [firstSecond + 1.5, firstSecond + 17.25]) {
+    const looks = [
+      (index: number) => scenery.paint(t, hourly(index)).dressed.pixels,
+      (index: number) => onLetters(t, hourly(index)),
+    ];
+    for (const look of looks) if (yield* differs(minutes.length, look)) return 'changes with the minute.';
   }
+  if (yield* differs(6, (part) => onLetters(firstSecond + part * 4.6)))
+    return 'moves around the letters of a page.';
   return undefined;
 }
 
@@ -115,17 +132,15 @@ function* framesOf(scenery: Scenery): Generator<undefined, Frame[]> {
   const frames: Frame[] = [];
   for (let index = 0; index < filmFrames; index += 1) {
     const t = firstSecond + index / filmRate;
-    const { behind, dressed } = scenery.paint(t);
-    const frame = { behind: words(behind), dressed: words(dressed) };
+    const frame = frameOf(scenery.paint(t));
     const step = index - (filmFrames - seam);
     if (step >= 0) {
       yield;
-      const before = scenery.paint(t - filmFrames / filmRate);
-      const [early, earlyDressed] = [words(before.behind), words(before.dressed)];
+      const before = frameOf(scenery.paint(t - filmFrames / filmRate));
       for (let dot = 0; dot < dots; dot += 1) {
         if (turnOf(dot) > step) continue;
-        frame.behind[dot] = early[dot] ?? 0;
-        frame.dressed[dot] = earlyDressed[dot] ?? 0;
+        for (const layer of ['behind', 'dressed', 'bare'] as const)
+          frame[layer][dot] = before[layer][dot] ?? 0;
       }
     }
     frames.push(frame);
@@ -147,18 +162,20 @@ function* stillOf(frames: readonly Frame[]): Generator<undefined, Uint16Array> {
   return still;
 }
 
-function packFrame({ behind, dressed }: Frame, still: Uint16Array): number[] {
+function packFrame({ behind, dressed, bare }: Frame, still: Uint16Array): number[] {
   const packed: number[] = [];
   for (let row = 0; row < rows; row += 1) {
-    const [back, front]: [number[], number[]] = [[], []];
+    const [back, front, dim]: [number[], number[], number[]] = [[], [], []];
     for (let column = 0; column < columns; column += 1) {
       const dot = row * columns + column;
-      const [under, over] = [behind[dot] ?? 0, dressed[dot] ?? 0];
+      const [under, over, alone] = [behind[dot] ?? 0, dressed[dot] ?? 0, bare[dot] ?? 0];
       if (under !== still[dot]) back.push(column, under & 255, under >> 8);
       if (over !== under) front.push(column, over & 255, over >> 8);
+      if (alone !== (over === under ? 0 : over)) dim.push(column, alone & 255, alone >> 8);
     }
-    if (back.length + front.length > 0)
-      packed.push(row, back.length / 3, front.length / 3, ...back, ...front);
+    const parts = [back, front, dim];
+    if (parts.some(({ length }) => length > 0))
+      packed.push(row, ...parts.map(({ length }) => length / 3), ...parts.flat());
   }
   return packed;
 }

@@ -313,7 +313,10 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     known.seen = this.now();
     const before = this.wearing(known);
     known.films = report.films ?? known.films;
-    if (this.wearing(known) !== before) this.present(known);
+    if (this.wearing(known) !== before) {
+      this.present(known);
+      this.nameFilm(known);
+    }
     this.changed();
   }
 
@@ -347,12 +350,15 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   }
 
   showCard(card: WallCard | null): void {
+    const before = this.card;
     this.card = card ? cardMessage(card) : undefined;
+    const isSame = before !== undefined && this.card !== undefined && Buffer.compare(before, this.card) === 0;
     this.cardWears = card?.wears ?? 'none';
     this.picture = undefined;
     this.page = undefined;
     for (const known of this.known.values()) {
-      if (known.approved && this.draws(known)) this.playCard(known);
+      if (!known.approved || !this.draws(known)) continue;
+      if (!isSame || this.stores(known)) this.playCard(known);
     }
   }
 
@@ -368,8 +374,15 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
 
   filmFor(id: string, film: string): Uint8Array | undefined {
     const known = this.known.get(id);
-    if (!known?.link || !this.stores(known) || this.film?.id !== film) return undefined;
+    if (!known?.link || !known.approved || !this.stores(known) || this.film?.id !== film) return undefined;
     return this.film.body;
+  }
+
+  get isStarved(): boolean {
+    return [...this.known.values()].some((known) => {
+      if (!known.approved || !known.link || (this.card && this.draws(known))) return false;
+      return (this.wearing(known) ? this.page : this.picture) === undefined;
+    });
   }
 
   get audience(): Audience {

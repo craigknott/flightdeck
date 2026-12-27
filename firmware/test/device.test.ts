@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, type RequestListener, type Server } from 'node:http';
+import { createServer, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { type AddressInfo, connect, createServer as createPlainServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +15,7 @@ import { buildReply, parseQuery } from '../../packages/server/src/mdns.ts';
 import { createWallServer } from '../../packages/server/src/wall-server.ts';
 import {
   cardMessage,
+  filmMessage,
   keyMessage,
   lightMessage,
   offerMessage,
@@ -620,6 +621,81 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
     });
 
+    it('goes back to a theme that it dropped a moment before the server asked for it again', async () => {
+      paired(home, home.address);
+      const set = wear(home);
+      const [one, two, three] = [liveFilm(1, 30), liveFilm(2, 30), bigFilm(3)];
+      const wall = await boot(true);
+      const stores = async (film: Film) => {
+        set(film);
+        for (let waited = 0; first(home)?.theme !== 'stored' && waited < 200; waited += 1)
+          await pass(wall, 100, 50);
+      };
+      await stores(one);
+      await stores(two);
+      set(three);
+      while (films().length < 3) await pass(wall, 50, 50);
+      set(one);
+      expect(first(home)).toMatchObject({ theme: 'stored' });
+      await load(wall);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'streamed' });
+      expect(wall.state.panel).toBe(sum(green));
+      await load(wall, 61 * minute);
+      expect(films()).toHaveLength(4);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+      expect(looks(one).has(wall.state.panel)).toBe(true);
+    });
+
+    it('goes on with a load when the server names the same theme again', async () => {
+      paired(home, home.address);
+      const set = wear(home);
+      const film = bigFilm(7);
+      set(film);
+      const wall = await boot(true);
+      await start(wall);
+      set(null);
+      set(film);
+      await load(wall, 30 * second);
+      expect(films()).toHaveLength(1);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+    });
+
+    it('takes no theme from a server that did not prove the key', async () => {
+      const film = liveFilm(4, 10);
+      const said = [lightMessage(100), filmMessage(film), pictureMessage(undefined, red) ?? Buffer.alloc(0)];
+      const fake = await listen((request, response) => {
+        response.useChunkedEncodingByDefault = false;
+        const isFilm = request.url?.startsWith('/film') === true;
+        response.writeHead(200, isFilm ? { 'Content-Length': String(film.body.length) } : {});
+        if (isFilm) response.end(film.body);
+        else response.write(Buffer.concat(said));
+      });
+      keep(program(), state, { ssid: 'home', tower: fake.address });
+      const wall = await boot(true);
+      await pass(wall, 30 * second);
+      expect(wall.shown.map((each) => each.sum)).toContain(sum(red));
+      expect(wires.paths(fake.port).filter((path) => path.startsWith('/film'))).toEqual([]);
+      expect(kept()).toHaveLength(0);
+    });
+
+    it('asks only once for a theme that the server does not have any more', async () => {
+      paired(home, home.address);
+      const set = wear(home);
+      const film = liveFilm(1, 30);
+      const wall = await boot(true);
+      await pass(wall, second);
+      set(film);
+      const missing = vi.spyOn(home.hub, 'filmFor').mockReturnValue(undefined);
+      await pass(wall, 5 * minute);
+      expect(films()).toEqual(['/film 404']);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'streamed' });
+      missing.mockRestore();
+      set(null);
+      set(film);
+      await load(wall);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+    });
+
     it('does not keep a theme that is not the one it was told about, or that it cannot read', async () => {
       paired(home, home.address);
       const set = wear(home);
@@ -634,6 +710,8 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
         expect(wall.state.panel).toBe(sum(green));
       }
       expect(films()).toHaveLength(2);
+      await pass(wall, 3 * 60 * minute, 4 * second);
+      expect(films()).toHaveLength(2);
       set(other);
       await pass(wall, 10 * second);
       expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
@@ -642,14 +720,16 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       expect(streams().at(-1)?.target).toContain(`&film=${other.id}&n=`);
     });
 
-    it('tries again when the server stops in the middle of a theme', async () => {
+    it.each([
+      ['stops', (response: ServerResponse) => () => response.destroy()],
+      ['goes quiet', () => undefined],
+    ])('tries again when the server %s in the middle of a theme', async (_what, after) => {
       const server = createWallServer({ hub: home.hub, firmware: home.firmware });
       let breaks = 1;
       server.prependListener('request', (request, response) => {
         if (request.url?.startsWith('/film') !== true || breaks === 0) return;
         breaks -= 1;
-        const half = (bytes: Uint8Array) =>
-          response.write(bytes.subarray(0, 300_000), () => response.destroy());
+        const half = (bytes: Uint8Array) => response.write(bytes.subarray(0, 300_000), after(response));
         Object.assign(response, { end: half });
       });
       paired(home, (await open(server)).address);

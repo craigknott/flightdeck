@@ -30,6 +30,7 @@ import { applyRules, type DisplayState } from './rules.ts';
 import type { Settings } from './settings.ts';
 import {
   type Audience,
+  type Backdrop,
   type PlainPage,
   Show,
   type ShowContext,
@@ -148,11 +149,12 @@ export interface PreviewRequest {
 
 interface Filming {
   readonly look: string;
-  readonly hour: string;
+  readonly hour: number;
   readonly spec: ThemeSpec;
   maker: ReturnType<typeof makeFilm> | undefined;
 }
 
+const noCard = 'none';
 const stateGap = 250;
 const complaintGap = 60_000;
 const roughDigits = 100;
@@ -309,12 +311,7 @@ export class Engine extends EventEmitter<EngineEvents> {
   }
 
   shoot(until: number, now = this.clock()): void {
-    if (!this.show) return;
-    const backdrop = this.show.backdrop(this.display, now);
-    if (this.filming?.look !== backdrop?.look || this.filming?.spec !== backdrop?.spec) {
-      this.filming = undefined;
-      this.keepFilm(null);
-    }
+    const backdrop = this.show && this.backdrop(this.show, now);
     if (!backdrop || !this.audience.films) return;
     const { look, hour, spec, name, scenery } = backdrop;
     if (this.filming?.hour !== hour) this.filming = { look, hour, spec, maker: makeFilm(scenery) };
@@ -338,10 +335,29 @@ export class Engine extends EventEmitter<EngineEvents> {
     }
   }
 
+  private backdrop(show: Show, now: number): Backdrop | undefined {
+    const backdrop = show.backdrop(this.display, now);
+    const isSame = this.filming?.look === backdrop?.look && this.filming?.spec === backdrop?.spec;
+    if (!isSame || this.film === undefined) {
+      this.filming = undefined;
+      this.keepFilm(null);
+    }
+    return backdrop;
+  }
+
   private keepFilm(film: Film | null): void {
     if (this.film !== undefined && this.film?.id === film?.id) return;
     this.film = film;
+    if (!film) {
+      this.last = this.lastPage = undefined;
+      if (this.lastCard !== noCard) this.lastCard = undefined;
+    }
     this.emit('film', film);
+  }
+
+  private reached(audience: Audience): Audience {
+    if (this.film || !audience.films?.worn) return audience;
+    return { cards: true, pictures: audience.pictures, films: { worn: false } };
   }
 
   picture(): Uint8Array {
@@ -354,9 +370,10 @@ export class Engine extends EventEmitter<EngineEvents> {
     const { show, configuration, format } = this;
     if (!show || !configuration || !format) throw new Error('Configure the engine before it runs.');
     if (now - this.rulesAt >= 1000 || now < this.rulesAt) this.applyRules(now);
+    this.backdrop(show, now);
     const before = show.showing;
     this.watch.idle();
-    const shown = show.tick(now, this.display, audience);
+    const shown = show.tick(now, this.display, this.reached(audience));
     const after = show.showing;
     if (before.screen !== after.screen || before.item !== after.item || before.began !== after.began)
       this.changed();
@@ -486,7 +503,7 @@ export class Engine extends EventEmitter<EngineEvents> {
   }
 
   private send({ picture, page, card }: Shown): Uint8Array | undefined {
-    const key = JSON.stringify(card ?? null);
+    const key = card ? JSON.stringify(card) : noCard;
     if (key !== this.lastCard) {
       this.lastCard = key;
       this.last = undefined;

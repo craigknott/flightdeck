@@ -10,7 +10,7 @@ long operations = 0, erases = 0, cutAt = 0, failAt = 0;
 bool missing = false;
 
 static std::string file;
-static esp_partition_t place = {nullptr, ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, 0x670000, BYTES, "spiffs", false};
+esp_partition_t place = {nullptr, ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, 0x670000, BYTES, "spiffs", false};
 
 static std::vector<uint8_t>& all() {
   static std::vector<uint8_t> kept(BYTES, 0xFF);

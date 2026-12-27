@@ -21,6 +21,7 @@ export interface Seen {
   readonly credits: number;
   readonly asked: string;
   readonly films: string;
+  readonly fetched: number;
   readonly frame: number;
   readonly card: {
     readonly kind: number;
