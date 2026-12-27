@@ -169,4 +169,4 @@ it('themes made up at random look on every page as the server draws them, if a w
   );
   expect(strange).toEqual([]);
   expect(kept.length).toBeGreaterThan(5);
-});
+}, 120_000);

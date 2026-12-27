@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { Bitmap } from '@flightdeck/canvas';
 import {
   addedBy,
   columns,
@@ -19,7 +20,10 @@ const version = 1;
 const seam = filmRate;
 const dots = columns * rows;
 const tooBig = `is too big to keep on a wall.`;
-const minutes = Array.from({ length: 60 }, (_, minute) => minute);
+const minutes = Array.from({ length: 60 }, (_, minute) => {
+  const [second, tenth] = [(minute * 37) % 60, (minute * 7) % 10];
+  return minute + (second + tenth / 10) / 60;
+});
 
 export type Wears = 'none' | 'theme' | 'decoration';
 
@@ -29,15 +33,18 @@ export interface Film {
   readonly body: Uint8Array;
 }
 
-type Values = Uint8Array | Uint8ClampedArray;
-const same = (one: Values, two: Values): boolean =>
-  one.length === two.length && Array.prototype.every.call(one, (value, index) => value === two[index]);
+type Look = readonly (Bitmap | undefined)[];
+const isSameLook = (one: Look, two: Look): boolean =>
+  one.every((picture, index) => {
+    const other = two[index]?.pixels;
+    return picture ? picture.pixels.every((value, at) => value === other?.[at]) : !other;
+  });
 
-function* differs(count: number, look: (index: number) => Values): Generator<undefined, boolean> {
+function* differs(count: number, look: (index: number) => Look): Generator<undefined, boolean> {
   const first = look(0);
   yield;
   for (let index = 1; index < count; index += 1) {
-    const isSame = same(first, look(index));
+    const isSame = isSameLook(first, look(index));
     yield;
     if (!isSame) return true;
   }
@@ -46,17 +53,18 @@ function* differs(count: number, look: (index: number) => Values): Generator<und
 
 function* trouble(scenery: Scenery): Generator<undefined, string | undefined> {
   const page = lettering();
-  const onLetters = (t: number, minute?: number) =>
-    addedBy(page, scenery, t, minute)?.pixels ?? new Uint8Array();
   for (const [t, some] of [
     [firstSecond + 1.5, minutes],
-    [firstSecond + 17.25, minutes.filter((minute) => minute % 7 === 0)],
+    [firstSecond + 17.25, minutes.filter((_, minute) => minute % 7 === 0)],
   ] as const) {
     const looks = [
-      (index: number) => scenery.paint(t, some[index]).dressed.pixels,
-      (index: number) => onLetters(t, some[index]),
+      (index: number) => {
+        const { behind, dressed, bare } = scenery.paint(t, some[index]);
+        return [behind, dressed, bare];
+      },
+      (index: number) => [addedBy(page, scenery, t, some[index])],
     ];
-    for (const look of looks) if (yield* differs(some.length, look)) return 'changes with the minute.';
+    for (const look of looks) if (yield* differs(some.length, look)) return 'changes within the hour.';
   }
   if (!(yield* fits(scenery))) return 'would look different around the letters of a page.';
   return undefined;

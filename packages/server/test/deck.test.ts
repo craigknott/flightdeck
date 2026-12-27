@@ -234,7 +234,7 @@ describe('cards in a running server', () => {
     await first.close();
 
     const feed = await wall.open(`${caps}&film=`);
-    await feed.until(() => feed.of('N').length === 1, 10_000);
+    await feed.until(() => feed.of('N').length === 1, 60_000);
     const film = feed.of('N')[0]?.toString('hex', 0, 4) ?? '';
     const pictures = feed.of('F').length;
     await feed.until(() => feed.of('F').length > pictures + 1);
@@ -267,7 +267,7 @@ describe('cards in a running server', () => {
           ?.every((value) => value === 0) === true,
     );
     await feed.close();
-  });
+  }, 90_000);
 
   it('streams everything when cards are turned off', async () => {
     await start({ streamOnly: true });

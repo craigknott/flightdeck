@@ -1,6 +1,6 @@
 import { type Bitmap, bitmap, Canvas, toRgb565 } from '@flightdeck/canvas';
 import type { Mask } from '@flightdeck/sdk';
-import { compose, isNear, type Layers, maskOf } from './compositor.ts';
+import { compose, type Layers, maskOf, nearTo } from './compositor.ts';
 
 export interface Scenery {
   readonly strength: number;
@@ -39,6 +39,7 @@ export function addedBy(content: Bitmap, scenery: Scenery, t: number, minute?: n
   const [with_, without] = [scenery.decorate(t, content, minute), scenery.decorate(t, undefined, minute)];
   if (!with_ || !without) return undefined;
   const mask = maskOf(content);
+  const near = nearTo(mask);
   const added = bitmap(content.width, content.height);
   let count = 0;
   for (let dot = 0; dot < content.width * content.height; dot += 1) {
@@ -47,7 +48,7 @@ export function addedBy(content: Bitmap, scenery: Scenery, t: number, minute?: n
     const [x, y] = [dot % content.width, Math.floor(dot / content.width)];
     if ((color[3] ?? 0) === 0 || mask.has(x, y)) continue;
     const isInFilm = color.every((value, channel) => value === without.pixels[at + channel]);
-    if (isInFilm && !isNear(mask, x, y)) continue;
+    if (isInFilm && !near[dot]) continue;
     added.pixels.set(color, at);
     count += 1;
   }
@@ -88,7 +89,7 @@ export function wornBy(page: Uint8Array, isDim: boolean): (frame: Frame) => Uint
       return color !== 0 && (color & loose) === 0;
     },
   };
-  const beside = own.map((_, dot) => Number(isNear(letters, dot % columns, Math.floor(dot / columns))));
+  const beside = nearTo(letters);
   return ({ behind, dressed, bare }) =>
     own.map((color, dot) => {
       if (color !== 0) return color === black ? 0 : color;

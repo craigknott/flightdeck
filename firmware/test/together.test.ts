@@ -515,7 +515,7 @@ async function run(seed: number): Promise<{ fault?: string; cards: number }> {
     const isNew = card !== undefined && panel !== before;
     before = panel;
     if (isNew) cards += 1;
-    if (isNew && over(card.until) >= 0) return 'draws a card that had ended';
+    if (isNew && now - Math.max(behind, wasBehind) >= card.until) return 'draws a card that had ended';
     const mayGiveUp =
       seen.busy ||
       last?.busy === true ||

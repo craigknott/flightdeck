@@ -196,7 +196,7 @@ describe('a theme that a wall can keep', () => {
     hourly.engine.shoot(0);
     expect(hourly.films).toHaveLength(4);
     expect(hourly.films.at(-1)).not.toBeNull();
-  });
+  }, 120_000);
 
   it('is given up at once when the theme changes, even while no wall is there', () => {
     const plugins = [word(always), themes({ drift: { background: drift }, still: { decorate: corner } })];
@@ -301,26 +301,39 @@ describe('a theme that a wall can keep', () => {
 
   const halfPast: ThemeSpec['background'] = (canvas, { now }) =>
     void canvas.fill(now.getUTCMinutes() === 30 ? '#ff0000' : '#0000ff');
+  const hasWords = (content: Mask) => Array.from({ length: 128 }, (_, x) => content.has(x, 20)).some(Boolean);
   const lettersBy =
     (pick: (scene: { t: number; now: Date }) => number): ThemeSpec['decorate'] =>
     (canvas, scene) => {
-      if (Array.from({ length: 128 }, (_, x) => scene.content.has(x, 20)).some(Boolean))
-        canvas.pixel(1, 1, pick(scene) % 2 ? '#ff0000' : '#00ff00');
+      if (hasWords(scene.content)) canvas.pixel(1, 1, pick(scene) % 2 ? '#ff0000' : '#00ff00');
     };
 
   it.each<[string, Partial<ThemeSpec>, string]>([
     [
       'follows the minute',
       { background: minutely },
-      'info look: The theme "The drift" changes with the minute.',
+      'info look: The theme "The drift" changes within the hour.',
     ],
-    ['looks different at half past', { background: halfPast }, 'changes with the minute.'],
+    ['looks different at half past', { background: halfPast }, 'changes within the hour.'],
+    [
+      'follows the seconds of the clock',
+      { background: (canvas, { now }) => void canvas.rect(now.getUTCSeconds(), 0, 1, 1, '#ff0000') },
+      'changes within the hour.',
+    ],
+    [
+      'follows the tenths of a second of the clock',
+      {
+        background: (canvas, { now }) =>
+          void canvas.rect(Math.floor(now.getUTCMilliseconds() / 100), 0, 1, 1, '#ff0000'),
+      },
+      'changes within the hour.',
+    ],
     [
       'looks different in one minute of the hour',
       {
         background: (canvas, { now }) => void canvas.fill(now.getUTCMinutes() === 10 ? '#ff0000' : '#0000ff'),
       },
-      'changes with the minute.',
+      'changes within the hour.',
     ],
     [
       'blinks on the letters ten times a second',
@@ -330,12 +343,21 @@ describe('a theme that a wall can keep', () => {
     [
       'colours letters by the minute',
       { decorate: lettersBy(({ now }) => now.getUTCMinutes()) },
-      'changes with the minute.',
+      'changes within the hour.',
     ],
     [
       'blinks on the letters',
       { decorate: lettersBy(({ t }) => Math.floor(t)) },
       'would look different around the letters of a page.',
+    ],
+    [
+      'marks letters in one minute of the hour',
+      {
+        decorate: (canvas, { content, now }) => {
+          if (now.getUTCMinutes() === 10 && hasWords(content)) canvas.pixel(1, 1, '#ff0000');
+        },
+      },
+      'changes within the hour.',
     ],
     ['moves on the letters', { decorate: falling }, 'would look different around the letters of a page.'],
     ...Object.entries<Partial<ThemeSpec>>({
@@ -400,6 +422,38 @@ describe('a theme that a wall can keep', () => {
     shoot(hour);
     expect(said()).toHaveLength(2);
   });
+});
+
+it.each<[string, Partial<ThemeSpec>]>([
+  [
+    'a bright display',
+    {
+      background: (canvas) => void canvas.rect(4, 60, 120, 1, '#00ffff'),
+      decorate: (canvas, { now }) => void canvas.rect(4, 60, now.getUTCMinutes() * 2, 1, 'black'),
+    },
+  ],
+  [
+    'a dim display',
+    {
+      background: (canvas) => void canvas.rect(4, 60, 120, 1, '#00ffff'),
+      decorate: (canvas, { now }) => void canvas.rect(4, 60, now.getUTCMinutes() * 2, 1, '#00ffff'),
+    },
+  ],
+  [
+    'the edge of letters',
+    {
+      background: (canvas, { now }) => void canvas.rect(4, 60, now.getUTCMinutes() * 2, 1, '#00ffff'),
+      decorate: (canvas, { content }) => {
+        for (let x = 4; x < 124; x += 1) if (!isBeside(content, x, 60, 1)) canvas.pixel(x, 60, '#ff0000');
+      },
+    },
+  ],
+])('is streamed when it follows the minute in a way that shows only on %s', (_where, spec) => {
+  const { engine, films, logs, shoot } = build([word(always), themes({ drift: spec })], { themeStrength: 1 });
+  engine.setAudience(wanted);
+  shoot();
+  expect(films).toEqual([null]);
+  expect(logs.join()).toContain('changes within the hour.');
 });
 
 it('is kept when what moves stays clear of letters by itself', () => {

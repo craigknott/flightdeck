@@ -617,11 +617,11 @@ export class Show {
 
   private scenery(spec: ThemeSpec, active: ActiveTheme, now: number, strength: number): Scenery {
     const { panel, place, format, watch } = this.context;
-    const { minute } = format.local(now);
+    const hour = this.hourOf(now);
     const empty = bitmap(panel.width, panel.height);
-    const sceneAt = (t: number, wanted = minute) => ({
+    const sceneAt = (t: number, minute?: number) => ({
       t,
-      now: new Date(now + (wanted - minute) * 60_000),
+      now: new Date(minute === undefined ? now : (hour + minute) * 60_000),
       place,
       format,
       theme: active,
@@ -639,9 +639,9 @@ export class Show {
     return {
       strength,
       background: (t) => backgroundAt(sceneAt(t)),
-      decorate: (t, content = empty, wanted = minute) => decorationAt(sceneAt(t, wanted), content),
-      paint: (t, wanted) => {
-        const scene = sceneAt(t, wanted);
+      decorate: (t, content = empty, minute) => decorationAt(sceneAt(t, minute), content),
+      paint: (t, minute) => {
+        const scene = sceneAt(t, minute);
         const background = backgroundAt(scene);
         const behind = compose({ content: empty, strength, background });
         const decoration = decorationAt(scene, empty);

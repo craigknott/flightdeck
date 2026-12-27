@@ -317,15 +317,16 @@ around every page. The server then sends a page only when the page itself change
 - **The loop starts over every 30 seconds,** and its last second is not the picture that the server would draw. In that
   second every dot changes once, from the picture of that moment to the one of 30 seconds earlier. So the snow goes on
   without a jump where the loop starts again.
-- **Some themes cannot be stored:** one that changes with the minute, that would look different around the letters of a
-  page, or whose film is over 764 KB. The server looks at every minute of an hour. It also works out what the wall would
-  draw around 26 test pages, bright and dim, at 13 moments of the loop, and compares that with its own pictures. No dot
-  may be off by more than one step of red or blue, or two of green. One page has large letters. The others have single
-  dots that together put a letter at each of the 24 places around every place on the panel. Light that moves behind a
-  page of faint letters may change at most 40 dots to a degree that can be seen. A theme is code, so one that is
-  different only at other moments or around other shapes can still get through. The log names the theme, and the server
-  streams it. A theme rests for ten minutes, on every wall, when it fails in three pictures in a row. A picture counts
-  once, no matter how many ways it is drawn for different walls, and one without a failure starts the count again.
+- **Some themes cannot be stored:** one that follows the minutes or seconds of the clock, that would look different
+  around the letters of a page, or whose film is over 764 KB. The server compares 60 times of day from one hour, each
+  with another minute and second, bright and dim. It also works out what the wall would draw around 26 test pages,
+  bright and dim too, at 13 moments of the loop, and compares that with its own pictures. No dot may be off by more than
+  one step of red or blue, or two of green. One page has large letters. The others have single dots that together put a
+  letter at each of the 24 places around every place on the panel. Light that moves behind a page of faint letters may
+  change at most 40 dots to a degree that can be seen. A theme is code, so one that is different only at other moments
+  or around other shapes can still get through. The log names the theme, and the server streams it. A theme rests for
+  ten minutes, on every wall, when it fails in three pictures in a row. A picture counts once, no matter how many ways
+  it is drawn for different walls, and one without a failure starts the count again.
 - **While the server is away,** the theme keeps moving for as long as the page stays up. The wall's own clock and its
   setup screens have no theme.
 - The **Walls** page says whether the theme is kept on the wall, and the longest time that one picture took to draw since
