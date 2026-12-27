@@ -495,6 +495,20 @@ test('full dashboard flow: setup, live matrix, presence hook privacy, and wall p
     await approvedRow.getByRole('button', { name: 'Edit location' }).click();
     await expect(approvedRow.getByLabel('Latitude')).toHaveValue(wallLatitude);
     await expect(approvedRow.getByLabel('Longitude')).toHaveValue(wallLongitude);
+
+    await page.route('**/assets/LocationMap-*.js', (route) =>
+      route.fulfill({ contentType: 'text/javascript', body: 'throw new Error("Map bundle unavailable");' }),
+    );
+    await approvedRow.getByRole('button', { name: 'Choose on map' }).click();
+    await expect(approvedRow.getByRole('status')).toHaveText(
+      'The map could not load. Enter coordinates or reload to try the map again.',
+    );
+    await approvedRow.getByLabel('Latitude').fill('47.61');
+    await approvedRow.getByLabel('Longitude').fill('-122.33');
+    await approvedRow.getByRole('button', { name: 'Save location' }).click();
+    await expect(approvedRow).toContainText('47.61000, -122.33000');
+
+    await approvedRow.getByRole('button', { name: 'Edit location' }).click();
     await approvedRow.getByRole('button', { name: 'Clear coordinates' }).click();
     await approvedRow.getByRole('button', { name: 'Save location' }).click();
     await expect(approvedRow).toContainText('No location set');

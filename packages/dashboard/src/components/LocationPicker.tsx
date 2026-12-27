@@ -1,7 +1,15 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { Coordinates, PlaceSettings } from '../types.ts';
 
-const LocationMap = lazy(() => import('./LocationMap.tsx'));
+const LocationMap = lazy(() =>
+  import('./LocationMap.tsx').catch(() => ({
+    default: () => (
+      <p className="field-error" role="status">
+        The map could not load. Enter coordinates or reload to try the map again.
+      </p>
+    ),
+  })),
+);
 
 export type LocationDraft = Pick<PlaceSettings, 'latitude' | 'longitude'>;
 
