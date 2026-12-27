@@ -1,9 +1,11 @@
 import type { Mask, Plugin, ScreenSpec, ThemeSpec } from '@flightdeck/sdk';
 import { afterEach, describe, expect, it } from 'vitest';
+import { maskOf } from '../src/compositor.ts';
 import { Engine } from '../src/engine.ts';
 import type { Film } from '../src/film.ts';
 import type { Audience, PlainPage, WallCard } from '../src/show.ts';
 import { openStore } from '../src/store.ts';
+import { testPages } from '../src/worn.ts';
 import { configurationOf, makePlugin, wordScreen } from './helpers.ts';
 
 const start = Date.parse('2026-12-25T18:00:30Z');
@@ -17,7 +19,7 @@ afterEach(async () => {
 });
 
 const drift: ThemeSpec['background'] = (canvas, { t }) =>
-  void canvas.fill('#000040').rect(Math.floor(t * 4) % 128, 40, 6, 6, '#ff0000');
+  void canvas.fill('#000040').rect(Math.floor(t * 4) % 128, 40, 4, 4, '#ff0000');
 const corner: ThemeSpec['decorate'] = (canvas) => void canvas.pixel(127, 63, '#00ff00');
 
 const themes = (specs: Readonly<Record<string, Partial<ThemeSpec>>>): Plugin =>
@@ -96,7 +98,7 @@ const isBeside = (content: Mask, x: number, y: number, reach: number) => {
   return ways.some((down) => ways.some((across) => content.has(x + across, y + down)));
 };
 
-const hasBlock = (content: Mask) => content.has(3, 4) && content.has(4, 4);
+const hasBlock = (content: Mask, x = 3, y = 4) => content.has(x, y) && content.has(x + 1, y);
 
 const blinking =
   (columns: readonly number[], row: number): ThemeSpec['decorate'] =>
@@ -104,7 +106,61 @@ const blinking =
     for (const x of columns) canvas.pixel(x, row, Math.floor(t) % 2 === 0 ? '#ffffff' : '#ff0000');
   };
 
+const shyLine =
+  (color: string): ThemeSpec['decorate'] =>
+  (canvas, { content }) => {
+    for (let y = 3; y < 60; y += 1) if (!isBeside(content, 1, y, 2)) canvas.pixel(1, y, color);
+  };
+
+describe('the pages that a theme is tried on', () => {
+  it('have a letter at each of the 24 places around every clear place on the panel', () => {
+    const masks = testPages().map(maskOf);
+    const ways = [-2, -1, 0, 1, 2];
+    const around = ways
+      .flatMap((down) => ways.map((across) => [across, down] as const))
+      .filter(([across, down]) => across !== 0 || down !== 0);
+    const left: string[] = [];
+    for (let y = 0; y < 64; y += 1) {
+      for (let x = 0; x < 128; x += 1) {
+        const clear = masks.filter((mask) => !mask.has(x, y));
+        for (const [across, down] of around) {
+          const [column, row] = [x + across, y + down];
+          const isOnPanel = column >= 0 && column < 128 && row >= 0 && row < 64;
+          if (isOnPanel && !clear.some((mask) => mask.has(column, row)))
+            left.push(`${x},${y} ${across},${down}`);
+        }
+      }
+    }
+    expect(left).toEqual([]);
+  });
+});
+
 describe('a theme that a wall can keep', () => {
+  it('is painted at most twice in one step', () => {
+    const count = { calls: 0 };
+    const counted: Partial<ThemeSpec> = {
+      background: (canvas, scene) => {
+        count.calls += 1;
+        drift(canvas, scene);
+      },
+      decorate: (canvas, scene) => {
+        count.calls += 1;
+        corner(canvas, scene);
+      },
+    };
+    const { engine, films, at } = build([word(always), themes({ drift: counted })]);
+    engine.setAudience(wanted);
+    at(0);
+    const steps: number[] = [];
+    while (!films.at(-1) && steps.length < 3000) {
+      count.calls = 0;
+      engine.shoot(0);
+      steps.push(count.calls);
+    }
+    expect(films.at(-1)).toBeTruthy();
+    expect(Math.max(...steps)).toBe(2);
+  });
+
   it('is made only while a wall wants it, in small steps', () => {
     const { engine, films, at } = build([word(always), themes({ drift: { background: drift } })]);
     at(0);
@@ -112,7 +168,7 @@ describe('a theme that a wall can keep', () => {
     expect(films).toEqual([null]);
     engine.setAudience(wanted);
     let steps = 0;
-    while (films.length === 1) {
+    while (films.length === 1 && steps < 3000) {
       engine.shoot(0);
       steps += 1;
     }
@@ -204,23 +260,6 @@ describe('a theme that a wall can keep', () => {
     expect(films).toHaveLength(3);
   });
 
-  it('looks at the clock again after every single painting', () => {
-    const calls = { now: 0, most: 0 };
-    const counted: ThemeSpec['background'] = (canvas, scene) => {
-      calls.now += 1;
-      drift(canvas, scene);
-    };
-    const { engine, films, at } = build([word(always), themes({ drift: { background: counted } })]);
-    engine.setAudience(wanted);
-    at(0);
-    while (films.length === 1) {
-      calls.now = 0;
-      engine.shoot(0);
-      calls.most = Math.max(calls.most, calls.now);
-    }
-    expect(calls.most).toBe(1);
-  });
-
   it('tells at its first picture that there is no film yet, whatever the theme', () => {
     for (const theme of ['none', 'look/gone', 'look/drift']) {
       const { films, at } = build([word(always), themes({ drift: { background: drift } })], { theme });
@@ -251,7 +290,7 @@ describe('a theme that a wall can keep', () => {
     let seed = 1 + Math.floor(t * 100);
     for (let at = 0; at < 128 * 64; at += 1) {
       seed = (seed * 48_271) % 2_147_483_647;
-      canvas.pixel(at % 128, Math.floor(at / 128), [seed & 63, (seed >> 8) & 63, (seed >> 16) & 63]);
+      canvas.pixel(at % 128, Math.floor(at / 128), [8 + (seed % 12), 0, 8 + ((seed >> 8) % 12)]);
     }
   };
   const broken: ThemeSpec['background'] = () => {
@@ -307,15 +346,37 @@ describe('a theme that a wall can keep', () => {
       'has lights that blink on every third dot': { decorate: blinking([1, 4, 7, 10, 13], 1) },
       'has lights that blink on every fifth dot': { decorate: blinking([2, 7, 12, 17], 2) },
       'has a single light that blinks': { decorate: blinking([5], 2) },
+      'blinks above letters that are two dots wide': {
+        decorate: (canvas, { t, content }) => {
+          for (let x = 0; x < 128; x += 1)
+            for (let y = 1; y < 64; y += 1)
+              if (hasBlock(content, x, y) && !content.has(x, y - 1))
+                canvas.pixel(x, y - 1, Math.floor(t) % 2 === 0 ? '#ffffff' : '#ff0000');
+        },
+      },
+      'has a light that blinks in the last corner': { decorate: blinking([0], 63) },
+      'keeps still lights along the edge two dots away from letters': {
+        decorate: (canvas, { content }) => {
+          for (let x = 1; x < 128; x += 5) if (!isBeside(content, x, 1, 2)) canvas.pixel(x, 1, '#ffffff');
+        },
+      },
+      'is right only on a bright display': {
+        background: (canvas) => void canvas.rect(0, 20, 128, 1, '#e8e8e8'),
+        decorate: (canvas, { content }) => {
+          for (let x = 0; x < 128; x += 1) if (!isBeside(content, x, 20, 2)) canvas.pixel(x, 20, '#808080');
+        },
+      },
       'keeps a still line two dots away from letters': {
         decorate: (canvas, { content }) => {
           for (let x = 0; x < 128; x += 1) if (!isBeside(content, x, 32, 2)) canvas.pixel(x, 32, '#ffffff');
         },
       },
-      'keeps a still line at the edge two dots away from letters': {
-        decorate: (canvas, { content }) => {
-          for (let y = 3; y < 60; y += 1) if (!isBeside(content, 1, y, 2)) canvas.pixel(1, y, '#ffffff');
-        },
+      'keeps a still line at the edge two dots away from letters': { decorate: shyLine('#ffffff') },
+      'keeps a line of the darkest red two dots away from letters': { decorate: shyLine('#100000') },
+      'keeps a line of the darkest green two dots away from letters': { decorate: shyLine('#000c00') },
+      'keeps a line of the darkest blue two dots away from letters': { decorate: shyLine('#000010') },
+      'moves a dark green band behind faint letters': {
+        background: (canvas, { t }) => void canvas.rect(0, Math.floor(t * 5) % 64, 128, 13, '#007000'),
       },
       'flashes behind faint letters': {
         background: (canvas, { t }) =>
@@ -504,7 +565,7 @@ describe('a page for a wall that keeps the theme', () => {
         drift: {
           background: drift,
           decorate: (canvas, { content }) => {
-            if (content.has(20, 1)) throw new Error('no snow');
+            if (hasBlock(content, 20, 1)) throw new Error('no snow');
             canvas.pixel(127, 63, '#00ff00');
           },
         },

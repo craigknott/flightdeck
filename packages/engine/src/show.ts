@@ -24,7 +24,7 @@ import { allHold, type DisplayState, type RuleContext } from './rules.ts';
 import type { DisplaySettings, PlaylistEntry } from './settings.ts';
 import type { Watch } from './watch.ts';
 import { messageOf } from './work.ts';
-import { firstSecond, plainPage, type Scenery, undressed } from './worn.ts';
+import { addedBy, firstSecond, plainPage, type Scenery } from './worn.ts';
 
 export type ShowingKind = 'turn' | 'alert' | 'asked' | 'idle';
 
@@ -666,14 +666,15 @@ export class Show {
       return plain.picture;
     const scenery = this.scenery(spec, active, filmed, strength);
     let background: Bitmap | undefined;
-    let picture: Uint8Array;
+    let decoration: Bitmap | undefined;
     try {
       background = scenery.background(firstSecond);
-      picture = undressed(content, scenery, background);
+      decoration = addedBy(content, scenery, firstSecond);
     } catch (cause) {
       this.fault ??= messageOf(cause);
       return plainPage({ content, background, strength });
     }
+    const picture = plainPage({ content, background, decoration, strength });
     this.plain = { content, spec, hour, strength, picture };
     return picture;
   }

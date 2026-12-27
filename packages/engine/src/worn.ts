@@ -23,8 +23,9 @@ const moments = [0, 0.1, 0.35, 0.8, 1.7, 3.1, 4.9, 7.3, 10.6, 14.2, 19.4, 24.7, 
 
 const loose = 0x20;
 const black = 1;
-const [step, steps] = [2, 8];
 const mostOff = (columns * rows) / 200;
+const apart = 5;
+const seenChange = [8, 4, 8] as const;
 
 export const words = (picture: Bitmap): Uint16Array => new Uint16Array(toRgb565(picture).buffer);
 
@@ -66,16 +67,6 @@ export function plainPage(layers: Layers): Uint8Array {
   return new Uint8Array(page.buffer);
 }
 
-export function undressed(
-  content: Bitmap,
-  scenery: Scenery,
-  background = scenery.background(firstSecond),
-): Uint8Array {
-  const { strength } = scenery;
-  const decoration = addedBy(content, scenery, firstSecond);
-  return plainPage({ content, background, decoration, strength });
-}
-
 const channels = (color: number) => [color >> 11, (color >> 5) & 63, color & 31] as const;
 
 function shaded(color: number): number {
@@ -87,7 +78,7 @@ function shaded(color: number): number {
   return (((r ?? 0) >> 3) << 11) | (((g ?? 0) >> 2) << 5) | ((b ?? 0) >> 3);
 }
 
-export function asWorn(page: Uint8Array, { behind, dressed }: Frame): Uint16Array {
+export function wornBy(page: Uint8Array, isDim: boolean): (frame: Frame) => Uint16Array {
   const own = new Uint16Array(page.slice().buffer);
   const letters: Mask = {
     width: columns,
@@ -97,24 +88,33 @@ export function asWorn(page: Uint8Array, { behind, dressed }: Frame): Uint16Arra
       return color !== 0 && (color & loose) === 0;
     },
   };
-  return own.map((color, dot) => {
-    if (color !== 0) return color === black ? 0 : color;
-    const isBeside = isNear(letters, dot % columns, Math.floor(dot / columns));
-    return isBeside ? shaded(behind[dot] ?? 0) : (dressed[dot] ?? 0);
-  });
+  const beside = own.map((_, dot) => Number(isNear(letters, dot % columns, Math.floor(dot / columns))));
+  return ({ behind, dressed, bare }) =>
+    own.map((color, dot) => {
+      if (color !== 0) return color === black ? 0 : color;
+      if (isDim) return beside[dot] ? 0 : (bare[dot] ?? 0);
+      return beside[dot] ? shaded(behind[dot] ?? 0) : (dressed[dot] ?? 0);
+    });
 }
 
 export function looksLike(one: Uint16Array, two: Uint16Array): boolean {
-  let off = 0;
-  for (let dot = 0; dot < one.length; dot += 1) {
-    if (one[dot] === two[dot]) continue;
-    const [red, green, blue] = channels(one[dot] ?? 0);
+  return one.every((color, dot) => {
+    if (color === two[dot]) return true;
+    const [red, green, blue] = channels(color);
     const [red2, green2, blue2] = channels(two[dot] ?? 0);
-    const gap = Math.max(Math.abs(red - red2) * 2, Math.abs(green - green2), Math.abs(blue - blue2) * 2);
-    if (gap > steps) return false;
-    if (gap > step) off += 1;
+    return Math.abs(red - red2) <= 1 && Math.abs(green - green2) <= 2 && Math.abs(blue - blue2) <= 1;
+  });
+}
+
+function shinesThrough(one: Bitmap, two: Bitmap): boolean {
+  let changed = 0;
+  for (let at = 0; at < one.pixels.length; at += 4) {
+    const isSeen = seenChange.some(
+      (least, way) => Math.abs((one.pixels[at + way] ?? 0) - (two.pixels[at + way] ?? 0)) >= least,
+    );
+    if (isSeen) changed += 1;
   }
-  return off <= mostOff;
+  return changed > mostOff;
 }
 
 const drawn = (paint: (canvas: Canvas) => void): Bitmap => {
@@ -123,55 +123,59 @@ const drawn = (paint: (canvas: Canvas) => void): Bitmap => {
   return canvas.bitmap;
 };
 
-const dotsEvery = (gap: number, from: number): Bitmap =>
-  drawn((canvas) => {
-    for (let y = from; y < rows; y += gap)
-      for (let x = from; x < columns; x += gap) canvas.pixel(x, y, 'white');
-  });
-
 export const lettering = (): Bitmap =>
   drawn((canvas) => {
     canvas.text('12:45', 64, 12, { font: '3xl', color: 'white', align: 'center' });
     canvas.text('SETTLED', 64, 46, { font: 'md', color: 'white', align: 'center' });
   });
 
-const faintLetters = (): Bitmap =>
+const veil = (): Bitmap => drawn((canvas) => void canvas.rect(0, 0, columns, rows, 'white', { alpha: 0.11 }));
+
+const dotsFrom = (left: number, top: number): Bitmap =>
   drawn((canvas) => {
-    for (let y = 0; y < rows; y += 8)
-      canvas.text('FAINTLETTERSEVERYWHERE', 64, y, {
-        font: 'sm',
-        color: 'white',
-        align: 'center',
-        alpha: 0.4,
-      });
+    for (let y = top; y < rows; y += apart)
+      for (let x = left; x < columns; x += apart) canvas.pixel(x, y, 'white');
   });
+
+const shifts = Array.from({ length: apart }, (_, shift) => shift);
 
 export const testPages = (): readonly Bitmap[] => [
   lettering(),
-  faintLetters(),
-  ...[0, 1, 2].map((from) => dotsEvery(3, from)),
-  ...[0, 2, 4].map((from) => dotsEvery(5, from)),
+  ...shifts.flatMap((top) => shifts.map((left) => dotsFrom(left, top))),
 ];
 
 export function* fits(scenery: Scenery): Generator<undefined, boolean> {
-  const { strength } = scenery;
+  const { strength: light } = scenery;
   const sights: (readonly [t: number, background: Bitmap | undefined, frame: Frame])[] = [];
+  const content = veil();
+  let first: Bitmap | undefined;
   for (const moment of moments) {
     const t = firstSecond + moment;
     const background = scenery.background(t);
+    const seen = compose({ content, strength: light, background });
+    first ??= seen;
+    if (shinesThrough(first, seen)) return false;
     yield;
     sights.push([t, background, frameOf(scenery.paint(t))]);
     yield;
   }
+  const displays = [
+    { strength: light, isDim: false },
+    { strength: 0, isDim: true },
+  ];
   for (const content of testPages()) {
-    const page = undressed(content, scenery);
+    const added = addedBy(content, scenery, firstSecond);
+    const looks = displays.map(({ strength, isDim }) => {
+      const page = plainPage({ content, background: sights[0]?.[1], decoration: added, strength });
+      return { strength, worn: wornBy(page, isDim) };
+    });
     yield;
     for (const [t, background, frame] of sights) {
       const decoration = scenery.decorate(t, content);
-      const isLike = looksLike(
-        words(compose({ content, strength, background, decoration })),
-        asWorn(page, frame),
-      );
+      const isLike = looks.every(({ strength, worn }) => {
+        const live = words(compose({ content, strength, background, decoration }));
+        return looksLike(live, worn(frame));
+      });
       yield;
       if (!isLike) return false;
     }

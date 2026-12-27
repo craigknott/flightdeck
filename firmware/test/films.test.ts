@@ -9,7 +9,7 @@ import { settings } from '../../packages/engine/src/settings.ts';
 import type { PlainPage } from '../../packages/engine/src/show.ts';
 import { openStore } from '../../packages/engine/src/store.ts';
 import { hostPlugin } from '../../packages/engine/src/testing.ts';
-import { asWorn, firstSecond } from '../../packages/engine/src/worn.ts';
+import { firstSecond, wornBy } from '../../packages/engine/src/worn.ts';
 import { pictureBytes } from '../../packages/server/src/wire.ts';
 import holidays from '../../plugins/holidays/index.ts';
 import { type Drawing, FilmBench, filmBody, filmOf, frameIn, tinyFilm } from './film.ts';
@@ -143,9 +143,8 @@ class Studio {
     return bench.draw(this.film, drawings).map((drawn, index) => {
       const { live = drawn, page, frame = 0 } = seen[index] ?? {};
       const worn =
-        page?.wears === 'theme'
-          ? Buffer.from(asWorn(page.picture, frameIn(this.film, frame)).buffer)
-          : undefined;
+        page &&
+        Buffer.from(wornBy(page.picture, page.wears === 'decoration')(frameIn(this.film, frame)).buffer);
       return { drawn, live, worn, ...difference(drawn, live, page?.picture ?? drawn) };
     });
   }
@@ -210,8 +209,7 @@ describe('a theme that the wall keeps', () => {
         return studio.look(frame);
       });
       const full = studio.compare(looks);
-      const foreseen = full.flatMap(({ drawn, worn }) => (worn ? [worn.equals(drawn)] : []));
-      expect(foreseen).toEqual(Array.from({ length: brightness > 50 ? full.length : 0 }, () => true));
+      expect(full.map(({ drawn, worn }) => worn?.equals(drawn))).toEqual(full.map(() => true));
       expect(full.length).toBeGreaterThan(chosen.length / 2);
       expect(Math.max(...full.map(({ strange }) => strange))).toBeLessThanOrEqual(dots / 200);
       expect(Math.max(...full.map(({ most }) => most))).toBeLessThanOrEqual(barely);

@@ -286,9 +286,10 @@ wall.theme('harvest-moon', {
 - A wall with a key can [keep a theme](design.md#stored-themes) and draw it itself. For that, a theme must look right as
   a loop of 30 seconds, look the same for a whole hour, and never move or recolour what it puts on letters, such as
   settled snow, or right beside them. Whatever moves must leave out the dots that touch one of the page's own, also at a
-  corner, and no others; `content.has(x, y)` tells where those are. It may use `t` for movement, `now` only for the hour
-  or the day, and few enough moving dots to fit in 764 KB.
-  The log says when a theme does not qualify. It still works: the server then sends the finished pictures.
+  corner, and no others; `content.has(x, y)` tells where those are. What moves in the `background` shines through faint
+  letters, so keep it dark, or so small that at most 40 dots change. A theme may use `t` for movement, `now` only for
+  the hour or the day, and few enough moving dots to fit in 764 KB. The log says when a theme does not qualify. It still
+  works: the server then sends the finished pictures.
 - A page that a wall [draws itself](design.md#cards) gets the `palette`, and the theme around it when the wall keeps
   that theme. Nothing settles on its letters, because the server does not know where the wall draws them.
 - `background` is drawn behind the page. The engine dims it and clears a dark edge around letters. Dark, calm, and nearly
