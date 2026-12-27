@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { type AddressInfo, connect, createServer as createPlainServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -672,9 +672,10 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       const { pictures } = first(home) ?? {};
       const from = wall.shown.length;
       const reports = () => wires.paths().filter((path) => path.startsWith('/alive')).length;
-      const told = reports();
+      const [told, written] = [reports(), statSync(state, { bigint: true }).mtimeNs];
       await pass(wall, minute);
       expect(reports()).toBe(told);
+      expect(statSync(state, { bigint: true }).mtimeNs).toBe(written);
       const moved = wall.shown.slice(from);
       expect(moved.length).toBeGreaterThan(700);
       expect(moved.length).toBeLessThan(730);
@@ -869,6 +870,22 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       expect(wall.shown.slice(from).filter((each) => each.sum !== sum(green))).toEqual([]);
       await load(wall, 61 * minute);
       expect(films()).toHaveLength(4);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+      expect(looks(one).has(wall.state.panel)).toBe(true);
+    });
+
+    it('goes back to a theme that it kept while the load of another one did not finish', async () => {
+      paired(home, home.address);
+      const set = wear(home);
+      const [one, two] = [liveFilm(1, 30), bigFilm(3)];
+      const wall = await boot(true);
+      set(one);
+      await load(wall);
+      set(two);
+      while (films().length < 2) await pass(wall, 50, 50);
+      set(one);
+      await pass(wall, 5 * second, 50);
+      expect(films()).toHaveLength(2);
       expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
       expect(looks(one).has(wall.state.panel)).toBe(true);
     });

@@ -212,6 +212,17 @@ describe('a theme that a wall keeps', () => {
     expect(dresses(wall)).toEqual([nothing, `${snow.id} 00`]);
   });
 
+  it('is asked for as pictures as soon as a wall fetches the theme that it was thought to have', () => {
+    const { hub, join } = setUp();
+    hub.setFilm(snow);
+    join({ films: [snow.id] });
+    const asked: unknown[] = [];
+    hub.on('changed', () => asked.push(hub.audience.films));
+    expect(hub.audience.films).toEqual({ worn: true });
+    expect(hub.giveFilm(id, snow.id)).toBe(snow.body);
+    expect(asked).toEqual([{ worn: false }]);
+  });
+
   it('never delays or changes what a wall gets that cannot keep it', () => {
     const run = (film: Film | null, hello: Partial<WallHello>, isSigned: boolean, streamOnly = false) => {
       vi.setSystemTime(Date.parse('2026-12-25T18:00:00Z'));
