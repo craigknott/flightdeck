@@ -28,6 +28,7 @@ import {
   dashboardNeedsSync,
   type DashboardSnapshotState,
   emptyDashboardState,
+  isActiveSession,
   resetDashboardState,
   type SyncRunner,
 } from './revision.ts';
@@ -143,10 +144,26 @@ export function App() {
 
   const handleViewError = useCallback(
     (message: string, status?: number) => {
-      if (!authRef.current || sessionToken !== authSessionRef.current) return;
+      if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
       reportError(message, status);
     },
     [sessionToken, reportError],
+  );
+
+  const handleWallsChanged = useCallback(
+    (nextWalls: readonly WallInfo[]) => {
+      if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
+      setWalls(nextWalls);
+    },
+    [sessionToken],
+  );
+
+  const handleMediaChanged = useCallback(
+    (next: readonly MediaInfo[] | ((prev: readonly MediaInfo[]) => readonly MediaInfo[])) => {
+      if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
+      setMedia(next);
+    },
+    [sessionToken],
   );
 
   if (authCheckRunnerRef.current === null) {
@@ -733,7 +750,7 @@ export function App() {
               <WallsView
                 walls={walls}
                 firmware={firmware}
-                onWallsChanged={setWalls}
+                onWallsChanged={handleWallsChanged}
                 onRefresh={() => void refreshWalls()}
                 onError={handleViewError}
               />
@@ -752,7 +769,7 @@ export function App() {
                 onSaved={handleSettingsSaved}
                 onDisplayUpdated={handleDisplayUpdated}
                 onUploadMedia={handleUploadMedia}
-                onMediaChanged={setMedia}
+                onMediaChanged={handleMediaChanged}
                 onError={handleViewError}
               />
             )}

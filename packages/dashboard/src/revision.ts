@@ -1,5 +1,13 @@
 import { isSecretRef } from './types.ts';
 
+export function isActiveSession(
+  authenticated: boolean,
+  capturedSession: number,
+  currentSession: number,
+): boolean {
+  return authenticated && capturedSession === currentSession;
+}
+
 export function revisionAfter(current: string, previous: string, next: string): string {
   return current === previous ? next : current;
 }

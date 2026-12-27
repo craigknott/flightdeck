@@ -13,6 +13,7 @@ import {
   emptyDashboardState,
   emptySettingsSnapshot,
   hasSecretRefChange,
+  isActiveSession,
   maxPendingDisplay,
   observeServerState,
   reconcilePluginSave,
@@ -1646,6 +1647,72 @@ describe('the display snapshot update', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('rejects delayed wall and media callbacks from a signed-out session and preserves concurrent uploads', async () => {
+    let authenticated = true;
+    let authSession = 0;
+    let walls: readonly { readonly id: string; readonly name: string }[] = [{ id: 'w1', name: 'E1 Wall' }];
+    let media: readonly { readonly id: string }[] = [{ id: 'A' }, { id: 'B' }];
+
+    const makeWallsHandler = (capturedSession: number) => (next: typeof walls) => {
+      if (!isActiveSession(authenticated, capturedSession, authSession)) return;
+      walls = next;
+    };
+    const makeMediaHandler =
+      (capturedSession: number) => (next: typeof media | ((prev: typeof media) => typeof media)) => {
+        if (!isActiveSession(authenticated, capturedSession, authSession)) return;
+        media = typeof next === 'function' ? next(media) : next;
+      };
+
+    let resolveRename!: (next: typeof walls) => void;
+    const renamePromise = new Promise<typeof walls>((resolve) => {
+      resolveRename = resolve;
+    });
+    const e1WallsChanged = makeWallsHandler(authSession);
+    const pendingRename = renamePromise.then((next) => e1WallsChanged(next));
+
+    let resolveDelete!: () => void;
+    const deletePromise = new Promise<void>((resolve) => {
+      resolveDelete = resolve;
+    });
+    const e1MediaChanged = makeMediaHandler(authSession);
+    const pendingDelete = deletePromise.then(() =>
+      e1MediaChanged((prev) => prev.filter((item) => item.id !== 'A')),
+    );
+
+    authenticated = false;
+    authSession += 1;
+    walls = [];
+    media = [];
+
+    authenticated = true;
+    const e2WallsChanged = makeWallsHandler(authSession);
+    const e2MediaChanged = makeMediaHandler(authSession);
+    e2WallsChanged([{ id: 'w2', name: 'E2 Wall' }]);
+    e2MediaChanged([{ id: 'C' }, { id: 'B' }]);
+
+    resolveRename([{ id: 'w1', name: 'Old E1' }]);
+    resolveDelete();
+    await Promise.all([pendingRename, pendingDelete]);
+
+    expect(walls).toEqual([{ id: 'w2', name: 'E2 Wall' }]);
+    expect(media).toEqual([{ id: 'C' }, { id: 'B' }]);
+
+    e2WallsChanged([{ id: 'w2', name: 'E2 Wall Renamed' }]);
+    expect(walls).toEqual([{ id: 'w2', name: 'E2 Wall Renamed' }]);
+
+    let resolveDeleteB!: () => void;
+    const deleteBPromise = new Promise<void>((resolve) => {
+      resolveDeleteB = resolve;
+    });
+    const pendingDeleteB = deleteBPromise.then(() =>
+      e2MediaChanged((prev) => prev.filter((item) => item.id !== 'B')),
+    );
+    e2MediaChanged((prev) => [{ id: 'D' }, ...prev]);
+    resolveDeleteB();
+    await pendingDeleteB;
+    expect(media).toEqual([{ id: 'D' }, { id: 'C' }]);
   });
 
   it('retires the previous server epoch on restart, rejects late responses, and syncs the new epoch', () => {

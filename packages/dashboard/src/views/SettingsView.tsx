@@ -62,7 +62,9 @@ export interface SettingsViewProps {
     startedEpochSeq: number,
   ) => void;
   readonly onUploadMedia: (file: File) => Promise<MediaInfo>;
-  readonly onMediaChanged: (next: readonly MediaInfo[]) => void;
+  readonly onMediaChanged: (
+    next: readonly MediaInfo[] | ((prev: readonly MediaInfo[]) => readonly MediaInfo[]),
+  ) => void;
   readonly onError: (message: string, status?: number) => void;
 }
 
@@ -320,7 +322,7 @@ export function SettingsView({
   const handleDeleteMedia = async (id: string) => {
     try {
       await deleteMedia(id);
-      onMediaChanged(media.filter((item) => item.id !== id));
+      onMediaChanged((prev) => prev.filter((item) => item.id !== id));
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);
       else onError('Could not delete picture.');
