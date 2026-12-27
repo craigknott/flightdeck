@@ -24,9 +24,11 @@ import {
   ThrottledError,
   type Token,
   wallId,
+  wallLocation,
 } from './access.ts';
 import { ConfigValidationError, type Deck, maxMediaBytes, rgb565ToPng, type SettingsPatch } from './deck.ts';
 import { isAllowedDashboardHost, isSameOrigin, normalizeAddress } from './hosts.ts';
+import type { WallInfo } from './hub.ts';
 import { BusyError } from './password.ts';
 import { ConflictError, SecretUseError } from './vault.ts';
 
@@ -74,7 +76,7 @@ const staticTypes: Readonly<Record<string, string>> = {
 };
 
 const dashboardCsp =
-  "default-src 'self'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'";
+  "default-src 'self'; img-src 'self' data: blob: https://tile.openstreetmap.org; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'";
 
 class HttpError extends Error {
   override readonly name = 'HttpError';
@@ -139,7 +141,12 @@ const approveWallBody = z.object({
 const updateWallBody = z.object({
   name: z.string().trim().min(1).max(60).optional(),
   update: z.string().trim().min(1).max(32).nullable().optional(),
+  location: wallLocation.nullable().optional(),
 });
+
+function wallsFor(caller: Caller, walls: readonly WallInfo[]): readonly WallInfo[] {
+  return caller.kind === 'owner' ? walls : walls.map((wall) => ({ ...wall, location: null }));
+}
 
 function isValidLocale(locale: string): boolean {
   try {
@@ -629,13 +636,13 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
   });
 
   app.get('/api/state', (c) => {
-    requireCaller(c, 'read');
+    const caller = requireCaller(c, 'read');
     return c.json({
       ...deck.state(),
       revision: deck.vault.revision,
       panel: deck.vault.settings.panel,
       firmware: deck.firmware.status(),
-      walls: deck.hub.list(),
+      walls: wallsFor(caller, deck.hub.list()),
     });
   });
 
@@ -894,8 +901,8 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
   });
 
   app.get('/api/walls', (c) => {
-    requireCaller(c, 'read');
-    return c.json({ walls: deck.hub.list(), firmware: deck.firmware.status() });
+    const caller = requireCaller(c, 'read');
+    return c.json({ walls: wallsFor(caller, deck.hub.list()), firmware: deck.firmware.status() });
   });
 
   app.post('/api/walls/:id/approve', async (c) => {
@@ -1069,8 +1076,8 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
       });
     }
   };
-  const onWalls = (walls: unknown) => {
-    for (const ws of clients.keys()) sendJson(ws, { type: 'walls', walls });
+  const onWalls = (walls: readonly WallInfo[]) => {
+    for (const [ws, { caller }] of clients) sendJson(ws, { type: 'walls', walls: wallsFor(caller, walls) });
   };
   const onLog = (entry: unknown) => {
     for (const ws of clients.keys()) sendJson(ws, { type: 'log', entry });
@@ -1229,7 +1236,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
       sendJson(ws, {
         type: 'state',
         state: deck.state(),
-        walls: deck.hub.list(),
+        walls: wallsFor(caller, deck.hub.list()),
         panel: deck.vault.settings.panel,
         revision: deck.vault.revision,
         epoch: deck.vault.epoch,

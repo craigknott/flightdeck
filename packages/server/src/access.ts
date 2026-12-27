@@ -20,6 +20,10 @@ export const scope = z.union([z.enum(['read', 'control', 'hooks']), hookScope]);
 export type Scope = z.output<typeof scope>;
 
 export const wallId = z.string().regex(/^[0-9a-f]{6}$/, 'A wall has a number of six digits from 0 to f.');
+export const wallLocation = z.object({
+  latitude: z.number().min(-90).max(90),
+  longitude: z.number().min(-180).max(180),
+});
 
 const sessionRecord = z.object({ id: z.string(), label: z.string(), created: z.number(), seen: z.number() });
 const tokenRecord = z.object({
@@ -40,6 +44,7 @@ const wallRecord = z.object({
   address: z.string().nullable().default(null),
   update: z.string().nullable().default(null),
   secured: z.boolean().default(false),
+  location: wallLocation.nullable().default(null),
 });
 const accessFile = z.object({
   version: z.literal(1),
@@ -53,6 +58,7 @@ type AccessFile = z.output<typeof accessFile>;
 export type Session = z.output<typeof sessionRecord>;
 export type Token = z.output<typeof tokenRecord>;
 export type Wall = z.output<typeof wallRecord>;
+export type WallChange = Partial<Pick<Wall, 'name' | 'update' | 'location'>>;
 
 export type Caller =
   { readonly kind: 'owner'; readonly session: Session } | { readonly kind: 'token'; readonly token: Token };
@@ -258,7 +264,8 @@ export class Access extends EventEmitter<{ revoked: [Revocation]; changed: [] }>
     secured = false,
     update: string | null = null,
   ): void {
-    const wall: Wall = { id, name, approved: this.now(), address, update, secured };
+    const location = this.wall(id)?.location ?? null;
+    const wall: Wall = { id, name, approved: this.now(), address, update, secured, location };
     this.write({ ...this.file, walls: [...this.file.walls.filter((other) => other.id !== id), wall] });
     this.emit('changed');
   }
@@ -268,7 +275,7 @@ export class Access extends EventEmitter<{ revoked: [Revocation]; changed: [] }>
     return wall !== undefined && (wall.address === null || wall.address === address);
   }
 
-  changeWall(id: string, change: Partial<Pick<Wall, 'name' | 'update'>>): void {
+  changeWall(id: string, change: WallChange): void {
     if (!this.wall(id)) throw new AccessError('This wall is not approved.');
     this.write({
       ...this.file,

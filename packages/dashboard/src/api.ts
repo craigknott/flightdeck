@@ -254,7 +254,7 @@ export const approveWall = (
 
 export const updateWall = (
   id: string,
-  change: { readonly name?: string; readonly update?: string | null },
+  change: Partial<Pick<WallInfo, 'name' | 'update' | 'location'>>,
 ): Promise<{ readonly ok: true; readonly walls: readonly WallInfo[] }> =>
   request(`/api/walls/${encodeURIComponent(id)}`, { method: 'PATCH', body: change });
 

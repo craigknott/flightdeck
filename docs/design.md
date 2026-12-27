@@ -285,7 +285,7 @@ repository.
 |---|---|
 | `settings.json` | Place, playlist, automations, and plugin settings. Safe to read and edit |
 | `secrets.json` | Tokens and private links, which settings refer to by a random id, and the key of each wall under `@walls`. Mode 0600 |
-| `access.json` | The password hash, hashed tokens, and approved walls (never their keys). Mode 0600 |
+| `access.json` | The password hash, hashed tokens, and approved walls with their optional location pins (never their keys). Mode 0600 |
 | `flightdeck.db` | SQLite: saved plugin data and a cache of web answers |
 | `media/`, `plugins/`, `firmware/` | Your pictures, your plugins, and wall firmware to offer |
 
