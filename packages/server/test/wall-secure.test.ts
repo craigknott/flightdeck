@@ -11,6 +11,11 @@ import { buttonStep } from '../src/deck.ts';
 import { type RunningServer, startServer } from '../src/index.ts';
 import { newWallKey, sessionKeys, signTarget } from '../src/wall-auth.ts';
 import { createWallServer } from '../src/wall-server.ts';
+import {
+  applyDisplayUpdate,
+  applySettingsSnapshot,
+  resetSettingsSnapshot,
+} from '../../dashboard/src/revision.ts';
 import { CrashDisk } from './support/crash-disk.ts';
 import { rawGet, SimWall } from './support/sim-wall.ts';
 
@@ -833,6 +838,104 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     expect(deck.vault.settings.display.on).toBe(true);
     await deck.saveSettings({ automations: [] });
     await vi.waitFor(() => expect(deck.state().display.on).toBe(true));
+  }, 30_000);
+
+  it('orders repeated display revisions and concurrent plugin saves monotonically on a real deck', async () => {
+    const demoDir = join(pluginsDir, 'demo');
+    mkdirSync(demoDir, { recursive: true });
+    writeFileSync(
+      join(demoDir, 'index.ts'),
+      [
+        "import { definePlugin, field, z } from '@flightdeck/sdk';",
+        'export default definePlugin({',
+        '  sdk: 1,',
+        "  id: 'demo',",
+        "  name: 'Demo',",
+        "  summary: 'Integration check plugin.',",
+        "  icon: 'clock',",
+        "  category: 'tools',",
+        '  network: [],',
+        "  config: z.object({ label: field.text('Label', { fallback: 'Hi' }) }),",
+        '  setup: () => undefined,',
+        '});',
+        '',
+      ].join('\n'),
+    );
+    running = await start();
+    const { deck } = running;
+    await deck.updateDisplay({ brightness: 65 });
+
+    const initial = resetSettingsSnapshot(deck.settingsSnapshot());
+    const first = await deck.updateDisplay({ on: false });
+    const second = await deck.updateDisplay({ on: true });
+    expect(second.revision).toBe(first.previous);
+    expect(first.version).toBe(initial.version + 1);
+    expect(second.version).toBe(first.version + 1);
+    const afterFirstWs = applyDisplayUpdate(
+      initial,
+      first.previous,
+      first.revision,
+      first.version,
+      first.display,
+    );
+    const afterSecondWs = applyDisplayUpdate(
+      afterFirstWs,
+      second.previous,
+      second.revision,
+      second.version,
+      second.display,
+    );
+    expect(
+      applyDisplayUpdate(afterSecondWs, first.previous, first.revision, first.version, first.display),
+    ).toBe(afterSecondWs);
+    expect(afterSecondWs.settings?.display.on).toBe(true);
+    expect(afterSecondWs.version).toBe(deck.vault.version);
+    expect(afterSecondWs.revision).toBe(deck.vault.revision);
+
+    const beforeRace = resetSettingsSnapshot(deck.settingsSnapshot());
+    const [pluginSaved, buttonChange] = await Promise.all([
+      deck.savePluginConfig('demo', { on: true, config: { label: 'Race' } }),
+      deck.updateDisplay({ on: false }),
+    ]);
+    expect(pluginSaved.version).toBe(beforeRace.version + 1);
+    expect(buttonChange.version).toBe(pluginSaved.version + 1);
+    expect(buttonChange.previous).toBe(pluginSaved.revision);
+    expect(pluginSaved.settings.display.on).toBe(true);
+    expect(pluginSaved.config).toEqual({ on: true, config: { label: 'Race' } });
+
+    const pluginFirst = applyDisplayUpdate(
+      applySettingsSnapshot(beforeRace, pluginSaved),
+      buttonChange.previous,
+      buttonChange.revision,
+      buttonChange.version,
+      buttonChange.display,
+    );
+    const displayFirst = applySettingsSnapshot(
+      applyDisplayUpdate(
+        beforeRace,
+        buttonChange.previous,
+        buttonChange.revision,
+        buttonChange.version,
+        buttonChange.display,
+      ),
+      pluginSaved,
+    );
+    const expected = {
+      revision: deck.vault.revision,
+      version: deck.vault.version,
+      displayOn: false,
+      plugin: { on: true, config: { label: 'Race' } },
+      pending: [],
+    };
+    for (const settled of [pluginFirst, displayFirst]) {
+      expect({
+        revision: settled.revision,
+        version: settled.version,
+        displayOn: settled.settings?.display.on,
+        plugin: settled.settings?.plugins['demo'],
+        pending: settled.pending,
+      }).toEqual(expected);
+    }
   }, 30_000);
 });
 

@@ -18,6 +18,7 @@ import type {
   PluginActionInfo,
   PluginConfigEntry,
   PluginInfo,
+  Settings,
 } from '../types.ts';
 
 function isSafeHttpUrl(raw: string): boolean {
@@ -196,6 +197,8 @@ export interface PluginsViewProps {
   readonly onUploadMedia: (file: File) => Promise<MediaInfo>;
   readonly onPluginSaved: (payload: {
     readonly revision: string;
+    readonly version: number;
+    readonly settings: Settings;
     readonly pluginId: string;
     readonly plugin: PluginInfo | null;
     readonly config: PluginConfigEntry | null;
@@ -290,11 +293,18 @@ export function PluginsView({
         config: draftConfig,
         revision: baseRevision,
       });
+      if (res.config) {
+        setDraftOn(res.config.on);
+        setDraftConfig(structuredClone(res.config.config));
+      }
       setBaseRevision(res.revision);
+      setFormEpoch((prev) => prev + 1);
       setDirty(false);
       setNotice(`Saved ${activePlugin.name}.`);
       onPluginSaved({
         revision: res.revision,
+        version: res.version,
+        settings: res.settings,
         pluginId: activePlugin.id,
         plugin: res.plugin,
         config: res.config,

@@ -49,7 +49,12 @@ export interface SettingsViewProps {
   } | null;
   readonly onClearPrefill: () => void;
   readonly onSaved: (res: SettingsResponse) => void;
-  readonly onDisplayUpdated: (previous: string, revision: string, display: DisplaySettings) => void;
+  readonly onDisplayUpdated: (
+    previous: string,
+    revision: string,
+    version: number,
+    display: DisplaySettings,
+  ) => void;
   readonly onUploadMedia: (file: File) => Promise<MediaInfo>;
   readonly onMediaChanged: (next: readonly MediaInfo[]) => void;
   readonly onError: (message: string, status?: number) => void;
@@ -185,7 +190,12 @@ export function SettingsView({
       setPlaceBaseRevision(res.revision);
       if (displayBaseRevision === prevPlaceRev) setDisplayBaseRevision(res.revision);
       setPlaceDirty(false);
-      onSaved({ revision: res.revision, settings: res.settings, lostSecrets: res.lostSecrets });
+      onSaved({
+        revision: res.revision,
+        version: res.version,
+        settings: res.settings,
+        lostSecrets: res.lostSecrets,
+      });
       setNotice('Place settings saved.');
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);
@@ -212,7 +222,7 @@ export function SettingsView({
       setDisplayBaseRevision(res.revision);
       if (placeBaseRevision === prevDisplayRev) setPlaceBaseRevision(res.revision);
       setDisplayDirty(false);
-      onDisplayUpdated(res.previous, res.revision, res.display);
+      onDisplayUpdated(res.previous, res.revision, res.version, res.display);
       setNotice('Display defaults saved.');
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);

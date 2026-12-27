@@ -224,6 +224,10 @@ export class Wall {
     });
   }
 
+  static fromProcess(child: ChildProcessWithoutNullStreams, wires: Wires): Wall {
+    return new Wall(child, wires);
+  }
+
   static async start(program: string, state: string, id: string, wires: Wires): Promise<Wall> {
     const wall = new Wall(spawn(program, ['run', state, id]), wires);
     await wall.listen();
@@ -280,15 +284,34 @@ export class Wall {
         return this.state;
       } else {
         this.stopped = true;
-        for (const port of this.open.splice(0)) await this.wires.shut(port);
+        const primary = new Error(`The bench said: ${line}`);
+        await this.shutOpen();
         await this.ended;
-        throw new Error(`The bench said: ${line}`);
+        throw primary;
       }
     }
   }
 
+  private async shutOpen(): Promise<{ readonly failed: boolean; readonly error: unknown }> {
+    let failed = false;
+    let error: unknown;
+    for (const port of this.open.splice(0)) {
+      try {
+        await this.wires.shut(port);
+      } catch (cause) {
+        if (!failed) {
+          failed = true;
+          error = cause;
+        }
+      }
+    }
+    return { failed, error };
+  }
+
   private async leave(): Promise<Ran> {
     this.stopped = true;
+    let failed = false;
+    let failure: unknown;
     try {
       const code = await this.ended;
       const why = code === null ? undefined : reasons.get(code);
@@ -297,10 +320,14 @@ export class Wall {
         throw new Error(`The wall stopped with ${String(code)} after "${this.why}".\n${errors}`);
       }
       this.left = why as Left;
-      return this.state;
-    } finally {
-      for (const port of this.open.splice(0)) await this.wires.shut(port);
+    } catch (error) {
+      failed = true;
+      failure = error;
     }
+    const shutdown = await this.shutOpen();
+    if (failed) throw failure;
+    if (shutdown.failed) throw shutdown.error;
+    return this.state;
   }
 }
 
@@ -311,21 +338,25 @@ export async function settleBench(
 ): Promise<void> {
   let failure: unknown;
   let failed = false;
+  const record = (error: unknown) => {
+    if (!failed) {
+      failed = true;
+      failure = error;
+    }
+  };
   const run = async (step: () => Promise<void>) => {
     try {
       await step();
     } catch (error) {
-      if (!failed) {
-        failed = true;
-        failure = error;
-      }
+      record(error);
     }
   };
+  for (const wall of walls) await run(() => wall.off());
+  for (const close of [...closers].reverse()) await run(close);
   try {
-    for (const wall of walls) await run(() => wall.off());
-    for (const close of [...closers].reverse()) await run(close);
-  } finally {
     finish();
+  } catch (error) {
+    record(error);
   }
   if (failed) throw failure;
 }

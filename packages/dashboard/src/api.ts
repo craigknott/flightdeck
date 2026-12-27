@@ -151,6 +151,7 @@ export const updateDisplay = (
   readonly ok: true;
   readonly previous: string;
   readonly revision: string;
+  readonly version: number;
   readonly display: DisplaySettings;
 }> => request('/api/display', { method: 'POST', body: patch });
 
@@ -172,6 +173,7 @@ export const patchSettings = (
 ): Promise<{
   readonly ok: true;
   readonly revision: string;
+  readonly version: number;
   readonly settings: Settings;
   readonly lostSecrets: Readonly<Record<string, readonly string[]>>;
 }> => request('/api/settings', { method: 'PATCH', body: patch });
@@ -188,6 +190,8 @@ export const savePlugin = (
 ): Promise<{
   readonly ok: true;
   readonly revision: string;
+  readonly version: number;
+  readonly settings: Settings;
   readonly plugin: PluginInfo | null;
   readonly config: PluginConfigEntry | null;
   readonly lostSecrets: readonly string[];
@@ -333,10 +337,16 @@ export class LiveSocket {
         msg['type'] === 'display' &&
         typeof msg['previous'] === 'string' &&
         typeof msg['revision'] === 'string' &&
+        typeof msg['version'] === 'number' &&
         typeof msg['display'] === 'object' &&
         msg['display'] !== null
       ) {
-        this.handlers.onDisplay?.(msg['previous'], msg['revision'], msg['display'] as DisplaySettings);
+        this.handlers.onDisplay?.(
+          msg['previous'],
+          msg['revision'],
+          msg['version'],
+          msg['display'] as DisplaySettings,
+        );
       } else if (msg['type'] === 'log' && msg['entry']) {
         this.handlers.onLog?.(msg['entry'] as LogEntry);
       }

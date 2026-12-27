@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type RequestListener, type Server } from 'node:http';
@@ -207,8 +208,11 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
 
   afterEach(async () => {
     await settleBench(walls, closers, () => {
-      vi.useRealTimers();
-      rmSync(folder, { recursive: true, force: true });
+      try {
+        vi.useRealTimers();
+      } finally {
+        rmSync(folder, { recursive: true, force: true });
+      }
     });
     const printed = Buffer.concat(walls.map((wall) => wall.printed));
     for (const key of secrets) {
@@ -713,6 +717,7 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     const order: string[] = [];
     const firstError = new Error('first wall failed');
     const closerError = new Error('closer failed');
+    const finishError = new Error('finish failed');
     await expect(
       settleBench(
         [
@@ -737,10 +742,38 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
             throw closerError;
           },
         ],
-        () => order.push('finish'),
+        () => {
+          order.push('finish');
+          throw finishError;
+        },
       ),
     ).rejects.toBe(firstError);
     expect(order).toEqual(['wall-1', 'wall-2', 'close-2', 'close-1', 'finish']);
+
+    await expect(
+      settleBench([], [], () => {
+        throw finishError;
+      }),
+    ).rejects.toBe(finishError);
+
+    const probePorts = async (lines: readonly string[], pattern: RegExp) => {
+      const closed: number[] = [];
+      const fakeWires = {
+        shut: async (port: number) => {
+          closed.push(port);
+          if (port === 1001) throw new Error('shut 1001 failed');
+        },
+      } as unknown as Wires;
+      const script = `process.stdout.write(${JSON.stringify(`${lines.join('\n')}\n`)}); process.exit(13);`;
+      const child = spawn(process.execPath, ['-e', script], { stdio: ['pipe', 'pipe', 'pipe'] });
+      const fakeWall = Wall.fromProcess(child, fakeWires);
+      await expect(fakeWall.off()).rejects.toThrow(pattern);
+      await expect(fakeWall.off()).resolves.toBeUndefined();
+      expect(closed).toEqual([1001, 1002]);
+    };
+
+    await probePorts(['open 1001', 'open 1002', 'broken boom'], /The bench said: broken boom/);
+    await probePorts(['open 1001', 'open 1002'], /stopped with 13/);
 
     home.access.approveWall(id, 'Office', '127.0.0.1');
     plain();

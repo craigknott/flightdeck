@@ -720,7 +720,7 @@ describe('secrets, revisions, hooks, and previews', () => {
     const playlist = deck.vault.settings.playlist;
     expect(playlist.length).toBeGreaterThan(0);
     const change = deck.updateDisplay.bind(deck);
-    let later: Promise<void> | undefined;
+    let later: Promise<unknown> | undefined;
     vi.spyOn(deck, 'updateDisplay').mockImplementation((patch, revision) => {
       const first = change(patch, revision);
       later = deck.saveSettings({ playlist: [] });

@@ -95,7 +95,12 @@ export function PlaylistView({
       setBaseRevision(res.revision);
       setDirty(false);
       setNotice('Playlist saved.');
-      onSaved({ revision: res.revision, settings: res.settings, lostSecrets: res.lostSecrets });
+      onSaved({
+        revision: res.revision,
+        version: res.version,
+        settings: res.settings,
+        lostSecrets: res.lostSecrets,
+      });
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);
       else onError('Could not save playlist.');

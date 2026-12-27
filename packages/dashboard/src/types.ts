@@ -310,6 +310,7 @@ export interface Settings {
 
 export interface SettingsResponse {
   readonly revision: string;
+  readonly version: number;
   readonly settings: Settings;
   readonly lostSecrets: Readonly<Record<string, readonly string[]>>;
 }
@@ -344,7 +345,12 @@ export interface LiveHandlers {
     },
   ) => void;
   readonly onWalls?: (walls: readonly WallInfo[]) => void;
-  readonly onDisplay?: (previous: string, revision: string, display: DisplaySettings) => void;
+  readonly onDisplay?: (
+    previous: string,
+    revision: string,
+    version: number,
+    display: DisplaySettings,
+  ) => void;
   readonly onLog?: (entry: LogEntry) => void;
   readonly onConnection?: (status: LiveConnection) => void;
   readonly onRevoked?: () => void;

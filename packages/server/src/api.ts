@@ -697,11 +697,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
 
   app.get('/api/settings', (c) => {
     requireCaller(c, 'owner');
-    return c.json({
-      revision: deck.vault.revision,
-      settings: deck.vault.settings,
-      lostSecrets: deck.lostSecrets(),
-    });
+    return c.json(deck.settingsSnapshot());
   });
 
   app.patch('/api/settings', async (c) => {
@@ -714,13 +710,8 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
       ...(patch.playlist !== undefined ? { playlist: patch.playlist } : {}),
       ...(patch.automations !== undefined ? { automations: patch.automations } : {}),
     };
-    await deck.saveSettings(filtered, revision);
-    return c.json({
-      ok: true,
-      revision: deck.vault.revision,
-      settings: deck.vault.settings,
-      lostSecrets: deck.lostSecrets(),
-    });
+    const saved = await deck.saveSettings(filtered, revision);
+    return c.json({ ok: true, ...saved });
   });
 
   app.get('/api/plugins', (c) => {
@@ -740,14 +731,8 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
     requireCaller(c, 'owner');
     const id = pluginIdSchema.parse(c.req.param('id'));
     const body = pluginSaveBody.parse(await readRequestJson(c));
-    await deck.savePluginConfig(id, { on: body.on, config: body.config }, body.revision);
-    return c.json({
-      ok: true,
-      revision: deck.vault.revision,
-      plugin: deck.catalogue().find((plugin) => plugin.id === id) ?? null,
-      config: deck.vault.settings.plugins[id] ?? null,
-      lostSecrets: deck.lostSecrets()[id] ?? [],
-    });
+    const saved = await deck.savePluginConfig(id, { on: body.on, config: body.config }, body.revision);
+    return c.json({ ok: true, ...saved });
   });
 
   app.post('/api/plugins/:id/refresh', async (c) => {
@@ -1085,6 +1070,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
   const onDisplay = (change: {
     readonly previous: string;
     readonly revision: string;
+    readonly version: number;
     readonly display: unknown;
   }) => {
     for (const ws of clients.keys()) sendJson(ws, { type: 'display', ...change });

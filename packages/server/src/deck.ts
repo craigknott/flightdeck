@@ -75,7 +75,24 @@ export interface MediaInfo {
 export interface DisplayChange {
   readonly previous: string;
   readonly revision: string;
+  readonly version: number;
   readonly display: DisplaySettings;
+}
+
+export interface SettingsSnapshotResult {
+  readonly revision: string;
+  readonly version: number;
+  readonly settings: Settings;
+  readonly lostSecrets: Readonly<Record<string, readonly string[]>>;
+}
+
+export interface PluginSaveResult {
+  readonly revision: string;
+  readonly version: number;
+  readonly settings: Settings;
+  readonly plugin: PluginInfo | null;
+  readonly config: Settings['plugins'][string] | null;
+  readonly lostSecrets: readonly string[];
 }
 
 export interface DeckEvents {
@@ -426,8 +443,17 @@ export class Deck extends EventEmitter<DeckEvents> {
     return new Uint8Array(width * height * 2);
   }
 
-  async saveSettings(patch: SettingsPatch, revision?: string): Promise<void> {
-    await this.serialize(async () => {
+  settingsSnapshot(): SettingsSnapshotResult {
+    return {
+      revision: this.vault.revision,
+      version: this.vault.version,
+      settings: this.vault.settings,
+      lostSecrets: this.lostSecrets(),
+    };
+  }
+
+  async saveSettings(patch: SettingsPatch, revision?: string): Promise<SettingsSnapshotResult> {
+    return this.serialize(async () => {
       if (patch.panel !== undefined) assertSupportedPanel(patch.panel);
       if (patch.place !== undefined && !isValidLocale(patch.place.locale)) {
         throw new InputError('Use a valid locale such as en-US.');
@@ -435,6 +461,7 @@ export class Deck extends EventEmitter<DeckEvents> {
       this.vault.save((settings) => ({ ...settings, ...patch }), { revision });
       await this.host.configure(this.vault.resolved);
       await this.refreshSnapshots();
+      return this.settingsSnapshot();
     });
   }
 
@@ -444,7 +471,12 @@ export class Deck extends EventEmitter<DeckEvents> {
       this.vault.save((settings) => ({ ...settings, display: { ...settings.display, ...patch } }), {
         revision,
       });
-      const saved = { previous, revision: this.vault.revision, display: this.vault.settings.display };
+      const saved = {
+        previous,
+        revision: this.vault.revision,
+        version: this.vault.version,
+        display: this.vault.settings.display,
+      };
       await this.host.configure(this.vault.resolved);
       await this.refreshSnapshots();
       return saved;
@@ -457,8 +489,8 @@ export class Deck extends EventEmitter<DeckEvents> {
     pluginId: string,
     change: { readonly on: boolean; readonly config: Record<string, unknown> },
     revision?: string,
-  ): Promise<void> {
-    await this.serialize(async () => {
+  ): Promise<PluginSaveResult> {
+    return this.serialize(async () => {
       const info = this.cachedPlugins.find((plugin) => plugin.id === pluginId);
       if (!info) throw new InputError(`There is no plugin "${pluginId}".`);
       const form =
@@ -481,6 +513,14 @@ export class Deck extends EventEmitter<DeckEvents> {
       );
       await this.host.configure(this.vault.resolved);
       await this.refreshSnapshots();
+      return {
+        revision: this.vault.revision,
+        version: this.vault.version,
+        settings: this.vault.settings,
+        plugin: this.cachedPlugins.find((plugin) => plugin.id === pluginId) ?? null,
+        config: this.vault.settings.plugins[pluginId] ?? null,
+        lostSecrets: this.lostSecrets()[pluginId] ?? [],
+      };
     });
   }
 

@@ -16,7 +16,12 @@ import {
 } from './api.ts';
 import { AuthGate } from './components/AuthGate.tsx';
 import { Icon, type IconName } from './components/Icon.tsx';
-import { applyDisplayUpdate, type SettingsSnapshot } from './revision.ts';
+import {
+  applyDisplayUpdate,
+  applySettingsSnapshot,
+  resetSettingsSnapshot,
+  type SettingsSnapshot,
+} from './revision.ts';
 import type {
   AuthStatus,
   DisplaySettings,
@@ -49,6 +54,8 @@ const navItems: readonly { readonly id: NavTab; readonly label: string; readonly
   { id: 'settings', label: 'Settings', icon: 'settings' },
 ];
 
+const emptyConfigs: Readonly<Record<string, PluginConfigEntry>> = {};
+
 export function App() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [tab, setTab] = useState<NavTab>('live');
@@ -62,13 +69,12 @@ export function App() {
   const [snapshotVersion, setSnapshotVersion] = useState(0);
   const [connection, setConnection] = useState<LiveConnection>('connecting');
   const [engineState, setEngineState] = useState<EngineState | null>(null);
-  const [settingsSnapshot, setSettingsSnapshot] = useState<SettingsSnapshot<Settings>>({
-    settings: null,
-    revision: '',
-  });
+  const [settingsSnapshot, setSettingsSnapshot] = useState<SettingsSnapshot<Settings>>(() =>
+    resetSettingsSnapshot<Settings>({ settings: null, revision: '', version: 0 }),
+  );
   const { settings, revision } = settingsSnapshot;
+  const configs = settings?.plugins ?? emptyConfigs;
   const [plugins, setPlugins] = useState<readonly PluginInfo[]>([]);
-  const [configs, setConfigs] = useState<Readonly<Record<string, PluginConfigEntry>>>({});
   const [lostSecrets, setLostSecrets] = useState<Readonly<Record<string, readonly string[]>>>({});
   const [walls, setWalls] = useState<readonly WallInfo[]>([]);
   const [firmware, setFirmware] = useState<FirmwareStatus>({ available: null, error: null });
@@ -96,10 +102,15 @@ export function App() {
     ]);
     setEngineState(stateRes);
     setLogs(logsRes.logs);
-    setSettingsSnapshot({ settings: settingsRes.settings, revision: settingsRes.revision });
+    setSettingsSnapshot(
+      resetSettingsSnapshot({
+        settings: settingsRes.settings,
+        revision: settingsRes.revision,
+        version: settingsRes.version,
+      }),
+    );
     setLostSecrets(settingsRes.lostSecrets);
     setPlugins(pluginsRes.plugins);
-    setConfigs(settingsRes.settings.plugins);
     setWalls(wallsRes.walls);
     setFirmware(wallsRes.firmware);
     setMedia(mediaRes.media);
@@ -170,8 +181,10 @@ export function App() {
         if (extra.walls) setWalls(extra.walls);
       },
       onWalls: (nextWalls) => setWalls(nextWalls),
-      onDisplay: (previous, nextRevision, display) => {
-        setSettingsSnapshot((current) => applyDisplayUpdate(current, previous, nextRevision, display));
+      onDisplay: (previous, nextRevision, nextVersion, display) => {
+        setSettingsSnapshot((current) =>
+          applyDisplayUpdate(current, previous, nextRevision, nextVersion, display),
+        );
       },
       onLog: (entry) =>
         setLogs((prev) => {
@@ -209,13 +222,21 @@ export function App() {
   }, [auth?.authenticated, tab, refreshWalls]);
 
   const handleSettingsSaved = useCallback((res: SettingsResponse) => {
-    setSettingsSnapshot({ settings: res.settings, revision: res.revision });
+    setSettingsSnapshot((current) =>
+      applySettingsSnapshot(current, {
+        settings: res.settings,
+        revision: res.revision,
+        version: res.version,
+      }),
+    );
     setLostSecrets(res.lostSecrets);
   }, []);
 
   const handleDisplayUpdated = useCallback(
-    (previous: string, nextRevision: string, display: DisplaySettings) => {
-      setSettingsSnapshot((current) => applyDisplayUpdate(current, previous, nextRevision, display));
+    (previous: string, nextRevision: string, nextVersion: number, display: DisplaySettings) => {
+      setSettingsSnapshot((current) =>
+        applyDisplayUpdate(current, previous, nextRevision, nextVersion, display),
+      );
     },
     [],
   );
@@ -239,7 +260,12 @@ export function App() {
           when: [],
         };
         const res = await patchSettings({ revision, playlist: [...settings.playlist, entry] });
-        handleSettingsSaved({ revision: res.revision, settings: res.settings, lostSecrets: res.lostSecrets });
+        handleSettingsSaved({
+          revision: res.revision,
+          version: res.version,
+          settings: res.settings,
+          lostSecrets: res.lostSecrets,
+        });
         setTab('playlist');
       } catch (cause) {
         if (cause instanceof ApiError) reportError(cause.message, cause.status);
@@ -264,7 +290,7 @@ export function App() {
     socketRef.current?.close();
     socketRef.current = null;
     setEngineState(null);
-    setSettingsSnapshot({ settings: null, revision: '' });
+    setSettingsSnapshot(resetSettingsSnapshot<Settings>({ settings: null, revision: '', version: 0 }));
     await checkAuth();
   };
 
@@ -410,22 +436,23 @@ export function App() {
                 state={engineState}
                 media={media}
                 onUploadMedia={handleUploadMedia}
-                onPluginSaved={({ revision: nextRev, pluginId, plugin, config, lostSecrets: nextLost }) => {
-                  setSettingsSnapshot((current) => ({
-                    revision: nextRev,
-                    settings:
-                      current.settings && config
-                        ? {
-                            ...current.settings,
-                            plugins: { ...current.settings.plugins, [pluginId]: config },
-                          }
-                        : current.settings,
-                  }));
+                onPluginSaved={({
+                  revision: nextRev,
+                  version: nextVer,
+                  settings: nextSettings,
+                  pluginId,
+                  plugin,
+                  lostSecrets: nextLost,
+                }) => {
+                  setSettingsSnapshot((current) =>
+                    applySettingsSnapshot(current, {
+                      settings: nextSettings,
+                      revision: nextRev,
+                      version: nextVer,
+                    }),
+                  );
                   if (plugin) {
                     setPlugins((prev) => prev.map((item) => (item.id === pluginId ? plugin : item)));
-                  }
-                  if (config) {
-                    setConfigs((prev) => ({ ...prev, [pluginId]: config }));
                   }
                   setLostSecrets((prev) => {
                     const copy = { ...prev };

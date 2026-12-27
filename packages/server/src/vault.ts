@@ -70,6 +70,7 @@ export class Vault {
   private book: SecretBook;
   private settingsText: string | undefined;
   private secretsText: string | undefined;
+  private generation = 0;
 
   constructor(files: Pick<DataFolder, 'settings' | 'secrets'>, disk: Disk) {
     this.files = files;
@@ -90,6 +91,10 @@ export class Vault {
 
   get revision(): string {
     return digest(this.settingsText ?? '');
+  }
+
+  get version(): number {
+    return this.generation;
   }
 
   get resolved(): { settings: Settings; secrets: Record<string, string[]> } {
@@ -153,6 +158,7 @@ export class Vault {
     this.replace(files.settings, text);
     this.settingsText = text;
     this.current = next;
+    this.generation += 1;
     this.tidy();
   }
 
