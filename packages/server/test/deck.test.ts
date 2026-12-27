@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type RunningServer, startServer, type StartServerOptions } from '../src/index.ts';
 import { pictureBytes } from '../src/wire.ts';
+import { SimWall } from './support/sim-wall.ts';
 import { openStream } from './support/stream.ts';
 import { FakeWall } from './support/wall.ts';
 
@@ -36,11 +38,15 @@ export default definePlugin({
         seconds: true,
       }),
     });
+    wall.theme('snow', {
+      name: 'Snow',
+      background: (canvas, { t }) => canvas.fill('#000040').rect(Math.floor(t * 4) % 128, 60, 4, 4, '#ffffff'),
+    });
     wall.screen('chart', {
       name: 'Chart',
       samples,
       items: () => always,
-      render: (canvas) => canvas.rect(0, 0, 128, 64, '#0000ff'),
+      render: (canvas) => canvas.rect(0, 0, 128, 50, '#0000ff'),
     });
   },
 });
@@ -48,7 +54,8 @@ export default definePlugin({
 
 const black = Buffer.alloc(pictureBytes);
 const red = Buffer.alloc(pictureBytes, Buffer.from([0x00, 0xf8]));
-const blue = Buffer.alloc(pictureBytes, Buffer.from([0x1f, 0x00]));
+const blue = Buffer.alloc(pictureBytes);
+blue.fill(Buffer.from([0x1f, 0x00]), 0, 50 * 256);
 const newWall = '/wall?id=0a1b2c&v=0.3.0&caps=state,card';
 const oldWall = '/wall?id=0d1e2f&v=0.1.7';
 
@@ -211,6 +218,56 @@ describe('cards in a running server', () => {
     await running.deck.host.stop();
     expect(Buffer.from(await running.deck.picture()).equals(black)).toBe(true);
   });
+
+  it('hands a theme to a wall once, and sends it nothing while only the theme moves', async () => {
+    await start();
+    const { settings } = await running.deck.saveSettings({});
+    const wear = (theme: string) => running.deck.saveSettings({ display: { ...settings.display, theme } });
+    await wear('demo/snow');
+    await play('chart');
+    await running.deck.skip();
+    const wall = new SimWall(running.wallPort, '0a1b2c', '0.4.0');
+    const caps = 'state,btn,hmac,card,film';
+    const first = await wall.open(caps);
+    await first.until(() => first.of('K').length === 1);
+    wall.key = first.of('K')[0];
+    await first.close();
+
+    const feed = await wall.open(`${caps}&film=`);
+    await feed.until(() => feed.of('N').length === 1, 60_000);
+    const film = feed.of('N')[0]?.toString('hex', 0, 4) ?? '';
+    const pictures = feed.of('F').length;
+    await feed.until(() => feed.of('F').length > pictures + 1);
+    const { status, body } = await wall.get(`/film?id=0a1b2c&f=${film}`);
+    expect(status).toBe(200);
+    expect(createHash('sha256').update(body).digest('hex').slice(0, 8)).toBe(film);
+    await wall.get(`/alive?id=0a1b2c&film=${film}`);
+    await feed.until(() => feed.of('D').some((worn) => worn.toString('hex') === `${film}00`));
+    expect(running.deck.host.audience).toEqual({ pictures: false, cards: false, films: { worn: true } });
+    expect(running.deck.hub.list()[0]).toMatchObject({ theme: 'stored' });
+    expect(running.deck.liveFrame()).toBeUndefined();
+    await feed.until(() => feed.of('F').at(-1)?.subarray(8).equals(blue) === true);
+    const sent = feed.of('F').length;
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(feed.of('F')).toHaveLength(sent);
+
+    running.deck.setViewers(1);
+    await vi.waitFor(() =>
+      expect(Buffer.from(running.deck.liveFrame() ?? []).readUInt16LE(63 * 256)).not.toBe(0),
+    );
+    expect(feed.of('F')).toHaveLength(sent);
+    running.deck.setViewers(0);
+
+    await wear('none');
+    await feed.until(
+      () =>
+        feed
+          .of('D')
+          .at(-1)
+          ?.every((value) => value === 0) === true,
+    );
+    await feed.close();
+  }, 90_000);
 
   it('streams everything when cards are turned off', async () => {
     await start({ streamOnly: true });

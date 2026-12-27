@@ -1,6 +1,6 @@
 import { randomInt } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import type { Audience, WallCard } from '@flightdeck/engine';
+import type { Audience, Film, PlainPage, WallCard, Wears } from '@flightdeck/engine';
 import { Canvas, header, toRgb565 } from '@flightdeck/sdk';
 import type { Access, Wall } from './access.ts';
 import { PictureLink, taggedPipe, type Pipe } from './link.ts';
@@ -17,6 +17,8 @@ import {
 import {
   cardMessage,
   type ClockStyle,
+  dressMessage,
+  filmMessage,
   type FirmwareOffer,
   keyMessage,
   lightMessage,
@@ -28,7 +30,7 @@ import {
   timeMessage,
 } from './wire.ts';
 
-export const wallCaps = ['rle', 'state', 'btn', 'hmac', 'card'] as const;
+export const wallCaps = ['rle', 'state', 'btn', 'hmac', 'card', 'film'] as const;
 export type WallCap = (typeof wallCaps)[number];
 
 export interface WallHello {
@@ -40,6 +42,7 @@ export interface WallHello {
   readonly starts: string;
   readonly caps?: readonly WallCap[];
   readonly keys?: SessionKeys;
+  readonly films?: readonly string[];
 }
 
 export interface WallReport {
@@ -51,6 +54,8 @@ export interface WallReport {
   readonly rejoins?: number | null;
   readonly dropReason?: number | null;
   readonly uptime?: number | null;
+  readonly films?: readonly string[] | undefined;
+  readonly slowest?: number | null;
 }
 
 export interface WallInfo {
@@ -72,6 +77,8 @@ export interface WallInfo {
   readonly rejoins: number | null;
   readonly dropReason: number | null;
   readonly uptime: number | null;
+  readonly slowest: number | null;
+  readonly theme: 'stored' | 'streamed' | null;
   readonly starts: string | null;
   readonly update: string | null;
   readonly pictures: number;
@@ -98,6 +105,7 @@ interface Known {
   offered: FirmwareOffer | undefined;
   style: number | undefined;
   keyed: boolean;
+  films: readonly string[];
 }
 
 interface Session {
@@ -147,8 +155,11 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   private readonly numbers = new Map<string, string>();
   private readonly challenges: Challenges;
   private picture: Uint8Array | undefined;
+  private page: PlainPage | undefined;
   private card: Uint8Array | undefined;
   private cardEnds = 0;
+  private cardWears: Wears = 'none';
+  private film: Film | undefined;
   private light: Light = { on: true, brightness: 70, alert: false };
   private ticker: NodeJS.Timeout | undefined;
   private timeAt = 0;
@@ -255,6 +266,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
       offered: undefined,
       style: undefined,
       keyed: false,
+      films: hello.films ?? [],
     };
     this.known.set(hello.id, known);
     if (hello.keys && verified) {
@@ -302,29 +314,36 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (!known) return;
     known.report = report;
     known.seen = this.now();
+    this.stock(known, report.films ?? known.films);
     this.changed();
   }
 
+  private stock(known: Known, films: readonly string[]): void {
+    const before = this.wearing(known);
+    known.films = films;
+    if (this.wearing(known) === before) return;
+    this.present(known);
+    this.nameFilm(known);
+  }
+
   private changed(): void {
-    if (!this.needsPictures) this.picture = undefined;
+    this.forgetOld();
     this.emit('changed');
   }
 
-  get isStarved(): boolean {
-    if (this.picture) return false;
-    return [...this.known.values()].some(
-      (known) => known.approved && known.link && !(this.card && this.draws(known)),
-    );
+  private forgetOld(): void {
+    const { pictures, cards, films } = this.audience;
+    if (!pictures && !(cards && !this.card)) this.picture = undefined;
+    if (films?.worn !== true) this.page = undefined;
   }
 
-  private get needsPictures(): boolean {
-    const { pictures, cards } = this.audience;
-    return pictures || (cards && !this.card);
+  private forgetDrawn(): void {
+    this.picture = this.page = undefined;
   }
 
-  answer({ cards }: Audience): void {
-    if (cards && !this.drawnForCards) this.picture = undefined;
-    this.drawnForCards = cards;
+  answer({ cards, films }: Audience): void {
+    this.forgetDrawn();
+    this.drawnForCards = cards || films?.worn === true;
   }
 
   private getsPictures(known: Known): boolean {
@@ -332,26 +351,78 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   }
 
   show(picture: Uint8Array): void {
-    this.picture = this.needsPictures ? picture : undefined;
+    this.picture = picture;
+    this.forgetOld();
     for (const known of this.known.values()) {
-      if (known.approved && this.getsPictures(known)) known.link?.show(picture);
+      if (known.approved && !this.wearing(known) && this.getsPictures(known)) {
+        known.link?.show(picture, this.dressFor(known, 'none'));
+      }
+    }
+  }
+
+  showPage(page: PlainPage): void {
+    this.picture = undefined;
+    this.page = page;
+    this.forgetOld();
+    for (const known of this.known.values()) {
+      if (this.wearing(known)) known.link?.show(page.picture, this.dressFor(known, page.wears));
     }
   }
 
   showCard(card: WallCard | null): void {
+    const [before, wasWithdrawn] = [this.card, this.cardEnds === 0];
     this.card = card ? cardMessage(card) : undefined;
     this.cardEnds = card?.card.until ?? 0;
+    const isSame =
+      before !== undefined &&
+      this.card !== undefined &&
+      !wasWithdrawn &&
+      Buffer.compare(before, this.card) === 0;
+    this.cardWears = card?.wears ?? 'none';
     this.picture = undefined;
-    const messages = this.card && [this.time, this.card];
+    this.page = undefined;
     for (const known of this.known.values()) {
-      if (known.approved && this.draws(known)) known.link?.play(messages);
+      if (!known.approved || !this.draws(known)) continue;
+      if (!isSame || this.stores(known)) this.playCard(known);
     }
+  }
+
+  setFilm(film: Film | null): void {
+    const before = [...this.known.values()].filter((known) => this.wearing(known));
+    this.film = film ?? undefined;
+    if (!film) this.cardEnds = 0;
+    this.forgetDrawn();
+    for (const known of this.known.values()) {
+      if (before.includes(known) || this.wearing(known)) this.present(known);
+      this.nameFilm(known);
+    }
+    this.changed();
+  }
+
+  giveFilm(id: string, film: string): Uint8Array | undefined {
+    const known = this.known.get(id);
+    if (!known?.link || !known.approved || !this.stores(known) || this.film?.id !== film) return undefined;
+    const { body } = this.film;
+    this.stock(known, []);
+    this.changed();
+    return body;
+  }
+
+  get isStarved(): boolean {
+    return [...this.known.values()].some((known) => {
+      if (!known.approved || !known.link || (this.card && this.draws(known))) return false;
+      return (this.wearing(known) ? this.page : this.picture) === undefined;
+    });
   }
 
   get audience(): Audience {
     const watching = [...this.known.values()].filter(({ approved, link }) => approved && link);
-    const cards = watching.some((known) => this.draws(known));
-    return { cards, pictures: !cards || watching.some((known) => !this.draws(known)) };
+    const worn = watching.some((known) => this.wearing(known));
+    const others = watching.filter((known) => !this.wearing(known));
+    const cards = others.some((known) => this.draws(known));
+    const pictures = others.some((known) => !this.draws(known)) || (!cards && !worn);
+    const films = watching.some((known) => this.stores(known)) ? { worn } : undefined;
+    return { cards, pictures, films };
   }
 
   setLight(light: Light): void {
@@ -453,6 +524,13 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
         rejoins: report?.rejoins ?? null,
         dropReason: report?.dropReason ?? null,
         uptime: report?.uptime ?? null,
+        slowest: report?.slowest ?? null,
+        theme:
+          !known?.link || !this.film || !this.stores(known)
+            ? null
+            : this.wearing(known)
+              ? 'stored'
+              : 'streamed',
         starts: known?.hello.starts ?? null,
         update: wall?.update ?? null,
         pictures: known?.link?.pictures ?? 0,
@@ -468,6 +546,41 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
 
   private draws({ hello }: Known): boolean {
     return this.options.streamOnly !== true && hello.caps?.includes('card') === true;
+  }
+
+  private stores(known: Known): boolean {
+    return this.draws(known) && known.verified && known.hello.caps?.includes('film') === true;
+  }
+
+  private wearing(known: Known): boolean {
+    const { film } = this;
+    return film !== undefined && known.approved && this.stores(known) && known.films.includes(film.id);
+  }
+
+  private dressFor(known: Known, wears: Wears): Uint8Array | undefined {
+    if (!this.stores(known)) return undefined;
+    return dressMessage(this.wearing(known) ? this.film : undefined, wears);
+  }
+
+  private playCard(known: Known): void {
+    known.link?.play(this.card && [this.time, this.card], this.dressFor(known, this.cardWears));
+  }
+
+  private present(known: Known): void {
+    const { link } = known;
+    if (this.card && this.draws(known)) {
+      if (this.now() < this.cardEnds) this.playCard(known);
+    } else if (this.wearing(known)) {
+      if (this.page) link?.show(this.page.picture, this.dressFor(known, this.page.wears));
+    } else if (this.picture && this.getsPictures(known))
+      link?.show(this.picture, this.dressFor(known, 'none'));
+  }
+
+  private nameFilm(known: Known): void {
+    const { film } = this;
+    if (film && known.approved && this.stores(known) && !known.films.includes(film.id))
+      known.link?.tell('film', filmMessage(film));
+    else known.link?.drop('film');
   }
 
   private get percent(): number {
@@ -535,10 +648,9 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (!approved) {
       const again = this.options.access.wall(hello.id)?.secured === true;
       link.show(pairingPicture(this.numberOf(hello.id), again));
-    } else if (this.card && this.draws(known)) {
-      if (this.now() < this.cardEnds) link.play([this.time, this.card]);
-    } else if (this.picture && this.getsPictures(known)) link.show(this.picture);
+    } else this.present(known);
     if (approved) {
+      this.nameFilm(known);
       this.offer(known);
       this.enrol(known);
     }

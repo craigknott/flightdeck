@@ -13,7 +13,9 @@ void Feed::restart() {
   cut();
   mask = 0; row = col = left = 0; run = op = half = low = 0;
   locked = proven = covered = styled = false;
-  gotTime = gotLight = gotOffer = gotStyle = gotKey = forget = false;
+  gotTime = gotLight = gotOffer = gotStyle = gotKey = forget = gotFilm = false;
+  next = Worn();
+  filmSize = 0;
   number = 0; words = 0;
 }
 
@@ -38,6 +40,7 @@ int Feed::take(const uint8_t* data, size_t n) {
       }
       if (kind == 'F' && (length < 8 || (length - 8) % 256)) return -1;
       if (kind == 'R' && length < 8) return -1;
+      if (kind == 'F' || kind == 'R') torn = true;
       if ((kind == 'F' || kind == 'R') && local) { interrupted = true; local = false; }
       if (length) continue;
     }
@@ -132,7 +135,8 @@ int Feed::apply(uint8_t k, uint16_t size) {
   if (k == 'F' || k == 'R') {
     if (!~mask) covered = true;
     pictures++;
-    interrupted = false;
+    interrupted = torn = false;
+    worn = next;
     return 1;
   }
   if (k == 'A' && locked) {
@@ -146,7 +150,16 @@ int Feed::apply(uint8_t k, uint16_t size) {
     cards++;
     local = gotCard = true;
     covered = false;
+    was = worn;
+    worn = next; worn.drawn = true;
     return 1;
+  }
+  if (k == 'D' && proven && size == 5) { next.id = filmId(small); next.bare = small[4] & 1; }
+  if (k == 'N' && proven && size == FILM_HASH_BYTES + 4) {
+    uint32_t bytes = u32(small + FILM_HASH_BYTES);
+    if (bytes != filmSize || memcmp(filmHash, small, sizeof filmHash)) gotFilm = true;
+    memcpy(filmHash, small, sizeof filmHash);
+    filmSize = bytes;
   }
   if (k == 'U' && size < sizeof offer && !locked) { memcpy(offer, small, size); offer[size] = 0; gotOffer = true; }
   if (k == 'K' && size == KEY_BYTES && !locked) { memcpy(key, small, KEY_BYTES); forget = false; gotKey = true; }

@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <map>
 #include "hash.h"
+#include "cellar.h"
 #include "flashfile.h"
 #include "screens.h"
 
@@ -81,6 +82,7 @@ static void order(const std::string& word, const std::string& rest) {
     cuts[first] = second == "refused" ? REFUSED : second == "silent" ? SILENT : REACHED;
     return;
   }
+  if (word == "refuse") { flash::refuse(rest); return; }
   broken("an order that the bench does not know: " + word);
 }
 
@@ -270,6 +272,7 @@ int main(int count, char** words) {
   if (mode == "screen") return draw(count, words);
   if (count < 3) return 2;
   flash::open(words[2]);
+  cellar::open(std::string(words[2]) + ".films");
   if (mode == "keep") return keep(count, words);
   if (mode == "dump") { dump(); return 0; }
   if (mode == "boot") {

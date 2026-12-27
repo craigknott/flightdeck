@@ -2,6 +2,7 @@
 #include <vector>
 #include "../wall/src/main.cpp"
 #include "bench.h"
+#include "cellar.h"
 #include "flashfile.h"
 
 struct Line {
@@ -33,6 +34,24 @@ uint64_t chipId() { return 0xA1B2C3ull << 24; }
 void leave(const char*, int code) { std::exit(code); }
 }
 
+namespace bench {
+void broken(const std::string& why) {
+  std::fprintf(stderr, "%s\n", why.c_str());
+  std::exit(3);
+}
+}
+
+const esp_partition_t* esp_partition_find_first(esp_partition_type_t, esp_partition_subtype_t, const char*) {
+  return cellar::partition();
+}
+
+static void hold(const std::string& film) {
+  const uint8_t* body = reinterpret_cast<const uint8_t*>(film.data());
+  uint8_t sum[FILM_HASH_BYTES];
+  if (!sha256(body, film.size(), sum) || !shelfBegin(sum, film.size(), 0) || !shelfAdd(body, film.size()) || shelfEnd() != SHELVED)
+    bench::broken("the film could not be stored");
+}
+
 namespace flash {
 std::string get(const std::string&, const std::string& otherwise) { return otherwise; }
 void set(const std::string&, const std::string&) {}
@@ -49,6 +68,7 @@ int WiFiClient::read(uint8_t* to, size_t most) {
   return static_cast<int>(size);
 }
 void WiFiClient::stop() {
+  if (this == &carrier) return;
   wire = nullptr;
   line.open = false;
   line.coming.clear();
@@ -74,6 +94,8 @@ String WiFiClass::SSID() { return "Home"; }
 int8_t WiFiClass::RSSI() { return -60; }
 int32_t WiFiClass::channel() { return 6; }
 
+static int fetched = 0;
+
 static bool reaches(uint32_t patience) {
   if (host == SILENT) {
     clockNow += patience;
@@ -83,6 +105,10 @@ static bool reaches(uint32_t patience) {
 }
 
 int netOpen(WiFiClient&, const String&, const char* path, int, long*) {
+  if (std::strncmp(path, "/film", 5) == 0) {
+    fetched++;
+    return 0;
+  }
   if (!reaches(DIAL_LONGEST)) return 0;
   line = {false, true, "", path};
   opens++;
@@ -101,9 +127,10 @@ int netFind(String*, void (*)()) {
 
 bool panelStart() { return true; }
 void panelLight(int) {}
-void panelShow(Canvas& c) {
+void panelShow(Canvas& c, Dress* dress) {
+  if (dress && c.changed) dress->open(c);
   for (int row = 0; row < H; row++)
-    if (c.changed >> row & 1) std::memcpy(lamps[row], c.px[row], sizeof lamps[row]);
+    if (c.changed >> row & 1) std::memcpy(lamps[row], dress ? dress->row(row) : c.px[row], sizeof lamps[row]);
   c.changed = 0;
 }
 
@@ -124,7 +151,7 @@ void storeLoad() {
 }
 void storeSave() {}
 String storeNote(const char*) { return ""; }
-void storeNote(const char*, const String&) {}
+bool storeNote(const char*, const String&) { return true; }
 bool storeThirdQuickStart() { return false; }
 void storeCalm() {}
 bool storeKey(uint8_t out[32]) {
@@ -184,6 +211,7 @@ int main(int count, char** words) {
         break;
       case 'X': line.open = false; break;
       case 'N': near = bytes[0]; break;
+      case 'H': hold(bytes); break;
       case 'G': pressed = SHORT_PRESS; break;
       case 'R': host = static_cast<Host>(bytes[0]); break;
       case 'B':
@@ -200,11 +228,11 @@ int main(int count, char** words) {
     const Card& card = feed.card;
     std::printf(
         "{\"source\":\"%s\",\"drawn\":%s,\"busy\":%s,\"unread\":%zu,\"opens\":%d,\"epoch\":%u,\"linked\":%s,\"proven\":%s,\"credits\":%d,\"asked\":\"%s\","
-        "\"card\":{\"kind\":%d,\"until\":%u,\"colors\":[%d,%d,%d,%d],\"hour12\":%s,\"seconds\":%s,\"look\":%d,"
+        "\"films\":\"%s\",\"fetched\":%d,\"frame\":%d,\"card\":{\"kind\":%d,\"until\":%u,\"colors\":[%d,%d,%d,%d],\"hour12\":%s,\"seconds\":%s,\"look\":%d,"
         "\"degrees\":[%d,%d,%d,%d],\"feels\":%s,\"range\":%s,\"left\":\"%s\",\"right\":\"%s\"}}\n",
         fromServer ? "server" : "wall", showsCard() ? "true" : "false", stuck ? "true" : "false", line.coming.size(), opens,
         player.epoch(clockNow), line.open ? "true" : "false",
-        feed.proven ? "true" : "false", credits, line.asked.c_str(), card.kind, card.until, card.text, card.accent,
+        feed.proven ? "true" : "false", credits, line.asked.c_str(), shelfList(), fetched, dress.film ? dress.frame : -1, card.kind, card.until, card.text, card.accent,
         card.second, card.soft, card.hour12 ? "true" : "false", card.seconds ? "true" : "false", card.look,
         card.degrees, card.feelsLike, card.high, card.low, card.feels ? "true" : "false",
         card.range ? "true" : "false", card.left, card.right);

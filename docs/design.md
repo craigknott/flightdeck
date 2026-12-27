@@ -26,7 +26,7 @@ It does not try to be a general home automation system, a multi-tenant service, 
 The last one is what we build. The wall runs thin firmware that started as
 [pbarcio/flightwall-mini](https://github.com/pbarcio/flightwall-mini) 0.1.7 (MIT), which other owners already use. Our
 version in `firmware/wall` adds discovery, a key for each wall, button presses, packed pictures, a better clock for
-when the server is away, and [cards](#cards), pages that the wall draws itself. The server still speaks the original protocol to a wall that asks for nothing more, so a wall
+when the server is away, [cards](#cards), pages that the wall draws itself, and [stored themes](#stored-themes). The server still speaks the original protocol to a wall that asks for nothing more, so a wall
 with the unchanged upstream firmware works exactly as before. See [The wall protocol](#the-wall-protocol).
 
 ## Parts
@@ -123,9 +123,11 @@ wall gave up on it and opened the stream it now uses.
 | `A` | The server's proof that it holds the wall's key. Always the first message | Walls that signed their request |
 | `S` | A sealed command: 32 bytes of HMAC, then a letter and its bytes. Carries `U`, or `K` with no bytes for "forget your key" | Walls that signed their request |
 | `P` | A [card](#cards): a page that the wall draws itself | Walls that sent `card` |
+| `N` | The [stored theme](#stored-themes) that the wall should fetch: SHA-256 and size | Walls that sent `film` in a signed request |
+| `D` | Which stored theme the next page wears | The same walls |
 | `M` | A tag of 16 bytes for the message before it | Walls that signed their request, after every message that follows `A` |
 
-What the wall can do it says in `&caps=rle,state,btn,hmac,card`. A wall that sends no `caps` and no signature gets exactly the
+What the wall can do it says in `&caps=rle,state,btn,hmac,card,film`. A wall that sends no `caps` and no signature gets exactly the
 stream of 0.1.7, byte for byte; a request that is signed always gets `A` and the tags. The server sends `R` only when it is smaller than `F` for that picture. Until a picture
 with every row has arrived on the connection, as `F` or as `R`, the wall refuses an `R` with kept dots, with some rows,
 or with no rows. The same holds after a `P`, because the wall has drawn over the picture.
@@ -163,7 +165,7 @@ flash. Neither side ever logs it, and the API never returns it.
    connection, over the number of the message (four bytes, counted from 0) and the whole message. The wall acts on a
    message, and shows a picture, only when its tag is right, and ends the connection otherwise. So nobody can change,
    add, repeat, or reorder what the server sends.
-5. `/alive`, `/button`, and `/firmware.bin` carry a counter and a signature made with the key of the connection. The
+5. `/alive`, `/button`, `/film`, and `/firmware.bin` carry a counter and a signature made with the key of the connection. The
    counter must grow, so a copied request is worth nothing. Offers of firmware come sealed with that key.
 
 A wall gets its key with the message `K` when the owner has approved it at the address it connects from, and no update
@@ -235,8 +237,9 @@ pictures a second. Two pages have one: the digital clock and the weather now. Al
 - **The server still decides** what plays, when, and in which colours. The wall knows no playlist.
 - **Who gets one.** A wall says `card` in its `caps` when it connects. Other walls, and the dashboard, get pictures of the same page.
   The server draws nothing while every viewer can use the card.
-- **Themes give a card their colours only.** A wall-drawn page has no background or decoration, so a seasonal theme does
-  not make it stream. Streamed pages, the dashboard, and walls that do not know cards still get the whole theme.
+- **Themes give a card their colours,** so a seasonal theme does not make it stream. A wall that
+  [keeps the theme](#stored-themes) draws it around the card as well. On other walls a card has no background or
+  decoration. Streamed pages, the dashboard, and walls that do not know cards still get the whole theme.
 - **When a page streams anyway:** the card holds text the wall's fonts do not have, and the log says so once.
 - **Changes are hard cuts.** A wall shows a card as soon as it arrives, also when the server fades into the same page for
   others. The first picture after a card is always a whole one, so nothing of the card stays behind. When somebody else
@@ -262,9 +265,10 @@ pictures a second. Two pages have one: the digital clock and the weather now. Al
 - **A wall starts nothing that could outlast its card.** One try to connect can keep the wall busy for up to 13 seconds,
   and a search for another server for up to 52. When the card ends sooner than that, the wall first takes it down and
   then tries. A wall that lost the server right before the end of a card can therefore come back up to 13 seconds later.
-  A report or a button press that comes up in the last second of a card or during the hand-over goes out once the next page is
-  there, also when what ended is a card that came too late. When nothing but pages of one second came for five seconds,
-  it goes out anyway, and waits half as long for its answer. An update takes the page down before its download starts.
+  A report, a button press, or a request for a theme that comes up in the last second of a card or during the hand-over
+  goes out once the next page is there, also when what ended is a card that came too late. When nothing but pages of one
+  second came for five seconds, it goes out anyway, and waits half as long for its answer. An update takes the page down
+  before its download starts.
 - **A new wall waits for the first page that was drawn for it.** The engine says from which moment on it draws for walls
   that know cards. Until then such a wall gets no picture, because the same page may follow as a card.
 - **A card gives way to news.** When the server refuses the wall, says that it is busy, or no longer holds its key, or
@@ -273,8 +277,60 @@ pictures a second. Two pages have one: the digital clock and the weather now. Al
 - **A card that fails** does not cost the page its turn. The page streams for ten minutes, and the log says why.
 - `--stream-only` turns cards off for every wall. `node scripts/hybrid.ts` compares both ways on one playlist.
 
-The wall-drawn pages are plainer: other fonts, no shaded digits, still weather icons, no moon phase, and nothing painted
-by a theme.
+The wall-drawn pages are plainer: other fonts, no shaded digits, still weather icons, no moon phase, and nothing that a
+theme puts on letters, such as settled snow.
+
+## Stored themes
+
+A theme moves all the time, so a page that stands still would cost pictures only because of the snow behind it. A wall
+with a key can keep the theme instead. The server draws it once as a **film**: a loop of 30 seconds at 12 pictures a
+second, 25 to 352 KB for the themes that ship with Flightdeck. The wall keeps the film in flash and lays it behind and
+around every page. The server then sends a page only when the page itself changes.
+
+- **Who gets one.** Walls that sent `film` in a signed request. A wall says so only when it has a key, its firmware is
+  not on trial, and it found the place for films in its flash. Everybody else gets finished pictures, as before.
+- **How it gets there.** The server names the film with `N`. The wall fetches it with a signed `GET /film?id=&f=<film>`,
+  next to its stream, so pages keep coming. It checks the SHA-256 and every offset before it uses a byte, and reports
+  with `/alive` which films it holds. Until then it gets finished pictures.
+- **When it changes.** The server makes the film again when the theme, its settings, its strength, or the place changes,
+  and every hour, for themes that follow the time of day. A film that comes out the same keeps its id and is not sent
+  again. While the wall does not have the new one, it gets pictures. The server gives up the old film before it draws
+  the first page in a new theme, so a page never comes in the colours of one theme and with the snow of another. A wall
+  that connects in between waits for that page. After a full hour, pages keep what the theme put on them until the new
+  film is ready.
+- **The wall keeps two films** and makes room by dropping the one that it did not wear last. It remembers which one that
+  was when its power is off, and writes that down only when it changes, before it wears the film. When it cannot write
+  that down, it wears no film until its next start, and gets pictures. While it makes room, the server takes it for a
+  wall without films, and streams until the wall says what it has. A film counts only once its label is written, which
+  is the last step, so a power cut leaves the old film or none, never half of one.
+- **Flash wears out,** so a wall writes at most three films after a start, then one for each hour, and saves up at most
+  four. The count starts again with the wall. When it runs out, pages stream.
+- **Same picture.** Without a page, the dots are exactly those that the server would draw, on a dim display as well.
+  Around a page, 199 of 200 are, within one step of colour. The rest are dots of the page that are lit to a tenth or
+  less: the wall leaves them out. That is a few dots at the edge of a letter, or a whole page for one or two pictures in
+  the middle of a fade. Pictures instead would make the snow jump twice at every change of page. What a theme puts on
+  letters or right beside them, such as settled snow, comes with the page.
+- **While a picture is on its way, the page and its theme stand still.** The wall unpacks a picture over the page in its
+  memory, so once it starts, it draws nothing until the picture is whole. On a fast link that is too short to see. On a
+  slow one it can also happen in the two seconds that a page may stay past its end. A copy of the old page would keep
+  the snow moving, but it needs 16 KB of memory that a wall should keep free for its connections.
+- **The loop starts over every 30 seconds,** and its last second is not the picture that the server would draw. In that
+  second every dot changes once, from the picture of that moment to the one of 30 seconds earlier. So the snow goes on
+  without a jump where the loop starts again.
+- **Some themes cannot be stored:** one that follows the minutes or seconds of the clock, that would look different
+  around the letters of a page, or whose film is over 764 KB. The server compares 60 times of day from one hour, each
+  with another minute and second, bright and dim. It also works out what the wall would draw around 26 test pages,
+  bright and dim too, at 13 moments of the loop, and compares that with its own pictures. No dot may be off by more than
+  one step of red or blue, or two of green. One page has large letters. The others have single dots that together put a
+  letter at each of the 24 places around every place on the panel. Light that moves behind a page of faint letters may
+  change at most 40 dots to a degree that can be seen. A theme is code, so one that is different only at other moments
+  or around other shapes can still get through. The log names the theme, and the server streams it. A theme rests for
+  ten minutes, on every wall, when it fails in three pictures in a row. A picture counts once, no matter how many ways
+  it is drawn for different walls, and one without a failure starts the count again.
+- **While the server is away,** the theme keeps moving for as long as the page stays up. The wall's own clock and its
+  setup screens have no theme.
+- The **Walls** page says whether the theme is kept on the wall, and the longest time that one picture took to draw since
+  the last report.
 
 ## Data
 
@@ -350,11 +406,18 @@ One command, `pnpm verify`, runs everything that CI runs:
 - a bench test that builds the wall's own main loop, network, update, and storage code against a stand-in for the chip
   and runs every start of the wall as a process against the real wall server: pairing, the key, signed reports, an
   update with its trial and its roll back, finding the server, a hold of the button while no server answers, a stream
-  that stalls, a card with and without its server, and the watchdog, on a clock that the test moves;
+  that stalls, a card with and without its server, a theme that is fetched, replaced, cut off, or damaged, and the
+  watchdog, on a clock that the test moves;
 - a test that plays scripted streams to the same main loop in one process, with and without a key: cards and pictures
-  that alternate, a link that breaks in the middle of a message, and weeks without a server;
+  that alternate, themes that change with their pages, a link that breaks in the middle of a message, and weeks without a
+  server;
 - a test that puts every kind of page on that wall, then sends every kind of next card and picture early, on time, late,
   or never, and compares what is on the panel with the rule for the change between two pages;
+- a test that draws every theme that ships with Flightdeck with the wall's code and compares it with the server's
+  pictures, around the example pages of all plugins, on a bright and on a dim display, and through fades, and that breaks
+  its loads into the flash at every step;
+- a test that connects walls of four kinds and a dashboard to the engine, lets themes, pages, reports, restarts, and
+  messages come in random order, and then checks what everybody sees;
 - a test that runs the real engine, the real wall server's hub, and the wall's main loop together, one tenth of a second
   at a time, while links break, servers fall silent, messages come late, other walls and viewers come and go, and people
   ask for pages. No wall may show a card past its end or a picture of a page that it draws itself, and a wall with a

@@ -6,6 +6,7 @@ import { configurationOf, makePlugin } from '../../packages/engine/test/helpers.
 import { Access } from '../../packages/server/src/access.ts';
 import { type WallCap, WallHub } from '../../packages/server/src/hub.ts';
 import type { PictureLink } from '../../packages/server/src/link.ts';
+import { Relay } from '../../packages/server/src/relay.ts';
 import { CrashDisk } from '../../packages/server/test/support/crash-disk.ts';
 import { FakeWall } from '../../packages/server/test/support/wall.ts';
 import { type Host, type LiveWall, Script, type Seen, VirtualWall, wallSession } from './wall.ts';
@@ -105,8 +106,7 @@ class Server {
   ring: () => void = () => undefined;
   stalledUntil = 0;
   viewers = 0;
-  frame: Buffer | undefined;
-  private asked: Audience = { pictures: true, cards: false };
+  private readonly relay: Relay;
   private readonly past: { at: number; page: string; number: number | undefined }[] = [];
 
   constructor(random: Random, paired: boolean) {
@@ -122,15 +122,21 @@ class Server {
     });
     const [toHub, toEngine] = [new Lane(), new Lane()];
     const soon = () => random(3) * 40;
-    this.hub.on('changed', () => this.sync((order) => toEngine.post(soon(), () => this.orders.push(order))));
-    this.engine.on('audience', (audience) => toHub.post(soon(), () => this.hub.answer(audience)));
-    this.engine.on('card', (card) => toHub.post(soon(), () => this.hub.showCard(card)));
-    this.engine.on('frame', (frame) =>
-      toHub.post(soon(), () => {
-        this.frame = Buffer.from(frame);
-        this.hub.show(frame);
-      }),
-    );
+    const { hub, engine, orders } = this;
+    const drawer = {
+      audience: { pictures: true, cards: false } as Audience,
+      setAudience(audience: Audience) {
+        drawer.audience = audience;
+        toEngine.post(soon(), () => orders.push(() => engine.setAudience(audience)));
+      },
+    };
+    const relay = new Relay(drawer, hub);
+    this.relay = relay;
+    engine.on('audience', (audience) => toHub.post(soon(), () => relay.takeAudience(audience)));
+    engine.on('card', (card) => toHub.post(soon(), () => relay.takeCard(card)));
+    engine.on('film', (film) => toHub.post(soon(), () => relay.takeFilm(film)));
+    engine.on('page', (page) => toHub.post(soon(), () => relay.takePage(page)));
+    engine.on('frame', (frame) => toHub.post(soon(), () => relay.takeFrame(Buffer.from(frame))));
     const playlist = ['facts', 'plain', 'often', 'calm', 'facts'].map((id, index) => ({
       id: `${id}${index}`,
       screen: `demo/${id}`,
@@ -171,17 +177,14 @@ class Server {
     });
   }
 
-  private sync(send: (order: () => void) => void): void {
-    const { cards, pictures: streaming } = this.hub.audience;
-    const pictures = streaming || this.viewers > 0;
-    if (this.asked.cards === cards && this.asked.pictures === pictures && !this.hub.isStarved) return;
-    this.asked = { cards, pictures };
-    send(() => this.engine.setAudience({ cards, pictures }));
-  }
-
   look(count: number): void {
     this.viewers = count;
-    this.hub.emit('changed');
+    this.relay.setViewers(count);
+  }
+
+  get frame(): Buffer | undefined {
+    const { liveFrame } = this.relay;
+    return liveFrame && Buffer.from(liveFrame);
   }
 
   step(): void {
@@ -512,7 +515,7 @@ async function run(seed: number): Promise<{ fault?: string; cards: number }> {
     const isNew = card !== undefined && panel !== before;
     before = panel;
     if (isNew) cards += 1;
-    if (isNew && over(card.until) >= 0) return 'draws a card that had ended';
+    if (isNew && now - Math.max(behind, wasBehind) >= card.until) return 'draws a card that had ended';
     const mayGiveUp =
       seen.busy ||
       last?.busy === true ||

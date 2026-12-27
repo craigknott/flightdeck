@@ -106,6 +106,18 @@ int main(int count, char** words) {
     for (int trouble = 0; trouble < 5; trouble++) {
       for (int bits = 0; bits < 4; bits++) std::printf("ticked %s %d%d %d\n", troubles[trouble], bits >> 1 & 1, bits & 1, pairAgain(static_cast<Trouble>(trouble), bits >> 1 & 1, bits & 1));
     }
+    for (int boot = 0; boot < 3; boot++) {
+      for (int bits = 0; bits < 4; bits++) std::printf("films %s %d%d %d %s\n", names[boot], bits >> 1 & 1, bits & 1, mayStore(bits >> 1 & 1, static_cast<Boot>(boot), bits & 1), capsFor(bits >> 1 & 1, static_cast<Boot>(boot), bits & 1));
+      for (int bits = 0; bits < 16; bits++) std::printf("reopen %s %d%d%d%d %d\n", names[boot], bits >> 3 & 1, bits >> 2 & 1, bits >> 1 & 1, bits & 1, shouldOfferShelves(bits >> 3 & 1, bits >> 2 & 1, bits >> 1 & 1, static_cast<Boot>(boot), bits & 1));
+    }
+    Allowance allowance;
+    allowance.since = 4000000000u;
+    int taken = 0;
+    for (uint32_t minute = 0; minute < 100 * 60; minute++) {
+      allowance.pass(4000000000u + minute * 60000u);
+      if (minute < 3 * 60 || minute >= 50 * 60) taken += allowance.take();
+      if (minute == 0 || minute == 59 || minute == 60 || minute == 179 || minute == 50 * 60 || minute == 50 * 60 + 9 || minute == 100 * 60 - 1) std::printf("loads %u %d\n", static_cast<unsigned>(minute), taken);
+    }
     static const char* commands[] = {"none", "forget", "update", "key"};
     for (int bits = 0; bits < 8; bits++) {
       std::printf("well %d%d%d %d\n", bits >> 2 & 1, bits >> 1 & 1, bits & 1, heardWell(bits >> 2 & 1, bits >> 1 & 1, bits & 1));
@@ -133,7 +145,7 @@ int main(int count, char** words) {
     }
     for (int boot = 0; boot < 3; boot++) {
       for (int keyed = 0; keyed < 2; keyed++) {
-        std::printf("wall %s %d caps=%s enrol=%d%d\n", names[boot], keyed, capsFor(keyed, static_cast<Boot>(boot)), mayEnrol(keyed, static_cast<Boot>(boot), false),
+        std::printf("wall %s %d caps=%s enrol=%d%d\n", names[boot], keyed, capsFor(keyed, static_cast<Boot>(boot), false), mayEnrol(keyed, static_cast<Boot>(boot), false),
                     mayEnrol(keyed, static_cast<Boot>(boot), true));
       }
       for (int tries = 0; tries < 4; tries++) {

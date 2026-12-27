@@ -12,6 +12,7 @@ const current = [`-I${wall('src')}`, `-I${wall('lib', 'qrcodegen')}`];
 const frozen = [`-I${ours('legacy-0.1.7')}`, ...current];
 const sources = (...names: string[]) => names.map((name) => wall('src', `${name}.cpp`));
 const compile = promisify(execFile);
+
 const chipOnly = ['panel.cpp', 'portal.cpp'];
 
 function qrCode(folder: string): string {
@@ -29,7 +30,7 @@ function build(folder: string, name: string, flags: readonly string[], files: re
 export function buildPictureReader(folder: string): string {
   const files = [
     ours('pictures.cpp'),
-    ...sources('canvas', 'card', 'feed', 'words', 'sign'),
+    ...sources('canvas', 'card', 'feed', 'film', 'words', 'sign'),
     ours('sha256.cpp'),
   ];
   return build(folder, 'pictures', current, [...files, qrCode(folder)]);
@@ -57,7 +58,7 @@ export function buildWallTools(folder: string): string {
 export function buildUpstreamChecks(folder: string): string {
   const files = [
     wall('test', 'host.cpp'),
-    ...sources('canvas', 'card', 'feed', 'screens', 'words', 'sign'),
+    ...sources('canvas', 'card', 'feed', 'film', 'screens', 'words', 'sign'),
     ours('sha256.cpp'),
   ];
   return build(folder, 'host', current, [...files, qrCode(folder)]);
@@ -68,10 +69,21 @@ export function buildScriptedWall(folder: string): string {
   const files = [
     ours('wall.cpp'),
     ours('device', 'board.cpp'),
-    ...sources('canvas', 'card', 'feed', 'player', 'screens', 'words', 'sign'),
+    ours('device', 'cellar.cpp'),
+    ...sources('canvas', 'card', 'feed', 'film', 'player', 'screens', 'shelf', 'words', 'sign'),
     ours('sha256.cpp'),
   ];
   return build(folder, 'scripted', flags, [...files, qrCode(folder)]);
+}
+
+export function buildFilmBench(folder: string): string {
+  const files = [
+    ours('films.cpp'),
+    ours('device', 'cellar.cpp'),
+    ...sources('film', 'shelf', 'sign'),
+    ours('sha256.cpp'),
+  ];
+  return build(folder, 'films', [`-I${ours('device')}`, ...current], files);
 }
 
 export function wallVersion(): string {

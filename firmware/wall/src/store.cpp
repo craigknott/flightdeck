@@ -24,8 +24,9 @@ void storeSave() {
 
 String storeNote(const char* key) { return p.getString(key, ""); }
 
-void storeNote(const char* key, const String& value) {
-  if (value.length()) p.putString(key, value); else if (p.isKey(key)) p.remove(key);
+bool storeNote(const char* key, const String& value) {
+  if (value.length()) return p.putString(key, value) > 0;
+  return !p.isKey(key) || p.remove(key);
 }
 
 bool storeThirdQuickStart() {
