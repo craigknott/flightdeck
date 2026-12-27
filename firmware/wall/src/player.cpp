@@ -1,5 +1,7 @@
 #include "player.h"
 
+constexpr uint32_t LATE_MOST = 60, LATE_FOR = 30000;
+
 void Player::keep(uint32_t now) {
   uint32_t passed = (now - at) / 1000;
   base += passed;
@@ -8,18 +10,28 @@ void Player::keep(uint32_t now) {
 
 void Player::hear(uint32_t said, uint32_t now) {
   keep(now);
-  if (knows && base >= said && base - said <= 1) return;
+  uint32_t behind = knows && base > said ? base - said : 0;
+  if (behind > 1 && behind <= LATE_MOST) {
+    if (!lag) lagsSince = now;
+    if (!lag || behind < lag) lag = behind;
+    if (now - lagsSince < LATE_FOR) return;
+    base -= lag;
+    lag = 0;
+    return;
+  }
+  lag = 0;
+  if (knows && base >= said && behind <= 1) return;
   base = said;
   at = now;
   knows = true;
 }
 
 Player::View Player::look(uint32_t now, bool quiet) {
-  if (!feed.local) return quiet ? AWAY : SAME;
-  if (!knows || epoch(now) >= feed.card.until) {
-    feed.gotCard = true;
-    return AWAY;
-  }
+  if (feed.local && ranOut(now)) { feed.drop(); own = true; }
+  else if (feed.local || feed.pictures != pictures) own = false;
+  pictures = feed.pictures;
+  if (!feed.local) return quiet || (own && !feed.painting()) ? AWAY : SAME;
+  if (!knows) { feed.gotCard = true; return AWAY; }
   uint32_t t = local(now), page = feed.card.kind != Card::TIME ? 0 : feed.card.seconds ? t : t / 60;
   if (feed.gotCard || page != drawn) {
     feed.gotCard = false;

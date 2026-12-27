@@ -162,6 +162,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   private ticker: NodeJS.Timeout | undefined;
   private timeAt = 0;
   private securing = false;
+  private asksForCards = false;
   private readonly time = (): Uint8Array => timeMessage(this.now(), this.options.timezone());
 
   constructor(options: HubOptions) {
@@ -322,6 +323,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
 
   private changed(): void {
     this.forgetOld();
+    this.asksForCards = this.audience.cards;
     this.emit('changed');
   }
 
@@ -546,7 +548,8 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (this.card && this.draws(known)) this.playCard(known);
     else if (this.wearing(known)) {
       if (this.page) link?.show(this.page.picture, this.dressFor(known, this.page.wears));
-    } else if (this.picture) link?.show(this.picture, this.dressFor(known, 'none'));
+    } else if (this.picture && (this.asksForCards || !this.draws(known)))
+      link?.show(this.picture, this.dressFor(known, 'none'));
   }
 
   private nameFilm(known: Known): void {
@@ -580,7 +583,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (time) this.timeAt = now;
     for (const [id, known] of this.known) {
       const { link, approved, seen } = known;
-      if (time) link?.tell('time', this.time);
+      if (time) link?.tell('time', this.draws(known) ? this.time : this.time());
       this.restyle(known);
       link?.check();
       if (!link && !approved && now - seen > strangerLife) {

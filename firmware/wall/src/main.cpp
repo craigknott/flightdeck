@@ -485,6 +485,7 @@ static void runLive() {
       if (mayEnrol(storeKey(unused), updateState(), serving == saved.server) && storeKeySet(feed.key)) { keepServer(); dropFeed(); lastTry = 0; return; }
     }
     if (pressed != NO_PRESS) { tellButton(pressed); pressed = NO_PRESS; }
+    if (player.overdue(now)) { dropFeed(); lastTry = 0; return; }
     Link link = linkStep(signedIn, feed.proven, now - lastData, now - opened, now - lastWord);
     if (link != LINK_STAYS) { if (link == LINK_UNPROVEN && serving == saved.server) trouble = UNPAIRED; dropFeed(); return; }
     bool news = offeredShelves && (unsureFilms || strcmp(toldFilms, shelfList()));

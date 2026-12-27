@@ -45,6 +45,8 @@ struct Feed {
   int take(const uint8_t* data, size_t n);
   void cut();
   void drop() { local = interrupted = gotCard = false; }
+  bool replacing() const { return interrupted; }
+  bool painting() const { uint8_t k = awaiting ? heldKind : kind; return k == 'F' || k == 'R'; }
 
  private:
   uint8_t head[3], small[136], kind = 0;

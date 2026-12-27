@@ -240,15 +240,19 @@ pictures a second. Two pages have one: the digital clock and the weather now. Al
 - **Themes give a card their colours,** so a seasonal theme does not make it stream. A wall that
   [keeps the theme](#stored-themes) draws it around the card as well. On other walls a card has no background or
   decoration. Streamed pages, the dashboard, and walls that do not know cards still get the whole theme.
-- **When a page streams anyway:** the card holds text the wall's fonts do not have, or it is about to expire.
+- **When a page streams anyway:** the card holds text the wall's fonts do not have, and the log says so once, or it is
+  about to expire.
 - **Changes are hard cuts.** A wall shows a card as soon as it arrives, also when the server fades into the same page for
   others. The first picture after a card is always a whole one, so nothing of the card stays behind. When somebody else
   needs pictures at that moment, that first picture may be part of the usual fade.
-- **The wall's own seconds** follow the time that the server sends. The wall may stay up to one second ahead of it: a late
-  message says an older time, and the clock must not run backwards for that.
+- **The wall's own seconds** follow the time that the server sends, but a late message says an older time, and the clock
+  must not run backwards for that. The wall stays up to one second ahead for good. It believes a time that is up to a
+  minute older only after 30 seconds in which no message said otherwise, and an even older one at once.
 - **Every card expires.** The clock lasts until just after midnight, because it carries the date, or until the clocks
-  change. The weather lasts as long as its forecast is fresh. Until then a wall that lost the server keeps the card up.
-  After that it shows its own clock. A picture that is slow to arrive can hold up that change for at most a minute.
+  change. The weather lasts as long as its forecast is fresh, and no longer than the day of its high and low. Until then
+  a wall that lost the server keeps the card up. After that it shows its own clock, and the card never comes back. When
+  the next picture is still on its way at that moment, the wall gives it up and connects again. The server ends the turn
+  of such a page as soon as its plugin has nothing to show on it any more.
 - **A card gives way to news.** When the server refuses the wall, says that it is busy, or no longer holds its key, or
   when another server answers in its place, the wall takes the card down after 12 seconds and says so. A wall that lost
   the Wi-Fi goes to its setup screen after two minutes, card or not, because that is where you give it a new password.
