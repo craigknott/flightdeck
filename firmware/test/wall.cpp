@@ -1,3 +1,4 @@
+#include <cstring>
 #include <vector>
 #include "../wall/src/main.cpp"
 #include "bench.h"
