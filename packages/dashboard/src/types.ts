@@ -310,6 +310,7 @@ export interface DisplaySettings {
 export interface Settings {
   readonly version: 1;
   readonly place: PlaceSettings;
+  readonly locationSource: string;
   readonly display: DisplaySettings;
   readonly panel: PanelSize;
   readonly plugins: Readonly<Record<string, PluginConfigEntry>>;

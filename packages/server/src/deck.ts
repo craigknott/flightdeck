@@ -20,6 +20,7 @@ import {
   type ConfigIssue,
   type DisplaySettings,
   type EngineState,
+  type HostConfiguration,
   InputError,
   PluginHost,
   type PluginInfo,
@@ -133,7 +134,7 @@ export interface PngOptions {
 }
 
 export type SettingsPatch = Partial<
-  Pick<Settings, 'place' | 'display' | 'panel' | 'playlist' | 'automations'>
+  Pick<Settings, 'place' | 'locationSource' | 'display' | 'panel' | 'playlist' | 'automations'>
 >;
 
 export class ConfigValidationError extends Error {
@@ -285,6 +286,7 @@ export class Deck extends EventEmitter<DeckEvents> {
   private readonly logEntries: LogEntry[] = [];
   private cachedPlugins: readonly PluginInfo[] = [];
   private lastState: EngineState | undefined;
+  private configuredPlace: Settings['place'] | undefined;
   private unlocked = false;
   private stopping = false;
   private hostStopping: Promise<void> | undefined;
@@ -368,18 +370,20 @@ export class Deck extends EventEmitter<DeckEvents> {
     this.hub.on('changed', () => this.emit('walls', this.hub.list()));
     this.hub.on('button', (_id, presses) => void this.pressed(presses));
 
-    await this.host.start(this.vault.resolved);
+    const place = this.showPlace();
+    await this.host.start(this.hostConfiguration(place));
+    this.configuredPlace = place;
     this.cachedPlugins = await this.host.call('catalogue');
 
     const beforeRevision = this.vault.revision;
     this.vault.adopt(formsOf(this.cachedPlugins));
     if (this.vault.revision !== beforeRevision) {
-      await this.host.configure(this.vault.resolved);
+      await this.configureHost();
     }
 
     if (this.isFresh) {
       this.vault.save((settings) => starterSettings(settings, this.cachedPlugins));
-      await this.host.configure(this.vault.resolved);
+      await this.configureHost();
       this.cachedPlugins = await this.host.call('catalogue');
     }
 
@@ -483,7 +487,7 @@ export class Deck extends EventEmitter<DeckEvents> {
         throw new InputError('Use a valid locale such as en-US.');
       }
       this.vault.save((settings) => ({ ...settings, ...patch }), { revision });
-      await this.host.configure(this.vault.resolved);
+      await this.configureHost();
       await this.refreshSnapshots();
       return this.settingsSnapshot();
     });
@@ -504,7 +508,7 @@ export class Deck extends EventEmitter<DeckEvents> {
         display: this.vault.settings.display,
         changed: this.vault.version !== beforeVersion,
       };
-      await this.host.configure(this.vault.resolved);
+      await this.configureHost();
       await this.refreshSnapshots();
       return saved;
     });
@@ -538,7 +542,7 @@ export class Deck extends EventEmitter<DeckEvents> {
         }),
         { revision, added },
       );
-      await this.host.configure(this.vault.resolved);
+      await this.configureHost();
       await this.refreshSnapshots();
       return {
         epoch: this.vault.epoch,
@@ -636,7 +640,7 @@ export class Deck extends EventEmitter<DeckEvents> {
     );
   }
 
-  updateWall(id: string, change: WallChange): void {
+  async updateWall(id: string, change: WallChange): Promise<void> {
     if (change.update !== undefined && change.update !== null) {
       const offer = this.firmware.current();
       if (!offer || offer.version !== change.update) {
@@ -644,10 +648,13 @@ export class Deck extends EventEmitter<DeckEvents> {
       }
     }
     this.access.changeWall(id, change);
+    if (change.location !== undefined) await this.serialize(() => this.refreshWallPlace());
   }
 
-  removeWall(id: string): void {
+  async removeWall(id: string): Promise<void> {
+    const pin = this.access.wall(id)?.location;
     this.access.removeWall(id);
+    if (pin) await this.serialize(() => this.refreshWallPlace());
   }
 
   dismissWall(id: string): void {
@@ -740,6 +747,37 @@ export class Deck extends EventEmitter<DeckEvents> {
       this.logEntries.splice(0, this.logEntries.length - maxLogs);
     }
     this.emit('log', entry);
+  }
+
+  private showPlace(): Settings['place'] {
+    const { locationSource, place } = this.vault.settings;
+    const walls = this.access.walls.filter(
+      (wall) => wall.location !== null && (locationSource === 'auto' || locationSource === wall.id),
+    );
+    const pin = walls.length === 1 ? walls[0]?.location : null;
+    return pin ? { ...place, ...pin } : place;
+  }
+
+  private hostConfiguration(place: Settings['place']): HostConfiguration {
+    const configuration = this.vault.resolved;
+    return { ...configuration, settings: { ...configuration.settings, place } };
+  }
+
+  private async configureHost(place = this.showPlace()): Promise<void> {
+    this.configuredPlace = undefined;
+    await this.host.configure(this.hostConfiguration(place));
+    this.configuredPlace = place;
+  }
+
+  private async refreshWallPlace(): Promise<void> {
+    const place = this.showPlace();
+    if (
+      this.configuredPlace?.latitude === place.latitude &&
+      this.configuredPlace.longitude === place.longitude
+    )
+      return;
+    await this.configureHost(place);
+    await this.refreshSnapshots();
   }
 
   private async refreshSnapshots(): Promise<void> {

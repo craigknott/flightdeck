@@ -4,6 +4,7 @@ import { request as httpRequest } from 'node:http';
 import { connect as tcpConnect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { RestartError } from '@flightdeck/engine';
 import sharp from 'sharp';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
@@ -54,6 +55,11 @@ export default definePlugin({
       name: 'Internal',
       input: z.object({}),
       run: () => ({ internal: true }),
+    });
+    wall.action('location', {
+      name: 'Location',
+      input: z.object({}),
+      run: () => ({ latitude: wall.place.latitude, longitude: wall.place.longitude }),
     });
     wall.theme('glow', {
       name: 'Glow',
@@ -547,6 +553,111 @@ describe('secrets, revisions, hooks, and previews', () => {
     expect(notExposed.status).toBe(404);
   });
 
+  it('uses the wall pin for plugins and lets the owner choose a source', async () => {
+    const hall = '0a1b2c';
+    const office = '0a1b2d';
+    const home = { latitude: 30.27, longitude: -97.74 };
+    const hallPin = { latitude: 0, longitude: -73.98 };
+    const officePin = { latitude: -33.86, longitude: 151.21 };
+    const location = () => running.deck.act('demo/location', {}, 'dashboard');
+    const patch = async (route: string, data: unknown) => {
+      const response = await customRequest(
+        running.apiPort,
+        'PATCH',
+        route,
+        sameOriginHeaders(),
+        JSON.stringify(data),
+      );
+      expect(response.status).toBe(200);
+    };
+
+    await running.deck.savePluginConfig('demo', { on: true, config: {} });
+    await patch('/api/settings', { place: { ...running.deck.vault.settings.place, ...home } });
+    running.deck.approveWall(hall, 'Hall');
+    running.deck.approveWall(office, 'Office');
+    await expect(location()).resolves.toEqual(home);
+
+    await patch(`/api/walls/${hall}`, { location: hallPin });
+    await expect(location()).resolves.toEqual(hallPin);
+    await patch(`/api/walls/${office}`, { location: officePin });
+    await expect(location()).resolves.toEqual(home);
+
+    await patch('/api/settings', { locationSource: office });
+    await expect(location()).resolves.toEqual(officePin);
+    await patch('/api/settings', { place: running.deck.vault.settings.place });
+    await expect(location()).resolves.toEqual(officePin);
+
+    await patch('/api/settings', { locationSource: 'manual' });
+    await expect(location()).resolves.toEqual(home);
+    await patch('/api/settings', { locationSource: hall });
+    await patch(`/api/walls/${hall}`, { location: null });
+    await expect(location()).resolves.toEqual(home);
+    await patch(`/api/walls/${hall}`, { location: hallPin });
+    await expect(location()).resolves.toEqual(hallPin);
+    await patch('/api/settings', { locationSource: 'auto' });
+    const removed = await customRequest(running.apiPort, 'DELETE', `/api/walls/${hall}`, sameOriginHeaders());
+    expect(removed.status).toBe(200);
+    await expect(location()).resolves.toEqual(officePin);
+
+    await running.close();
+    running = await startServer({
+      dataDir,
+      pluginsDir,
+      apiHost: '127.0.0.1',
+      apiPort: 0,
+      wallHost: '127.0.0.1',
+      wallPort: 0,
+    });
+    await expect(location()).resolves.toEqual(officePin);
+    expect(running.deck.vault.settings.place).toMatchObject(home);
+  });
+
+  it('reapplies a pin after the engine loses a configuration acknowledgement', async () => {
+    const { deck } = running;
+    const wall = '0a1b2c';
+    const previous = { latitude: 10, longitude: 10 };
+    const next = { latitude: 20, longitude: 20 };
+    await deck.savePluginConfig('demo', { on: true, config: {} });
+    deck.approveWall(wall, 'Hall');
+    await deck.updateWall(wall, { location: previous });
+
+    const configure = deck.host.configure.bind(deck.host);
+    vi.spyOn(deck.host, 'configure').mockImplementationOnce(async (configuration) => {
+      await configure(configuration);
+      throw new RestartError('The plugins restarted. Try again.');
+    });
+    await expect(deck.updateWall(wall, { location: next })).rejects.toThrow(RestartError);
+    await expect(deck.act('demo/location', {}, 'dashboard')).resolves.toEqual(next);
+
+    await deck.updateWall(wall, { location: previous });
+    await expect(deck.act('demo/location', {}, 'dashboard')).resolves.toEqual(previous);
+  });
+
+  it('revokes a wall immediately while the plugin worker is busy', async () => {
+    const { deck } = running;
+    const wall = '0a1b2c';
+    deck.approveWall(wall, 'Hall', '127.0.0.1');
+    await deck.updateWall(wall, { location: { latitude: 10, longitude: 10 } });
+
+    const configuring = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const configure = deck.host.configure.bind(deck.host);
+    vi.spyOn(deck.host, 'configure').mockImplementationOnce(async (configuration) => {
+      configuring.resolve();
+      await resume.promise;
+      await configure(configuration);
+    });
+    const display = deck.updateDisplay({ brightness: 60 });
+    await configuring.promise;
+    const removal = deck.removeWall(wall);
+    try {
+      expect(deck.access.trustsWall(wall, '127.0.0.1')).toBe(false);
+    } finally {
+      resume.resolve();
+      await Promise.all([display, removal]);
+    }
+  });
+
   it('saves and clears coordinates for one approved wall at a time', async () => {
     running.deck.approveWall('0a1b2c', 'Hall');
     running.deck.approveWall('0a1b2d', 'Office');
@@ -903,7 +1014,7 @@ describe('live WebSocket', () => {
     const wsUrl = `ws://${hostHeader}/api/live`;
     const wallId = '0a1b2c';
     running.deck.approveWall(wallId, 'Office');
-    running.deck.updateWall(wallId, { location: { latitude: 51.5072, longitude: -0.1276 } });
+    await running.deck.updateWall(wallId, { location: { latitude: 51.5072, longitude: -0.1276 } });
 
     const unauthStatus = await new Promise<number>((resolve) => {
       const ws = new WebSocket(wsUrl, { headers: { Host: hostHeader, Origin: baseUrl } });
@@ -975,7 +1086,7 @@ describe('live WebSocket', () => {
     await gotInitial;
     expect(received.frameSize).toBe(128 * 64 * 2);
     expect(received.initialWalls).toMatchObject([{ id: wallId, location: null }]);
-    running.deck.updateWall(wallId, { location: { latitude: -33.86, longitude: 151.21 } });
+    await running.deck.updateWall(wallId, { location: { latitude: -33.86, longitude: 151.21 } });
     await vi.waitFor(() => expect(received.walls).toMatchObject([{ id: wallId, location: null }]));
 
     const closed = new Promise<number>((resolve) => {
