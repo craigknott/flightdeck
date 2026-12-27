@@ -21,7 +21,7 @@ import {
   pictureMessage,
   timeMessage,
 } from '../../packages/server/src/wire.ts';
-import { clockCard } from '../../packages/server/test/support/wall.ts';
+import { clockCard, weatherCard } from '../../packages/server/test/support/wall.ts';
 import {
   buildDevice,
   chipHeaderList,
@@ -439,6 +439,93 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
         expect(first(home)).toMatchObject({ connected: true });
         await wall.off();
       }
+    });
+
+    it('takes the page down before it fetches an update, also when that download never starts', async () => {
+      paired(home, home.address);
+      offer(home, newer, 0x5a);
+      const card = page(20 * second - (clock % second));
+      home.hub.showCard(card);
+      const wall = await boot(true);
+      await pass(wall, 5 * second);
+      const shown = drawn(card, clock);
+      expect(wall.state.panel).toBe(shown);
+      wall.order(`cut ${home.address} silent`);
+      home.access.changeWall(id, { update: newer });
+      await pass(wall, 500, 100);
+      expect(wall.said.filter((line) => line.startsWith('update'))).toEqual([
+        `update: ${settled} to ${newer}`,
+      ]);
+      expect(wall.state.panel).not.toBe(shown);
+      await pass(wall, 30 * second);
+      expect(wall.state.panel).not.toBe(shown);
+    });
+
+    it('takes the page down on time when somebody presses the button at its end and nobody answers', async () => {
+      paired(home, home.address);
+      const lasts = async (pressed?: number) => {
+        const card = weatherCard({ until: clock + 20 * second - (clock % second) });
+        home.hub.showCard(card);
+        const wall = await boot(true);
+        await pass(wall, 5 * second, 100);
+        const shown = drawn(card, clock);
+        const ends = card.card.until;
+        wall.order(`cut ${home.address} silent`);
+        if (pressed !== undefined) {
+          await pass(wall, ends + pressed - clock, 100);
+          wall.order('button down');
+          await pass(wall, 100, 100);
+          wall.order('button up');
+        }
+        while (wall.state.panel === shown) await pass(wall, 100, 100);
+        await wall.off();
+        return clock - ends;
+      };
+      const usual = await lasts();
+      expect(usual).toBeGreaterThan(1900);
+      expect(usual).toBeLessThan(3100);
+      for (let pressed = -3000; pressed < 1900; pressed += 300)
+        expect([pressed, await lasts(pressed)]).toEqual([pressed, usual]);
+    });
+
+    it('takes the page down on time when its first report is due at the end and nobody answers', async () => {
+      paired(home, home.address);
+      const lasts = async (later: number, isSilent: boolean) => {
+        clock += second - (clock % second) + later;
+        const wall = await boot(true);
+        while (first(home)?.connected !== true) await pass(wall, 100, 100);
+        const ends = Math.ceil((clock + 1200) / second) * second;
+        const card = weatherCard({ until: ends });
+        home.hub.showCard(card);
+        await pass(wall, 300, 100);
+        const shown = drawn(card, ends - second);
+        expect(wall.state.panel).toBe(shown);
+        if (isSilent) wall.order(`cut ${home.address} silent`);
+        while (wall.state.panel === shown) await pass(wall, 100, 100);
+        const lasted = clock - ends;
+        await wall.off();
+        await until(() => first(home)?.connected === false, 'for the server to miss the wall');
+        return lasted;
+      };
+      for (let later = 0; later < second; later += 200)
+        expect([later, await lasts(later, true)]).toEqual([later, await lasts(later, false)]);
+    });
+
+    it('tells about a press at the end of the page once the next page is there', async () => {
+      paired(home, home.address);
+      const presses: number[] = [];
+      home.hub.on('button', (_wall, count) => presses.push(count));
+      const card = page(20 * second - (clock % second));
+      home.hub.showCard(card);
+      const wall = await boot(true);
+      await pass(wall, 5 * second, 100);
+      await pass(wall, card.card.until - clock, 100);
+      await press(wall, 1);
+      await pass(wall, 300, 100);
+      expect(presses).toEqual([]);
+      home.hub.showCard(page(10 * minute));
+      await pass(wall, second, 100);
+      expect(presses).toEqual([1]);
     });
 
     it('gives the page up to say that the server no longer knows the wall', async () => {

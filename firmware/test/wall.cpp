@@ -88,9 +88,10 @@ int netOpen(WiFiClient&, const String&, const char* path, int, long*) {
   opens++;
   return 200;
 }
-int netGet(const String&, const char* path, String* body, size_t, int) {
-  if (!line.open && !reaches(DIAL_LONGEST)) return 0;
-  if (std::strncmp(path, "/challenge", 10) == 0 && body) *body = "0123456789abcdef0123456789abcdef";
+int netGet(const String&, const char* path, String* body, size_t, int ms) {
+  bool dials = std::strncmp(path, "/challenge", 10) == 0;
+  if (!reaches(dials ? DIAL_LONGEST : 2 * ms)) return 0;
+  if (dials && body) *body = "0123456789abcdef0123456789abcdef";
   return 200;
 }
 int netFind(String*, void (*)()) {
@@ -171,6 +172,7 @@ int main(int count, char** words) {
         break;
       case 'X': line.open = false; break;
       case 'N': near = bytes[0]; break;
+      case 'G': pressed = SHORT_PRESS; break;
       case 'R': host = static_cast<Host>(bytes[0]); break;
       case 'B':
         if (line.open) line.coming += bytes;
@@ -189,7 +191,7 @@ int main(int count, char** words) {
         "\"card\":{\"kind\":%d,\"until\":%u,\"colors\":[%d,%d,%d,%d],\"hour12\":%s,\"seconds\":%s,\"look\":%d,"
         "\"degrees\":[%d,%d,%d,%d],\"feels\":%s,\"range\":%s,\"left\":\"%s\",\"right\":\"%s\"}}\n",
         fromServer ? "server" : "wall", fromServer && feed.local && !feed.gotCard ? "true" : "false",
-        feed.local && feed.gotCard ? "true" : "false", busy ? "true" : "false", opens,
+        feed.waiting() ? "true" : "false", stuck ? "true" : "false", opens,
         player.epoch(clockNow), line.open ? "true" : "false",
         feed.proven ? "true" : "false", credits, line.asked.c_str(), card.kind, card.until, card.text, card.accent,
         card.second, card.soft, card.hour12 ? "true" : "false", card.seconds ? "true" : "false", card.look,

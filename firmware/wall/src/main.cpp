@@ -108,7 +108,7 @@ static void enterSetup(Why w) {
   bool again = pairAgain(trouble, disowned, stranger);
   server.stop();
   mode = SETUP; why = w; since = lastTry = millis();
-  feed.drop();
+  feed.drop(); player.covered();
   phoneLeft = false;
   WiFi.disconnect();
   panelLight(SETUP_LIGHT);
@@ -372,7 +372,7 @@ static void runLive() {
         bool ok = sign(path, sizeof path);
         server.stop();
         if (ok) updateInstall(feed.offer, canvas, serving, path);
-        dropFeed(); feed.drop(); lastTry = 0; fromServer = false;
+        dropFeed(); feed.drop(); player.covered(); lastTry = 0; fromServer = false;
         return;
       }
     }
@@ -381,12 +381,13 @@ static void runLive() {
       uint8_t unused[KEY_BYTES];
       if (mayEnrol(storeKey(unused), updateState(), serving == saved.server) && storeKeySet(feed.key)) { keepServer(); dropFeed(); lastTry = 0; return; }
     }
-    if (pressed != NO_PRESS) { tellButton(pressed); pressed = NO_PRESS; }
     if (player.overdue(now)) { dropFeed(); lastTry = 0; return; }
+    bool calls = mayCall(player.cardLeft(now));
+    if (pressed != NO_PRESS && calls) { tellButton(pressed); pressed = NO_PRESS; return; }
     Link link = linkStep(signedIn, feed.proven, now - lastData, now - opened, now - lastWord);
     if (link != LINK_STAYS) { if (link == LINK_UNPROVEN && serving == saved.server) trouble = UNPAIRED; dropFeed(); return; }
     bool due = lastTold ? now - lastTold > 5 * MINUTE : now - opened > 3000;
-    if (mayReport(link, signedIn, feed.proven, !n, due)) { lastTold = now ? now : 1; tellServer(); }
+    if (calls && mayReport(link, signedIn, feed.proven, !n, due)) { lastTold = now ? now : 1; tellServer(); }
     if (!n) delay(2);
     return;
   }

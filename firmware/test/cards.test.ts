@@ -540,6 +540,32 @@ describe('cards on the wall', () => {
     expect(seen.at(-1)?.panel.equals(plainPicture(7))).toBe(true);
   });
 
+  it('sends no report while a card that came too late waits, because the answer could take too long', () => {
+    const script = new Script()
+      .open(0)
+      .bytes(0, Buffer.concat([timeMessage(start, zone), whole(plainPicture(7))]))
+      .server(1000, 'stay silent')
+      .bytes(2010, cardMessage(weatherCard({ until: start + 2000 })));
+    const seen = wall.play(script.look(3100).look(3990).look(4000));
+    expect(seen.map(({ source }) => source)).toEqual(['server', 'server', 'wall']);
+  });
+
+  it('connects again after a picture took the place of a card that came too late', () => {
+    const lead = Buffer.concat([timeMessage(start, zone), whole(plainPicture(7))]);
+    const script = new Script()
+      .open(0)
+      .bytes(0, lead)
+      .bytes(6010, cardMessage(weatherCard({ until: start + 6000 })))
+      .bytes(6500, whole(plainPicture(8)))
+      .look(6500)
+      .server(6600, 'answer')
+      .cut(6600);
+    for (let at = 6700; at < 12_000; at += 100) script.look(at);
+    const seen = wall.play(script);
+    expect(seen[0]?.panel.equals(plainPicture(8))).toBe(true);
+    expect([seen[0]?.opens, seen.at(-1)?.opens]).toEqual([1, 2]);
+  });
+
   it('does not look for another server when that could take longer than its card lasts', () => {
     const parts: Buffer[] = [];
     const raw = { write: (data: Uint8Array) => parts.push(Buffer.from(data)) > 0, close: () => undefined };
@@ -557,6 +583,40 @@ describe('cards on the wall', () => {
       expect(seen.map(({ source }) => source)).toEqual(['server', 'wall']);
     }
   });
+
+  it.each([false, true])(
+    'takes a card down at its own end, whatever came after it (paired: %s)',
+    (paired) => {
+      const parts: Buffer[] = [];
+      const raw = { write: (data: Uint8Array) => parts.push(Buffer.from(data)) > 0, close: () => undefined };
+      const pipe = paired ? taggedPipe(raw, wallSession.session) : raw;
+      if (paired) raw.write(proofMessage(wallSession.proof));
+      const old = weatherCard({ until: start + 6000, words: 'Before' });
+      pipe.write(timeMessage(start, zone));
+      pipe.write(cardMessage(old));
+      const lead = Buffer.concat(parts.splice(0));
+      const next = clockCard({ until: later });
+      pipe.write(cardMessage(next));
+      pipe.write(whole(plainPicture(7)));
+      const both = Buffer.concat(parts).subarray(0, 700);
+      const script = new Script().open(0).bytes(0, lead).bytes(6100, both);
+      const [kept, , gone] = wall.play(script.look(7900).look(8000).look(8010), paired);
+      expect(kept?.panel.equals(alone(old))).toBe(true);
+      expect(gone?.panel.equals(alone(next, 8010))).toBe(true);
+
+      const late = cardMessage(weatherCard({ until: start + 7000, words: 'Late' }));
+      const [still, off] = wall.play(
+        new Script()
+          .open(0)
+          .bytes(0, Buffer.concat([timeMessage(start, zone), cardMessage(old)]))
+          .bytes(7500, late)
+          .look(7900)
+          .look(8010),
+      );
+      expect(still?.panel.equals(alone(old))).toBe(true);
+      expect(off?.source).toBe('wall');
+    },
+  );
 
   it('takes nothing but a whole picture after a card', () => {
     const card = cardMessage(weatherCard({ until: later }));
