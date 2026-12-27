@@ -62,10 +62,12 @@ const config = z.object({
   }),
   radiusMeters: field.number('Home radius', { fallback: 150, min: 30, max: 2000, unit: 'm' }),
   announce: field.toggle('Announce arrivals and departures', { fallback: true }),
+  household: field.toggle('Track household occupancy', { fallback: false }),
 });
 
+const homeState = z.enum(['home', 'away']);
 const statusRecord = z.object({
-  status: z.enum(['home', 'away']),
+  status: homeState,
   since: z.number(),
   updated: z.number(),
 });
@@ -192,6 +194,19 @@ function drawEvent(canvas: Canvas, { data, format, theme }: Scene<EventCard>): v
   });
 }
 
+function drawHousehold(canvas: Canvas, { data, theme }: Scene<z.output<typeof homeState>>): void {
+  const home = data === 'home';
+  const color = home ? '#3ce16e' : theme.soft;
+  header(canvas, { title: 'HOUSEHOLD', icon: 'home', color: theme.accent });
+  canvas.draw(icons.home, 57, 17, { scale: 2, tint: color });
+  canvas.text(home ? 'Someone home' : 'Everyone away', 64, 44, {
+    font: 'md',
+    color,
+    align: 'center',
+    max: 124,
+  });
+}
+
 const sampleMoment = '2026-12-25T20:00:00Z';
 const ms = (iso: string) => Date.parse(iso);
 
@@ -199,12 +214,12 @@ export default definePlugin({
   sdk: 1,
   id: 'presence',
   name: 'Presence',
-  summary: 'Who is home right now, updated privately from phone shortcuts.',
+  summary: 'Home and away updates for people and households.',
   icon: 'home',
   category: 'home',
   config,
   setup: (wall) => {
-    const { people, radiusMeters, announce } = wall.config;
+    const { people, radiusMeters, announce, household } = wall.config;
     const configured: PersonConfig[] = [];
     const seenSlugs = new Set<string>();
     for (const person of people) {
@@ -214,7 +229,42 @@ export default definePlugin({
       seenSlugs.add(slug);
       configured.push(person);
     }
-    if (configured.length === 0) wall.needs('Add at least one person in the settings.');
+    if (configured.length === 0 && !household) {
+      wall.needs('Add at least one person or enable household occupancy in the settings.');
+    }
+
+    const readHousehold = () => wall.storage.get('household', homeState);
+    const householdHome = household
+      ? wall.signal('household-home', { name: 'Household occupied', type: 'boolean' })
+      : undefined;
+
+    if (householdHome) {
+      wall.screen<z.output<typeof homeState>>('household', {
+        name: 'Household occupancy',
+        summary: 'Whether someone is home or everyone is away.',
+        samples: [
+          { name: 'Someone home', now: sampleMoment, data: 'home' },
+          { name: 'Everyone away', now: sampleMoment, data: 'away' },
+        ],
+        items: () => {
+          const status = readHousehold();
+          return status === undefined ? [] : [{ id: 'status', data: status }];
+        },
+        render: drawHousehold,
+      });
+
+      wall.action('update-household', {
+        name: 'Update household occupancy',
+        hidden: true,
+        input: z.object({ state: homeState }),
+        hook: { guide: 'Send "home" or "away" from a household automation.', example: { state: 'home' } },
+        run: ({ state }) => {
+          if (readHousehold() !== state) wall.storage.set('household', state);
+          householdHome.set(state === 'home');
+          return { status: state };
+        },
+      });
+    }
 
     const anyoneHome = wall.signal('anyone-home', { name: 'Someone is home', type: 'boolean' });
     const everyoneHome = wall.signal('everyone-home', { name: 'Everyone is home', type: 'boolean' });
@@ -465,6 +515,10 @@ export default definePlugin({
 
     wall.job('sync', { every: '15m', whileOff: true }, () => {
       syncSignals(readRecords());
+      if (householdHome) {
+        const status = readHousehold();
+        householdHome.set(status === undefined ? undefined : status === 'home');
+      }
     });
   },
 });

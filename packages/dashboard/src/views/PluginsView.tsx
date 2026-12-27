@@ -9,6 +9,7 @@ import {
   savePlugin,
   showNow,
 } from '../api.ts';
+import { GoogleHomeSetup } from '../components/GoogleHomeSetup.tsx';
 import { Icon } from '../components/Icon.tsx';
 import { defaultForSchema, SchemaForm } from '../components/SchemaForm.tsx';
 import { reconcilePluginSave } from '../revision.ts';
@@ -776,6 +777,16 @@ export function PluginsView({
                 <p className="field-desc">Settings are unavailable while this plugin is broken.</p>
               )}
             </div>
+
+            {activePlugin.id === 'presence' && (
+              <GoogleHomeSetup
+                ready={
+                  activePlugin.status === 'running' &&
+                  activePlugin.actions.some((action) => action.key === 'presence/update-household')
+                }
+                onError={onError}
+              />
+            )}
 
             {visibleActions.length > 0 && (
               <div className="pane">

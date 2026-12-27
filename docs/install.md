@@ -183,6 +183,19 @@ wall's button for three seconds, join `Flightdeck-Setup`, tick **Pair with the s
 more. A wall that shows **New server: hold button** found a Flightdeck server at another address that has no key for
 it; the steps are the same.
 
+## Presence from Google Home
+
+Google Home can report whole-home occupancy through Home Assistant. Set up [Google Home in Home Assistant](https://www.home-assistant.io/integrations/google_assistant/)
+and turn on [Google Home presence sensing](https://support.google.com/googlehome/answer/10000312). In Flightdeck,
+open **Plugins → Presence**, enable **Track household occupancy**, save, and open **Google Home setup**. The
+dashboard generates a Home Assistant package and a scoped webhook credential. Use a Flightdeck address that
+Home Assistant can reach, then follow the instructions to expose the switch and set up the two Google Home
+automations. Set the switch to the current household state after setup.
+
+Use the **Household occupancy** screen on the wall or the `presence/household-home` signal in automations. It
+reports when the first person arrives or the last person leaves. Configure individual phone updates if you want
+names or a count on the **Who is home** board.
+
 ## Remote access with Tailscale
 
 Flightdeck allows `*.ts.net` `Host` headers out of the box so you can open the dashboard and trigger iOS Shortcuts
