@@ -1398,6 +1398,256 @@ describe('the display snapshot update', () => {
     expect(dashboard.fullLoadNeeded).toBe(false);
   });
 
+  it('lets a new session finish loading on a shared sync runner while an old request is hung', async () => {
+    interface TestSettings {
+      display: { on: boolean };
+    }
+    interface TestPlugin {
+      id: string;
+      status: 'running' | 'off';
+      message: string | null;
+    }
+
+    let rejectE1!: (reason?: unknown) => void;
+    const e1Load = new Promise<TestSettings>((_resolve, reject) => {
+      rejectE1 = reject;
+    });
+    let resolveE2!: (value: TestSettings) => void;
+    const e2Load = new Promise<TestSettings>((resolve) => {
+      resolveE2 = resolve;
+    });
+
+    let authSession = 0;
+    const authenticated = true;
+    let dashboard = emptyDashboardState<TestSettings, TestPlugin>();
+    const errors: string[] = [];
+    let runs = 0;
+
+    const runner = createSyncRunner({
+      isNeeded: () => authenticated && dashboardNeedsSync(dashboard),
+      onError: (cause) => {
+        errors.push(cause instanceof Error ? cause.message : String(cause));
+      },
+      run: async () => {
+        runs += 1;
+        const startedAuthSession = authSession;
+        const startedEpochSeq = dashboard.snapshot.epochSeq;
+        const startedStatusSeq = dashboard.statusSeq;
+        const epoch = startedAuthSession === 0 ? 'E1' : 'E2';
+        const settings = await (startedAuthSession === 0 ? e1Load : e2Load);
+        if (!authenticated || startedAuthSession !== authSession) return;
+        dashboard = applySettingsSyncState(
+          dashboard,
+          {
+            epoch,
+            revision: 'r0',
+            version: 0,
+            settings,
+            lostSecrets: {},
+            plugins: [{ id: 'clock', status: 'running', message: null }],
+            pluginsRevision: 'r0',
+          },
+          startedEpochSeq,
+          startedStatusSeq,
+          { fullLoad: true },
+        ).state;
+      },
+    });
+
+    runner.trigger();
+    expect(runs).toBe(1);
+
+    authSession += 1;
+    dashboard = resetDashboardState(dashboard);
+    runner.cancel();
+
+    dashboard = applyServerStateSnapshot(dashboard, {
+      epoch: 'E2',
+      version: 0,
+      statuses: { clock: { status: 'running', message: null } },
+    });
+    runner.trigger();
+    expect(runs).toBe(2);
+
+    resolveE2({ display: { on: true } });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(dashboard.snapshot.epoch).toBe('E2');
+    expect(dashboard.fullLoadNeeded).toBe(false);
+    expect(dashboardNeedsSync(dashboard)).toBe(false);
+    expect(errors).toEqual([]);
+
+    rejectE1(new Error('hung E1 failed'));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(errors).toEqual([]);
+    expect(dashboard.snapshot.epoch).toBe('E2');
+    expect(dashboard.fullLoadNeeded).toBe(false);
+    expect(runs).toBe(2);
+  });
+
+  it('suppresses synchronization during deferred sign-out so E1 data cannot repopulate before E2', async () => {
+    interface TestSettings {
+      display: { on: boolean };
+    }
+    interface TestPlugin {
+      id: string;
+      status: 'running' | 'off';
+      message: string | null;
+    }
+
+    let resolveLogout!: () => void;
+    const logoutPromise = new Promise<void>((resolve) => {
+      resolveLogout = resolve;
+    });
+
+    let authAuthenticated = true;
+    let signingOut = false;
+    let dashboard = applySettingsSyncState(
+      emptyDashboardState<TestSettings, TestPlugin>(),
+      {
+        epoch: 'E1',
+        revision: 'r0',
+        version: 0,
+        settings: { display: { on: true } },
+        lostSecrets: {},
+        plugins: [{ id: 'clock', status: 'running', message: null }],
+        pluginsRevision: 'r0',
+      },
+      0,
+      0,
+      { fullLoad: true },
+    ).state;
+    let logs = ['e1'];
+    let media = ['e1.png'];
+    let e1Reads = 0;
+    expect(logs).toEqual(['e1']);
+    expect(media).toEqual(['e1.png']);
+
+    const isEffectiveAuthenticated = () => authAuthenticated && !signingOut;
+    const runner = createSyncRunner({
+      isNeeded: () => isEffectiveAuthenticated() && dashboardNeedsSync(dashboard),
+      run: async () => {
+        if (dashboard.snapshot.epoch === '' && !signingOut && authAuthenticated) {
+          e1Reads += 1;
+          dashboard = applySettingsSyncState(
+            dashboard,
+            {
+              epoch: 'E2',
+              revision: 'r0',
+              version: 0,
+              settings: { display: { on: false } },
+              lostSecrets: {},
+              plugins: [{ id: 'clock', status: 'off', message: null }],
+              pluginsRevision: 'r0',
+            },
+            dashboard.snapshot.epochSeq,
+            dashboard.statusSeq,
+            { fullLoad: true },
+          ).state;
+          logs = ['e2'];
+          media = ['e2.png'];
+        }
+      },
+    });
+
+    const syncEffect = () => {
+      if (isEffectiveAuthenticated() && dashboardNeedsSync(dashboard)) runner.trigger();
+      else runner.cancel();
+    };
+
+    signingOut = true;
+    dashboard = resetDashboardState(dashboard);
+    logs = [];
+    media = [];
+    runner.cancel();
+
+    expect(isEffectiveAuthenticated()).toBe(false);
+    syncEffect();
+    expect(e1Reads).toBe(0);
+    expect(logs).toEqual([]);
+    expect(media).toEqual([]);
+    expect(dashboard.fullLoadNeeded).toBe(true);
+
+    resolveLogout();
+    await logoutPromise;
+    authAuthenticated = false;
+    signingOut = false;
+    syncEffect();
+    expect(e1Reads).toBe(0);
+
+    authAuthenticated = true;
+    syncEffect();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(e1Reads).toBe(1);
+    expect(dashboard.snapshot.epoch).toBe('E2');
+    expect(dashboard.fullLoadNeeded).toBe(false);
+    expect(logs).toEqual(['e2']);
+    expect(media).toEqual(['e2.png']);
+  });
+
+  it('skips queued sync runs when no longer needed and suppresses errors from cancelled runs', async () => {
+    vi.useFakeTimers();
+    try {
+      let needed = true;
+      let calls = 0;
+      let resolveFirst!: () => void;
+      const firstRun = new Promise<void>((resolve) => {
+        resolveFirst = resolve;
+      });
+
+      const queuedRunner = createSyncRunner({
+        isNeeded: () => needed,
+        run: async () => {
+          calls += 1;
+          await firstRun;
+          needed = false;
+        },
+      });
+
+      queuedRunner.trigger();
+      queuedRunner.trigger();
+      expect(calls).toBe(1);
+      resolveFirst();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(calls).toBe(1);
+
+      let rejectCancelled!: (reason?: unknown) => void;
+      const cancelledRun = new Promise<void>((_resolve, reject) => {
+        rejectCancelled = reject;
+      });
+      let errorCalls = 0;
+      let retryCalls = 0;
+      const cancellable = createSyncRunner({
+        baseDelayMs: 500,
+        isNeeded: () => true,
+        onError: () => {
+          errorCalls += 1;
+        },
+        run: async () => {
+          retryCalls += 1;
+          if (retryCalls === 1) await cancelledRun;
+        },
+      });
+
+      cancellable.trigger();
+      cancellable.cancel();
+      rejectCancelled(new Error('HTTP 503'));
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(errorCalls).toBe(0);
+      expect(retryCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('retires the previous server epoch on restart, rejects late responses, and syncs the new epoch', () => {
     const oldState = applySettingsSnapshot(emptySettingsSnapshot<{ display: { on: boolean } }>(), {
       epoch: 'E1',

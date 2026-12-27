@@ -273,7 +273,8 @@ export function createSyncRunner(options: {
 }): SyncRunner {
   const baseDelayMs = options.baseDelayMs ?? 500;
   const maxDelayMs = options.maxDelayMs ?? 10_000;
-  let inFlight = false;
+  let generation = 0;
+  let activeGeneration = 0;
   let queued = false;
   let cancelled = false;
   let delayMs = baseDelayMs;
@@ -286,48 +287,54 @@ export function createSyncRunner(options: {
     }
   };
 
-  const schedule = (ms: number) => {
+  const schedule = (ms: number, scheduledGen: number) => {
     clearTimer();
     timer = setTimeout(() => {
       timer = null;
-      if (!cancelled && options.isNeeded()) void execute();
+      if (!cancelled && scheduledGen === generation && options.isNeeded()) void execute();
     }, ms);
   };
 
   const execute = async (): Promise<void> => {
-    if (cancelled) return;
-    if (inFlight) {
+    if (cancelled || !options.isNeeded()) return;
+    if (activeGeneration === generation && activeGeneration !== 0) {
       queued = true;
       return;
     }
     clearTimer();
-    inFlight = true;
+    const myGen = ++generation;
+    activeGeneration = myGen;
     queued = false;
     try {
       await options.run();
+      if (cancelled || myGen !== generation) return;
       delayMs = baseDelayMs;
     } catch (cause) {
+      if (cancelled || myGen !== generation) return;
       options.onError?.(cause);
-      if (!cancelled && options.isNeeded()) {
+      if (!cancelled && myGen === generation && options.isNeeded()) {
         const wait = queued ? baseDelayMs : delayMs;
         delayMs = Math.min(maxDelayMs, delayMs * 2);
         queued = false;
-        schedule(wait);
+        schedule(wait, myGen);
       }
       return;
     } finally {
-      inFlight = false;
+      if (activeGeneration === myGen) activeGeneration = 0;
     }
-    if (!cancelled && queued) {
+    if (!cancelled && myGen === generation && queued && options.isNeeded()) {
       queued = false;
       void execute();
+    } else {
+      queued = false;
     }
   };
 
   return {
     trigger: () => {
       cancelled = false;
-      if (inFlight) {
+      if (!options.isNeeded()) return;
+      if (activeGeneration === generation && activeGeneration !== 0) {
         queued = true;
         return;
       }
@@ -335,6 +342,8 @@ export function createSyncRunner(options: {
     },
     cancel: () => {
       cancelled = true;
+      generation += 1;
+      activeGeneration = 0;
       queued = false;
       delayMs = baseDelayMs;
       clearTimer();

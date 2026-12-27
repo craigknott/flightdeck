@@ -69,6 +69,7 @@ class RetrySyncSignal extends Error {}
 
 export function App() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
   const [sessionToken, setSessionToken] = useState(0);
   const [tab, setTab] = useState<NavTab>('live');
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('general');
@@ -95,11 +96,13 @@ export function App() {
   const socketRef = useRef<LiveSocket | null>(null);
   const dashboardRef = useRef(dashboard);
   const authRef = useRef(false);
+  const signingOutRef = useRef(false);
   const authSessionRef = useRef(0);
   const wasAuthenticatedRef = useRef(false);
   const syncRunnerRef = useRef<SyncRunner | null>(null);
   const authCheckRunnerRef = useRef<AuthCheckRunner | null>(null);
-  authRef.current = auth?.authenticated === true;
+  const isAuthenticated = auth?.authenticated === true && !signingOut && !signingOutRef.current;
+  authRef.current = isAuthenticated;
 
   const updateDashboard = useCallback(
     <R,>(
@@ -340,6 +343,7 @@ export function App() {
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      if (signingOutRef.current) return;
       void authCheckRunnerRef.current?.run({
         reconnectIfAuthenticated: true,
         closeSocketIfUnauthenticated: true,
@@ -350,17 +354,17 @@ export function App() {
   }, [checkAuth]);
 
   useEffect(() => {
-    if (auth?.authenticated) {
+    if (isAuthenticated) {
       wasAuthenticatedRef.current = true;
       return;
     }
     if (wasAuthenticatedRef.current) {
       clearSessionState();
     }
-  }, [auth?.authenticated, clearSessionState]);
+  }, [isAuthenticated, clearSessionState]);
 
   useEffect(() => {
-    if (!auth?.authenticated) {
+    if (!isAuthenticated) {
       socketRef.current?.close();
       socketRef.current = null;
       return;
@@ -393,6 +397,7 @@ export function App() {
       onConnection: (status) => setConnection(status),
       onRevoked: () => {
         socketRef.current = null;
+        if (signingOutRef.current) return;
         void authCheckRunnerRef.current?.run({ reconnectIfAuthenticated: true });
       },
     });
@@ -403,24 +408,24 @@ export function App() {
       live.close();
       if (socketRef.current === live) socketRef.current = null;
     };
-  }, [auth?.authenticated, wsEpoch, mutateDashboard]);
+  }, [isAuthenticated, wsEpoch, mutateDashboard]);
 
   useEffect(() => {
-    if (auth?.authenticated && tab === 'walls') {
+    if (isAuthenticated && tab === 'walls') {
       void refreshWalls();
     }
-  }, [auth?.authenticated, tab, refreshWalls]);
+  }, [isAuthenticated, tab, refreshWalls]);
 
   const needsSync = dashboardNeedsSync(dashboard);
 
   useEffect(() => {
-    if (auth?.authenticated && needsSync) {
+    if (isAuthenticated && needsSync) {
       syncRunnerRef.current?.trigger();
     } else {
       syncRunnerRef.current?.cancel();
     }
   }, [
-    auth?.authenticated,
+    isAuthenticated,
     needsSync,
     settingsSnapshot.epoch,
     settingsSnapshot.targetVersion,
@@ -508,19 +513,27 @@ export function App() {
   }, []);
 
   const handleSignOut = async () => {
+    if (signingOutRef.current) return;
+    signingOutRef.current = true;
+    setSigningOut(true);
     clearSessionState();
     try {
-      await signOut();
-    } catch {
-      void 0;
+      try {
+        await signOut();
+      } catch {
+        void 0;
+      }
+      await checkAuth();
+    } finally {
+      signingOutRef.current = false;
+      setSigningOut(false);
     }
-    await checkAuth();
   };
 
-  if (auth === null) {
+  if (auth === null || signingOut) {
     return (
       <div className="auth-page">
-        <p className="field-desc">Loading Flightdeck...</p>
+        <p className="field-desc">{signingOut ? 'Signing out...' : 'Loading Flightdeck...'}</p>
       </div>
     );
   }
