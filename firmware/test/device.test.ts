@@ -446,6 +446,28 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     expect(wall.left).toBeUndefined();
   });
 
+  it('takes a version it refused once more after the power was off and on, and not after a restart', async () => {
+    await install();
+    const tried = await boot();
+    tried.order(`cut ${home.address} refused`);
+    await pass(tried, 362 * second);
+    expect(tried.left).toBe('rollback');
+
+    const back = await boot();
+    await pass(back, 20 * second);
+    expect(flash().kept).toMatchObject({ bad: newer });
+    expect(wires.paths().filter((path) => path === '/firmware.bin 200')).toHaveLength(1);
+    await back.off();
+
+    const wall = await boot(true);
+    expect(flash()).toMatchObject({ slot: 0, reset: 1 });
+    await pass(wall, 5 * second);
+    expect(flash().kept).not.toHaveProperty('bad');
+    expect(wall.said).toContain(`update: ${settled} to ${newer}`);
+    expect(wall.left).toBe('restart');
+    expect(wires.paths().filter((path) => path === '/firmware.bin 200')).toHaveLength(2);
+  });
+
   it('takes the same update again when the power was cut during its trial', async () => {
     await install();
     const tried = await boot();

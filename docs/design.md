@@ -205,6 +205,11 @@ decides; a fresh install over USB has one entry whose state was never set, and c
 be read at all, the wall takes no key and no update, asks again every ten seconds, and connects again to ask for its key
 once the state is settled.
 
+A wall that went back to the old firmware does not take the failed version again, so an update that fails cannot
+repeat by itself. It forgets that when its power was off and on again, and then tries the version once more; a
+restart that the wall makes itself, or a crash, does not count. This is the way out when a good update failed only
+because the wall could not reach the server during its trial.
+
 The image itself is checked against the SHA-256 in the offer, and the offer is sealed, but the image is not signed by
 its builder: whoever holds the server can give the wall any firmware. Signed images are future work.
 

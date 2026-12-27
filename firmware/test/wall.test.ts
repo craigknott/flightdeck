@@ -777,6 +777,19 @@ describe('what the wall decides by itself', () => {
     expect(rows('update')).toHaveLength(24);
   });
 
+  it('marks a version bad when it tried it and runs another, and forgets the mark when the power came back', () => {
+    expect(rows('mark')).toEqual([
+      '000 stays',
+      '001 cleared',
+      '010 stays',
+      '011 cleared',
+      '100 set',
+      '101 cleared',
+      '110 stays',
+      '111 cleared',
+    ]);
+  });
+
   it('looks for another server by itself only with a key', () => {
     expect(rows('found')).toEqual(['0 look=0', '1 look=1']);
   });

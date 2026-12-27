@@ -39,7 +39,9 @@ void updateBoot() {
   look();
   String trying = storeNote("trying");
   // It didn't last: don't take it again. Unless somebody pulled the plug during its trial, that says nothing about it.
-  if (trying.length() && trying != FW_VERSION && esp_reset_reason() != ESP_RST_POWERON) storeNote("bad", trying);
+  Mark mark = badMark(trying.length(), trying == FW_VERSION, esp_reset_reason() == ESP_RST_POWERON);
+  if (mark == MARK_SET) storeNote("bad", trying);
+  if (mark == MARK_CLEARED) storeNote("bad", "");
   if (trying.length() && boot == SETTLED) storeNote("trying", "");
 }
 

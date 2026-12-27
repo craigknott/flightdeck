@@ -59,6 +59,10 @@ inline bool mayEnrol(bool keyed, Boot boot, bool atSaved) { return !keyed && boo
 
 inline bool mayUpdate(Boot boot, int tries, bool atSaved) { return boot == SETTLED && tries < 3 && atSaved; }
 
+enum Mark { MARK_STAYS, MARK_SET, MARK_CLEARED };
+
+inline Mark badMark(bool tried, bool runsIt, bool powerOn) { return powerOn ? MARK_CLEARED : tried && !runsIt ? MARK_SET : MARK_STAYS; }
+
 inline bool mayLook(bool keyed) { return keyed; }
 
 inline int missesAfter(int misses, Trouble opened, bool keyed) {

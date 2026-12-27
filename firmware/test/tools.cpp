@@ -132,6 +132,8 @@ int main(int count, char** words) {
         for (int saved = 0; saved < 2; saved++) std::printf("update %s %d %d %d\n", names[boot], tries, saved, mayUpdate(static_cast<Boot>(boot), tries, saved));
       }
     }
+    static const char* marks[] = {"stays", "set", "cleared"};
+    for (int bits = 0; bits < 8; bits++) std::printf("mark %d%d%d %s\n", bits >> 2 & 1, bits >> 1 & 1, bits & 1, marks[badMark(bits >> 2 & 1, bits >> 1 & 1, bits & 1)]);
     for (int keyed = 0; keyed < 2; keyed++) std::printf("found %d look=%d\n", keyed, mayLook(keyed));
     static const uint32_t quiets[] = {0, 6001, 15000, 15001};
     static const uint32_t opens[] = {0, 6000, 6001, 60000};
