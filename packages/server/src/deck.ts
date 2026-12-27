@@ -28,7 +28,7 @@ import {
 } from '@flightdeck/engine';
 import type { ActionSource, Choice } from '@flightdeck/sdk';
 import sharp from 'sharp';
-import { Access } from './access.ts';
+import { Access, type WallChange } from './access.ts';
 import { type DataFolder, openDataFolder, realDisk } from './disk.ts';
 import { FirmwareStore } from './firmware.ts';
 import { isPrivateIp, normalizeAddress } from './hosts.ts';
@@ -643,7 +643,7 @@ export class Deck extends EventEmitter<DeckEvents> {
     );
   }
 
-  updateWall(id: string, change: { readonly name?: string; readonly update?: string | null }): void {
+  updateWall(id: string, change: WallChange): void {
     if (change.update !== undefined && change.update !== null) {
       const offer = this.firmware.current();
       if (!offer || offer.version !== change.update) {
