@@ -1,3 +1,5 @@
+import { isSecretRef } from './types.ts';
+
 export function revisionAfter(current: string, previous: string, next: string): string {
   return current === previous ? next : current;
 }
@@ -19,11 +21,30 @@ export interface SettingsSnapshot<S extends { readonly display: unknown }> {
   readonly revision: string;
   readonly epoch: string;
   readonly epochSeq: number;
+  readonly minEpochSeq: number;
   readonly version: number;
   readonly targetVersion: number;
   readonly pending: readonly DisplayEvent<S['display']>[];
   readonly retiredEpochs: readonly string[];
   readonly syncNeeded: boolean;
+}
+
+export interface PluginStatusEntry<Status extends string = string> {
+  readonly status: Status;
+  readonly message: string | null;
+}
+
+export interface PluginSummary<Status extends string = string> {
+  readonly id: string;
+  readonly status: Status;
+  readonly message: string | null;
+}
+
+export interface DashboardSnapshotState<S extends { readonly display: unknown }, P extends PluginSummary> {
+  readonly snapshot: SettingsSnapshot<S>;
+  readonly plugins: readonly P[];
+  readonly lostSecrets: Readonly<Record<string, readonly string[]>>;
+  readonly pendingStatuses?: Readonly<Record<string, PluginStatusEntry<P['status']>>> | undefined;
 }
 
 export const maxPendingDisplay = 16;
@@ -35,11 +56,44 @@ export function emptySettingsSnapshot<S extends { readonly display: unknown }>()
     revision: '',
     epoch: '',
     epochSeq: 0,
+    minEpochSeq: 0,
     version: -1,
     targetVersion: -1,
     pending: [],
     retiredEpochs: [],
     syncNeeded: false,
+  };
+}
+
+export function resetSettingsSnapshot<S extends { readonly display: unknown }>(
+  current: SettingsSnapshot<S>,
+): SettingsSnapshot<S> {
+  const nextSeq = current.epochSeq + 1;
+  return {
+    ...emptySettingsSnapshot<S>(),
+    epochSeq: nextSeq,
+    minEpochSeq: nextSeq,
+  };
+}
+
+export function emptyDashboardState<
+  S extends { readonly display: unknown },
+  P extends PluginSummary,
+>(): DashboardSnapshotState<S, P> {
+  return {
+    snapshot: emptySettingsSnapshot<S>(),
+    plugins: [],
+    lostSecrets: {},
+  };
+}
+
+export function resetDashboardState<S extends { readonly display: unknown }, P extends PluginSummary>(
+  current: DashboardSnapshotState<S, P>,
+): DashboardSnapshotState<S, P> {
+  return {
+    snapshot: resetSettingsSnapshot(current.snapshot),
+    plugins: [],
+    lostSecrets: {},
   };
 }
 
@@ -58,13 +112,63 @@ export type PluginSaveOutcome =
   | { readonly kind: 'sync-live' }
   | { readonly kind: 'advance-base'; readonly revision: string };
 
+function collectSecretRefs(
+  value: unknown,
+  path: readonly (string | number)[] = [],
+  out: [readonly (string | number)[], string][] = [],
+): [readonly (string | number)[], string][] {
+  if (isSecretRef(value)) {
+    out.push([path, value.$secret]);
+    return out;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      collectSecretRefs(value[i], [...path, i], out);
+    }
+    return out;
+  }
+  if (typeof value === 'object' && value !== null) {
+    const record = value as Record<string, unknown>;
+    for (const key of Object.keys(record).toSorted()) {
+      collectSecretRefs(record[key], [...path, key], out);
+    }
+  }
+  return out;
+}
+
+export function hasSecretRefChange(
+  before: Readonly<Record<string, unknown>> | null,
+  submitted: Readonly<Record<string, unknown>>,
+  after: Readonly<Record<string, unknown>> | null,
+  currentDraft?: Readonly<Record<string, unknown>>,
+): boolean {
+  if (after === null) return true;
+  const afterRefs = collectSecretRefs(after);
+  const afterKey = JSON.stringify(afterRefs);
+  if (JSON.stringify(collectSecretRefs(before ?? {})) !== afterKey) return true;
+  if (JSON.stringify(collectSecretRefs(submitted)) !== afterKey) return true;
+  if (currentDraft !== undefined) {
+    const validIds = new Set(afterRefs.map(([, id]) => id));
+    for (const [, id] of collectSecretRefs(currentDraft)) {
+      if (!validIds.has(id)) return true;
+    }
+  }
+  return false;
+}
+
 export function reconcilePluginSave(input: {
   readonly activePluginId: string | null;
   readonly targetPluginId: string;
+  readonly currentDraftId: number;
+  readonly startedDraftId: number;
   readonly currentGeneration: number;
   readonly startedGeneration: number;
   readonly saveBaseRevision: string;
   readonly currentBaseRevision: string;
+  readonly beforeConfig: Readonly<Record<string, unknown>> | null;
+  readonly submittedConfig: Readonly<Record<string, unknown>>;
+  readonly responseConfig: Readonly<Record<string, unknown>> | null;
+  readonly currentDraftConfig?: Readonly<Record<string, unknown>>;
   readonly responseEpoch: string;
   readonly responseVersion: number;
   readonly responseRevision: string;
@@ -72,6 +176,8 @@ export function reconcilePluginSave(input: {
   readonly liveVersion: number;
 }): PluginSaveOutcome {
   if (input.activePluginId !== input.targetPluginId) return { kind: 'ignore' };
+  if (input.currentDraftId !== input.startedDraftId) return { kind: 'ignore' };
+  if (input.responseConfig === null) return { kind: 'ignore' };
   const isFresh =
     input.liveEpoch === '' ||
     (input.responseEpoch === input.liveEpoch && input.responseVersion >= input.liveVersion);
@@ -81,7 +187,15 @@ export function reconcilePluginSave(input: {
   if (input.currentGeneration === input.startedGeneration) {
     return { kind: 'reset-saved', revision: input.responseRevision };
   }
-  if (input.currentBaseRevision === input.saveBaseRevision) {
+  if (
+    input.currentBaseRevision === input.saveBaseRevision &&
+    !hasSecretRefChange(
+      input.beforeConfig,
+      input.submittedConfig,
+      input.responseConfig,
+      input.currentDraftConfig,
+    )
+  ) {
     return { kind: 'advance-base', revision: input.responseRevision };
   }
   return { kind: 'ignore' };
@@ -216,6 +330,7 @@ export function observeServerState<S extends { readonly display: unknown }>(
       ...current,
       epoch,
       epochSeq: current.epochSeq + 1,
+      minEpochSeq: current.minEpochSeq,
       targetVersion: Math.max(current.targetVersion, version),
     };
   }
@@ -224,6 +339,7 @@ export function observeServerState<S extends { readonly display: unknown }>(
       ...current,
       epoch,
       epochSeq: current.epochSeq + 1,
+      minEpochSeq: current.minEpochSeq,
       version: -1,
       targetVersion: version,
       pending: [],
@@ -241,6 +357,76 @@ export function observeServerState<S extends { readonly display: unknown }>(
   return current;
 }
 
+export function applySettingsSnapshotResult<S extends { readonly display: unknown }>(
+  current: SettingsSnapshot<S>,
+  next: {
+    readonly settings: S;
+    readonly revision: string;
+    readonly epoch: string;
+    readonly version: number;
+  },
+  startedEpochSeq = current.epochSeq,
+): { readonly snapshot: SettingsSnapshot<S>; readonly accepted: boolean } {
+  if (!next.epoch || startedEpochSeq < current.minEpochSeq || current.retiredEpochs.includes(next.epoch)) {
+    return { snapshot: current, accepted: false };
+  }
+  if (current.epoch !== '' && next.epoch !== current.epoch) {
+    if (startedEpochSeq < current.epochSeq) {
+      return {
+        snapshot:
+          current.settings === null && !current.syncNeeded ? { ...current, syncNeeded: true } : current,
+        accepted: false,
+      };
+    }
+    return {
+      snapshot: {
+        settings: next.settings,
+        revision: next.revision,
+        epoch: next.epoch,
+        epochSeq: current.epochSeq + 1,
+        minEpochSeq: current.minEpochSeq,
+        version: next.version,
+        targetVersion: next.version,
+        pending: [],
+        retiredEpochs: retireEpoch(current.retiredEpochs, current.epoch),
+        syncNeeded: false,
+      },
+      accepted: true,
+    };
+  }
+  const epochSeq = current.epoch === '' ? current.epochSeq + 1 : current.epochSeq;
+  if (current.settings !== null && next.version < current.version) {
+    return { snapshot: current, accepted: false };
+  }
+  if (current.settings !== null && next.version === current.version) {
+    return {
+      snapshot: drainPending({
+        ...current,
+        epoch: next.epoch,
+        epochSeq,
+        minEpochSeq: current.minEpochSeq,
+        targetVersion: Math.max(current.targetVersion, next.version),
+      }),
+      accepted: true,
+    };
+  }
+  return {
+    snapshot: drainPending({
+      settings: next.settings,
+      revision: next.revision,
+      epoch: next.epoch,
+      epochSeq,
+      minEpochSeq: current.minEpochSeq,
+      version: next.version,
+      targetVersion: Math.max(current.targetVersion, next.version),
+      pending: current.pending.filter((event) => event.epoch === next.epoch && event.version > next.version),
+      retiredEpochs: current.retiredEpochs,
+      syncNeeded: current.syncNeeded,
+    }),
+    accepted: true,
+  };
+}
+
 export function applySettingsSnapshot<S extends { readonly display: unknown }>(
   current: SettingsSnapshot<S>,
   next: {
@@ -251,47 +437,7 @@ export function applySettingsSnapshot<S extends { readonly display: unknown }>(
   },
   startedEpochSeq = current.epochSeq,
 ): SettingsSnapshot<S> {
-  if (!next.epoch || current.retiredEpochs.includes(next.epoch)) return current;
-  if (current.epoch !== '' && next.epoch !== current.epoch) {
-    if (startedEpochSeq < current.epochSeq) {
-      if (current.settings === null && !current.syncNeeded) {
-        return { ...current, syncNeeded: true };
-      }
-      return current;
-    }
-    return {
-      settings: next.settings,
-      revision: next.revision,
-      epoch: next.epoch,
-      epochSeq: current.epochSeq + 1,
-      version: next.version,
-      targetVersion: next.version,
-      pending: [],
-      retiredEpochs: retireEpoch(current.retiredEpochs, current.epoch),
-      syncNeeded: false,
-    };
-  }
-  const epochSeq = current.epoch === '' ? current.epochSeq + 1 : current.epochSeq;
-  if (current.settings !== null && next.version < current.version) return current;
-  if (current.settings !== null && next.version === current.version) {
-    return drainPending({
-      ...current,
-      epoch: next.epoch,
-      epochSeq,
-      targetVersion: Math.max(current.targetVersion, next.version),
-    });
-  }
-  return drainPending({
-    settings: next.settings,
-    revision: next.revision,
-    epoch: next.epoch,
-    epochSeq,
-    version: next.version,
-    targetVersion: Math.max(current.targetVersion, next.version),
-    pending: current.pending.filter((event) => event.epoch === next.epoch && event.version > next.version),
-    retiredEpochs: current.retiredEpochs,
-    syncNeeded: current.syncNeeded,
-  });
+  return applySettingsSnapshotResult(current, next, startedEpochSeq).snapshot;
 }
 
 export function applyDisplayUpdate<S extends { readonly display: D }, D>(
@@ -299,7 +445,12 @@ export function applyDisplayUpdate<S extends { readonly display: D }, D>(
   update: DisplayUpdateInput<D>,
   startedEpochSeq = current.epochSeq,
 ): SettingsSnapshot<S> {
-  if (update.changed === false || !update.epoch || current.retiredEpochs.includes(update.epoch)) {
+  if (
+    update.changed === false ||
+    !update.epoch ||
+    startedEpochSeq < current.minEpochSeq ||
+    current.retiredEpochs.includes(update.epoch)
+  ) {
     return current;
   }
   const event: DisplayEvent<D> = {
@@ -315,6 +466,7 @@ export function applyDisplayUpdate<S extends { readonly display: D }, D>(
       ...current,
       epoch: update.epoch,
       epochSeq: current.epochSeq + 1,
+      minEpochSeq: current.minEpochSeq,
       version: -1,
       targetVersion: update.version,
       pending: [event],
@@ -334,6 +486,7 @@ export function applyDisplayUpdate<S extends { readonly display: D }, D>(
       ...current,
       epoch,
       epochSeq,
+      minEpochSeq: current.minEpochSeq,
       revision: update.revision,
       version: update.version,
       targetVersion: Math.max(current.targetVersion, update.version),
@@ -353,6 +506,7 @@ export function applyDisplayUpdate<S extends { readonly display: D }, D>(
       ...current,
       epoch,
       epochSeq,
+      minEpochSeq: current.minEpochSeq,
       targetVersion,
       pending: merged.slice(-maxPendingDisplay),
       syncNeeded: true,
@@ -363,10 +517,145 @@ export function applyDisplayUpdate<S extends { readonly display: D }, D>(
       ...current,
       epoch,
       epochSeq,
+      minEpochSeq: current.minEpochSeq,
       targetVersion,
       pending: merged,
       syncNeeded: true,
     };
   }
-  return { ...current, epoch, epochSeq, targetVersion, pending: merged };
+  return { ...current, epoch, epochSeq, minEpochSeq: current.minEpochSeq, targetVersion, pending: merged };
+}
+
+export function mergePluginStatuses<P extends PluginSummary>(
+  plugins: readonly P[],
+  statuses: Readonly<Record<string, PluginStatusEntry<P['status']>>> | undefined,
+): readonly P[] {
+  if (!statuses) return plugins;
+  let changed = false;
+  const next = plugins.map((plugin) => {
+    const entry = statuses[plugin.id];
+    if (!entry) return plugin;
+    if (plugin.status === entry.status && plugin.message === entry.message) return plugin;
+    changed = true;
+    return { ...plugin, status: entry.status, message: entry.message };
+  });
+  return changed ? next : plugins;
+}
+
+export function applyServerStateSnapshot<S extends { readonly display: unknown }, P extends PluginSummary>(
+  current: DashboardSnapshotState<S, P>,
+  input: {
+    readonly epoch?: string | undefined;
+    readonly version?: number | undefined;
+    readonly statuses?: Readonly<Record<string, PluginStatusEntry<P['status']>>> | undefined;
+  },
+): DashboardSnapshotState<S, P> {
+  const snapshot =
+    input.epoch !== undefined && input.version !== undefined
+      ? observeServerState(current.snapshot, input.epoch, input.version)
+      : current.snapshot;
+  const epochChanged = snapshot.epoch !== current.snapshot.epoch;
+  const statusFresh =
+    input.epoch === undefined ||
+    input.version === undefined ||
+    (input.epoch === snapshot.epoch &&
+      input.version >= snapshot.version &&
+      input.version >= snapshot.targetVersion);
+  if (statusFresh && input.statuses) {
+    if (current.plugins.length > 0) {
+      const plugins = mergePluginStatuses(current.plugins, input.statuses);
+      if (
+        snapshot === current.snapshot &&
+        plugins === current.plugins &&
+        current.pendingStatuses === undefined
+      ) {
+        return current;
+      }
+      return { ...current, snapshot, plugins, pendingStatuses: undefined };
+    }
+    return { ...current, snapshot, pendingStatuses: input.statuses };
+  }
+  if (epochChanged && current.pendingStatuses !== undefined) {
+    return { ...current, snapshot, pendingStatuses: undefined };
+  }
+  return snapshot === current.snapshot ? current : { ...current, snapshot };
+}
+
+export function applySettingsSyncState<S extends { readonly display: unknown }, P extends PluginSummary>(
+  current: DashboardSnapshotState<S, P>,
+  input: {
+    readonly settings: S;
+    readonly revision: string;
+    readonly epoch: string;
+    readonly version: number;
+    readonly lostSecrets: Readonly<Record<string, readonly string[]>>;
+    readonly plugins?: readonly P[] | undefined;
+  },
+  startedEpochSeq = current.snapshot.epochSeq,
+): { readonly state: DashboardSnapshotState<S, P>; readonly accepted: boolean } {
+  const { snapshot, accepted } = applySettingsSnapshotResult(current.snapshot, input, startedEpochSeq);
+  if (!accepted) {
+    return {
+      state: snapshot === current.snapshot ? current : { ...current, snapshot },
+      accepted: false,
+    };
+  }
+  const atTarget = input.version >= snapshot.targetVersion;
+  let nextPlugins = current.plugins;
+  if (input.plugins !== undefined) {
+    if (atTarget) nextPlugins = input.plugins;
+    else if (current.plugins.length === 0) {
+      nextPlugins = mergePluginStatuses(input.plugins, current.pendingStatuses);
+    }
+  }
+  const nextPendingStatuses = atTarget && input.plugins !== undefined ? undefined : current.pendingStatuses;
+  return {
+    state: {
+      snapshot,
+      plugins: nextPlugins,
+      lostSecrets: input.lostSecrets,
+      pendingStatuses: nextPendingStatuses,
+    },
+    accepted: true,
+  };
+}
+
+export function applyPluginSaveState<S extends { readonly display: unknown }, P extends PluginSummary>(
+  current: DashboardSnapshotState<S, P>,
+  input: {
+    readonly epoch: string;
+    readonly revision: string;
+    readonly version: number;
+    readonly settings: S;
+    readonly pluginId: string;
+    readonly plugin: P | null;
+    readonly lostSecrets: readonly string[];
+  },
+  startedEpochSeq = current.snapshot.epochSeq,
+): { readonly state: DashboardSnapshotState<S, P>; readonly accepted: boolean } {
+  const { snapshot, accepted } = applySettingsSnapshotResult(current.snapshot, input, startedEpochSeq);
+  if (!accepted) {
+    return {
+      state: snapshot === current.snapshot ? current : { ...current, snapshot },
+      accepted: false,
+    };
+  }
+  const atTarget = input.version >= snapshot.targetVersion;
+  const updatedPlugin = input.plugin;
+  const nextPlugins =
+    updatedPlugin !== null && atTarget
+      ? current.plugins.map((item) => (item.id === input.pluginId ? updatedPlugin : item))
+      : current.plugins;
+  const nextLost = { ...current.lostSecrets };
+  if (input.lostSecrets.length === 0) delete nextLost[input.pluginId];
+  else nextLost[input.pluginId] = input.lostSecrets;
+  return {
+    state: {
+      snapshot,
+      plugins: nextPlugins,
+      lostSecrets: nextLost,
+      pendingStatuses: atTarget ? undefined : current.pendingStatuses,
+    },
+    accepted: true,
+  };
 }

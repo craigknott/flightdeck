@@ -1,15 +1,25 @@
+import type { Settings } from '@flightdeck/engine';
 import { describe, expect, it, vi } from 'vitest';
 import {
   applyDisplayUpdate,
+  applyPluginSaveState,
+  applyServerStateSnapshot,
   applySettingsSnapshot,
+  applySettingsSyncState,
   createSyncRunner,
+  emptyDashboardState,
   emptySettingsSnapshot,
+  hasSecretRefChange,
   maxPendingDisplay,
   observeServerState,
   reconcilePluginSave,
+  resetSettingsSnapshot,
   revisionAfter,
   shouldResetPluginDraft,
 } from '../../dashboard/src/revision.ts';
+import type { FormNode } from '../src/secrets.ts';
+import { ConflictError, Vault } from '../src/vault.ts';
+import { CrashDisk } from './support/crash-disk.ts';
 
 describe('the revision the dashboard saves with', () => {
   it('moves on with a change from elsewhere only when nothing was missed in between', () => {
@@ -132,6 +142,7 @@ describe('the display snapshot update', () => {
     const expected = {
       epoch: 'E1',
       epochSeq: 1,
+      minEpochSeq: 0,
       revision: 'r2',
       version: 2,
       targetVersion: 2,
@@ -315,10 +326,16 @@ describe('the display snapshot update', () => {
       reconcilePluginSave({
         activePluginId: 'weather',
         targetPluginId: 'weather',
+        currentDraftId: 1,
+        startedDraftId: 1,
         currentGeneration: 2,
         startedGeneration: 1,
         saveBaseRevision: 'r0',
         currentBaseRevision: 'r0',
+        beforeConfig: { interrupt: 'danger' },
+        submittedConfig: { interrupt: 'never' },
+        responseConfig: { interrupt: 'never' },
+        currentDraftConfig: { interrupt: 'all' },
         responseEpoch: 'E1',
         responseVersion: 1,
         responseRevision: 'r1',
@@ -331,10 +348,16 @@ describe('the display snapshot update', () => {
       reconcilePluginSave({
         activePluginId: 'weather',
         targetPluginId: 'weather',
+        currentDraftId: 1,
+        startedDraftId: 1,
         currentGeneration: 1,
         startedGeneration: 1,
         saveBaseRevision: 'r0',
         currentBaseRevision: 'r0',
+        beforeConfig: { interrupt: 'danger' },
+        submittedConfig: { interrupt: 'never' },
+        responseConfig: { interrupt: 'never' },
+        currentDraftConfig: { interrupt: 'never' },
         responseEpoch: 'E1',
         responseVersion: 1,
         responseRevision: 'r1',
@@ -347,10 +370,16 @@ describe('the display snapshot update', () => {
       reconcilePluginSave({
         activePluginId: 'weather',
         targetPluginId: 'weather',
+        currentDraftId: 1,
+        startedDraftId: 1,
         currentGeneration: 2,
         startedGeneration: 1,
         saveBaseRevision: 'r0',
         currentBaseRevision: 'r0',
+        beforeConfig: { interrupt: 'danger' },
+        submittedConfig: { interrupt: 'never' },
+        responseConfig: { interrupt: 'never' },
+        currentDraftConfig: { interrupt: 'all' },
         responseEpoch: 'E1',
         responseVersion: 1,
         responseRevision: 'r1',
@@ -358,6 +387,384 @@ describe('the display snapshot update', () => {
         liveVersion: 2,
       }),
     ).toEqual({ kind: 'ignore' });
+  });
+
+  it('prevents Keep saved during a delayed secret replacement from deleting the replacement', () => {
+    const files = { settings: '/data/settings.json', secrets: '/data/secrets.json' };
+    const githubForm: FormNode = {
+      properties: {
+        token: { secret: true },
+        repo: {},
+      },
+    };
+    const vault = new Vault(files, new CrashDisk());
+    const initial = vault.prepare('github', githubForm, { token: 'ghp_first', repo: 'acme/one' });
+    vault.save(
+      (settings: Settings): Settings => ({
+        ...settings,
+        plugins: { ...settings.plugins, github: { on: true, config: initial.stored } },
+      }),
+      { added: { github: initial.added } },
+    );
+    const r0 = vault.revision;
+    const beforeConfig = vault.settings.plugins['github']?.config ?? null;
+    const oldRef = beforeConfig?.['token'];
+
+    const submittedConfig = { token: 'ghp_second', repo: 'acme/one' };
+    const replaced = vault.prepare('github', githubForm, submittedConfig);
+    vault.save(
+      (settings: Settings): Settings => ({
+        ...settings,
+        plugins: { ...settings.plugins, github: { on: true, config: replaced.stored } },
+      }),
+      { revision: r0, added: { github: replaced.added } },
+    );
+    const r1 = vault.revision;
+    const responseConfig = vault.settings.plugins['github']?.config ?? null;
+    const keptOldDraft = { token: oldRef, repo: 'acme/one' };
+
+    expect(hasSecretRefChange(beforeConfig, submittedConfig, responseConfig, keptOldDraft)).toBe(true);
+    expect(
+      reconcilePluginSave({
+        activePluginId: 'github',
+        targetPluginId: 'github',
+        currentDraftId: 1,
+        startedDraftId: 1,
+        currentGeneration: 2,
+        startedGeneration: 1,
+        saveBaseRevision: r0,
+        currentBaseRevision: r0,
+        beforeConfig,
+        submittedConfig,
+        responseConfig,
+        currentDraftConfig: keptOldDraft,
+        responseEpoch: vault.epoch,
+        responseVersion: vault.version,
+        responseRevision: r1,
+        liveEpoch: vault.epoch,
+        liveVersion: 0,
+      }),
+    ).toEqual({ kind: 'ignore' });
+
+    const staleAttempt = vault.prepare('github', githubForm, keptOldDraft);
+    expect(() =>
+      vault.save(
+        (settings: Settings): Settings => ({
+          ...settings,
+          plugins: { ...settings.plugins, github: { on: true, config: staleAttempt.stored } },
+        }),
+        { revision: r0, added: { github: staleAttempt.added } },
+      ),
+    ).toThrow(ConflictError);
+    expect(vault.resolved.settings.plugins['github']?.config['token']).toBe('ghp_second');
+
+    expect(
+      reconcilePluginSave({
+        activePluginId: 'github',
+        targetPluginId: 'github',
+        currentDraftId: 1,
+        startedDraftId: 1,
+        currentGeneration: 2,
+        startedGeneration: 1,
+        saveBaseRevision: r0,
+        currentBaseRevision: r0,
+        beforeConfig,
+        submittedConfig,
+        responseConfig,
+        currentDraftConfig: { token: 'ghp_third', repo: 'acme/two' },
+        responseEpoch: vault.epoch,
+        responseVersion: vault.version,
+        responseRevision: r1,
+        liveEpoch: vault.epoch,
+        liveVersion: 0,
+      }),
+    ).toEqual({ kind: 'ignore' });
+
+    expect(hasSecretRefChange({ token: oldRef }, { token: '' }, { token: '' }, { token: '' })).toBe(true);
+    expect(
+      hasSecretRefChange({}, { token: 'ghp_new' }, { token: { $secret: 's1' } }, { token: 'ghp_other' }),
+    ).toBe(true);
+    expect(
+      hasSecretRefChange(
+        { token: oldRef, repo: 'acme/one' },
+        { token: oldRef, repo: 'acme/two' },
+        { token: oldRef, repo: 'acme/two' },
+        { token: oldRef, repo: 'acme/three' },
+      ),
+    ).toBe(false);
+    expect(
+      reconcilePluginSave({
+        activePluginId: 'github',
+        targetPluginId: 'github',
+        currentDraftId: 1,
+        startedDraftId: 1,
+        currentGeneration: 2,
+        startedGeneration: 1,
+        saveBaseRevision: r0,
+        currentBaseRevision: r0,
+        beforeConfig: { token: oldRef, repo: 'acme/one' },
+        submittedConfig: { token: oldRef, repo: 'acme/two' },
+        responseConfig: { token: oldRef, repo: 'acme/two' },
+        currentDraftConfig: { token: oldRef, repo: 'acme/three' },
+        responseEpoch: vault.epoch,
+        responseVersion: 1,
+        responseRevision: r1,
+        liveEpoch: vault.epoch,
+        liveVersion: 0,
+      }),
+    ).toEqual({ kind: 'advance-base', revision: r1 });
+  });
+
+  it('rejects advancing base revision for a recreated draft after switching away and back', () => {
+    const files = { settings: '/data/settings.json', secrets: '/data/secrets.json' };
+    const vault = new Vault(files, new CrashDisk());
+    vault.save((settings: Settings): Settings => ({
+      ...settings,
+      plugins: { ...settings.plugins, weather: { on: false, config: { interrupt: 'danger' } } },
+    }));
+    const r0 = vault.revision;
+    vault.save(
+      (settings: Settings): Settings => ({
+        ...settings,
+        plugins: { ...settings.plugins, weather: { on: false, config: { interrupt: 'never' } } },
+      }),
+      { revision: r0 },
+    );
+    const r1 = vault.revision;
+
+    expect(
+      reconcilePluginSave({
+        activePluginId: 'weather',
+        targetPluginId: 'weather',
+        currentDraftId: 3,
+        startedDraftId: 1,
+        currentGeneration: 4,
+        startedGeneration: 2,
+        saveBaseRevision: r0,
+        currentBaseRevision: r0,
+        beforeConfig: { interrupt: 'danger' },
+        submittedConfig: { interrupt: 'never' },
+        responseConfig: { interrupt: 'never' },
+        currentDraftConfig: { interrupt: 'danger' },
+        responseEpoch: vault.epoch,
+        responseVersion: vault.version,
+        responseRevision: r1,
+        liveEpoch: vault.epoch,
+        liveVersion: 0,
+      }),
+    ).toEqual({ kind: 'ignore' });
+
+    expect(() =>
+      vault.save(
+        (settings: Settings): Settings => ({
+          ...settings,
+          plugins: { ...settings.plugins, weather: { on: true, config: { interrupt: 'danger' } } },
+        }),
+        { revision: r0 },
+      ),
+    ).toThrow(ConflictError);
+    expect(vault.settings.plugins['weather']).toEqual({ on: false, config: { interrupt: 'never' } });
+
+    expect(
+      reconcilePluginSave({
+        activePluginId: 'weather',
+        targetPluginId: 'weather',
+        currentDraftId: 1,
+        startedDraftId: 1,
+        currentGeneration: 3,
+        startedGeneration: 2,
+        saveBaseRevision: r0,
+        currentBaseRevision: r0,
+        beforeConfig: { interrupt: 'danger' },
+        submittedConfig: { interrupt: 'never' },
+        responseConfig: { interrupt: 'never' },
+        currentDraftConfig: { interrupt: 'all' },
+        responseEpoch: vault.epoch,
+        responseVersion: vault.version,
+        responseRevision: r1,
+        liveEpoch: vault.epoch,
+        liveVersion: 0,
+      }),
+    ).toEqual({ kind: 'advance-base', revision: r1 });
+  });
+
+  it('keeps epoch sequencing monotonic across sign-out so delayed old-session responses cannot retire a live epoch', () => {
+    const e1 = applySettingsSnapshot(emptySettingsSnapshot<{ display: { on: boolean } }>(), {
+      epoch: 'E1',
+      revision: 'r0',
+      version: 0,
+      settings: { display: { on: true } },
+    });
+    const startedEpochSeq = e1.epochSeq;
+    const afterSignOut = resetSettingsSnapshot(e1);
+    expect(afterSignOut.epochSeq).toBe(2);
+    expect(afterSignOut.minEpochSeq).toBe(2);
+
+    expect(
+      applySettingsSnapshot(
+        afterSignOut,
+        { epoch: 'E1', revision: 'r1', version: 1, settings: { display: { on: false } } },
+        startedEpochSeq,
+      ),
+    ).toBe(afterSignOut);
+    expect(
+      applyDisplayUpdate(
+        afterSignOut,
+        {
+          epoch: 'E1',
+          previous: 'r0',
+          revision: 'r1',
+          version: 1,
+          display: { on: false },
+          changed: true,
+        },
+        startedEpochSeq,
+      ),
+    ).toBe(afterSignOut);
+
+    const e2Loaded = applySettingsSnapshot(
+      afterSignOut,
+      { epoch: 'E2', revision: 'r0', version: 0, settings: { display: { on: true } } },
+      afterSignOut.epochSeq,
+    );
+    const afterLateE1 = applySettingsSnapshot(
+      e2Loaded,
+      { epoch: 'E1', revision: 'r9', version: 9, settings: { display: { on: false } } },
+      startedEpochSeq,
+    );
+    expect(afterLateE1).toBe(e2Loaded);
+    expect(afterLateE1.epoch).toBe('E2');
+    expect(afterLateE1.retiredEpochs).not.toContain('E2');
+
+    const e2Next = applyDisplayUpdate(
+      afterLateE1,
+      {
+        epoch: 'E2',
+        previous: 'r0',
+        revision: 'r1',
+        version: 1,
+        display: { on: false },
+        changed: true,
+      },
+      afterLateE1.epochSeq,
+    );
+    expect(e2Next).toMatchObject({
+      epoch: 'E2',
+      revision: 'r1',
+      version: 1,
+      settings: { display: { on: false } },
+    });
+
+    const reloggedE1 = applySettingsSnapshot(
+      afterSignOut,
+      { epoch: 'E1', revision: 'r5', version: 5, settings: { display: { on: true } } },
+      afterSignOut.epochSeq,
+    );
+    expect(
+      applySettingsSnapshot(
+        reloggedE1,
+        { epoch: 'E1', revision: 'r6', version: 6, settings: { display: { on: false } } },
+        startedEpochSeq,
+      ),
+    ).toBe(reloggedE1);
+  });
+
+  it('syncs live plugin statuses from state broadcasts and guards metadata writes against stale responses', () => {
+    interface TestSettings {
+      display: { on: boolean };
+    }
+    interface TestPlugin {
+      id: string;
+      status: 'running' | 'off';
+      message: string | null;
+    }
+
+    const base = emptyDashboardState<TestSettings, TestPlugin>();
+    const earlyWs = applyServerStateSnapshot(base, {
+      epoch: 'E1',
+      version: 2,
+      statuses: { clock: { status: 'running', message: null } },
+    });
+    expect(earlyWs.pendingStatuses).toEqual({ clock: { status: 'running', message: null } });
+
+    const initialSync = applySettingsSyncState(earlyWs, {
+      epoch: 'E1',
+      revision: 'r0',
+      version: 0,
+      settings: { display: { on: true } },
+      lostSecrets: {},
+      plugins: [{ id: 'clock', status: 'off', message: null }],
+    });
+    expect(initialSync.accepted).toBe(true);
+    expect(initialSync.state.plugins[0]).toEqual({ id: 'clock', status: 'running', message: null });
+    expect(initialSync.state.pendingStatuses).toEqual({ clock: { status: 'running', message: null } });
+
+    const syncedV2 = applySettingsSyncState(initialSync.state, {
+      epoch: 'E1',
+      revision: 'r2',
+      version: 2,
+      settings: { display: { on: true } },
+      lostSecrets: { github: ['old'] },
+      plugins: [{ id: 'clock', status: 'running', message: null }],
+    });
+    expect(syncedV2.accepted).toBe(true);
+    expect(syncedV2.state.pendingStatuses).toBeUndefined();
+
+    const turnedOff = applyServerStateSnapshot(syncedV2.state, {
+      epoch: 'E1',
+      version: 3,
+      statuses: { clock: { status: 'off', message: null } },
+    });
+    expect(turnedOff.plugins[0]).toEqual({ id: 'clock', status: 'off', message: null });
+    expect(turnedOff.snapshot.syncNeeded).toBe(true);
+
+    const staleWs = applyServerStateSnapshot(turnedOff, {
+      epoch: 'E1',
+      version: 1,
+      statuses: { clock: { status: 'running', message: null } },
+    });
+    expect(staleWs.plugins[0]).toEqual({ id: 'clock', status: 'off', message: null });
+
+    const stalePluginSave = applyPluginSaveState(turnedOff, {
+      epoch: 'E1',
+      revision: 'r1',
+      version: 1,
+      settings: { display: { on: false } },
+      pluginId: 'clock',
+      plugin: { id: 'clock', status: 'running', message: null },
+      lostSecrets: ['stale'],
+    });
+    expect(stalePluginSave.accepted).toBe(false);
+    expect(stalePluginSave.state).toBe(turnedOff);
+
+    const behindTargetSave = applyPluginSaveState(initialSync.state, {
+      epoch: 'E1',
+      revision: 'r1',
+      version: 1,
+      settings: { display: { on: true } },
+      pluginId: 'clock',
+      plugin: { id: 'clock', status: 'off', message: null },
+      lostSecrets: ['missing'],
+    });
+    expect(behindTargetSave.accepted).toBe(true);
+    expect(behindTargetSave.state.plugins[0]).toEqual({ id: 'clock', status: 'running', message: null });
+    expect(behindTargetSave.state.lostSecrets).toEqual({ clock: ['missing'] });
+
+    const staleSync = applySettingsSyncState(
+      syncedV2.state,
+      {
+        epoch: 'E0',
+        revision: 'r9',
+        version: 9,
+        settings: { display: { on: false } },
+        lostSecrets: {},
+        plugins: [{ id: 'clock', status: 'off', message: null }],
+      },
+      0,
+    );
+    expect(staleSync.accepted).toBe(false);
+    expect(staleSync.state.plugins).toBe(syncedV2.state.plugins);
+    expect(staleSync.state.lostSecrets).toBe(syncedV2.state.lostSecrets);
   });
 
   it('retires the previous server epoch on restart, rejects late responses, and syncs the new epoch', () => {

@@ -451,12 +451,49 @@ test('secret replace/clear safety and revision conflict recovery', async ({ page
     await expect(page.getByText('Saved secret kept')).toBeVisible();
     expect(readFileSync(join(server.dataDir, 'secrets.json'), 'utf8')).toContain('ghp_example_secret_123456');
 
+    await page.getByRole('button', { name: 'Replace' }).click();
+    await page.getByLabel('Access token', { exact: true }).fill('ghp_replacement_secret_654321');
+    let markGithubStarted: () => void = () => undefined;
+    const githubStarted = new Promise<void>((resolve) => {
+      markGithubStarted = resolve;
+    });
+    let releaseGithub: () => void = () => undefined;
+    const githubGate = new Promise<void>((resolve) => {
+      releaseGithub = resolve;
+    });
+    let githubFulfilled: () => void = () => undefined;
+    const githubDone = new Promise<void>((resolve) => {
+      githubFulfilled = resolve;
+    });
+    const githubRoute = '**/api/plugins/github';
+    await page.route(githubRoute, async (route) => {
+      const response = await route.fetch();
+      markGithubStarted();
+      await githubGate;
+      await route.fulfill({ response });
+      githubFulfilled();
+    });
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await githubStarted;
+    await page.getByRole('button', { name: 'Keep saved' }).click();
+    releaseGithub();
+    await githubDone;
+    await page.unroute(githubRoute);
+    await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeEnabled();
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Reload latest' })).toBeVisible();
+    expect(readFileSync(join(server.dataDir, 'secrets.json'), 'utf8')).toContain(
+      'ghp_replacement_secret_654321',
+    );
+    await page.getByRole('button', { name: 'Reload latest' }).click();
+    await expect(page.getByText('Saved secret kept')).toBeVisible();
+
     await page.getByRole('button', { name: 'Clear', exact: true }).click();
     await page.getByRole('button', { name: 'Save', exact: true }).click();
     await expect(page.getByLabel('Access token', { exact: true })).toBeVisible();
-    expect(readFileSync(join(server.dataDir, 'secrets.json'), 'utf8')).not.toContain(
-      'ghp_example_secret_123456',
-    );
+    const secretsAfterClear = readFileSync(join(server.dataDir, 'secrets.json'), 'utf8');
+    expect(secretsAfterClear).not.toContain('ghp_example_secret_123456');
+    expect(secretsAfterClear).not.toContain('ghp_replacement_secret_654321');
 
     const backToPlugins = page.getByRole('button', { name: 'All plugins' });
     const delayedWeatherSave = async (optionValue?: string) => {
@@ -524,6 +561,117 @@ test('secret replace/clear safety and revision conflict recovery', async ({ page
     expect(savedSettings.plugins['clock']?.config ?? {}).not.toHaveProperty('advisories');
     expect(savedSettings.plugins['weather']?.on).toBe(false);
     expect(savedSettings.plugins['weather']?.config['interrupt']).toBe('never');
+
+    if (await backToPlugins.isVisible()) await backToPlugins.click();
+    await page.locator('.plugin-item', { hasText: /^Weather/ }).click();
+    await expect(page.getByRole('heading', { name: 'Weather' })).toBeVisible();
+    await page.getByLabel('Interrupt the wall for').selectOption('warnings');
+    let markRoundTripStarted: () => void = () => undefined;
+    const roundTripStarted = new Promise<void>((resolve) => {
+      markRoundTripStarted = resolve;
+    });
+    let releaseRoundTrip: () => void = () => undefined;
+    const roundTripGate = new Promise<void>((resolve) => {
+      releaseRoundTrip = resolve;
+    });
+    let roundTripFulfilled: () => void = () => undefined;
+    const roundTripDone = new Promise<void>((resolve) => {
+      roundTripFulfilled = resolve;
+    });
+    let releaseSettings: () => void = () => undefined;
+    const settingsGate = new Promise<void>((resolve) => {
+      releaseSettings = resolve;
+    });
+    const settingsPending: Promise<void>[] = [];
+    const weatherRoundTripRoute = '**/api/plugins/weather';
+    const settingsRoute = '**/api/settings';
+    await page.route(weatherRoundTripRoute, async (route) => {
+      const response = await route.fetch();
+      markRoundTripStarted();
+      await roundTripGate;
+      await route.fulfill({ response });
+      roundTripFulfilled();
+    });
+    await page.route(settingsRoute, async (route) => {
+      const done = (async () => {
+        const response = await route.fetch();
+        await settingsGate;
+        await route.fulfill({ response });
+      })();
+      settingsPending.push(done);
+      await done;
+    });
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await roundTripStarted;
+    if (await backToPlugins.isVisible()) await backToPlugins.click();
+    await page.locator('.plugin-item', { hasText: /^Clock/ }).click();
+    await expect(page.getByRole('heading', { name: 'Clock' })).toBeVisible();
+    if (await backToPlugins.isVisible()) await backToPlugins.click();
+    await page.locator('.plugin-item', { hasText: /^Weather/ }).click();
+    await expect(page.getByRole('heading', { name: 'Weather' })).toBeVisible();
+    await page.getByRole('switch', { name: 'Enable Weather' }).click();
+    releaseRoundTrip();
+    releaseSettings();
+    await roundTripDone;
+    await Promise.all(settingsPending);
+    await page.unroute(weatherRoundTripRoute);
+    await page.unroute(settingsRoute);
+    await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeEnabled();
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Reload latest' })).toBeVisible();
+    const afterRoundTrip = JSON.parse(readFileSync(join(server.dataDir, 'settings.json'), 'utf8')) as {
+      plugins: Record<string, { on: boolean; config: Record<string, unknown> }>;
+    };
+    expect(afterRoundTrip.plugins['weather']?.config['interrupt']).toBe('warnings');
+    expect(afterRoundTrip.plugins['weather']?.on).toBe(false);
+    await page.getByRole('button', { name: 'Reload latest' }).click();
+    await expect(page.getByRole('button', { name: 'Reload latest' })).toBeHidden();
+
+    if (await backToPlugins.isVisible()) await backToPlugins.click();
+    await page.locator('.plugin-item', { hasText: /^Clock/ }).click();
+    await expect(page.getByRole('heading', { name: 'Clock' })).toBeVisible();
+    await expect(page.locator('.plugin-head .badge')).toHaveText('Running');
+    await expect(page.getByRole('switch', { name: 'Enable Clock' })).toHaveAttribute('aria-checked', 'true');
+    const page2 = await page.context().newPage();
+    try {
+      const nav2 = page2.locator(
+        isMobile ? 'nav[aria-label="Mobile navigation"]' : 'aside[aria-label="Main navigation"]',
+      );
+      await page2.goto(baseUrl);
+      await expect(page2.getByRole('heading', { name: 'Live console' })).toBeVisible();
+      await nav2.getByRole('button', { name: 'Plugins' }).click();
+      await page2.locator('.plugin-item', { hasText: /^Clock/ }).click();
+      await expect(page2.getByRole('heading', { name: 'Clock' })).toBeVisible();
+      await page2.getByRole('switch', { name: 'Enable Clock' }).click();
+      await page2.getByRole('button', { name: 'Save', exact: true }).click();
+      await expect(page2.getByText('Saved Clock.')).toBeVisible();
+
+      await expect(page.locator('.plugin-head .badge')).toHaveText('Off');
+      await expect(page.getByRole('switch', { name: 'Enable Clock' })).toHaveAttribute(
+        'aria-checked',
+        'false',
+      );
+      if (!isMobile) {
+        await expect(page.locator('.plugin-item', { hasText: /^Clock/ }).locator('.badge')).toHaveText('Off');
+      }
+
+      await page2.getByRole('switch', { name: 'Enable Clock' }).click();
+      await page2.getByRole('button', { name: 'Save', exact: true }).click();
+      await expect(page2.getByText('Saved Clock.')).toBeVisible();
+
+      await expect(page.locator('.plugin-head .badge')).toHaveText('Running');
+      await expect(page.getByRole('switch', { name: 'Enable Clock' })).toHaveAttribute(
+        'aria-checked',
+        'true',
+      );
+      if (!isMobile) {
+        await expect(page.locator('.plugin-item', { hasText: /^Clock/ }).locator('.badge')).toHaveText(
+          'Running',
+        );
+      }
+    } finally {
+      await page2.close();
+    }
 
     await nav.getByRole('button', { name: 'Playlist' }).click();
     await expect(page.getByRole('heading', { name: 'Playlist' })).toBeVisible();

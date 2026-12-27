@@ -18,11 +18,14 @@ import { AuthGate } from './components/AuthGate.tsx';
 import { Icon, type IconName } from './components/Icon.tsx';
 import {
   applyDisplayUpdate,
-  applySettingsSnapshot,
+  applyPluginSaveState,
+  applyServerStateSnapshot,
+  applySettingsSnapshotResult,
+  applySettingsSyncState,
   createSyncRunner,
-  emptySettingsSnapshot,
-  observeServerState,
-  type SettingsSnapshot,
+  type DashboardSnapshotState,
+  emptyDashboardState,
+  resetDashboardState,
   type SyncRunner,
 } from './revision.ts';
 import type {
@@ -72,23 +75,26 @@ export function App() {
   const [snapshotVersion, setSnapshotVersion] = useState(0);
   const [connection, setConnection] = useState<LiveConnection>('connecting');
   const [engineState, setEngineState] = useState<EngineState | null>(null);
-  const [settingsSnapshot, setSettingsSnapshot] = useState<SettingsSnapshot<Settings>>(() =>
-    emptySettingsSnapshot<Settings>(),
+  const [dashboard, setDashboard] = useState<DashboardSnapshotState<Settings, PluginInfo>>(() =>
+    emptyDashboardState<Settings, PluginInfo>(),
   );
+  const { snapshot: settingsSnapshot, plugins, lostSecrets } = dashboard;
   const { settings, revision } = settingsSnapshot;
   const configs = settings?.plugins ?? emptyConfigs;
-  const [plugins, setPlugins] = useState<readonly PluginInfo[]>([]);
-  const [lostSecrets, setLostSecrets] = useState<Readonly<Record<string, readonly string[]>>>({});
   const [walls, setWalls] = useState<readonly WallInfo[]>([]);
   const [firmware, setFirmware] = useState<FirmwareStatus>({ available: null, error: null });
   const [media, setMedia] = useState<readonly MediaInfo[]>([]);
   const [logs, setLogs] = useState<readonly LogEntry[]>([]);
   const [banner, setBanner] = useState<{ readonly message: string; readonly conflict: boolean } | null>(null);
   const socketRef = useRef<LiveSocket | null>(null);
+  const dashboardRef = useRef(dashboard);
   const authRef = useRef(false);
+  const authSessionRef = useRef(0);
+  const wasAuthenticatedRef = useRef(false);
   const epochSeqRef = useRef(0);
   const syncNeededRef = useRef(false);
   const syncRunnerRef = useRef<SyncRunner | null>(null);
+  dashboardRef.current = dashboard;
   authRef.current = auth?.authenticated === true;
   epochSeqRef.current = settingsSnapshot.epochSeq;
   syncNeededRef.current = settingsSnapshot.syncNeeded;
@@ -97,25 +103,40 @@ export function App() {
     setBanner({ message, conflict: status === 409 });
   }, []);
 
+  const clearSessionState = useCallback(() => {
+    wasAuthenticatedRef.current = false;
+    authRef.current = false;
+    authSessionRef.current += 1;
+    socketRef.current?.close();
+    socketRef.current = null;
+    syncRunnerRef.current?.cancel();
+    setEngineState(null);
+    setBanner(null);
+    setDashboard((prev) => resetDashboardState(prev));
+  }, []);
+
   if (syncRunnerRef.current === null) {
     syncRunnerRef.current = createSyncRunner({
       run: async () => {
         const startedEpochSeq = epochSeqRef.current;
-        const res = await getSettings();
-        if (!authRef.current) return;
-        setSettingsSnapshot((current) =>
-          applySettingsSnapshot(
-            current,
-            {
-              settings: res.settings,
-              revision: res.revision,
-              epoch: res.epoch,
-              version: res.version,
-            },
-            startedEpochSeq,
-          ),
+        const startedAuthSession = authSessionRef.current;
+        const [res, pluginsRes] = await Promise.all([getSettings(), getPlugins()]);
+        if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
+        setDashboard(
+          (prev) =>
+            applySettingsSyncState(
+              prev,
+              {
+                settings: res.settings,
+                revision: res.revision,
+                epoch: res.epoch,
+                version: res.version,
+                lostSecrets: res.lostSecrets,
+                plugins: pluginsRes.plugins,
+              },
+              startedEpochSeq,
+            ).state,
         );
-        setLostSecrets(res.lostSecrets);
       },
       isNeeded: () => authRef.current && syncNeededRef.current,
       onError: (cause) => {
@@ -130,6 +151,7 @@ export function App() {
 
   const loadAll = useCallback(async () => {
     const startedEpochSeq = epochSeqRef.current;
+    const startedAuthSession = authSessionRef.current;
     const [stateRes, logsRes, settingsRes, pluginsRes, wallsRes, mediaRes] = await Promise.all([
       getState(),
       getLogs(200),
@@ -138,22 +160,35 @@ export function App() {
       getWalls(),
       listMedia(),
     ]);
+    if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
+    const accepted = applySettingsSnapshotResult(
+      dashboardRef.current.snapshot,
+      {
+        settings: settingsRes.settings,
+        revision: settingsRes.revision,
+        epoch: settingsRes.epoch,
+        version: settingsRes.version,
+      },
+      startedEpochSeq,
+    ).accepted;
+    setDashboard(
+      (prev) =>
+        applySettingsSyncState(
+          prev,
+          {
+            settings: settingsRes.settings,
+            revision: settingsRes.revision,
+            epoch: settingsRes.epoch,
+            version: settingsRes.version,
+            lostSecrets: settingsRes.lostSecrets,
+            plugins: pluginsRes.plugins,
+          },
+          startedEpochSeq,
+        ).state,
+    );
+    if (!accepted) return;
     setEngineState(stateRes);
     setLogs(logsRes.logs);
-    setSettingsSnapshot((current) =>
-      applySettingsSnapshot(
-        current,
-        {
-          settings: settingsRes.settings,
-          revision: settingsRes.revision,
-          epoch: settingsRes.epoch,
-          version: settingsRes.version,
-        },
-        startedEpochSeq,
-      ),
-    );
-    setLostSecrets(settingsRes.lostSecrets);
-    setPlugins(pluginsRes.plugins);
     setWalls(wallsRes.walls);
     setFirmware(wallsRes.firmware);
     setMedia(mediaRes.media);
@@ -162,11 +197,14 @@ export function App() {
   }, []);
 
   const refreshWalls = useCallback(async () => {
+    const startedAuthSession = authSessionRef.current;
     try {
       const res = await getWalls();
+      if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
       setWalls(res.walls);
       setFirmware(res.firmware);
     } catch (cause) {
+      if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
       if (cause instanceof ApiError) reportError(cause.message, cause.status);
       else reportError('Could not refresh walls.');
     }
@@ -204,6 +242,16 @@ export function App() {
   }, [checkAuth]);
 
   useEffect(() => {
+    if (auth?.authenticated) {
+      wasAuthenticatedRef.current = true;
+      return;
+    }
+    if (wasAuthenticatedRef.current) {
+      clearSessionState();
+    }
+  }, [auth?.authenticated, clearSessionState]);
+
+  useEffect(() => {
     if (!auth?.authenticated) return;
     void loadAll().catch((cause: unknown) => {
       if (cause instanceof ApiError) reportError(cause.message, cause.status);
@@ -222,14 +270,20 @@ export function App() {
       onState: (nextState, extra) => {
         setEngineState(nextState);
         if (extra.walls) setWalls(extra.walls);
-        if (extra.epoch !== undefined && extra.version !== undefined) {
-          const { epoch, version } = extra;
-          setSettingsSnapshot((current) => observeServerState(current, epoch, version));
-        }
+        setDashboard((prev) =>
+          applyServerStateSnapshot(prev, {
+            epoch: extra.epoch,
+            version: extra.version,
+            statuses: nextState.statuses,
+          }),
+        );
       },
       onWalls: (nextWalls) => setWalls(nextWalls),
       onDisplay: (update) => {
-        setSettingsSnapshot((current) => applyDisplayUpdate(current, update));
+        setDashboard((prev) => {
+          const snapshot = applyDisplayUpdate(prev.snapshot, update);
+          return snapshot === prev.snapshot ? prev : { ...prev, snapshot };
+        });
       },
       onLog: (entry) =>
         setLogs((prev) => {
@@ -283,19 +337,7 @@ export function App() {
   useEffect(() => () => syncRunnerRef.current?.cancel(), []);
 
   const handleSettingsSaved = useCallback((res: SettingsResponse, startedEpochSeq: number) => {
-    setSettingsSnapshot((current) =>
-      applySettingsSnapshot(
-        current,
-        {
-          settings: res.settings,
-          revision: res.revision,
-          epoch: res.epoch,
-          version: res.version,
-        },
-        startedEpochSeq,
-      ),
-    );
-    setLostSecrets(res.lostSecrets);
+    setDashboard((prev) => applySettingsSyncState(prev, res, startedEpochSeq).state);
   }, []);
 
   const handleDisplayUpdated = useCallback(
@@ -310,7 +352,10 @@ export function App() {
       },
       startedEpochSeq: number,
     ) => {
-      setSettingsSnapshot((current) => applyDisplayUpdate(current, update, startedEpochSeq));
+      setDashboard((prev) => {
+        const snapshot = applyDisplayUpdate(prev.snapshot, update, startedEpochSeq);
+        return snapshot === prev.snapshot ? prev : { ...prev, snapshot };
+      });
     },
     [],
   );
@@ -324,6 +369,7 @@ export function App() {
   const handleAddToPlaylist = useCallback(
     async (screenKey: string) => {
       if (!settings) return;
+      const startedAuthSession = authSessionRef.current;
       try {
         const entry = {
           id: `item-${Date.now().toString(36)}`,
@@ -335,6 +381,7 @@ export function App() {
         };
         const startedEpochSeq = epochSeqRef.current;
         const res = await patchSettings({ revision, playlist: [...settings.playlist, entry] });
+        if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
         handleSettingsSaved(
           {
             epoch: res.epoch,
@@ -347,6 +394,7 @@ export function App() {
         );
         setTab('playlist');
       } catch (cause) {
+        if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
         if (cause instanceof ApiError) reportError(cause.message, cause.status);
         else reportError('Could not add screen to playlist.');
       }
@@ -361,16 +409,12 @@ export function App() {
   }, []);
 
   const handleSignOut = async () => {
+    clearSessionState();
     try {
       await signOut();
     } catch {
       void 0;
     }
-    socketRef.current?.close();
-    socketRef.current = null;
-    setEngineState(null);
-    syncRunnerRef.current?.cancel();
-    setSettingsSnapshot(emptySettingsSnapshot<Settings>());
     await checkAuth();
   };
 
@@ -531,29 +575,30 @@ export function App() {
                   lostSecrets: nextLost,
                   startedEpochSeq,
                 }) => {
-                  setSettingsSnapshot((current) =>
-                    applySettingsSnapshot(
-                      current,
-                      {
-                        settings: nextSettings,
-                        revision: nextRev,
-                        epoch: nextEpoch,
-                        version: nextVer,
-                      },
-                      startedEpochSeq,
-                    ),
+                  setDashboard(
+                    (prev) =>
+                      applyPluginSaveState(
+                        prev,
+                        {
+                          epoch: nextEpoch,
+                          revision: nextRev,
+                          version: nextVer,
+                          settings: nextSettings,
+                          pluginId,
+                          plugin,
+                          lostSecrets: nextLost,
+                        },
+                        startedEpochSeq,
+                      ).state,
                   );
-                  if (plugin) {
-                    setPlugins((prev) => prev.map((item) => (item.id === pluginId ? plugin : item)));
-                  }
-                  setLostSecrets((prev) => {
-                    const copy = { ...prev };
-                    if (nextLost.length === 0) delete copy[pluginId];
-                    else copy[pluginId] = nextLost;
-                    return copy;
-                  });
                 }}
-                onPluginsReplaced={(nextPlugins) => setPlugins(nextPlugins)}
+                onPluginsReplaced={(nextPlugins, startedEpochSeq) =>
+                  setDashboard((prev) =>
+                    startedEpochSeq < prev.snapshot.minEpochSeq
+                      ? prev
+                      : { ...prev, plugins: nextPlugins, pendingStatuses: undefined },
+                  )
+                }
                 onAddToPlaylist={handleAddToPlaylist}
                 onCreateHookToken={handleCreateHookToken}
                 onError={reportError}

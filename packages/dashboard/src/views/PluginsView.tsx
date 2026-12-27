@@ -210,7 +210,7 @@ export interface PluginsViewProps {
     readonly lostSecrets: readonly string[];
     readonly startedEpochSeq: number;
   }) => void;
-  readonly onPluginsReplaced: (plugins: readonly PluginInfo[]) => void;
+  readonly onPluginsReplaced: (plugins: readonly PluginInfo[], startedEpochSeq: number) => void;
   readonly onAddToPlaylist: (screenKey: string) => Promise<void>;
   readonly onCreateHookToken: (scope: string, input: unknown, example?: unknown) => void;
   readonly onError: (message: string, status?: number) => void;
@@ -270,7 +270,9 @@ export function PluginsView({
   const activePlugin =
     plugins.find((plugin) => plugin.id === selectedId) ?? filtered[0] ?? plugins[0] ?? null;
   const activePluginIdRef = useRef<string | null>(null);
+  const draftIdRef = useRef(0);
   const draftGenerationRef = useRef(0);
+  const draftConfigRef = useRef<Record<string, unknown>>(draftConfig);
   const dirtyRef = useRef(false);
   const baseRevisionRef = useRef(revision);
   const liveEpochRef = useRef(settingsEpoch);
@@ -289,6 +291,7 @@ export function PluginsView({
     savedKey: '',
   });
   activePluginIdRef.current = activePlugin?.id ?? null;
+  draftConfigRef.current = draftConfig;
   dirtyRef.current = dirty;
   baseRevisionRef.current = baseRevision;
   liveEpochRef.current = settingsEpoch;
@@ -305,12 +308,16 @@ export function PluginsView({
     const switchedOrReloaded =
       activePlugin.id !== lastSyncedRef.current.pluginId ||
       snapshotVersion !== lastSyncedRef.current.snapshotVersion;
-    if (!switchedOrReloaded && dirtyRef.current) return;
+    if (!switchedOrReloaded && (dirtyRef.current || activeSavedKey === lastSyncedRef.current.savedKey))
+      return;
     lastSyncedRef.current = { pluginId: activePlugin.id, snapshotVersion, savedKey: activeSavedKey };
+    draftIdRef.current += 1;
     draftGenerationRef.current += 1;
     const saved = activeSavedConfig;
+    const nextConfig = saved ? structuredClone(saved.config) : {};
+    draftConfigRef.current = nextConfig;
     setDraftOn(saved?.on ?? false);
-    setDraftConfig(saved ? structuredClone(saved.config) : {});
+    setDraftConfig(nextConfig);
     setBaseRevision(revision);
     setFormEpoch((prev) => prev + 1);
     setDirty(false);
@@ -335,9 +342,12 @@ export function PluginsView({
     if (!activePlugin) return;
     const targetId = activePlugin.id;
     const targetName = activePlugin.name;
+    const startedDraftId = draftIdRef.current;
     const startedGen = draftGenerationRef.current;
     const saveBaseRevision = baseRevision;
     const startedEpochSeq = epochSeqRef.current;
+    const beforeConfig = liveConfigsRef.current[targetId]?.config ?? null;
+    const submittedConfig = draftConfig;
     const saveId = ++saveSeqRef.current;
     setBusy(true);
     setIssues([]);
@@ -345,16 +355,22 @@ export function PluginsView({
     try {
       const res = await savePlugin(targetId, {
         on: draftOn,
-        config: draftConfig,
+        config: submittedConfig,
         revision: saveBaseRevision,
       });
       const outcome = reconcilePluginSave({
         activePluginId: activePluginIdRef.current,
         targetPluginId: targetId,
+        currentDraftId: draftIdRef.current,
+        startedDraftId,
         currentGeneration: draftGenerationRef.current,
         startedGeneration: startedGen,
         saveBaseRevision,
         currentBaseRevision: baseRevisionRef.current,
+        beforeConfig,
+        submittedConfig,
+        responseConfig: res.config?.config ?? null,
+        currentDraftConfig: draftConfigRef.current,
         responseEpoch: res.epoch,
         responseVersion: res.version,
         responseRevision: res.revision,
@@ -363,8 +379,12 @@ export function PluginsView({
       });
       if (outcome.kind === 'reset-saved') {
         if (res.config) {
+          draftIdRef.current += 1;
+          draftGenerationRef.current += 1;
+          const savedConfig = structuredClone(res.config.config);
+          draftConfigRef.current = savedConfig;
           setDraftOn(res.config.on);
-          setDraftConfig(structuredClone(res.config.config));
+          setDraftConfig(savedConfig);
           lastSyncedRef.current = {
             pluginId: targetId,
             snapshotVersion,
@@ -376,9 +396,13 @@ export function PluginsView({
         setDirty(false);
         setNotice(`Saved ${targetName}.`);
       } else if (outcome.kind === 'sync-live') {
+        draftIdRef.current += 1;
+        draftGenerationRef.current += 1;
         const liveConfig = liveConfigsRef.current[targetId];
+        const nextConfig = liveConfig ? structuredClone(liveConfig.config) : {};
+        draftConfigRef.current = nextConfig;
         setDraftOn(liveConfig?.on ?? false);
-        setDraftConfig(liveConfig ? structuredClone(liveConfig.config) : {});
+        setDraftConfig(nextConfig);
         lastSyncedRef.current = {
           pluginId: targetId,
           snapshotVersion,
@@ -416,9 +440,10 @@ export function PluginsView({
 
   const handleReload = async () => {
     setBusy(true);
+    const startedEpochSeq = epochSeqRef.current;
     try {
       const res = await reloadPlugins();
-      onPluginsReplaced(res.plugins);
+      onPluginsReplaced(res.plugins, startedEpochSeq);
       setNotice('Plugins reloaded.');
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);
@@ -431,9 +456,10 @@ export function PluginsView({
   const handleRelease = async () => {
     if (!activePlugin) return;
     setBusy(true);
+    const startedEpochSeq = epochSeqRef.current;
     try {
       const res = await releasePlugin(activePlugin.id);
-      onPluginsReplaced(res.plugins);
+      onPluginsReplaced(res.plugins, startedEpochSeq);
       setNotice(`Released ${activePlugin.name}.`);
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);
@@ -722,6 +748,7 @@ export function PluginsView({
                   value={draftConfig}
                   onChange={(next) => {
                     draftGenerationRef.current += 1;
+                    draftConfigRef.current = next;
                     setDraftConfig(next);
                     setDirty(true);
                   }}
