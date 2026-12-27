@@ -300,7 +300,10 @@ test('full dashboard flow: setup, live matrix, presence hook privacy, and wall p
     await page.getByRole('button', { name: /Presence/i }).click();
     await expect(page.getByRole('heading', { name: 'Presence' })).toBeVisible();
 
+    await page.getByText('Google Home setup', { exact: true }).click();
+    await expect(page.getByText('Enable Presence and Track household occupancy, then save.')).toBeVisible();
     await page.getByRole('switch', { name: 'Enable Presence' }).click();
+    await page.getByRole('switch', { name: 'Track household occupancy' }).click();
     await page.getByRole('button', { name: 'Add Person' }).click();
     const personCard = page.locator('.schema-list-item').first();
     await personCard.getByLabel('Key').fill('alex');
@@ -309,7 +312,48 @@ test('full dashboard flow: setup, live matrix, presence hook privacy, and wall p
     await expect(page.getByText('Saved Presence.')).toBeVisible();
     await expect(page.locator('.plugin-head .badge')).toHaveText('Running');
 
+    const bridgeAddress = page.getByLabel('Flightdeck address reachable by Home Assistant');
+    await expect(bridgeAddress).toHaveValue('');
+    await bridgeAddress.fill(baseUrl);
+    await expect(
+      page.getByText('Use this address only if Home Assistant shares Flightdeck’s network host.'),
+    ).toBeVisible();
+    await page.getByRole('button', { name: 'Generate Google Home setup' }).click();
+    const packageYaml = page.getByLabel('Home Assistant package', { exact: true });
+    await expect(packageYaml).toContainText(`${baseUrl}/hooks/presence/update-household`);
+    const secretYaml = await page.getByLabel('Home Assistant secret', { exact: true }).innerText();
+    const bridgeSecret = /"Bearer ([^"]+)"/.exec(secretYaml)?.[1];
+    expect(bridgeSecret).toBeTruthy();
+    await expect(packageYaml).toContainText('authorization: !secret flightdeck_presence_authorization');
+    await expect(packageYaml).toContainText('minutes: "/5"');
+    await bridgeAddress.fill('http://-deck.local:8771');
+    await expect(packageYaml).toHaveCount(0);
+    await bridgeAddress.fill('https://deck.example.com');
+    await expect(page.getByText('If Flightdeck rejects this hostname, add it with')).toBeVisible();
+    await bridgeAddress.fill('http://192.168.1.50:8771');
+    await expect(packageYaml).toContainText('http://192.168.1.50:8771/hooks/presence/update-household');
+    await expect(page.getByLabel('Home Assistant secret', { exact: true })).toHaveText(secretYaml);
+    await bridgeAddress.fill(baseUrl);
+    const bridgeHeaders = { Authorization: `Bearer ${bridgeSecret}`, 'Content-Type': 'application/json' };
+    const wrongScope = await fetch(`${baseUrl}/hooks/presence/update`, {
+      method: 'POST',
+      headers: bridgeHeaders,
+      body: JSON.stringify({ person: 'alex', state: 'away' }),
+    });
+    expect(wrongScope.status).toBe(403);
+    const householdUrl = `${baseUrl}/hooks/presence/update-household`;
+    for (const state of ['home', 'away']) {
+      const update = await fetch(householdUrl, {
+        method: 'POST',
+        headers: bridgeHeaders,
+        body: JSON.stringify({ state }),
+      });
+      expect(update.status).toBe(200);
+      expect(await update.json()).toEqual({ ok: true, result: { status: state } });
+    }
+
     await assertNoHorizontalOverflow(page);
+    await page.getByText('Google Home setup', { exact: true }).click();
     await page.screenshot({
       path: join(repoRoot, 'test-results', `e2e-${testInfo.project.name}-plugins.png`),
     });
@@ -379,6 +423,7 @@ test('full dashboard flow: setup, live matrix, presence hook privacy, and wall p
     expect(presenceConfigBlob).not.toContain('-97.7431');
 
     await nav.getByRole('button', { name: 'Live' }).click();
+    await expect(page.locator('[data-signal-key="presence/household-home"]')).toContainText('No');
     await expect(page.locator('[data-signal-key="presence/anyone-home"]')).toContainText('Yes');
     await expect(page.locator('[data-signal-key="presence/home-count"]')).toContainText('1');
 

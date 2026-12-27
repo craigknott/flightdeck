@@ -10,6 +10,30 @@ describe('presence plugin', () => {
     expect(hostPlugin(presence).instance.needs).toMatch(/one person/i);
   });
 
+  it('reports and restores household occupancy without inventing a person', async () => {
+    const config = { household: true };
+    const host = hostPlugin(presence, { config, now: '2026-12-25T18:00:00Z' });
+    expect(host.instance.needs).toBeNull();
+    expect(host.signal('household-home')).toBeUndefined();
+    expect(host.items('household')).toEqual([]);
+
+    await expect(host.act('update-household', { state: 'auto' }, 'hook')).rejects.toThrow(InputError);
+    await expect(host.act('update-household', { state: 'home' }, 'hook')).resolves.toEqual({
+      status: 'home',
+    });
+    expect(host.signal('household-home')).toBe(true);
+    expect(host.signal('anyone-home')).toBeUndefined();
+    expect(host.items('board')).toEqual([]);
+    expect(host.items('household')).toHaveLength(1);
+
+    await host.act('update-household', { state: 'away' }, 'hook');
+    const restarted = hostPlugin(presence, { config, store: host.store });
+    await restarted.run('sync');
+    expect(restarted.signal('household-home')).toBe(false);
+    expect(restarted.signal('home-count')).toBeUndefined();
+    expect(restarted.alerts).toEqual([]);
+  });
+
   it('computes home/away from coordinates without ever storing, logging, rendering, or returning coordinates', async () => {
     const host = hostPlugin(presence, {
       now: '2026-12-25T18:00:00Z',
