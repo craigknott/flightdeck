@@ -90,4 +90,23 @@ describe('focus plugin', () => {
     expect(host.items('timer')).toEqual([]);
     expect(host.signal('phase')).toBe('idle');
   });
+
+  it('credits a completed focus session if next, start, or stop runs right after the timer ends before tick', async () => {
+    for (const action of ['next', 'start', 'stop'] as const) {
+      const host = hostPlugin(focus, {
+        config: { focusMinutes: 10, announceDone: true, autoAdvance: true },
+        now: '2026-12-25T18:00:00Z',
+      });
+      await host.act('start', { mode: 'focus', label: 'Write tests' });
+      host.setNow('2026-12-25T18:10:05Z');
+      if (action === 'start') {
+        await host.act('start', { mode: 'focus', label: 'Round 2' });
+      } else {
+        await host.act(action, {});
+      }
+      expect(host.signal('sessions-today')).toBe(1);
+      expect(host.alerts).toHaveLength(1);
+      expect(host.alerts[0]?.screen).toBe('focus/finished');
+    }
+  });
 });

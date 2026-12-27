@@ -341,4 +341,72 @@ describe('jsm-ops plugin', () => {
     expect(cycleHost.items('spotlight')).toHaveLength(2);
     expect(cycleHost.signal('open')).toBeUndefined();
   });
+
+  it('follows documented relative /v1/alerts links across pages and alerts when an open alert escalates to P1', async () => {
+    const jsmOffsets: string[] = [];
+    const relHost = hostPlugin(jsmOps, {
+      config: {
+        platform: 'jsm',
+        cloudId: 'cloud-123',
+        email: 'alex@acme.com',
+        apiKey: 'atlassian-token',
+      },
+      now: '2026-12-25T18:00:00Z',
+      answer: ({ url }) => {
+        const offset = url.searchParams.get('offset') ?? '0';
+        jsmOffsets.push(offset);
+        if (offset === '0') {
+          return {
+            values: [{ id: 'a0', tinyId: '0', message: 'Page 0', status: 'open', priority: 'P4' }],
+            links: { next: 'https://api.atlassian.com/jsm/ops/api/cloud-123/v1/alerts?offset=50' },
+          };
+        }
+        if (offset === '50') {
+          return {
+            values: [{ id: 'a50', tinyId: '50', message: 'Page 1', status: 'open', priority: 'P4' }],
+            links: { next: '/v1/alerts?offset=100' },
+          };
+        }
+        return {
+          values: [
+            { id: 'a100', tinyId: '100', message: 'Outage on page 2', status: 'open', priority: 'P1' },
+          ],
+          links: {},
+        };
+      },
+    });
+    await relHost.run('sync');
+    expect(jsmOffsets).toEqual(['0', '50', '100']);
+    expect(relHost.signal('p1-count')).toBe(1);
+
+    let escalated = false;
+    const escHost = hostPlugin(jsmOps, {
+      config: {
+        platform: 'opsgenie-us',
+        apiKey: 'genie-secret',
+        announce: true,
+        wakeOnP1: true,
+      },
+      now: '2026-12-25T18:00:00Z',
+      answer: () => ({
+        data: [
+          {
+            id: 'esc-a1',
+            tinyId: '7',
+            message: 'Error rate rising',
+            status: 'open',
+            priority: escalated ? 'P1' : 'P3',
+            acknowledged: false,
+          },
+        ],
+        paging: {},
+      }),
+    });
+    await escHost.run('sync');
+    expect(escHost.alerts).toHaveLength(0);
+    escalated = true;
+    await escHost.run('sync');
+    expect(escHost.alerts).toHaveLength(1);
+    expect(escHost.alerts[0]?.options.priority).toBe('urgent');
+  });
 });

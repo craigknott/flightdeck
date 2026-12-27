@@ -111,16 +111,16 @@ const projectFields = `
         ... on Issue {
           number title state
           repository { nameWithOwner }
-          assignees(first: 5) { nodes { login } }
+          assignees(first: 10) { nodes { login } }
         }
         ... on PullRequest {
           number title state isDraft
           repository { nameWithOwner }
-          assignees(first: 5) { nodes { login } }
+          assignees(first: 10) { nodes { login } }
         }
         ... on DraftIssue {
           title
-          assignees(first: 5) { nodes { login } }
+          assignees(first: 10) { nodes { login } }
         }
       }
     }
@@ -324,7 +324,10 @@ export class GitHubProjectsClient {
     for (const node of allNodes) {
       if (node.isArchived) continue;
       const content = node.content;
-      if (!content?.title) continue;
+      if (node.type === 'REDACTED' || !content?.title) {
+        truncated = true;
+        continue;
+      }
 
       const assignees = (content.assignees?.nodes ?? []).map(({ login }) => login);
       if (targetAssignee !== '' && !assignees.some((login) => login.toLowerCase() === targetAssignee)) {

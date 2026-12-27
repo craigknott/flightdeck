@@ -1,6 +1,7 @@
 import { hostPlugin } from '@flightdeck/engine/testing';
+import type { Fetcher } from '@flightdeck/sdk';
 import { describe, expect, it } from 'vitest';
-import { statuspageEndpoint } from './api.ts';
+import { checkService, statuspageEndpoint } from './api.ts';
 import statusPlugin from './index.ts';
 
 describe('status plugin', () => {
@@ -191,20 +192,62 @@ describe('status plugin', () => {
     expect(coldFail.signal('all-operational')).toBeUndefined();
   });
 
-  it('hides the board when onlyWhenDegraded is enabled and marks failing HTTP checks down', async () => {
+  it('hides the board when onlyWhenDegraded is enabled, preserves HTTP incident start, and maps unknown indicators truthfully', async () => {
     const host = hostPlugin(statusPlugin, {
       config: {
-        services: [{ name: 'Web', kind: 'http', url: 'https://example.com/health' }],
+        services: [
+          { name: 'Web503', kind: 'http', url: 'https://down.example.com/health' },
+          { name: 'Web404', kind: 'http', url: 'https://missing.example.com/health' },
+        ],
         onlyWhenDegraded: true,
         announce: false,
       },
-      answer: () => new Response('down', { status: 503 }),
+      now: '2026-12-25T18:00:00Z',
+      answer: ({ url }) =>
+        url.hostname === 'down.example.com'
+          ? new Response('down', { status: 503 })
+          : new Response('not found', { status: 404 }),
     });
 
     await host.run('check');
-    expect(host.signal('degraded-count')).toBe(1);
-    expect(host.signal('worst-status')).toBe('major');
-    expect(host.items('board')).toHaveLength(1);
-    expect(host.items('incident')).toHaveLength(1);
+    expect(host.signal('degraded-count')).toBe(2);
+    expect(host.signal('worst-status')).toBe('critical');
+    const firstIncidents = host.items('incident') as readonly {
+      id: string;
+      data: { indicator: string; incidentSince: string };
+    }[];
+    expect(firstIncidents[0]?.data.indicator).toBe('critical');
+    expect(firstIncidents[1]?.data.indicator).toBe('major');
+    const firstSince = firstIncidents[0]?.data.incidentSince;
+
+    host.setNow('2026-12-25T18:06:00Z');
+    await host.run('check');
+    const secondIncidents = host.items('incident') as readonly { data: { incidentSince: string } }[];
+    expect(secondIncidents[0]?.data.incidentSince).toBe(firstSince);
+
+    const unknownHost = hostPlugin(statusPlugin, {
+      config: {
+        services: [{ name: 'Custom', kind: 'statuspage', url: 'https://custom.example.com' }],
+      },
+      now: '2026-12-25T18:00:00Z',
+      answer: () => ({ page: { name: 'Custom' }, status: { indicator: 'unrecognized_code' } }),
+    });
+    await unknownHost.run('check');
+    expect(unknownHost.signal('all-operational')).toBeUndefined();
+    expect(unknownHost.signal('worst-status')).toBeUndefined();
+
+    const controller = new AbortController();
+    controller.abort(new Error('took longer than 30 s'));
+    const abortedFetcher = {
+      text: () => Promise.reject(new Error('took longer than 30 s')),
+    } as unknown as Fetcher;
+    await expect(
+      checkService(
+        abortedFetcher,
+        { id: 'nas', name: 'NAS', kind: 'http', url: 'http://192.168.1.10/health' },
+        Date.parse('2026-12-25T18:00:00Z'),
+        { signal: controller.signal },
+      ),
+    ).rejects.toThrow(/took longer than 30 s/i);
   });
 });

@@ -325,40 +325,49 @@ export default definePlugin({
       }
     };
 
-    wall.job('check', { every: `${minutes}m`, whileOff: true }, async () => {
+    wall.job('check', { every: `${minutes}m`, whileOff: true, timeout: '30s' }, async (signal) => {
       const now = wall.now().getTime();
       checkedOnce = true;
       let successes = 0;
       let lastError: unknown;
-      for (const target of targets) {
-        const previous = results.get(target.id);
-        try {
-          const next = await checkService(wall.fetch, target, now);
-          results.set(target.id, next);
-          successes += 1;
-          const previousRank =
-            previous && previous.indicator !== 'unknown' ? severityRank[previous.indicator] : undefined;
-          const worsened =
-            previousRank !== undefined &&
-            severityRank[next.indicator] >= severityRank.minor &&
-            severityRank[next.indicator] > previousRank;
-          if (announce && worsened) {
-            incidentScreen.alert(next, {
-              id: `status-${next.id}-${next.indicator}`,
-              seconds: 16,
-              cooldown: '30m',
-            });
+      let aborted: Error | undefined;
+      await Promise.all(
+        targets.map(async (target) => {
+          const previous = results.get(target.id);
+          try {
+            const next = await checkService(wall.fetch, target, now, { signal, previous });
+            results.set(target.id, next);
+            successes += 1;
+            const previousRank =
+              previous && previous.indicator !== 'unknown' ? severityRank[previous.indicator] : undefined;
+            const worsened =
+              previousRank !== undefined &&
+              isConfirmedDegraded(next.indicator) &&
+              severityRank[next.indicator] >= severityRank.minor &&
+              severityRank[next.indicator] > previousRank;
+            if (announce && worsened) {
+              incidentScreen.alert(next, {
+                id: `status-${next.id}-${next.indicator}`,
+                seconds: 16,
+                cooldown: '30m',
+              });
+            }
+          } catch (cause) {
+            if (signal.aborted) {
+              aborted ??= cause instanceof Error ? cause : new Error('Status check aborted', { cause });
+              return;
+            }
+            lastError = cause;
+            const message = cause instanceof Error ? cause.message : 'check failed';
+            if (previous === undefined || now - previous.checkedAt >= lifetime) {
+              results.set(target.id, unknownState(target, message, now));
+            }
+            wall.log.warn(`${target.name}: ${message}`);
           }
-        } catch (cause) {
-          lastError = cause;
-          const message = cause instanceof Error ? cause.message : 'check failed';
-          if (previous === undefined || now - previous.checkedAt >= lifetime) {
-            results.set(target.id, unknownState(target, message, now));
-          }
-          wall.log.warn(`${target.name}: ${message}`);
-        }
-      }
+        }),
+      );
       publish();
+      if (aborted !== undefined) throw aborted;
       if (successes === 0 && lastError !== undefined) {
         throw new Error(
           `None of the configured status pages answered: ${lastError instanceof Error ? lastError.message : 'network error'}`,

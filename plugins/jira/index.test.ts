@@ -331,5 +331,29 @@ describe('jira plugin', () => {
     ]);
     expect(host.items('board')).toHaveLength(1);
     expect(host.signal('sprint-progress')).toBe(50);
+
+    let dcSprintPage = 0;
+    const incompleteDcHost = hostPlugin(jira, {
+      config: { site: 'https://jira.internal.example.com/jira', token: 'pat-123', boardId: '12' },
+      answer: ({ url }) => {
+        if (url.pathname === '/jira/rest/api/3/search/jql') return new Response('not found', { status: 404 });
+        if (url.pathname === '/jira/rest/api/2/search') return { total: 0, issues: [] };
+        if (url.pathname === '/jira/rest/agile/1.0/board/12/sprint') {
+          return { values: [{ id: 30, name: 'DC Sprint', state: 'active' }] };
+        }
+        if (url.pathname === '/jira/rest/software/1.0/board/12/sprint/30/issue') {
+          return new Response('not found', { status: 404 });
+        }
+        if (url.pathname === '/jira/rest/agile/1.0/board/12/sprint/30/issue') {
+          dcSprintPage += 1;
+          return dcSprintPage === 1
+            ? { total: 2, issues: [{ fields: { status: { statusCategory: { key: 'done' } } } }] }
+            : { total: 2, issues: [] };
+        }
+        return undefined;
+      },
+    });
+    await incompleteDcHost.run('sync');
+    expect(incompleteDcHost.signal('sprint-progress')).toBeUndefined();
   });
 });

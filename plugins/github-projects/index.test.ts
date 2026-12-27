@@ -242,4 +242,72 @@ describe('github-projects plugin', () => {
     expect(calls).toBe(2);
     expect(host.signal('active-items')).toBe(1);
   });
+
+  it('marks boards with REDACTED items incomplete and fetches up to 10 assignees per item', async () => {
+    let sentQuery = '';
+    const host = hostPlugin(githubProjects, {
+      config: { token: 'ghp_example123', projects: ['orgs/acme/projects/5'], assignee: 'sixth' },
+      answer: ({ body }) => {
+        const parsed = JSON.parse(body ?? '{}') as { query?: string };
+        sentQuery = parsed.query ?? '';
+        return {
+          data: {
+            viewer: { login: 'sixth' },
+            organization: {
+              projectV2: {
+                id: 'PVT_5',
+                title: 'Mixed Access Board',
+                closed: false,
+                items: {
+                  totalCount: 2,
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    {
+                      id: 'i1',
+                      isArchived: false,
+                      type: 'ISSUE',
+                      updatedAt: '2026-12-25T17:00:00Z',
+                      fieldValueByName: { name: 'In Progress', color: 'BLUE' },
+                      content: {
+                        __typename: 'Issue',
+                        number: 10,
+                        title: 'Visible issue',
+                        state: 'OPEN',
+                        repository: { nameWithOwner: 'acme/app' },
+                        assignees: {
+                          nodes: [
+                            { login: 'one' },
+                            { login: 'two' },
+                            { login: 'three' },
+                            { login: 'four' },
+                            { login: 'five' },
+                            { login: 'sixth' },
+                          ],
+                        },
+                      },
+                    },
+                    {
+                      id: 'i2',
+                      isArchived: false,
+                      type: 'REDACTED',
+                      updatedAt: '2026-12-25T17:00:00Z',
+                      fieldValueByName: null,
+                      content: null,
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        };
+      },
+    });
+
+    await host.run('sync');
+    expect(sentQuery).toContain('assignees(first: 10)');
+    expect(host.items('item')).toHaveLength(1);
+    const [board] = host.items('board') as readonly { data: { truncated: boolean } }[];
+    expect(board?.data.truncated).toBe(true);
+    expect(host.signal('completion')).toBeUndefined();
+  });
 });

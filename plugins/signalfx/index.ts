@@ -223,10 +223,17 @@ export default definePlugin({
       publish();
 
       if (!announce || !before) return;
-      const seen = new Set(before.incidents.map(({ id }) => id));
+      const beforeById = new Map(before.incidents.map((item) => [item.id, item]));
       for (const incident of next.incidents) {
-        if (!seen.has(incident.id) && severityRank[incident.severity] <= severityRank.Major) {
-          incidentScreen.alert(incident, { id: `sfx-${incident.id}`, seconds: 16, cooldown: '30m' });
+        if (severityRank[incident.severity] > severityRank.Major) continue;
+        const prev = beforeById.get(incident.id);
+        const escalated = prev !== undefined && severityRank[incident.severity] < severityRank[prev.severity];
+        if (!prev || escalated) {
+          incidentScreen.alert(incident, {
+            id: `sfx-${incident.id}-${incident.severity}`,
+            seconds: 16,
+            cooldown: '30m',
+          });
         }
       }
     });

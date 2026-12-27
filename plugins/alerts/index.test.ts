@@ -452,4 +452,137 @@ describe('alerts plugin', () => {
     );
     expect(host.alerts).toHaveLength(beforeDowngrade);
   });
+
+  it('handles undated recurrences, out-of-order resolutions, severity escalation, Splunk dedup, none severity, and scoped clear', async () => {
+    const host = hostPlugin(alerts, {
+      config: { announce: true, wakeOnCritical: true, keepResolvedMinutes: 0 },
+      now: '2026-12-25T18:00:00Z',
+    });
+
+    await host.act(
+      'ingest',
+      { id: 'db-latency', title: 'DB latency', severity: 'critical', status: 'firing' },
+      'hook',
+    );
+    expect(host.signal('open')).toBe(1);
+    expect(host.alerts).toHaveLength(1);
+
+    host.setNow('2026-12-25T18:05:00Z');
+    await host.act('ack', { id: 'db-latency', state: 'resolved' });
+    expect(host.signal('open')).toBe(0);
+
+    host.setNow('2026-12-25T18:05:30Z');
+    const quickRetry = await host.act(
+      'ingest',
+      { id: 'db-latency', title: 'DB latency', severity: 'critical', status: 'firing' },
+      'hook',
+    );
+    expect(quickRetry).toMatchObject({ suppressed: 1, active: 0 });
+    expect(host.alerts).toHaveLength(1);
+
+    host.setNow('2026-12-25T20:05:00Z');
+    const recurrence = await host.act(
+      'ingest',
+      { id: 'db-latency', title: 'DB latency', severity: 'critical', status: 'firing' },
+      'hook',
+    );
+    expect(recurrence).toMatchObject({ suppressed: 0, active: 1 });
+    expect(host.alerts).toHaveLength(2);
+
+    await host.act(
+      'ingest',
+      {
+        status: 'firing',
+        alerts: [
+          {
+            status: 'firing',
+            fingerprint: 'fp-ooo',
+            startsAt: '2026-12-25T19:00:00Z',
+            labels: { alertname: 'OutOfOrder', severity: 'critical' },
+          },
+        ],
+      },
+      'hook',
+    );
+    await host.act(
+      'ingest',
+      {
+        status: 'resolved',
+        alerts: [
+          {
+            status: 'resolved',
+            fingerprint: 'fp-ooo',
+            startsAt: '2026-12-25T19:05:00Z',
+            labels: { alertname: 'OutOfOrder', severity: 'critical' },
+          },
+        ],
+      },
+      'hook',
+    );
+    await host.act(
+      'ingest',
+      {
+        status: 'resolved',
+        alerts: [
+          {
+            status: 'resolved',
+            fingerprint: 'fp-ooo',
+            startsAt: '2026-12-25T19:00:00Z',
+            labels: { alertname: 'OutOfOrder', severity: 'critical' },
+          },
+        ],
+      },
+      'hook',
+    );
+    const alertsBeforeReplay = host.alerts.length;
+    const replayB = await host.act(
+      'ingest',
+      {
+        status: 'firing',
+        alerts: [
+          {
+            status: 'firing',
+            fingerprint: 'fp-ooo',
+            startsAt: '2026-12-25T19:05:00Z',
+            labels: { alertname: 'OutOfOrder', severity: 'critical' },
+          },
+        ],
+      },
+      'hook',
+    );
+    expect(replayB).toMatchObject({ suppressed: 1 });
+    expect(host.alerts).toHaveLength(alertsBeforeReplay);
+
+    await host.act(
+      'ingest',
+      { id: 'esc-1', title: 'Latency rising', severity: 'warning', status: 'firing' },
+      'hook',
+    );
+    const alertsBeforeEsc = host.alerts.length;
+    await host.act(
+      'ingest',
+      { id: 'esc-1', title: 'Latency critical', severity: 'critical', status: 'firing' },
+      'hook',
+    );
+    expect(host.alerts).toHaveLength(alertsBeforeEsc + 1);
+    expect(host.alerts.at(-1)?.options.priority).toBe('urgent');
+
+    const alertsBeforeWatchdog = host.alerts.length;
+    await host.act(
+      'ingest',
+      { id: 'watchdog', title: 'Watchdog', severity: 'none', status: 'firing' },
+      'hook',
+    );
+    expect(host.alerts).toHaveLength(alertsBeforeWatchdog);
+
+    await host.act('ingest', { sid: 'run-1', search_name: 'Checkout Errors', app: 'payments' }, 'hook');
+    await host.act('ingest', { sid: 'run-2', search_name: 'Checkout Errors', app: 'payments' }, 'hook');
+    const stored = host.store.read('alerts', 'alerts') as readonly { id: string }[];
+    expect(stored.filter(({ id }) => id === 'checkout-errors')).toHaveLength(1);
+
+    await host.act('clear', { id: 'esc-1', onlyResolved: true });
+    expect(
+      (host.store.read('alerts', 'alerts') as readonly { id: string }[]).some(({ id }) => id === 'esc-1'),
+    ).toBe(true);
+  });
 });

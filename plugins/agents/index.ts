@@ -71,6 +71,14 @@ function slug(raw: string): string {
     .slice(0, 64);
 }
 
+function parseTargetId(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === '') return '';
+  const clean = slug(trimmed);
+  if (clean === '') throw new Error('Task ID must contain letters or digits.');
+  return clean;
+}
+
 function projectFromPath(raw: string): string {
   const cleaned = raw.trim().replaceAll('\\', '/').replace(/\/+$/, '');
   if (cleaned === '') return '';
@@ -440,11 +448,12 @@ export default definePlugin({
         tool_name: field.text('Tool name', { max: 80 }),
         notification_type: field.text('Notification type', { max: 60 }),
         agent_id: field.text('Subagent ID', { max: 120 }),
+        subagent_id: field.text('Cursor subagent ID', { max: 120 }),
         agent_type: field.text('Subagent type', { max: 60 }),
       }),
       hook: {
         guide:
-          'Point Claude Code HTTP hooks directly at this URL with Authorization: Bearer <token>. For Cursor or Codex command hooks, discard the response body from stdout so it does not affect hook decisions: curl -sS -o /dev/null -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" --data-binary @- <url> (use non-blocking lifecycle hooks, or run printf \'{"permission":"allow"}\\n\' after curl for Cursor permission hooks). Raw prompts, Cursor subagent tasks, and notification text are discarded; only the folder basename of cwd or workspace_roots is kept.',
+          'Point Claude Code HTTP hooks directly at this URL with Authorization: Bearer <token>. For Cursor or Codex command hooks, discard the response body from stdout so it does not affect hook decisions: curl -sS -o /dev/null -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" --data-binary @- <url> (for Codex, pin {"agent":"Codex"} on the hook token; for Cursor permission hooks, run printf \'{"permission":"allow"}\\n\' after curl). Raw prompts, Cursor subagent tasks, and notification text are discarded; only the folder basename of cwd or workspace_roots is kept (running from a home directory displays that folder name).',
         example: {
           hook_event_name: 'PreToolUse',
           session_id: 'session-1',
@@ -503,15 +512,22 @@ export default definePlugin({
                 : event === 'afterfileedit'
                   ? 'Editing files'
                   : 'Using tool';
+        } else if (event === 'posttoolusefailure' || event === 'post_tool_use_failure') {
+          status = 'running';
+          step = payload.tool_name ? `${payload.tool_name.slice(0, 32)} failed` : 'Tool failed';
         } else if (event === 'subagentstart' || event === 'subagent_start') {
           status = 'running';
-          const child = payload.agent_id.trim() || `sub-${now}`;
+          const child = (payload.subagent_id || payload.agent_id).trim() || `sub-${now}`;
           if (!subagentIds.includes(child)) subagentIds.push(child);
           step = payload.agent_type ? `Subagent: ${payload.agent_type.slice(0, 32)}` : 'Running subagent';
         } else if (event === 'subagentstop' || event === 'subagent_stop') {
-          status = existing?.status === 'waiting' ? 'waiting' : 'running';
-          if (payload.agent_id.trim() !== '') {
-            subagentIds = subagentIds.filter((entry) => entry !== payload.agent_id.trim());
+          if (!existing || alreadyClosed) {
+            return { id, status: existing?.status ?? 'ignored', subagents: 0 };
+          }
+          status = existing.status;
+          const child = (payload.subagent_id || payload.agent_id).trim();
+          if (child !== '') {
+            subagentIds = subagentIds.filter((entry) => entry !== child);
           } else if (subagentIds.length > 0) {
             subagentIds = subagentIds.slice(0, -1);
           }
@@ -550,7 +566,15 @@ export default definePlugin({
           status = 'done';
           step = 'Interrupted';
           subagentIds = [];
-        } else if (event === 'stop' || event === 'sessionend' || event === 'session_end') {
+        } else if (event === 'stopfailure' || event === 'stop_failure') {
+          status = 'failed';
+          step = 'API error';
+          alertMessage = 'Agent stopped with an API error';
+          subagentIds = [];
+        } else if (event === 'sessionend' || event === 'session_end') {
+          if (!existing || alreadyClosed) {
+            return { id, status: existing?.status ?? 'ignored', subagents: 0 };
+          }
           const outcome = payload.status.trim().toLowerCase();
           if (outcome === 'error' || outcome === 'failed') {
             status = 'failed';
@@ -561,13 +585,23 @@ export default definePlugin({
             step = outcome === 'aborted' ? 'Aborted' : 'Finished';
           }
           subagentIds = [];
-        } else if (event === 'error' || event === 'failed' || event === 'posttoolusefailure') {
+        } else if (event === 'stop') {
+          const outcome = payload.status.trim().toLowerCase();
+          if (outcome === 'error' || outcome === 'failed') {
+            status = 'failed';
+            step = 'Failed';
+            alertMessage = 'Agent stopped with an error';
+          } else {
+            status = 'done';
+            step = outcome === 'aborted' ? 'Aborted' : 'Finished';
+          }
+          subagentIds = [];
+        } else if (event === 'error' || event === 'failed') {
           status = 'failed';
           step = payload.tool_name ? `${payload.tool_name.slice(0, 32)} failed` : 'Failed';
           subagentIds = [];
         } else {
-          status = 'running';
-          step = rawEvent.slice(0, 40);
+          return { id, status: existing?.status ?? 'ignored', subagents: existing?.subagents ?? 0 };
         }
 
         const restarting = alreadyClosed && (status === 'running' || status === 'waiting');
@@ -604,10 +638,14 @@ export default definePlugin({
       },
       run: ({ id, onlyFinished }) => {
         const visible = readVisible();
-        const needle = slug(id);
+        const needle = parseTargetId(id);
         let next: StoredTask[];
         if (needle !== '') {
-          next = visible.filter((entry) => entry.id !== needle);
+          next = visible.filter(
+            (entry) =>
+              entry.id !== needle ||
+              (onlyFinished && (entry.status === 'running' || entry.status === 'waiting')),
+          );
         } else if (onlyFinished) {
           next = visible.filter((entry) => entry.status === 'running' || entry.status === 'waiting');
         } else {

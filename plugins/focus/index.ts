@@ -278,7 +278,7 @@ export default definePlugin({
       render: drawFinished,
     });
 
-    const settle = () => {
+    const settle = (allowAutoAdvance = true) => {
       const now = wall.now().getTime();
       let daily = readDaily();
       const session = readSession();
@@ -323,7 +323,7 @@ export default definePlugin({
             { id: `focus-done-${session.id}`, seconds: 15, cooldown: '10s' },
           );
         }
-        if (autoAdvance && session.mode === 'focus') {
+        if (allowAutoAdvance && autoAdvance && session.mode === 'focus') {
           startSession(nextBreak, undefined, '', session.round);
           return;
         }
@@ -378,6 +378,7 @@ export default definePlugin({
             'Use at least 1 minute for focus and break timers. Only On air mode can be untimed.',
           );
         }
+        settle(false);
         const previous = readSession();
         const round =
           mode === 'focus' && previous && (previous.mode === 'short-break' || previous.mode === 'long-break')
@@ -404,6 +405,7 @@ export default definePlugin({
         example: { state: 'toggle' },
       },
       run: ({ state }) => {
+        settle(false);
         const session = readSession();
         if (!session || session.state === 'done') throw new Error('There is no active timer to pause.');
         if (session.totalMs === 0)
@@ -437,6 +439,7 @@ export default definePlugin({
         example: {},
       },
       run: () => {
+        settle(false);
         const current = readSession();
         if (!current || current.mode === 'busy') {
           const started = startSession('focus', undefined, '', 1);
@@ -462,12 +465,13 @@ export default definePlugin({
       },
       run: () => {
         const had = readSession() !== undefined;
+        settle(false);
         wall.storage.delete('session');
         syncSignals(undefined, readDaily(), wall.now().getTime());
         return { stopped: had };
       },
     });
 
-    wall.job('tick', { every: '15s', whileOff: true }, settle);
+    wall.job('tick', { every: '15s', whileOff: true }, () => settle(true));
   },
 });

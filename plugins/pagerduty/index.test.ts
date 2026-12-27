@@ -137,4 +137,72 @@ describe('pagerduty plugin', () => {
     expect(host.items('incidents')).toEqual([]);
     expect(host.signal('triggered')).toBeUndefined();
   });
+
+  it('paginates on-calls across pages and avoids waking for old incidents pulled into a truncated window', async () => {
+    const onCallOffsets: number[] = [];
+    let closedOne = false;
+    const host = hostPlugin(pagerduty, {
+      config: { apiKey: 'pd-key', scheduleIds: 'PSCH01', announce: true, wakeOnHigh: true },
+      now: '2026-12-25T18:00:00Z',
+      answer: ({ url }) => {
+        if (url.pathname === '/oncalls') {
+          const offset = Number(url.searchParams.get('offset') ?? '0');
+          onCallOffsets.push(offset);
+          if (offset === 0) {
+            return {
+              oncalls: [
+                {
+                  escalation_level: 1,
+                  schedule: { id: 'PSCH01', summary: 'Primary' },
+                  user: { summary: 'Alex Rivera' },
+                },
+              ],
+              more: true,
+            };
+          }
+          return {
+            oncalls: [
+              {
+                escalation_level: 2,
+                schedule: { id: 'PSCH02', summary: 'Secondary' },
+                user: { summary: 'Sam Chen' },
+              },
+            ],
+            more: false,
+          };
+        }
+        if (url.pathname === '/incidents') {
+          const offset = Number(url.searchParams.get('offset') ?? '0');
+          const base = closedOne ? 1 : 0;
+          return {
+            incidents: Array.from({ length: 100 }, (_, index) => ({
+              id: `P-${offset + index + base}`,
+              incident_number: offset + index + base,
+              title: `Incident ${offset + index + base}`,
+              status: 'triggered',
+              urgency: 'high',
+              created_at: '2026-12-20T12:00:00Z',
+            })),
+            more: true,
+            total: 350,
+          };
+        }
+        return undefined;
+      },
+    });
+
+    await host.run('sync');
+    expect(onCallOffsets).toEqual([0, 1]);
+    expect(host.items('oncall')).toHaveLength(1);
+    const [onCallBoard] = host.items('oncall') as readonly {
+      data: { entries: readonly { userName: string }[]; truncated: boolean };
+    }[];
+    expect(onCallBoard?.data.entries.map(({ userName }) => userName)).toEqual(['Alex Rivera', 'Sam Chen']);
+    expect(onCallBoard?.data.truncated).toBe(false);
+
+    closedOne = true;
+    host.setNow('2026-12-25T18:02:00Z');
+    await host.run('sync');
+    expect(host.alerts).toHaveLength(0);
+  });
 });

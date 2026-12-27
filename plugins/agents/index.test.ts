@@ -267,4 +267,60 @@ describe('agents plugin', () => {
     expect(host.items('board')).toEqual([]);
     expect(host.signal('active-count')).toBe(0);
   });
+
+  it('keeps PostToolUseFailure running, fails on StopFailure, ignores post-Stop noise, tracks subagent_id, and guards clear IDs', async () => {
+    const host = hostPlugin(agents, {
+      config: { alertFailed: true, alertFinished: true, keepDoneMinutes: 15 },
+      now: '2026-12-25T18:00:00Z',
+    });
+
+    await host.act(
+      'hook',
+      { hook_event_name: 'SessionStart', session_id: 'sess-1', cwd: '/work/flightdeck' },
+      'hook',
+    );
+    await host.act(
+      'hook',
+      { hook_event_name: 'SubagentStart', conversation_id: 'sess-1', subagent_id: 'cur-sub-1' },
+      'hook',
+    );
+    await host.act(
+      'hook',
+      { hook_event_name: 'PostToolUseFailure', session_id: 'sess-1', tool_name: 'Bash' },
+      'hook',
+    );
+    expect(host.signal('has-active')).toBe(true);
+    expect(host.alerts).toHaveLength(0);
+    const active = host.items('spotlight')[0] as { data: { status: string; subagents: number } };
+    expect(active.data.status).toBe('running');
+    expect(active.data.subagents).toBe(1);
+
+    await host.act(
+      'hook',
+      { hook_event_name: 'SubagentStop', conversation_id: 'sess-1', subagent_id: 'cur-sub-1' },
+      'hook',
+    );
+    expect((host.items('spotlight')[0] as { data: { subagents: number } }).data.subagents).toBe(0);
+
+    await host.act('hook', { hook_event_name: 'StopFailure', session_id: 'sess-1' }, 'hook');
+    expect(host.alerts).toHaveLength(1);
+    expect(host.signal('has-active')).toBe(false);
+
+    await host.act('hook', { hook_event_name: 'SessionEnd', session_id: 'sess-1' }, 'hook');
+    await host.act('hook', { hook_event_name: 'ConfigChange', session_id: 'sess-1' }, 'hook');
+    await host.act('hook', { hook_event_name: 'TeammateIdle', session_id: 'sess-1' }, 'hook');
+    await host.act('hook', { hook_event_name: 'SubagentStop', session_id: 'sess-1' }, 'hook');
+    const rows = (host.items('board')[0] as { data: { tasks: readonly { id: string; status: string }[] } })
+      .data.tasks;
+    expect(rows.find(({ id }) => id === 'sess-1')?.status).toBe('failed');
+    expect(host.alerts).toHaveLength(1);
+
+    await host.act('hook', { hook_event_name: 'SessionEnd', session_id: 'expired-session' }, 'hook');
+    expect(host.alerts).toHaveLength(1);
+
+    await host.act('report', { id: 'running-task', status: 'running', task: 'Compile' });
+    await expect(host.act('clear', { id: '!!!' })).rejects.toThrow(/letters or digits/i);
+    await host.act('clear', { id: 'running-task', onlyFinished: true });
+    expect(host.signal('active-count')).toBe(1);
+  });
 });

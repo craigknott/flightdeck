@@ -22,6 +22,7 @@ export interface PagerDutyBoard {
 
 export interface OnCallBoard {
   readonly entries: readonly PagerDutyOnCall[];
+  readonly truncated: boolean;
   readonly page: number;
   readonly pages: number;
 }
@@ -139,7 +140,10 @@ export function drawSpotlight(canvas: Canvas, { data, format, now, theme }: Scen
 }
 
 export function drawOnCall(canvas: Canvas, { data, format, now, theme }: Scene<OnCallBoard>): void {
-  const aside = data.pages > 1 ? `${data.page + 1}/${data.pages}` : `${data.entries.length} ACTIVE`;
+  const aside =
+    data.pages > 1
+      ? `${data.page + 1}/${data.pages}${data.truncated ? '+' : ''}`
+      : `${data.entries.length}${data.truncated ? '+' : ''} ACTIVE`;
   header(canvas, {
     title: 'ON CALL',
     icon: 'person',

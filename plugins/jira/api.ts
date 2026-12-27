@@ -312,9 +312,8 @@ export class JiraClient {
       } else {
         startAt += response.issues.length;
         const total = response.total ?? items.length;
-        const more = response.issues.length > 0 && startAt < total;
-        if (!more) break;
-        if (page === maxPages - 1) {
+        if (startAt >= total) break;
+        if (response.issues.length === 0 || page === maxPages - 1) {
           truncated = true;
           break;
         }
@@ -421,9 +420,8 @@ export class JiraClient {
       items.push(...response.issues);
       startAt += response.issues.length;
       const total = response.total ?? items.length;
-      const more = response.issues.length > 0 && startAt < total;
-      if (!more) break;
-      if (page === maxSprintPages - 1) {
+      if (startAt >= total) break;
+      if (response.issues.length === 0 || page === maxSprintPages - 1) {
         truncated = true;
         break;
       }

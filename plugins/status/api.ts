@@ -66,13 +66,14 @@ export const severityRank: Record<Indicator, number> = {
 export const isConfirmedDegraded = (indicator: Indicator): boolean =>
   indicator === 'maintenance' || indicator === 'minor' || indicator === 'major' || indicator === 'critical';
 
-export function normalizeIndicator(raw: string | null | undefined): Exclude<Indicator, 'unknown'> {
+export function normalizeIndicator(raw: string | null | undefined): Indicator {
   const low = (raw ?? '').trim().toLowerCase();
+  if (low === '' || low === 'none' || low === 'operational' || low === 'ok') return 'none';
   if (low === 'critical') return 'critical';
   if (low === 'major') return 'major';
   if (low === 'minor' || low === 'degraded' || low === 'degraded_performance') return 'minor';
   if (low === 'maintenance' || low === 'under_maintenance') return 'maintenance';
-  return 'none';
+  return 'unknown';
 }
 
 export function statuspageEndpoint(rawUrl: string): string {
@@ -128,6 +129,7 @@ export async function checkService(
   fetch: Fetcher,
   target: ServiceTarget,
   nowMs: number,
+  options?: { readonly signal?: AbortSignal; readonly previous?: ServiceState },
 ): Promise<ServiceState> {
   if (target.kind === 'http') {
     try {
@@ -146,6 +148,7 @@ export async function checkService(
         checkedAt: nowMs,
       };
     } catch (cause) {
+      if (options?.signal?.aborted) throw cause;
       const status =
         cause instanceof Error && 'status' in cause && typeof cause.status === 'number'
           ? cause.status
@@ -156,15 +159,20 @@ export async function checkService(
           : cause instanceof Error
             ? cause.message
             : 'Service could not be reached';
+      const prev = options?.previous;
+      const incidentSince =
+        prev?.kind === 'http' && isConfirmedDegraded(prev.indicator) && prev.incidentSince !== ''
+          ? prev.incidentSince
+          : new Date(nowMs).toISOString();
       return {
         id: target.id,
         name: target.name,
         kind: 'http',
-        indicator: status !== undefined && status >= 500 ? 'major' : 'critical',
+        indicator: status !== undefined && status >= 400 && status < 500 ? 'major' : 'critical',
         summary: status !== undefined ? `HTTP ${status}` : 'Unreachable',
         incidentTitle: reason,
         incidentPhase: 'down',
-        incidentSince: new Date(nowMs).toISOString(),
+        incidentSince,
         affectedCount: 1,
         affectedSample: new URL(target.url).hostname,
         checkedAt: nowMs,
@@ -187,12 +195,12 @@ export async function checkService(
         severityRank[componentIndicator(b.status ?? '')] - severityRank[componentIndicator(a.status ?? '')],
     );
 
-  let indicator: Exclude<Indicator, 'unknown'> = normalizeIndicator(data.status.indicator);
+  let indicator: Indicator = normalizeIndicator(data.status.indicator);
   for (const inc of openIncidents) {
     const incInd = normalizeIndicator(inc.impact);
     if (severityRank[incInd] > severityRank[indicator]) indicator = incInd;
   }
-  if (indicator === 'none' && degradedComponents.length > 0) {
+  if ((indicator === 'none' || indicator === 'unknown') && degradedComponents.length > 0) {
     for (const comp of degradedComponents) {
       const compInd = componentIndicator(comp.status ?? '');
       if (severityRank[compInd] > severityRank[indicator]) indicator = compInd;

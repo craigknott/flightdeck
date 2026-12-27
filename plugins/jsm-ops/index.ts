@@ -8,6 +8,7 @@ import {
   type OpsSnapshot,
   opsgenieEuHost,
   opsgenieUsHost,
+  priorityRank,
 } from './api.ts';
 import { drawBoard, drawOnCall, drawSpotlight, type OpsBoard } from './draw.ts';
 
@@ -320,16 +321,15 @@ export default definePlugin({
       publish();
 
       if (!announce || !before) return;
-      const seen = new Set(before.alerts.map(({ id }) => id));
+      const beforeById = new Map(before.alerts.map((item) => [item.id, item]));
       for (const alert of result.alerts) {
-        if (
-          alert.status === 'open' &&
-          !seen.has(alert.id) &&
-          (alert.priority === 'P1' || alert.priority === 'P2') &&
-          !alert.acknowledged
-        ) {
+        if (alert.status !== 'open' || alert.acknowledged) continue;
+        if (alert.priority !== 'P1' && alert.priority !== 'P2') continue;
+        const prev = beforeById.get(alert.id);
+        const escalated = prev !== undefined && priorityRank[alert.priority] < priorityRank[prev.priority];
+        if (!prev || escalated) {
           spotlightScreen.alert(alert, {
-            id: `jsm-ops-${alert.id}`,
+            id: `jsm-ops-${alert.id}-${alert.priority}`,
             seconds: 18,
             cooldown: '30m',
             priority: wakeOnP1 && alert.priority === 'P1' ? 'urgent' : 'normal',

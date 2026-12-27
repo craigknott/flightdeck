@@ -115,4 +115,27 @@ describe('signalfx plugin', () => {
     });
     await expect(host.run('sync')).rejects.toThrow(/did not accept the access token/i);
   });
+
+  it('alerts when an existing Warning incident escalates to Critical', async () => {
+    let escalated = false;
+    const host = hostPlugin(signalfx, {
+      config: { token: 'sf-secret-token', minSeverity: 'Warning', announce: true },
+      now: '2026-12-25T18:00:00Z',
+      answer: () => [
+        {
+          incidentId: 'inc-esc',
+          detectorName: 'Checkout error rate',
+          severity: escalated ? 'Critical' : 'Warning',
+          active: true,
+          timestamp: 1798393800000,
+        },
+      ],
+    });
+    await host.run('sync');
+    expect(host.alerts).toHaveLength(0);
+    escalated = true;
+    await host.run('sync');
+    expect(host.alerts).toHaveLength(1);
+    expect(host.alerts[0]?.screen).toBe('signalfx/incident');
+  });
 });

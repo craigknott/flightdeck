@@ -29,11 +29,17 @@ export interface PagerDutyIncidentsResult {
   readonly truncated: boolean;
 }
 
+export interface PagerDutyOnCallsResult {
+  readonly onCalls: readonly PagerDutyOnCall[];
+  readonly truncated: boolean;
+}
+
 export interface PagerDutySnapshot {
   readonly incidents: readonly PagerDutyIncident[];
   readonly total: number | null;
   readonly truncated: boolean;
   readonly onCalls: readonly PagerDutyOnCall[];
+  readonly onCallsTruncated: boolean;
 }
 
 const refShape = z
@@ -83,11 +89,13 @@ const onCallsAnswer = z.object({
       }),
     )
     .default([]),
+  more: z.boolean().default(false),
 });
 
 const idPattern = /^[A-Z0-9]{3,32}$/i;
 const maxPages = 3;
 const pageLimit = 100;
+const onCallPageLimit = 50;
 
 const statusOf = (cause: unknown): number | undefined => {
   if (!(cause instanceof Error)) return undefined;
@@ -203,36 +211,50 @@ export class PagerDutyClient {
     return { incidents: items, total, truncated };
   }
 
-  async onCalls(scheduleIds: readonly string[]): Promise<readonly PagerDutyOnCall[]> {
-    if (scheduleIds.length === 0) return [];
-    const url = new URL(`https://${this.host}/oncalls`);
-    url.searchParams.set('earliest', 'true');
-    url.searchParams.set('limit', '50');
-    for (const id of scheduleIds) url.searchParams.append('schedule_ids[]', id);
-
-    const response = await this.ask(url, onCallsAnswer);
+  async onCalls(scheduleIds: readonly string[]): Promise<PagerDutyOnCallsResult> {
+    if (scheduleIds.length === 0) return { onCalls: [], truncated: false };
     const seen = new Set<string>();
     const list: PagerDutyOnCall[] = [];
-    for (const entry of response.oncalls) {
-      const userName = entry.user?.summary?.trim() || entry.user?.name?.trim() || '';
-      if (userName === '') continue;
-      const scheduleId = entry.schedule?.id ?? entry.escalation_policy?.id ?? userName;
-      const key = `${scheduleId}:${userName}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      list.push({
-        scheduleId,
-        scheduleName:
-          entry.schedule?.summary?.trim() ||
-          entry.schedule?.name?.trim() ||
-          entry.escalation_policy?.summary?.trim() ||
-          'On Call',
-        userName,
-        level: entry.escalation_level,
-        start: entry.start ?? null,
-        end: entry.end ?? null,
-      });
+    let offset = 0;
+    let truncated = false;
+
+    for (let page = 0; page < maxPages; page += 1) {
+      const url = new URL(`https://${this.host}/oncalls`);
+      url.searchParams.set('earliest', 'true');
+      url.searchParams.set('limit', String(onCallPageLimit));
+      url.searchParams.set('offset', String(offset));
+      for (const id of scheduleIds) url.searchParams.append('schedule_ids[]', id);
+
+      const response = await this.ask(url, onCallsAnswer);
+      for (const entry of response.oncalls) {
+        const userName = entry.user?.summary?.trim() || entry.user?.name?.trim() || '';
+        if (userName === '') continue;
+        const scheduleId = entry.schedule?.id ?? entry.escalation_policy?.id ?? userName;
+        const key = `${scheduleId}:${userName}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        list.push({
+          scheduleId,
+          scheduleName:
+            entry.schedule?.summary?.trim() ||
+            entry.schedule?.name?.trim() ||
+            entry.escalation_policy?.summary?.trim() ||
+            'On Call',
+          userName,
+          level: entry.escalation_level,
+          start: entry.start ?? null,
+          end: entry.end ?? null,
+        });
+      }
+
+      if (!response.more) break;
+      if (response.oncalls.length === 0 || page === maxPages - 1) {
+        truncated = true;
+        break;
+      }
+      offset += response.oncalls.length;
     }
-    return list.sort((a, b) => a.level - b.level);
+
+    return { onCalls: list.sort((a, b) => a.level - b.level), truncated };
   }
 }

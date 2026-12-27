@@ -161,7 +161,11 @@ function followNextUrl(currentUrl: URL, nextHref: string | null | undefined, que
   if (!raw) return null;
   try {
     const candidate = new URL(raw, currentUrl);
-    if (candidate.origin !== currentUrl.origin || candidate.pathname !== currentUrl.pathname) return null;
+    if (candidate.origin !== currentUrl.origin) return null;
+    if (candidate.pathname === '/v1/alerts' && currentUrl.pathname.endsWith('/v1/alerts')) {
+      candidate.pathname = currentUrl.pathname;
+    }
+    if (candidate.pathname !== currentUrl.pathname) return null;
     const nextQuery = candidate.searchParams.get('query');
     if (nextQuery !== null && nextQuery.trim() !== query) return null;
     if (nextQuery === null && query !== '') candidate.searchParams.set('query', query);
@@ -259,6 +263,8 @@ export class JsmOpsClient {
         break;
       }
       visited.add(key);
+      const currentOffset = Number(url.searchParams.get('offset') ?? offset);
+      if (Number.isFinite(currentOffset) && currentOffset >= 0) offset = currentOffset;
 
       let items: readonly z.output<typeof alertItem>[];
       let nextHref: string | null | undefined;

@@ -86,6 +86,7 @@ const alertmanagerEntry = z.object({
 
 const minute = 60_000;
 const hour = 60 * minute;
+const undatedRetryWindowMs = 2 * minute;
 const maxStored = 30;
 const severityRank: Record<AlertSeverity, number> = { critical: 0, high: 1, warning: 2, info: 3 };
 const stateRank: Record<AlertState, number> = { firing: 0, acked: 1, resolved: 2 };
@@ -125,7 +126,18 @@ function normalizeSeverity(raw: string | null | undefined, fallback: AlertSeveri
   if (low === 'high' || low === 'error' || low === 'major' || low === 'p2' || low === 'alert') return 'high';
   if (low === 'warning' || low === 'warn' || low === 'minor' || low === 'p3' || low === 'medium')
     return 'warning';
-  if (low === 'info' || low === 'low' || low === 'p4' || low === 'p5' || low === 'notice') return 'info';
+  if (
+    low === 'info' ||
+    low === 'low' ||
+    low === 'p4' ||
+    low === 'p5' ||
+    low === 'notice' ||
+    low === 'none' ||
+    low === 'ok' ||
+    low === 'informational'
+  ) {
+    return 'info';
+  }
   return fallback;
 }
 
@@ -368,9 +380,11 @@ export default definePlugin({
       const now = wall.now().getTime();
       const existingVisible = readVisible();
       const initialStateById = new Map(existingVisible.map((entry) => [entry.id, entry.state]));
+      const initialSeverityById = new Map(existingVisible.map((entry) => [entry.id, entry.severity]));
       const map = new Map(existingVisible.map((entry) => [entry.id, entry]));
       const tombstones = new Map(readTombstones().map((entry) => [entry.id, entry]));
       const newlyFiring = new Map<string, StoredAlert>();
+      let suppressed = 0;
 
       for (const next of incoming) {
         const prev = map.get(next.id);
@@ -379,17 +393,33 @@ export default definePlugin({
         const incomingStart = next.startedAt ?? now;
 
         if (prev && !next.forceFire && hasStart && incomingStart < prev.startedAt) {
+          suppressed += 1;
+          continue;
+        }
+
+        if (!prev && tombstone && !next.forceFire && hasStart && incomingStart < tombstone.startedAt) {
+          suppressed += 1;
           continue;
         }
 
         if (prev?.state === 'resolved' && next.state === 'firing' && !next.forceFire) {
-          const isNewerOccurrence = hasStart && incomingStart > prev.startedAt;
-          if (!isNewerOccurrence) continue;
+          const isNewerOccurrence = hasStart
+            ? incomingStart > prev.startedAt
+            : now - (prev.resolvedAt ?? prev.updatedAt) >= undatedRetryWindowMs;
+          if (!isNewerOccurrence) {
+            suppressed += 1;
+            continue;
+          }
         }
 
         if (!prev && tombstone && next.state === 'firing' && !next.forceFire) {
-          const isNewerOccurrence = hasStart && incomingStart > tombstone.startedAt;
-          if (!isNewerOccurrence) continue;
+          const isNewerOccurrence = hasStart
+            ? incomingStart > tombstone.startedAt
+            : now - tombstone.resolvedAt >= undatedRetryWindowMs;
+          if (!isNewerOccurrence) {
+            suppressed += 1;
+            continue;
+          }
         }
 
         let effectiveState: AlertState = next.state;
@@ -403,8 +433,9 @@ export default definePlugin({
           }
         } else if (prev?.state === 'resolved' && next.state !== 'resolved') {
           nextStartedAt = incomingStart;
-        } else if (prev && next.state === 'firing' && hasStart) {
-          nextStartedAt = Math.max(prev.startedAt, incomingStart);
+        } else if (hasStart) {
+          const floor = Math.max(prev?.startedAt ?? 0, tombstone?.startedAt ?? 0);
+          nextStartedAt = Math.max(floor, incomingStart);
         } else {
           nextStartedAt = prev ? prev.startedAt : incomingStart;
         }
@@ -424,18 +455,22 @@ export default definePlugin({
         map.set(record.id, record);
 
         if (record.state === 'resolved') {
+          const existingTomb = tombstones.get(record.id);
           tombstones.set(record.id, {
             id: record.id,
-            startedAt: record.startedAt,
+            startedAt: Math.max(existingTomb?.startedAt ?? 0, record.startedAt),
             resolvedAt: record.resolvedAt ?? now,
           });
           newlyFiring.delete(record.id);
         } else {
           tombstones.delete(record.id);
           const wasFiringBefore = initialStateById.get(record.id) === 'firing';
+          const prevSev = initialSeverityById.get(record.id);
+          const escalated =
+            wasFiringBefore && prevSev !== undefined && severityRank[record.severity] < severityRank[prevSev];
           if (
             record.state === 'firing' &&
-            !wasFiringBefore &&
+            (!wasFiringBefore || escalated) &&
             (record.severity === 'critical' || record.severity === 'high')
           ) {
             newlyFiring.set(record.id, record);
@@ -459,7 +494,7 @@ export default definePlugin({
       const addedOverflow = droppedOpen + Math.max(0, upstreamTruncated);
       let nextOverflowCount = prevOverflow?.count ?? 0;
       if (addedOverflow > 0) {
-        nextOverflowCount = Math.min(maxOverflowCount, nextOverflowCount + addedOverflow);
+        nextOverflowCount = Math.min(maxOverflowCount, Math.max(nextOverflowCount, addedOverflow));
         wall.storage.set('overflow', { count: nextOverflowCount, expiresAt: now + staleHours * hour });
       } else if (!prevOverflow) {
         wall.storage.delete('overflow');
@@ -480,14 +515,14 @@ export default definePlugin({
             continue;
           }
           spotlightScreen.alert(finalItem, {
-            id: `alert-${finalItem.id}`,
+            id: `alert-${finalItem.id}-${finalItem.severity}`,
             seconds: 18,
             cooldown: '5m',
             priority: wakeOnCritical && finalItem.severity === 'critical' ? 'urgent' : 'normal',
           });
         }
       }
-      return { saved, dropped: localDropped + Math.max(0, upstreamTruncated) };
+      return { saved, dropped: localDropped + Math.max(0, upstreamTruncated), suppressed };
     };
 
     wall.action('ingest', {
@@ -584,7 +619,7 @@ export default definePlugin({
           }
         } else if (topSearchName !== '' || topSid !== '') {
           const title = topSearchName || 'Splunk alert';
-          const id = slug(topId || topSid || title) || `splunk-${now}`;
+          const id = slug(topId || topSearchName || topSid || title) || `splunk-${now}`;
           batch.push({
             id,
             title,
@@ -611,11 +646,12 @@ export default definePlugin({
           throw new Error('Provide alerts[], search_name, or title/id in the payload.');
         }
 
-        const { saved, dropped } = upsertBatch(batch, payload.truncatedAlerts ?? 0);
+        const { saved, dropped, suppressed } = upsertBatch(batch, payload.truncatedAlerts ?? 0);
         return {
           processed: batch.length,
           retained: saved.length,
           dropped,
+          suppressed,
           active: saved.filter((item) => item.state !== 'resolved').length,
         };
       },
@@ -724,13 +760,16 @@ export default definePlugin({
         const needle = parseTargetId(id);
         const next =
           needle !== ''
-            ? visible.filter((item) => item.id !== needle)
+            ? visible.filter((item) => item.id !== needle || (onlyResolved && item.state !== 'resolved'))
             : onlyResolved
               ? visible.filter((item) => item.state !== 'resolved')
               : [];
         if (needle !== '') {
-          const remainingTombstones = readTombstones().filter((entry) => entry.id !== needle);
-          wall.storage.set('resolved', remainingTombstones);
+          const removed = next.length < visible.length;
+          if (removed || !onlyResolved) {
+            const remainingTombstones = readTombstones().filter((entry) => entry.id !== needle);
+            wall.storage.set('resolved', remainingTombstones);
+          }
         } else if (!onlyResolved) {
           wall.storage.delete('resolved');
           wall.storage.delete('overflow');

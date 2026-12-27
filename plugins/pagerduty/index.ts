@@ -229,7 +229,7 @@ export default definePlugin({
         {
           name: 'Primary and secondary',
           now: sampleNow,
-          data: { entries: sampleOnCalls, page: 0, pages: 1 },
+          data: { entries: sampleOnCalls, truncated: false, page: 0, pages: 1 },
         },
         {
           name: 'Long names',
@@ -245,18 +245,25 @@ export default definePlugin({
                 end: '2026-12-26T08:00:00Z',
               },
             ],
+            truncated: false,
             page: 0,
             pages: 1,
           },
         },
       ],
       items: () => {
-        const entries = current()?.onCalls ?? [];
+        const snap = current();
+        const entries = snap?.onCalls ?? [];
         if (entries.length === 0) return [];
         const pages = Math.ceil(entries.length / 4);
         return Array.from({ length: pages }, (_, page) => ({
           id: `oncall-${page + 1}`,
-          data: { entries: entries.slice(page * 4, page * 4 + 4), page, pages },
+          data: {
+            entries: entries.slice(page * 4, page * 4 + 4),
+            truncated: snap?.onCallsTruncated ?? false,
+            page,
+            pages,
+          },
         }));
       },
       render: drawOnCall,
@@ -300,15 +307,19 @@ export default definePlugin({
 
     wall.job('sync', { every: '2m', whileOff: wakeOnHigh }, async () => {
       const before = kept?.value;
+      const beforeRead = kept?.read ?? 0;
       const result = await client.incidents({
         urgencies,
         serviceIds: services.ids,
         teamIds: teams.ids,
       });
       let onCalls: readonly PagerDutyOnCall[] = [];
+      let onCallsTruncated = false;
       if (schedules.ids.length > 0) {
         try {
-          onCalls = await client.onCalls(schedules.ids);
+          const onCallResult = await client.onCalls(schedules.ids);
+          onCalls = onCallResult.onCalls;
+          onCallsTruncated = onCallResult.truncated;
         } catch (cause) {
           wall.log.warn(`On-call lookup failed: ${cause instanceof Error ? cause.message : 'error'}`);
         }
@@ -319,6 +330,7 @@ export default definePlugin({
           total: result.total,
           truncated: result.truncated,
           onCalls,
+          onCallsTruncated,
         },
         read: wall.now().getTime(),
       };
@@ -329,14 +341,17 @@ export default definePlugin({
         before.incidents.filter((item) => item.status === 'triggered').map(({ id }) => id),
       );
       for (const incident of result.incidents) {
-        if (incident.status === 'triggered' && !seenTriggered.has(incident.id)) {
-          spotlightScreen.alert(incident, {
-            id: `pd-trig-${incident.id}`,
-            seconds: 18,
-            cooldown: '30m',
-            priority: wakeOnHigh && incident.urgency === 'high' ? 'urgent' : 'normal',
-          });
+        if (incident.status !== 'triggered' || seenTriggered.has(incident.id)) continue;
+        if (before.truncated) {
+          const createdMs = Date.parse(incident.createdAt);
+          if (!Number.isFinite(createdMs) || createdMs < beforeRead - 5 * minute) continue;
         }
+        spotlightScreen.alert(incident, {
+          id: `pd-trig-${incident.id}`,
+          seconds: 18,
+          cooldown: '30m',
+          priority: wakeOnHigh && incident.urgency === 'high' ? 'urgent' : 'normal',
+        });
       }
     });
 
