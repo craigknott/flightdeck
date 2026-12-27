@@ -9,12 +9,14 @@ import {
   applySettingsSyncState,
   createAuthCheckRunner,
   createSyncRunner,
+  dashboardNeedsSync,
   emptyDashboardState,
   emptySettingsSnapshot,
   hasSecretRefChange,
   maxPendingDisplay,
   observeServerState,
   reconcilePluginSave,
+  resetDashboardState,
   resetSettingsSnapshot,
   revisionAfter,
   shouldResetPluginDraft,
@@ -881,7 +883,8 @@ describe('the display snapshot update', () => {
     expect(mismatched.accepted).toBe(true);
     expect(mismatched.mismatchedPlugins).toBe(true);
     expect(mismatched.state.plugins[0]).toEqual({ id: 'clock', status: 'running', message: null });
-    expect(mismatched.state.snapshot.syncNeeded).toBe(true);
+    expect(mismatched.state.pluginsSyncNeeded).toBe(true);
+    expect(dashboardNeedsSync(mismatched.state)).toBe(true);
 
     const mismatchBeforeWs = applySettingsSyncState(initial, {
       epoch: 'E1',
@@ -893,19 +896,28 @@ describe('the display snapshot update', () => {
       pluginsRevision: 'r0',
     });
     expect(mismatchBeforeWs.mismatchedPlugins).toBe(true);
-    expect(mismatchBeforeWs.state.snapshot.syncNeeded).toBe(true);
+    expect(mismatchBeforeWs.state.pluginsSyncNeeded).toBe(true);
+    expect(dashboardNeedsSync(mismatchBeforeWs.state)).toBe(true);
 
-    const matched = applySettingsSyncState(mismatchBeforeWs.state, {
-      epoch: 'E1',
-      revision: 'r1',
-      version: 1,
-      settings: { display: { on: true } },
-      lostSecrets: {},
-      plugins: [{ id: 'clock', status: 'running', message: null }],
-      pluginsRevision: 'r1',
-    });
+    const matched = applySettingsSyncState(
+      mismatchBeforeWs.state,
+      {
+        epoch: 'E1',
+        revision: 'r1',
+        version: 1,
+        settings: { display: { on: true } },
+        lostSecrets: {},
+        plugins: [{ id: 'clock', status: 'running', message: null }],
+        pluginsRevision: 'r1',
+      },
+      undefined,
+      undefined,
+      { fullLoad: true },
+    );
     expect(matched.mismatchedPlugins).toBe(false);
-    expect(matched.state.snapshot.syncNeeded).toBe(false);
+    expect(matched.state.pluginsSyncNeeded).toBe(false);
+    expect(matched.state.fullLoadNeeded).toBe(false);
+    expect(dashboardNeedsSync(matched.state)).toBe(false);
     expect(matched.state.plugins[0]).toEqual({ id: 'clock', status: 'running', message: null });
 
     const beforeHeldSeq = matched.state.statusSeq;
@@ -1112,6 +1124,278 @@ describe('the display snapshot update', () => {
     expect(state.snapshot.epoch).toBe('E2');
     expect(logs).toEqual(['booted']);
     expect(media).toEqual(['cover.png']);
+  });
+
+  it('keeps initial-load retry alive across the first WebSocket state after a failed load', async () => {
+    vi.useFakeTimers();
+    try {
+      interface TestSettings {
+        display: { on: boolean };
+      }
+      interface TestPlugin {
+        id: string;
+        status: 'running' | 'off';
+        message: string | null;
+      }
+
+      let state = emptyDashboardState<TestSettings, TestPlugin>();
+      let calls = 0;
+      let online = false;
+      const runner = createSyncRunner({
+        baseDelayMs: 500,
+        isNeeded: () => dashboardNeedsSync(state),
+        run: async () => {
+          calls += 1;
+          if (!online) throw new Error('offline');
+          state = applySettingsSyncState(
+            state,
+            {
+              epoch: 'E1',
+              revision: 'r0',
+              version: 0,
+              settings: { display: { on: true } },
+              lostSecrets: {},
+              plugins: [{ id: 'clock', status: 'running', message: null }],
+              pluginsRevision: 'r0',
+            },
+            state.snapshot.epochSeq,
+            state.statusSeq,
+            { fullLoad: true },
+          ).state;
+        },
+      });
+
+      runner.trigger();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(calls).toBe(1);
+      expect(state.fullLoadNeeded).toBe(true);
+      expect(dashboardNeedsSync(state)).toBe(true);
+
+      state = applyServerStateSnapshot(state, {
+        epoch: 'E1',
+        version: 0,
+        statuses: { clock: { status: 'running', message: null } },
+      });
+      expect(state.snapshot.syncNeeded).toBe(false);
+      expect(state.fullLoadNeeded).toBe(true);
+      expect(dashboardNeedsSync(state)).toBe(true);
+
+      online = true;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(calls).toBe(2);
+      expect(state.fullLoadNeeded).toBe(false);
+      expect(dashboardNeedsSync(state)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps synchronous WebSocket and HTTP transitions consistent and retries full load for E2', () => {
+    interface TestSettings {
+      display: { on: boolean };
+    }
+    interface TestPlugin {
+      id: string;
+      status: 'running' | 'off';
+      message: string | null;
+    }
+
+    let current = emptyDashboardState<TestSettings, TestPlugin>();
+    let logs: string[] = [];
+    let media: string[] = [];
+    let engineLabel = '';
+
+    const startedEpochSeq = current.snapshot.epochSeq;
+    const startedStatusSeq = current.statusSeq;
+
+    current = applyServerStateSnapshot(current, {
+      epoch: 'E2',
+      version: 0,
+      statuses: { clock: { status: 'running', message: null } },
+    });
+
+    const rejected = applySettingsSyncState(
+      current,
+      {
+        epoch: 'E1',
+        revision: 'r0',
+        version: 0,
+        settings: { display: { on: false } },
+        lostSecrets: {},
+        plugins: [{ id: 'clock', status: 'off', message: null }],
+        pluginsRevision: 'r0',
+      },
+      startedEpochSeq,
+      startedStatusSeq,
+      { fullLoad: true },
+    );
+    current = rejected.state;
+    expect(rejected.accepted).toBe(false);
+    expect(current.fullLoadNeeded).toBe(true);
+    expect(logs).toEqual([]);
+    expect(media).toEqual([]);
+    expect(engineLabel).toBe('');
+
+    const e2Loaded = applySettingsSyncState(
+      current,
+      {
+        epoch: 'E2',
+        revision: 'r0',
+        version: 0,
+        settings: { display: { on: true } },
+        lostSecrets: {},
+        plugins: [{ id: 'clock', status: 'running', message: null }],
+        pluginsRevision: 'r0',
+      },
+      current.snapshot.epochSeq,
+      current.statusSeq,
+      { fullLoad: true },
+    );
+    current = e2Loaded.state;
+    if (e2Loaded.accepted) {
+      logs = ['e2-log'];
+      media = ['e2-cover.png'];
+      engineLabel = 'e2';
+    }
+    expect(e2Loaded.accepted).toBe(true);
+    expect(current.fullLoadNeeded).toBe(false);
+    expect(current.snapshot.epoch).toBe('E2');
+    expect(logs).toEqual(['e2-log']);
+    expect(media).toEqual(['e2-cover.png']);
+    expect(engineLabel).toBe('e2');
+  });
+
+  it('tracks unresolved plugin metadata sync independently of contiguous display updates', () => {
+    interface TestSettings {
+      display: { on: boolean };
+    }
+    interface TestPlugin {
+      id: string;
+      status: 'running' | 'off';
+      message: string | null;
+    }
+
+    const base = emptyDashboardState<TestSettings, TestPlugin>();
+    const mismatched = applySettingsSyncState(
+      base,
+      {
+        epoch: 'E1',
+        revision: 'r1',
+        version: 1,
+        settings: { display: { on: true } },
+        lostSecrets: {},
+        plugins: [{ id: 'clock', status: 'off', message: null }],
+        pluginsRevision: 'r0',
+      },
+      base.snapshot.epochSeq,
+      base.statusSeq,
+      { fullLoad: true },
+    );
+    expect(mismatched.state.fullLoadNeeded).toBe(false);
+    expect(mismatched.state.pluginsSyncNeeded).toBe(true);
+    expect(mismatched.state.snapshot.syncNeeded).toBe(false);
+    expect(dashboardNeedsSync(mismatched.state)).toBe(true);
+
+    const afterDisplay = {
+      ...mismatched.state,
+      snapshot: applyDisplayUpdate(mismatched.state.snapshot, {
+        epoch: 'E1',
+        previous: 'r1',
+        revision: 'r2',
+        version: 2,
+        display: { on: false },
+        changed: true,
+      }),
+    };
+    expect(afterDisplay.snapshot.syncNeeded).toBe(false);
+    expect(afterDisplay.pluginsSyncNeeded).toBe(true);
+    expect(dashboardNeedsSync(afterDisplay)).toBe(true);
+
+    const afterSettingsOnly = applySettingsSyncState(afterDisplay, {
+      epoch: 'E1',
+      revision: 'r3',
+      version: 3,
+      settings: { display: { on: false } },
+      lostSecrets: {},
+    });
+    expect(afterSettingsOnly.state.pluginsSyncNeeded).toBe(true);
+    expect(dashboardNeedsSync(afterSettingsOnly.state)).toBe(true);
+
+    const synced = applySettingsSyncState(afterSettingsOnly.state, {
+      epoch: 'E1',
+      revision: 'r3',
+      version: 3,
+      settings: { display: { on: false } },
+      lostSecrets: {},
+      plugins: [{ id: 'clock', status: 'running', message: null }],
+      pluginsRevision: 'r3',
+    });
+    expect(synced.state.pluginsSyncNeeded).toBe(false);
+    expect(dashboardNeedsSync(synced.state)).toBe(false);
+    expect(synced.state.plugins[0]).toEqual({ id: 'clock', status: 'running', message: null });
+  });
+
+  it('suppresses rejected requests from a previous session after a new session succeeds', async () => {
+    interface TestSettings {
+      display: { on: boolean };
+    }
+    interface TestPlugin {
+      id: string;
+      status: 'running' | 'off';
+      message: string | null;
+    }
+
+    let rejectSession1!: (reason?: unknown) => void;
+    const session1Promise = new Promise<never>((_resolve, reject) => {
+      rejectSession1 = reject;
+    });
+    let authSession = 0;
+    let authenticated = true;
+    let dashboard = emptyDashboardState<TestSettings, TestPlugin>();
+    const errors: string[] = [];
+
+    const runLoad = async (promise: Promise<TestSettings>) => {
+      const startedAuthSession = authSession;
+      try {
+        const settings = await promise;
+        if (!authenticated || startedAuthSession !== authSession) return;
+        dashboard = applySettingsSyncState(
+          dashboard,
+          {
+            epoch: 'E2',
+            revision: 'r0',
+            version: 0,
+            settings,
+            lostSecrets: {},
+            plugins: [{ id: 'clock', status: 'running', message: null }],
+            pluginsRevision: 'r0',
+          },
+          dashboard.snapshot.epochSeq,
+          dashboard.statusSeq,
+          { fullLoad: true },
+        ).state;
+      } catch (cause) {
+        if (!authenticated || startedAuthSession !== authSession) return;
+        errors.push(cause instanceof Error ? cause.message : String(cause));
+      }
+    };
+
+    const p1 = runLoad(session1Promise);
+    authSession += 1;
+    dashboard = resetDashboardState(dashboard);
+    authenticated = true;
+
+    await runLoad(Promise.resolve({ display: { on: true } }));
+    expect(dashboard.snapshot.epoch).toBe('E2');
+    expect(dashboard.fullLoadNeeded).toBe(false);
+    expect(errors).toEqual([]);
+
+    rejectSession1(new Error('old session failure'));
+    await p1;
+    expect(errors).toEqual([]);
+    expect(dashboard.snapshot.epoch).toBe('E2');
+    expect(dashboard.fullLoadNeeded).toBe(false);
   });
 
   it('retires the previous server epoch on restart, rejects late responses, and syncs the new epoch', () => {

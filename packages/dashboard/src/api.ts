@@ -311,6 +311,7 @@ export class LiveSocket {
     });
 
     ws.addEventListener('message', (event: MessageEvent) => {
+      if (this.disposed) return;
       if (event.data instanceof ArrayBuffer) {
         const frame = new Uint8Array(event.data);
         this.lastFrame = frame;

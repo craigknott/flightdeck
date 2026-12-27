@@ -53,6 +53,8 @@ export interface DashboardSnapshotState<S extends { readonly display: unknown },
   readonly lostSecrets: Readonly<Record<string, readonly string[]>>;
   readonly statusSeq: number;
   readonly liveStatuses: LiveStatuses<P['status']> | null;
+  readonly fullLoadNeeded: boolean;
+  readonly pluginsSyncNeeded: boolean;
 }
 
 export const maxPendingDisplay = 16;
@@ -94,6 +96,8 @@ export function emptyDashboardState<
     lostSecrets: {},
     statusSeq: 0,
     liveStatuses: null,
+    fullLoadNeeded: true,
+    pluginsSyncNeeded: false,
   };
 }
 
@@ -106,7 +110,15 @@ export function resetDashboardState<S extends { readonly display: unknown }, P e
     lostSecrets: {},
     statusSeq: current.statusSeq + 1,
     liveStatuses: null,
+    fullLoadNeeded: true,
+    pluginsSyncNeeded: false,
   };
+}
+
+export function dashboardNeedsSync<S extends { readonly display: unknown }, P extends PluginSummary>(
+  state: DashboardSnapshotState<S, P>,
+): boolean {
+  return state.snapshot.syncNeeded || state.pluginsSyncNeeded || state.fullLoadNeeded;
 }
 
 export interface AuthCheckOptions {
@@ -650,19 +662,16 @@ export function applySettingsSyncState<S extends { readonly display: unknown }, 
   },
   startedEpochSeq = current.snapshot.epochSeq,
   startedStatusSeq = current.statusSeq,
+  options?: { readonly fullLoad?: boolean },
 ): {
   readonly state: DashboardSnapshotState<S, P>;
   readonly accepted: boolean;
   readonly mismatchedPlugins: boolean;
 } {
-  const { snapshot: baseSnapshot, accepted } = applySettingsSnapshotResult(
-    current.snapshot,
-    input,
-    startedEpochSeq,
-  );
+  const { snapshot, accepted } = applySettingsSnapshotResult(current.snapshot, input, startedEpochSeq);
   if (!accepted) {
     return {
-      state: baseSnapshot === current.snapshot ? current : { ...current, snapshot: baseSnapshot },
+      state: snapshot === current.snapshot ? current : { ...current, snapshot },
       accepted: false,
       mismatchedPlugins: false,
     };
@@ -671,8 +680,6 @@ export function applySettingsSyncState<S extends { readonly display: unknown }, 
     input.plugins !== undefined &&
     input.pluginsRevision !== undefined &&
     input.pluginsRevision !== input.revision;
-  const snapshot =
-    mismatchedPlugins && !baseSnapshot.syncNeeded ? { ...baseSnapshot, syncNeeded: true } : baseSnapshot;
   const atTarget = input.version >= snapshot.targetVersion;
   const newerLive = hasNewerLiveStatuses(
     current.liveStatuses,
@@ -688,6 +695,15 @@ export function applySettingsSyncState<S extends { readonly display: unknown }, 
         : input.plugins;
     }
   }
+  const nextPluginsSyncNeeded =
+    input.plugins !== undefined
+      ? mismatchedPlugins
+        ? true
+        : atTarget
+          ? false
+          : current.pluginsSyncNeeded
+      : current.pluginsSyncNeeded;
+  const nextFullLoadNeeded = options?.fullLoad ? false : current.fullLoadNeeded;
   const keepLive =
     current.liveStatuses !== null &&
     current.liveStatuses.epoch === snapshot.epoch &&
@@ -699,6 +715,8 @@ export function applySettingsSyncState<S extends { readonly display: unknown }, 
       lostSecrets: input.lostSecrets,
       statusSeq: current.statusSeq,
       liveStatuses: keepLive ? current.liveStatuses : null,
+      fullLoadNeeded: nextFullLoadNeeded,
+      pluginsSyncNeeded: nextPluginsSyncNeeded,
     },
     accepted: true,
     mismatchedPlugins,
@@ -757,6 +775,8 @@ export function applyPluginSaveState<S extends { readonly display: unknown }, P 
       lostSecrets: nextLost,
       statusSeq: current.statusSeq,
       liveStatuses: keepLive ? current.liveStatuses : null,
+      fullLoadNeeded: current.fullLoadNeeded,
+      pluginsSyncNeeded: current.pluginsSyncNeeded,
     },
     accepted: true,
   };

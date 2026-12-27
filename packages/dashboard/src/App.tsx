@@ -25,6 +25,7 @@ import {
   type AuthCheckRunner,
   createAuthCheckRunner,
   createSyncRunner,
+  dashboardNeedsSync,
   type DashboardSnapshotState,
   emptyDashboardState,
   resetDashboardState,
@@ -68,6 +69,7 @@ class RetrySyncSignal extends Error {}
 
 export function App() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
+  const [sessionToken, setSessionToken] = useState(0);
   const [tab, setTab] = useState<NavTab>('live');
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('general');
   const [prefillToken, setPrefillToken] = useState<{
@@ -95,21 +97,54 @@ export function App() {
   const authRef = useRef(false);
   const authSessionRef = useRef(0);
   const wasAuthenticatedRef = useRef(false);
-  const epochSeqRef = useRef(0);
-  const statusSeqRef = useRef(0);
-  const syncNeededRef = useRef(false);
-  const fullLoadNeededRef = useRef(true);
   const syncRunnerRef = useRef<SyncRunner | null>(null);
   const authCheckRunnerRef = useRef<AuthCheckRunner | null>(null);
-  dashboardRef.current = dashboard;
   authRef.current = auth?.authenticated === true;
-  epochSeqRef.current = settingsSnapshot.epochSeq;
-  statusSeqRef.current = dashboard.statusSeq;
-  syncNeededRef.current = settingsSnapshot.syncNeeded;
+
+  const updateDashboard = useCallback(
+    <R,>(
+      transition: (current: DashboardSnapshotState<Settings, PluginInfo>) => {
+        readonly state: DashboardSnapshotState<Settings, PluginInfo>;
+        readonly result: R;
+      },
+    ): R => {
+      const { state: next, result } = transition(dashboardRef.current);
+      if (next !== dashboardRef.current) {
+        dashboardRef.current = next;
+        setDashboard(next);
+      }
+      return result;
+    },
+    [],
+  );
+
+  const mutateDashboard = useCallback(
+    (
+      updater: (
+        current: DashboardSnapshotState<Settings, PluginInfo>,
+      ) => DashboardSnapshotState<Settings, PluginInfo>,
+    ): DashboardSnapshotState<Settings, PluginInfo> => {
+      const next = updater(dashboardRef.current);
+      if (next !== dashboardRef.current) {
+        dashboardRef.current = next;
+        setDashboard(next);
+      }
+      return next;
+    },
+    [],
+  );
 
   const reportError = useCallback((message: string, status?: number) => {
     setBanner({ message, conflict: status === 409 });
   }, []);
+
+  const handleViewError = useCallback(
+    (message: string, status?: number) => {
+      if (!authRef.current || sessionToken !== authSessionRef.current) return;
+      reportError(message, status);
+    },
+    [sessionToken, reportError],
+  );
 
   if (authCheckRunnerRef.current === null) {
     authCheckRunnerRef.current = createAuthCheckRunner<AuthStatus>({
@@ -132,8 +167,9 @@ export function App() {
   const clearSessionState = useCallback(() => {
     wasAuthenticatedRef.current = false;
     authRef.current = false;
-    authSessionRef.current += 1;
-    fullLoadNeededRef.current = true;
+    const nextSession = authSessionRef.current + 1;
+    authSessionRef.current = nextSession;
+    setSessionToken(nextSession);
     authCheckRunnerRef.current?.invalidate();
     socketRef.current?.close();
     socketRef.current = null;
@@ -144,21 +180,43 @@ export function App() {
     setWalls([]);
     setFirmware({ available: null, error: null });
     setBanner(null);
-    setDashboard((prev) => resetDashboardState(prev));
-  }, []);
+    mutateDashboard(resetDashboardState);
+  }, [mutateDashboard]);
 
   const loadAll = useCallback(async () => {
-    const startedEpochSeq = epochSeqRef.current;
-    const startedStatusSeq = statusSeqRef.current;
+    const startedEpochSeq = dashboardRef.current.snapshot.epochSeq;
+    const startedStatusSeq = dashboardRef.current.statusSeq;
     const startedAuthSession = authSessionRef.current;
-    const [stateRes, logsRes, settingsRes, pluginsRes, wallsRes, mediaRes] = await Promise.all([
-      getState(),
-      getLogs(200),
-      getSettings(),
-      getPlugins(),
-      getWalls(),
-      listMedia(),
-    ]);
+    let responses: Awaited<
+      ReturnType<
+        typeof Promise.all<
+          [
+            ReturnType<typeof getState>,
+            ReturnType<typeof getLogs>,
+            ReturnType<typeof getSettings>,
+            ReturnType<typeof getPlugins>,
+            ReturnType<typeof getWalls>,
+            ReturnType<typeof listMedia>,
+          ]
+        >
+      >
+    >;
+    try {
+      responses = await Promise.all([
+        getState(),
+        getLogs(200),
+        getSettings(),
+        getPlugins(),
+        getWalls(),
+        listMedia(),
+      ]);
+    } catch (cause) {
+      if (!authRef.current || startedAuthSession !== authSessionRef.current) {
+        return { accepted: false, mismatchedPlugins: false, cancelled: true };
+      }
+      throw cause;
+    }
+    const [stateRes, logsRes, settingsRes, pluginsRes, wallsRes, mediaRes] = responses;
     if (!authRef.current || startedAuthSession !== authSessionRef.current) {
       return { accepted: false, mismatchedPlugins: false, cancelled: true };
     }
@@ -171,45 +229,51 @@ export function App() {
       plugins: pluginsRes.plugins,
       pluginsRevision: pluginsRes.revision,
     };
-    const preview = applySettingsSyncState(
-      dashboardRef.current,
-      syncPayload,
-      startedEpochSeq,
-      startedStatusSeq,
-    );
-    setDashboard(
-      (prev) => applySettingsSyncState(prev, syncPayload, startedEpochSeq, startedStatusSeq).state,
-    );
-    if (!preview.accepted) {
+    const applied = updateDashboard((current) => {
+      const res = applySettingsSyncState(current, syncPayload, startedEpochSeq, startedStatusSeq, {
+        fullLoad: true,
+      });
+      return { state: res.state, result: res };
+    });
+    if (!applied.accepted) {
       return { accepted: false, mismatchedPlugins: false, cancelled: false };
     }
-    fullLoadNeededRef.current = false;
-    setEngineState((prev) => (prev !== null && statusSeqRef.current > startedStatusSeq ? prev : stateRes));
+    setEngineState((prev) =>
+      prev !== null && dashboardRef.current.statusSeq > startedStatusSeq ? prev : stateRes,
+    );
     setLogs(logsRes.logs);
     setWalls(wallsRes.walls);
     setFirmware(wallsRes.firmware);
     setMedia(mediaRes.media);
     setSnapshotVersion((prev) => prev + 1);
     setBanner(null);
-    return { accepted: true, mismatchedPlugins: preview.mismatchedPlugins, cancelled: false };
-  }, []);
+    return { accepted: true, mismatchedPlugins: applied.mismatchedPlugins, cancelled: false };
+  }, [updateDashboard]);
 
   if (syncRunnerRef.current === null) {
     syncRunnerRef.current = createSyncRunner({
       run: async () => {
-        if (fullLoadNeededRef.current) {
+        if (dashboardRef.current.fullLoadNeeded) {
           const result = await loadAll();
           if (!authRef.current || result.cancelled) return;
-          if (!result.accepted || result.mismatchedPlugins) {
-            syncNeededRef.current = true;
+          if (!result.accepted || result.mismatchedPlugins || dashboardNeedsSync(dashboardRef.current)) {
             throw new RetrySyncSignal();
           }
           return;
         }
-        const startedEpochSeq = epochSeqRef.current;
-        const startedStatusSeq = statusSeqRef.current;
+        const startedEpochSeq = dashboardRef.current.snapshot.epochSeq;
+        const startedStatusSeq = dashboardRef.current.statusSeq;
         const startedAuthSession = authSessionRef.current;
-        const [res, pluginsRes] = await Promise.all([getSettings(), getPlugins()]);
+        let pair: Awaited<
+          ReturnType<typeof Promise.all<[ReturnType<typeof getSettings>, ReturnType<typeof getPlugins>]>>
+        >;
+        try {
+          pair = await Promise.all([getSettings(), getPlugins()]);
+        } catch (cause) {
+          if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
+          throw cause;
+        }
+        const [res, pluginsRes] = pair;
         if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
         const syncPayload = {
           settings: res.settings,
@@ -220,26 +284,37 @@ export function App() {
           plugins: pluginsRes.plugins,
           pluginsRevision: pluginsRes.revision,
         };
-        const preview = applySettingsSyncState(
-          dashboardRef.current,
-          syncPayload,
-          startedEpochSeq,
-          startedStatusSeq,
-        );
-        setDashboard(
-          (prev) => applySettingsSyncState(prev, syncPayload, startedEpochSeq, startedStatusSeq).state,
-        );
-        if (preview.mismatchedPlugins || preview.state.snapshot.syncNeeded) {
-          syncNeededRef.current = true;
+        const applied = updateDashboard((current) => {
+          const next = applySettingsSyncState(current, syncPayload, startedEpochSeq, startedStatusSeq);
+          return { state: next.state, result: next };
+        });
+        if (applied.mismatchedPlugins || dashboardNeedsSync(dashboardRef.current)) {
           throw new RetrySyncSignal();
         }
       },
-      isNeeded: () => authRef.current && (syncNeededRef.current || fullLoadNeededRef.current),
+      isNeeded: () => authRef.current && dashboardNeedsSync(dashboardRef.current),
       onError: (cause) => {
+        if (cause instanceof RetrySyncSignal || !authRef.current) return;
         if (cause instanceof ApiError) reportError(cause.message, cause.status);
+        else if (dashboardRef.current.fullLoadNeeded) reportError('Could not load Flightdeck data.');
       },
     });
   }
+
+  const handleReloadLatest = useCallback(async () => {
+    const startedAuthSession = authSessionRef.current;
+    try {
+      const result = await loadAll();
+      if (result.cancelled || !authRef.current || startedAuthSession !== authSessionRef.current) return;
+      if (!result.accepted || result.mismatchedPlugins || dashboardNeedsSync(dashboardRef.current)) {
+        syncRunnerRef.current?.trigger();
+      }
+    } catch (cause) {
+      if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
+      if (cause instanceof ApiError) reportError(cause.message, cause.status);
+      else reportError('Could not load Flightdeck data.');
+    }
+  }, [loadAll, reportError]);
 
   const clearPrefill = useCallback(() => {
     setPrefillToken(null);
@@ -285,24 +360,6 @@ export function App() {
   }, [auth?.authenticated, clearSessionState]);
 
   useEffect(() => {
-    if (!auth?.authenticated) return;
-    void loadAll()
-      .then((result) => {
-        if (authRef.current && !result.cancelled && (fullLoadNeededRef.current || result.mismatchedPlugins)) {
-          syncNeededRef.current = true;
-          syncRunnerRef.current?.trigger();
-        }
-      })
-      .catch((cause: unknown) => {
-        if (cause instanceof ApiError) reportError(cause.message, cause.status);
-        else reportError('Could not load Flightdeck data.');
-        if (authRef.current && fullLoadNeededRef.current) {
-          syncRunnerRef.current?.trigger();
-        }
-      });
-  }, [auth?.authenticated, loadAll, reportError]);
-
-  useEffect(() => {
     if (!auth?.authenticated) {
       socketRef.current?.close();
       socketRef.current = null;
@@ -313,7 +370,7 @@ export function App() {
       onState: (nextState, extra) => {
         setEngineState(nextState);
         if (extra.walls) setWalls(extra.walls);
-        setDashboard((prev) =>
+        mutateDashboard((prev) =>
           applyServerStateSnapshot(prev, {
             epoch: extra.epoch,
             version: extra.version,
@@ -323,7 +380,7 @@ export function App() {
       },
       onWalls: (nextWalls) => setWalls(nextWalls),
       onDisplay: (update) => {
-        setDashboard((prev) => {
+        mutateDashboard((prev) => {
           const snapshot = applyDisplayUpdate(prev.snapshot, update);
           return snapshot === prev.snapshot ? prev : { ...prev, snapshot };
         });
@@ -346,7 +403,7 @@ export function App() {
       live.close();
       if (socketRef.current === live) socketRef.current = null;
     };
-  }, [auth?.authenticated, wsEpoch]);
+  }, [auth?.authenticated, wsEpoch, mutateDashboard]);
 
   useEffect(() => {
     if (auth?.authenticated && tab === 'walls') {
@@ -354,15 +411,17 @@ export function App() {
     }
   }, [auth?.authenticated, tab, refreshWalls]);
 
+  const needsSync = dashboardNeedsSync(dashboard);
+
   useEffect(() => {
-    if (auth?.authenticated && settingsSnapshot.syncNeeded) {
+    if (auth?.authenticated && needsSync) {
       syncRunnerRef.current?.trigger();
     } else {
       syncRunnerRef.current?.cancel();
     }
   }, [
     auth?.authenticated,
-    settingsSnapshot.syncNeeded,
+    needsSync,
     settingsSnapshot.epoch,
     settingsSnapshot.targetVersion,
     settingsSnapshot.version,
@@ -370,9 +429,12 @@ export function App() {
 
   useEffect(() => () => syncRunnerRef.current?.cancel(), []);
 
-  const handleSettingsSaved = useCallback((res: SettingsResponse, startedEpochSeq: number) => {
-    setDashboard((prev) => applySettingsSyncState(prev, res, startedEpochSeq).state);
-  }, []);
+  const handleSettingsSaved = useCallback(
+    (res: SettingsResponse, startedEpochSeq: number) => {
+      mutateDashboard((prev) => applySettingsSyncState(prev, res, startedEpochSeq).state);
+    },
+    [mutateDashboard],
+  );
 
   const handleDisplayUpdated = useCallback(
     (
@@ -386,17 +448,20 @@ export function App() {
       },
       startedEpochSeq: number,
     ) => {
-      setDashboard((prev) => {
+      mutateDashboard((prev) => {
         const snapshot = applyDisplayUpdate(prev.snapshot, update, startedEpochSeq);
         return snapshot === prev.snapshot ? prev : { ...prev, snapshot };
       });
     },
-    [],
+    [mutateDashboard],
   );
 
   const handleUploadMedia = useCallback(async (file: File): Promise<MediaInfo> => {
+    const startedAuthSession = authSessionRef.current;
     const res = await uploadMedia(file);
-    setMedia((prev) => [res.media, ...prev]);
+    if (authRef.current && startedAuthSession === authSessionRef.current) {
+      setMedia((prev) => [res.media, ...prev]);
+    }
     return res.media;
   }, []);
 
@@ -413,7 +478,7 @@ export function App() {
           most: null,
           when: [],
         };
-        const startedEpochSeq = epochSeqRef.current;
+        const startedEpochSeq = dashboardRef.current.snapshot.epochSeq;
         const res = await patchSettings({ revision, playlist: [...settings.playlist, entry] });
         if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
         handleSettingsSaved(
@@ -543,7 +608,7 @@ export function App() {
               <span>{banner.message}</span>
               <div className="row-controls">
                 {banner.conflict && (
-                  <button type="button" className="btn btn-sm" onClick={() => void loadAll()}>
+                  <button type="button" className="btn btn-sm" onClick={() => void handleReloadLatest()}>
                     Reload latest
                   </button>
                 )}
@@ -572,7 +637,7 @@ export function App() {
                 plugins={plugins}
                 logs={logs}
                 onDisplayUpdated={handleDisplayUpdated}
-                onError={reportError}
+                onError={handleViewError}
               />
             )}
             {tab === 'playlist' && (
@@ -583,7 +648,7 @@ export function App() {
                 snapshotVersion={snapshotVersion}
                 plugins={plugins}
                 onSaved={handleSettingsSaved}
-                onError={reportError}
+                onError={handleViewError}
               />
             )}
             {tab === 'plugins' && (
@@ -611,7 +676,7 @@ export function App() {
                   startedEpochSeq,
                   startedStatusSeq,
                 }) => {
-                  setDashboard(
+                  mutateDashboard(
                     (prev) =>
                       applyPluginSaveState(
                         prev,
@@ -630,13 +695,13 @@ export function App() {
                   );
                 }}
                 onPluginsReplaced={(nextPlugins, startedEpochSeq, startedStatusSeq) =>
-                  setDashboard((prev) =>
+                  mutateDashboard((prev) =>
                     applyPluginsReplacedState(prev, nextPlugins, startedEpochSeq, startedStatusSeq),
                   )
                 }
                 onAddToPlaylist={handleAddToPlaylist}
                 onCreateHookToken={handleCreateHookToken}
-                onError={reportError}
+                onError={handleViewError}
               />
             )}
             {tab === 'automations' && (
@@ -648,7 +713,7 @@ export function App() {
                 activeIds={engineState.automations}
                 plugins={plugins}
                 onSaved={handleSettingsSaved}
-                onError={reportError}
+                onError={handleViewError}
               />
             )}
             {tab === 'walls' && (
@@ -657,7 +722,7 @@ export function App() {
                 firmware={firmware}
                 onWallsChanged={setWalls}
                 onRefresh={() => void refreshWalls()}
-                onError={reportError}
+                onError={handleViewError}
               />
             )}
             {tab === 'settings' && (
@@ -675,7 +740,7 @@ export function App() {
                 onDisplayUpdated={handleDisplayUpdated}
                 onUploadMedia={handleUploadMedia}
                 onMediaChanged={setMedia}
-                onError={reportError}
+                onError={handleViewError}
               />
             )}
           </>
