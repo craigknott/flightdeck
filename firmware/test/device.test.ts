@@ -43,6 +43,18 @@ import { awayScreen, flashOf, keep, settleBench, startUp, until, Wall, Wires } f
 import { bigFilm, FilmBench, filmOf, liveFilm } from './film.ts';
 import { Script, VirtualWall } from './wall.ts';
 
+vi.mock(import('../../packages/server/src/link.ts'), async (original) => {
+  const { PictureLink, ...rest } = await original();
+  return {
+    ...rest,
+    PictureLink: class extends PictureLink {
+      constructor(...[pipe, options]: ConstructorParameters<typeof PictureLink>) {
+        super(pipe, { ...options, gap: 0 });
+      }
+    },
+  };
+});
+
 const id = 'a1b2c3';
 const settled = wallVersion();
 const newer = `${settled}.1`;
@@ -581,7 +593,6 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
       expect(presses).toEqual([]);
       const next = weatherCard({ until: clock + 10 * minute });
       home.hub.showCard(next);
-      await new Promise((resolve) => setTimeout(resolve, 80));
       while (presses.length === 0 && clock < card.card.until + 2 * second) await pass(wall, 100, 100);
       expect(presses).toEqual([1]);
       expect(wall.state.panel).toBe(drawn(next, clock));
@@ -607,7 +618,6 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
           const until = clock - (clock % second) + second;
           const card = weatherCard({ until, words: `Turn ${turn}` });
           home.hub.showCard(card);
-          await new Promise((resolve) => setTimeout(resolve, 80));
           ends.set(drawn(card, clock), until);
           if (turn === 3) wall.order('button down');
           for (let step = 0; step < 10; step += 1) {
@@ -671,11 +681,7 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
       );
       return new Set(bench.draw(film, frames).map(sum));
     };
-    const load = async (wall: Wall, ms = 10 * second) => {
-      await pass(wall, ms);
-      await new Promise((resolve) => setTimeout(resolve, 90));
-      await pass(wall, second);
-    };
+    const load = (wall: Wall, ms = 10 * second) => pass(wall, ms + second);
     const start = async (wall: Wall) => {
       for (let waited = 0; films().length === 0 && waited < 100; waited += 1) await pass(wall, 50, 50);
       await pass(wall, 50, 50);
