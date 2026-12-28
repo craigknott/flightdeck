@@ -125,6 +125,7 @@ wall gave up on it and opened the stream it now uses.
 | `P` | A [card](#cards): a page that the wall draws itself | Walls that sent `card` |
 | `N` | The [stored theme](#stored-themes) that the wall should fetch: SHA-256 and size | Walls that sent `film` in a signed request |
 | `D` | Which stored theme the next page wears | The same walls |
+| `G` | A piece of a theme: the first four bytes of its SHA-256, where the piece starts (four bytes, low byte first), then up to 2048 bytes. With none of those, the server does not have that theme any more, or the start is at or past its end. When that theme comes back, a new `N` for it follows this answer, never the other way round | Walls that asked for it on [one connection](#one-connection) |
 | `M` | A tag of 16 bytes for the message before it | Walls that signed their request, after every message that follows `A` |
 
 What the wall can do it says in `&caps=rle,state,btn,hmac,card,film`. A wall that sends no `caps` and no signature gets exactly the
@@ -229,6 +230,33 @@ a signature anybody on the network could send them.
 **What the wall reports.** Every five minutes: signal strength, free memory, the least free memory since start, the
 largest free block, the Wi-Fi channel, how often it rejoined the Wi-Fi, why it last lost it, and how long it has run.
 
+### One connection
+
+A wall has memory for one encrypted connection, not for two. So a wall can do everything that belongs to its stream on the
+connection of the stream itself. It asks with `GET /wall?... HTTP/1.1`, `Connection: Upgrade`, and
+`Upgrade: flightdeck-wall`. The server answers `101 Switching Protocols` with the same two headers and then sends the
+stream that it would have sent after a `200`, byte for byte. A refusal is an ordinary answer that ends the connection: `400`, `401`,
+`403`, `404`, `405`, or `503`.
+
+From then on the wall may send lines on that connection. A line is what would have been the path of a request, signed in
+the same way with the same counter, and ends in a line feed:
+
+| Line | Meaning |
+|---|---|
+| `/alive?id=&...&c=&sig=` | The report. No answer |
+| `/button?id=&e=&c=&sig=` | A press. No answer |
+| `/film?id=&f=<film>&from=<byte>&c=&sig=` | Asks for the piece of a theme that starts there. The answer is a `G`, among the other messages and with its tag. A wall asks for one piece at a time: when the network is slow and it asks again before the answer has left, it gets only the newest answer |
+
+The server closes the connection at a line without a right signature, with a counter that did not grow, with anything
+else in it, or with more than 512 bytes. A wall without a key therefore cannot send any. The challenge comes before the
+stream and the firmware ends it, so both keep their own requests.
+
+The server does not end TLS itself; a front end in front of the wall port does, and passes the bytes on unchanged. All walls
+then arrive from the address of that front end. A wall that signs is as safe as at home, but approving a wall "at its
+address" says nothing any more: anybody who can reach the front end could pose as a wall without a key, and take the key
+of a wall that is being paired. Pair walls at home, and do not open such a front end to the internet before pairing has a
+step of its own.
+
 ## Cards
 
 A **card** is a page that the wall draws itself. The server sends the values once, in under 80 bytes, instead of up to 12
@@ -291,7 +319,8 @@ around every page. The server then sends a page only when the page itself change
   not on trial, and it found the place for films in its flash. Everybody else gets finished pictures, as before.
 - **How it gets there.** The server names the film with `N`. The wall fetches it with a signed `GET /film?id=&f=<film>`,
   next to its stream, so pages keep coming. It checks the SHA-256 and every offset before it uses a byte, and reports
-  with `/alive` which films it holds. Until then it gets finished pictures.
+  with `/alive` which films it holds. Until then it gets finished pictures. On [one connection](#one-connection) it
+  fetches the film in pieces.
 - **When it changes.** The server makes the film again when the theme, its settings, its strength, or the place changes,
   and every hour, for themes that follow the time of day. A film that comes out the same keeps its id and is not sent
   again. While the wall does not have the new one, it gets pictures. The server gives up the old film before it draws
@@ -361,8 +390,9 @@ The dashboard can show where people are, so it is locked by default.
   hash.
 - A request that changes something must come from the same origin or carry a token. The `Host` header must be an IP
   address, a local name, a Tailscale name, or a name you allowed, which stops DNS rebinding.
-- The wall endpoints answer only to private addresses, never to a request that came through a proxy or a tunnel, and
-  a wall that you have not approved sees only its pairing number.
+- The wall endpoints answer only to private addresses, never to a request with the headers that a proxy or a tunnel
+  adds, and a wall that you have not approved sees only its pairing number. A front end that passes bytes on without
+  a word cannot be noticed, see [One connection](#one-connection).
 - A wall with our firmware signs its requests with its own key, and shows pictures only from a server that proved the
   same key. See [The wall protocol](#the-wall-protocol). The pictures themselves still travel as plain HTTP: someone
   who can read the traffic of your network can see them, but cannot pose as the wall or as the server, and cannot

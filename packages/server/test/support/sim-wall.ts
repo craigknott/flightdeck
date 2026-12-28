@@ -61,6 +61,7 @@ export class SimWall {
   proof: Buffer | undefined;
   counter = 0;
   at: string | undefined;
+  single = false;
   private socket: Socket | undefined;
 
   constructor(port: number, id: string, version: string) {
@@ -110,14 +111,17 @@ export class SimWall {
         wake();
       };
       socket.on('connect', () => {
-        socket.write(`GET ${target} HTTP/1.0\r\nHost: 127.0.0.1:${this.port}\r\n\r\n`);
+        const asks = this.single
+          ? [`GET ${target} HTTP/1.1`, 'Connection: Upgrade', 'Upgrade: flightdeck-wall']
+          : [`GET ${target} HTTP/1.0`];
+        socket.write([...asks, `Host: 127.0.0.1:${this.port}`, '', ''].join('\r\n'));
       });
       socket.on('data', (chunk) => {
         pending = Buffer.concat([pending, Buffer.from(chunk)]);
         if (!feed) {
           const parsed = parseHead(pending);
           if (!parsed) return;
-          pending = parsed.status === 200 ? parsed.rest : Buffer.alloc(0);
+          pending = parsed.status === (this.single ? 101 : 200) ? parsed.rest : Buffer.alloc(0);
           const heard: Heard[] = [];
           feed = {
             status: parsed.status,
@@ -162,6 +166,24 @@ export class SimWall {
     if (!this.session) return path;
     this.counter += 1;
     return signTarget(this.session, `${path}&c=${this.counter}`);
+  }
+
+  part(text: string): void {
+    this.socket?.write(text, 'latin1');
+  }
+
+  say(...lines: readonly string[]): void {
+    this.part(lines.map((line) => `${line}\n`).join(''));
+  }
+
+  pause(): () => void {
+    const { socket } = this;
+    socket?.pause();
+    return () => socket?.resume();
+  }
+
+  end(): void {
+    this.socket?.end();
   }
 
   get(path: string): Promise<RawReply> {

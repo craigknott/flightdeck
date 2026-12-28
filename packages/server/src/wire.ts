@@ -80,6 +80,17 @@ export function filmMessage({ sha256, body }: Film): Buffer {
   return message('N', Buffer.concat([Buffer.from(sha256, 'hex'), size]));
 }
 
+export const pieceBytes = 2048;
+
+export function pieceMessage(film: string, from: number, body: Uint8Array): Buffer {
+  const start = Buffer.alloc(4);
+  start.writeUInt32LE(from);
+  return message(
+    'G',
+    Buffer.concat([Buffer.from(film, 'hex'), start, body.subarray(from, from + pieceBytes)]),
+  );
+}
+
 export const dressMessage = (film: Film | undefined, wears: Wears): Buffer =>
   message(
     'D',

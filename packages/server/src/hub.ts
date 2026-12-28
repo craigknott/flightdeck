@@ -24,6 +24,7 @@ import {
   lightMessage,
   offerMessage,
   offerText,
+  pieceMessage,
   proofMessage,
   sealedMessage,
   styleMessage,
@@ -401,11 +402,22 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
 
   giveFilm(id: string, film: string): Uint8Array | undefined {
     const known = this.known.get(id);
-    if (!known?.link || !known.approved || !this.stores(known) || this.film?.id !== film) return undefined;
-    const { body } = this.film;
+    const body = this.filmFor(known, film);
+    if (!known || !body) return undefined;
     this.stock(known, []);
     this.changed();
     return body;
+  }
+
+  sendPiece(id: string, film: string, from: number): void {
+    const known = this.known.get(id);
+    const body = from === 0 ? this.giveFilm(id, film) : this.filmFor(known, film);
+    known?.link?.tell('piece', pieceMessage(film, from, body ?? Buffer.alloc(0)));
+  }
+
+  private filmFor(known: Known | undefined, film: string): Uint8Array | undefined {
+    if (!known?.link || !known.approved || !this.stores(known) || this.film?.id !== film) return undefined;
+    return this.film.body;
   }
 
   get isStarved(): boolean {
@@ -578,9 +590,9 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
 
   private nameFilm(known: Known): void {
     const { film } = this;
+    known.link?.drop('film');
     if (film && known.approved && this.stores(known) && !known.films.includes(film.id))
       known.link?.tell('film', filmMessage(film));
-    else known.link?.drop('film');
   }
 
   private get percent(): number {

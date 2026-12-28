@@ -1,4 +1,12 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+  STATUS_CODES,
+} from 'node:http';
+import type { Socket } from 'node:net';
+import type { Duplex } from 'node:stream';
 import { wallId } from './access.ts';
 import type { FirmwareStore } from './firmware.ts';
 import {
@@ -8,8 +16,8 @@ import {
   isPrivateIp,
   normalizeAddress,
 } from './hosts.ts';
-import { type WallCap, wallCaps, type WallHub, type WallReport } from './hub.ts';
-import type { Pipe } from './link.ts';
+import { type WallCap, wallCaps, type WallHello, type WallHub, type WallReport } from './hub.ts';
+import type { Pipe, PictureLink } from './link.ts';
 import type { FirmwareOffer } from './wire.ts';
 
 export interface WallServerOptions {
@@ -18,9 +26,25 @@ export interface WallServerOptions {
   readonly allowedHosts?: readonly string[];
 }
 
+interface Answer {
+  readonly status: number;
+  readonly text: string;
+}
+
+export const wallUpgrade = 'flightdeck-wall';
+const lineMost = 512;
 const lingerMs = 2000;
+const lastWordMs = 15_000;
+const ok: Answer = { status: 200, text: 'ok' };
+const badRequest: Answer = { status: 400, text: 'bad request' };
+const badId: Answer = { status: 400, text: 'invalid wall id' };
+const unauthorized: Answer = { status: 401, text: 'unauthorized' };
+const forbidden: Answer = { status: 403, text: 'forbidden' };
+const notFound: Answer = { status: 404, text: 'not found' };
+const busy: Answer = { status: 503, text: 'busy' };
 const integerPattern = /^-?\d+$/;
 const startsPattern = /^[0-9a-fA-F]{0,24}$/;
+const filmPattern = /^[0-9a-f]{8}$/;
 const filmsPattern = /^(?:[0-9a-f]{8}(?:,[0-9a-f]{8})?)?$/;
 const versionPattern = /^[0-9A-Za-z._-]{1,32}$/;
 
@@ -103,35 +127,35 @@ function reached(req: IncomingMessage): string {
   return `${normalizeAddress(req.socket.localAddress)}:${String(req.socket.localPort)}`;
 }
 
-function handleStream(
-  req: IncomingMessage,
-  res: ServerResponse,
-  hub: WallHub,
-  address: string,
-  target: string,
-): void {
+function helloOf(req: IncomingMessage, hub: WallHub, target: string): WallHello | Answer {
   const parsedId = wallId.safeParse(paramsOf(target).get('id') ?? '');
-  if (!parsedId.success) {
-    reply(res, 400, 'invalid wall id');
-    return;
-  }
+  if (!parsedId.success) return badId;
   const id = parsedId.data;
   const entry = hasSignature(target) ? hub.enter(id, target) : undefined;
-  if (hasSignature(target) && !entry) {
-    reply(res, 401, 'unauthorized');
-    return;
-  }
+  if (hasSignature(target) && !entry) return unauthorized;
   const params = paramsOf(entry?.signed ?? target);
   const dialled = entry ? params.get('at') : null;
-  if (dialled !== null && dialled !== reached(req)) {
-    reply(res, 401, 'unauthorized');
+  if (dialled !== null && dialled !== reached(req)) return unauthorized;
+  const caps = parseCaps(params.get('caps'));
+  const hello: WallHello = {
+    id,
+    address: normalizeAddress(req.socket.remoteAddress),
+    version: parseVersion(params.get('v')),
+    signal: parseIntParam(params.get('rssi'), -200, 0),
+    heap: parseIntParam(params.get('heap'), 0, 100_000_000),
+    starts: parseStarts(params.get('starts')),
+  };
+  if (caps.length === 0 && !entry) return hello;
+  const films = parseFilms(params.get('film')) ?? [];
+  return { ...hello, caps, ...(entry ? { keys: entry.keys, films } : {}) };
+}
+
+function handleStream(req: IncomingMessage, res: ServerResponse, hub: WallHub, target: string): void {
+  const hello = helloOf(req, hub, target);
+  if ('status' in hello) {
+    reply(res, hello.status, hello.text);
     return;
   }
-  const caps = parseCaps(params.get('caps'));
-  const version = parseVersion(params.get('v'));
-  const signal = parseIntParam(params.get('rssi'), -200, 0);
-  const heap = parseIntParam(params.get('heap'), 0, 100_000_000);
-  const starts = parseStarts(params.get('starts'));
 
   let headersSent = false;
   const open = () => {
@@ -160,18 +184,13 @@ function handleStream(
     finish: () => {
       if (res.destroyed) return;
       res.end();
-      setTimeout(() => res.destroy(), lingerMs).unref();
+      setTimeout(() => res.destroy(), lastWordMs).unref();
     },
   };
 
-  const films = parseFilms(params.get('film')) ?? [];
-  const hello = { id, address, version, signal, heap, starts };
-  const link = hub.connect(
-    caps.length > 0 || entry ? { ...hello, caps, ...(entry ? { keys: entry.keys, films } : {}) } : hello,
-    pipe,
-  );
+  const link = hub.connect(hello, pipe);
   if (!link) {
-    reply(res, 503, 'busy');
+    reply(res, busy.status, busy.text);
     return;
   }
   req.socket.setNoDelay(true);
@@ -184,7 +203,7 @@ function handleStream(
   const gone = () => {
     if (closed) return;
     closed = true;
-    hub.gone(id, link);
+    hub.gone(hello.id, link);
   };
   res.on('drain', () => link.drained());
   req.on('close', gone);
@@ -209,15 +228,163 @@ function onceStillThere(req: IncomingMessage, res: ServerResponse, open: () => v
   );
 }
 
-export function createWallServer(options: WallServerOptions): Server {
-  return createServer((req, res) => {
+function hearSigned(hub: WallHub, id: string, target: string): Answer {
+  const signed = hub.signedBy(id, target);
+  if (signed === undefined) return unauthorized;
+  const params = paramsOf(signed);
+  if (signed.startsWith('/alive?')) {
+    hub.report(id, reportOf(params));
+    return ok;
+  }
+  if (signed.startsWith('/film?')) {
+    const film = params.get('f') ?? '';
+    const from = parseIntParam(params.get('from'), 0, 100_000_000);
+    if (!filmPattern.test(film) || from === null) return badRequest;
+    hub.sendPiece(id, film, from);
+    return ok;
+  }
+  const presses = params.get('e');
+  if (!signed.startsWith('/button?') || (presses !== '1' && presses !== '2')) return badRequest;
+  hub.press(id, presses === '1' ? 1 : 2);
+  return ok;
+}
+
+function hangUp(socket: Socket, { status, text }: Answer): void {
+  const head = [
+    `HTTP/1.1 ${status} ${STATUS_CODES[status] ?? ''}`,
+    'Content-Type: text/plain; charset=utf-8',
+    `Content-Length: ${Buffer.byteLength(text)}`,
+    'Connection: close',
+  ];
+  socket.end(`${head.join('\r\n')}\r\n\r\n${text}`);
+  setTimeout(() => socket.destroy(), lingerMs).unref();
+}
+
+function handleUpgrade(
+  req: IncomingMessage,
+  head: Buffer,
+  server: Server,
+  { hub, allowedHosts }: WallServerOptions,
+): void {
+  const { socket } = req;
+  const target = req.url ?? '/';
+  const hasBody = 'content-length' in req.headers || 'transfer-encoding' in req.headers;
+  const wrong = target.startsWith('/wall?') ? (hasBody ? badRequest : undefined) : notFound;
+  const refused = refusalOf(req, allowedHosts) ?? wrong;
+  if (refused) {
+    hangUp(socket, refused);
+    return;
+  }
+
+  let id = '';
+  let link: PictureLink | undefined;
+  let isEnding = false;
+  let pending = head.toString('latin1');
+  const take = (text: string) => {
+    if (isEnding) return;
+    pending += text;
+    for (let end = pending.indexOf('\n'); link && end >= 0; end = pending.indexOf('\n')) {
+      const line = pending.slice(0, end);
+      pending = pending.slice(end + 1);
+      if (hearSigned(hub, id, line) !== ok) {
+        socket.destroy();
+        return;
+      }
+    }
+    if (pending.length > lineMost) socket.destroy();
+  };
+  const guarded = (step: () => void) => {
     try {
-      answer(req, res, options);
+      step();
     } catch {
-      if (res.headersSent || res.destroyed) res.destroy();
-      else reply(res, 500, 'server error');
+      socket.destroy();
+    }
+  };
+  socket.on('data', (chunk: Buffer) => guarded(() => take(chunk.toString('latin1'))));
+  socket.on('end', () => {
+    if (!isEnding) socket.destroy();
+  });
+
+  const open = () => {
+    if (!server.listening) socket.destroy();
+    if (socket.destroyed) return;
+    const hello = helloOf(req, hub, target);
+    if ('status' in hello) {
+      hangUp(socket, hello);
+      return;
+    }
+    let isOpen = false;
+    const write = (data: Uint8Array): boolean => {
+      if (socket.destroyed || socket.writableEnded) return false;
+      if (!isOpen) {
+        socket.write(
+          `HTTP/1.1 101 ${STATUS_CODES[101]}\r\nConnection: Upgrade\r\nUpgrade: ${wallUpgrade}\r\n\r\n`,
+        );
+      }
+      isOpen = true;
+      return socket.write(data);
+    };
+    socket.setNoDelay(true);
+    socket.setTimeout(0);
+    const made = hub.connect(hello, {
+      write,
+      close: () => socket.destroy(),
+      finish: () => {
+        isEnding = true;
+        socket.end();
+        setTimeout(() => socket.destroy(), lastWordMs).unref();
+      },
+    });
+    if (!made) {
+      hangUp(socket, busy);
+      return;
+    }
+    id = hello.id;
+    link = made;
+    socket.on('drain', () => made.drained());
+    socket.on('close', () => hub.gone(id, made));
+    if (socket.destroyed) hub.gone(id, made);
+    take('');
+  };
+  setImmediate(() => setImmediate(() => guarded(open)));
+}
+
+export function createWallServer(options: WallServerOptions): Server {
+  const server = createServer(
+    { shouldUpgradeCallback: (req) => req.headers.upgrade === wallUpgrade },
+    (req, res) => {
+      try {
+        answer(req, res, options);
+      } catch {
+        if (res.headersSent || res.destroyed) res.destroy();
+        else reply(res, 500, 'server error');
+      }
+    },
+  );
+  const upgraded = new Set<Duplex>();
+  const closeOthers = server.closeAllConnections.bind(server);
+  server.closeAllConnections = () => {
+    closeOthers();
+    for (const socket of upgraded) socket.destroy();
+  };
+  server.on('upgrade', (req, socket, head) => {
+    upgraded.add(socket);
+    socket.on('close', () => upgraded.delete(socket));
+    socket.on('error', () => socket.destroy());
+    try {
+      handleUpgrade(req, head, server, options);
+    } catch {
+      socket.destroy();
     }
   });
+  return server;
+}
+
+function refusalOf(req: IncomingMessage, allowedHosts?: readonly string[]): Answer | undefined {
+  if (req.method !== 'GET') return { status: 405, text: 'method not allowed' };
+  if (!isPrivateIp(req.socket.remoteAddress)) return forbidden;
+  if (hasProxyHeaders(req.headers) || hasCorsHeaders(req.headers)) return forbidden;
+  return isAllowedWallHost(req.headers.host, allowedHosts) ? undefined : forbidden;
 }
 
 function answer(
@@ -226,23 +393,12 @@ function answer(
   { hub, firmware, allowedHosts }: WallServerOptions,
 ): void {
   res.useChunkedEncodingByDefault = false;
-  if (req.method !== 'GET') {
-    reply(res, 405, 'method not allowed', { Allow: 'GET' });
+  const refused = refusalOf(req, allowedHosts);
+  if (refused) {
+    reply(res, refused.status, refused.text, refused.status === 405 ? { Allow: 'GET' } : {});
     return;
   }
   const address = normalizeAddress(req.socket.remoteAddress);
-  if (!isPrivateIp(address)) {
-    reply(res, 403, 'forbidden');
-    return;
-  }
-  if (hasProxyHeaders(req.headers) || hasCorsHeaders(req.headers)) {
-    reply(res, 403, 'forbidden');
-    return;
-  }
-  if (!isAllowedWallHost(req.headers.host, allowedHosts)) {
-    reply(res, 403, 'forbidden');
-    return;
-  }
   let url: URL;
   try {
     url = new URL(req.url ?? '/', 'http://wall.local');
@@ -274,13 +430,8 @@ function answer(
     }
     const id = parsedId.data;
     if (hasSignature(target) || hub.secures(id)) {
-      const signed = hub.signedBy(id, target);
-      if (signed === undefined) {
-        reply(res, 401, 'unauthorized');
-        return;
-      }
-      hub.report(id, reportOf(paramsOf(signed)));
-      reply(res, 200, 'ok');
+      const { status, text } = hearSigned(hub, id, target);
+      reply(res, status, text);
       return;
     }
     const matches = hub.list().some((wall) => wall.id === id && wall.address === address);
@@ -291,23 +442,13 @@ function answer(
 
   if (url.pathname === '/button') {
     const parsedId = wallId.safeParse(url.searchParams.get('id') ?? '');
-    const signed = parsedId.success ? hub.signedBy(parsedId.data, target) : undefined;
-    if (!parsedId.success || signed === undefined) {
-      reply(res, 401, 'unauthorized');
-      return;
-    }
-    const presses = paramsOf(signed).get('e');
-    if (presses !== '1' && presses !== '2') {
-      reply(res, 400, 'bad request');
-      return;
-    }
-    hub.press(parsedId.data, presses === '1' ? 1 : 2);
-    reply(res, 200, 'ok');
+    const { status, text } = parsedId.success ? hearSigned(hub, parsedId.data, target) : unauthorized;
+    reply(res, status, text);
     return;
   }
 
   if (url.pathname === '/wall') {
-    onceStillThere(req, res, () => handleStream(req, res, hub, address, target));
+    onceStillThere(req, res, () => handleStream(req, res, hub, target));
     return;
   }
 
