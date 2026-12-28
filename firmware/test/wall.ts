@@ -56,7 +56,7 @@ export class Script {
 
   private add(
     at: number,
-    event: 'O' | 'B' | 'X' | 'N' | 'R' | 'S' | 'H' | 'G' | 'L' | 'T' | 'W',
+    event: 'O' | 'B' | 'X' | 'N' | 'R' | 'S' | 'H' | 'G' | 'L' | 'T' | 'D' | 'W',
     bytes: Uint8Array = Buffer.alloc(0),
   ): this {
     const head = Buffer.alloc(9);
@@ -97,6 +97,10 @@ export class Script {
 
   readsTake(at: number, ms: number): this {
     return this.add(at, 'T', Buffer.from([ms]));
+  }
+
+  showsTake(at: number, ms: number): this {
+    return this.add(at, 'D', Buffer.from([ms]));
   }
 
   pressLong(at: number): this {

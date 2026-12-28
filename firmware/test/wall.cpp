@@ -15,7 +15,7 @@ static bool near = true, joined = false, paired = false;
 static Line line = {false, false, "", ""};
 static uint16_t lamps[H][W];
 static int credits = 0, opens = 0, veiled = VEIL_OPEN, lit = -1, told = 0;
-static uint32_t readTakes = 0;
+static uint32_t readTakes = 0, showTakes = 0;
 static std::string seen;
 constexpr uint32_t DIAL_LONGEST = 12500, SEEK_LONGEST = 51500;
 enum Host { REFUSES, ANSWERS, SILENT };
@@ -158,6 +158,7 @@ void panelShow(Canvas& c, Dress* dress) {
   for (int row = 0; row < H; row++)
     if (c.changed >> row & 1) std::memcpy(lamps[row], dress ? dress->row(row) : c.px[row], sizeof lamps[row]);
   c.changed = 0;
+  clockNow += showTakes;
   uint32_t sum = 2166136261u;
   const uint8_t* bytes = reinterpret_cast<const uint8_t*>(lamps);
   for (size_t at = 0; at < sizeof lamps; at++) sum = (sum ^ bytes[at]) * 16777619u;
@@ -244,6 +245,7 @@ int main(int count, char** words) {
       case 'H': hold(bytes); break;
       case 'G': pressed = SHORT_PRESS; break;
       case 'T': readTakes = bytes[0]; break;
+      case 'D': showTakes = bytes[0]; break;
       case 'L':
         if (mode != SETUP) enterSetup(ASKED);
         break;

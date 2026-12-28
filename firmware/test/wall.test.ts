@@ -1029,6 +1029,14 @@ describe('what the wall decides by itself', () => {
     expect(rows('rests-cut')).toEqual(['0 1 1']);
   });
 
+  it('counts the way up from the moment the picture was shown, and only on the way up', () => {
+    expect(rows('shown')).toEqual(['1 0 18 1 1 1']);
+  });
+
+  it('starts no fade of no length', () => {
+    expect(rows('no-time')).toEqual(['0 1 1']);
+  });
+
   it('is as bright as before without a veil, and dark under a closed one', () => {
     expect(rows('glow-as-before')).toEqual(['0']);
     expect(rows('glow')).toEqual([

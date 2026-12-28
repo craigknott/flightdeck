@@ -232,6 +232,22 @@ int main(int count, char** words) {
       idle.end(77);
       bool fresh = idle.start(78, 45);
       std::printf("rests-cut %d %d %d\n", early, after, fresh);
+      Veil late;
+      late.start(1000, 45);
+      late.shown(1100);
+      bool falls = late.stage == Veil::OUT && late.since == 1000;
+      late.step(1225, true);
+      late.shown(1245);
+      int dark = late.level(1260), lighter = late.level(1261);
+      late.step(1469, true);
+      bool climbs = late.stage == Veil::IN;
+      late.step(1470, true);
+      bool done = late.stage == Veil::CLEAR;
+      late.shown(1500);
+      std::printf("shown %d %d %d %d %d %d\n", falls, dark, lighter, climbs, done, late.since == 1470);
+      Veil none;
+      bool starts = none.start(1000, 0);
+      std::printf("no-time %d %d %d\n", starts, none.stage == Veil::CLEAR, none.start(1000, 1));
     }
     for (int percent : {-5, 0, 1, 2, 30, 70, 100}) {
       std::printf("glow %d", percent);

@@ -69,7 +69,7 @@ struct Veil {
   bool ended = false;
 
   bool start(uint32_t now, uint8_t hundredths) {
-    if (stage != CLEAR || (ended && now - since < VEIL_REST)) return false;
+    if (!hundredths || stage != CLEAR || (ended && now - since < VEIL_REST)) return false;
     uint32_t ms = hundredths * 5u;
     half = ms > VEIL_HALF_MOST ? VEIL_HALF_MOST : ms;
     stage = OUT;
@@ -81,6 +81,9 @@ struct Veil {
     stage = CLEAR;
     since = now;
     ended = true;
+  }
+  void shown(uint32_t now) {
+    if (stage == IN) since = now;
   }
   bool step(uint32_t now, bool whole) {
     if (stage == OUT && now - since >= half) { stage = DARK; since = now; }

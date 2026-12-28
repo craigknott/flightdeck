@@ -459,6 +459,19 @@ describe('the fade that the wall does itself', () => {
     expect(play(calm.script, true)[1]?.fetched).toBe(1);
   });
 
+  it('stays dark for a moment after the picture was shown, however long the showing took', () => {
+    const { server, script } = begun();
+    script.showsTake(1000, 20).bytes(2000, server.show(second, fading(2)));
+    const [, after] = play(script.walk(2800).look(2800), true);
+    same(after, second);
+    const events = eventsOf([after]);
+    const shown = events.findIndex(({ kind, value }) => kind === 'show' && value === sumOf(second));
+    const rise = events.slice(shown).find(({ kind, value }) => kind === 'veil' && value > 0);
+    expect(levelAt(events, shown)).toBe(0);
+    expect((rise?.at ?? 0) - (events[shown]?.at ?? 0)).toBeGreaterThanOrEqual(16);
+    expect(veils(events).at(-1)?.value).toBe(256);
+  });
+
   it('is bright for an update that comes in the middle of a fade', () => {
     const picture = (value: Uint8Array) => pictureMessage(undefined, value) ?? Buffer.alloc(0);
     const offer = offerMessage({ version: '9.9.9', sha256: 'c'.repeat(64), size: 900_000 });
@@ -471,7 +484,7 @@ describe('the fade that the wall does itself', () => {
     expect(updating?.veil).toBe(256);
     const events = eventsOf([updating]);
     const last = shows(events).at(-1);
-    expect(last?.value).not.toBe(sumOf(second));
+    expect(shows(events).map(({ value }) => value)).not.toContain(sumOf(second));
     expect(last?.value).toBe(sumOf(updating?.panel ?? Buffer.alloc(0)));
     expect(levelAt(events, events.lastIndexOf(last ?? events[0]!))).toBe(256);
   });

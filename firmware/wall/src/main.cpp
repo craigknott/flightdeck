@@ -427,6 +427,7 @@ static void runVeil() {
   if (veil.step(millis(), whole)) {
     panelVeil(0);
     showServed();
+    veil.shown(millis());
   }
   panelVeil(veil.level(millis()));
   if (veil.stage == Veil::CLEAR && whole) showServed();
@@ -577,7 +578,7 @@ static void runLive() {
         char path[SIGNED_MOST];
         if (signedIn) snprintf(path, sizeof path, "/firmware.bin?id=%06x", wallId()); else snprintf(path, sizeof path, "/firmware.bin");
         bool ok = sign(path, sizeof path);
-        endVeil();
+        liftVeil();
         server.stop();
         stopCarrying();
         if (ok) updateInstall(feed.offer, canvas, serving, path);
