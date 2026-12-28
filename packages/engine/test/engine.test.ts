@@ -873,6 +873,22 @@ describe('the fade that walls do themselves', () => {
     expect((heard[1]?.turn?.turn ?? 0) - (heard[0]?.turn?.turn ?? 0)).toBe(1);
   });
 
+  it.each([
+    ['at once', 2, 0.45],
+    ['after the time of the fade', 5, undefined],
+  ])('is asked for when the first picture of the page comes %s', (_name, next, fade) => {
+    const { engine, heard, run, at } = pages();
+    engine.setAudience(fading);
+    run(0, 2);
+    heard.length = 0;
+    engine.skip();
+    at(next);
+    expect(heard).toHaveLength(1);
+    expect(heard[0]?.turn).toBeDefined();
+    expect(heard[0]?.turn?.fade).toBe(fade);
+    expect(engine.state().showing.screen).toBe('two/word');
+  });
+
   it('is done by the server for an audience that cannot fade', () => {
     const { engine, heard, run } = pages();
     engine.setAudience(blending);

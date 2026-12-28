@@ -350,6 +350,7 @@ export class Show {
     leaving.by = this.transition(now);
     leaving.at = Math.min(leaving.at, now);
     if (audience.fades !== true || leaving.by.spec !== fade) return undefined;
+    if (now - leaving.at >= fade.seconds * 1000) return undefined;
     this.leaving = undefined;
     return fade.seconds;
   }
