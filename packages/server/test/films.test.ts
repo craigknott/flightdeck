@@ -324,6 +324,31 @@ describe('a theme that a wall keeps', () => {
     expect(wall.of('N')).toHaveLength(1);
   });
 
+  it.each([
+    ['another one', hearts],
+    ['none', null],
+  ])('is named again after the word that it was gone, when it was %s for a moment', (_what, between) => {
+    const { hub, join } = setUp();
+    const { wall, link } = join();
+    hub.setFilm(snow);
+    pass();
+    wall.slow = true;
+    hub.show(plainPicture(1));
+    pass();
+    const before = wall.heard.length;
+    hub.setFilm(between);
+    hub.sendPiece(id, snow.id, 0);
+    hub.setFilm(snow);
+    expect(wall.heard).toHaveLength(before);
+    wall.slow = false;
+    link.drained();
+    pass();
+    const [gone, named] = wall.heard.slice(before);
+    expect(gone).toMatchObject({ kind: 'G', body: Buffer.from(`${snow.id}00000000`, 'hex') });
+    expect(named).toMatchObject({ kind: 'N' });
+    expect(named?.body.toString('hex')).toBe(`${snow.sha256}204e0000`);
+  });
+
   it('fits in the few bytes that a wall reads of such a message', () => {
     expect(filmMessage(snow)).toHaveLength(3 + 36);
     expect(dressMessage(snow, 'theme')).toHaveLength(3 + 5);

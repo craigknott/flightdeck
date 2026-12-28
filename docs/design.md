@@ -125,7 +125,7 @@ wall gave up on it and opened the stream it now uses.
 | `P` | A [card](#cards): a page that the wall draws itself | Walls that sent `card` |
 | `N` | The [stored theme](#stored-themes) that the wall should fetch: SHA-256 and size | Walls that sent `film` in a signed request |
 | `D` | Which stored theme the next page wears | The same walls |
-| `G` | A piece of a theme: the first four bytes of its SHA-256, where the piece starts (four bytes, low byte first), then up to 2048 bytes. With none of those, the server does not have that theme any more, or the start is at or past its end | Walls that asked for it on [one connection](#one-connection) |
+| `G` | A piece of a theme: the first four bytes of its SHA-256, where the piece starts (four bytes, low byte first), then up to 2048 bytes. With none of those, the server does not have that theme any more, or the start is at or past its end. When that theme comes back, a new `N` for it follows this answer, never the other way round | Walls that asked for it on [one connection](#one-connection) |
 | `M` | A tag of 16 bytes for the message before it | Walls that signed their request, after every message that follows `A` |
 
 What the wall can do it says in `&caps=rle,state,btn,hmac,card,film`. A wall that sends no `caps` and no signature gets exactly the

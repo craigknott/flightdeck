@@ -590,9 +590,9 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
 
   private nameFilm(known: Known): void {
     const { film } = this;
+    known.link?.drop('film');
     if (film && known.approved && this.stores(known) && !known.films.includes(film.id))
       known.link?.tell('film', filmMessage(film));
-    else known.link?.drop('film');
   }
 
   private get percent(): number {
