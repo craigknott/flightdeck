@@ -146,6 +146,29 @@ describe('wall server HTTP/1.0 protocol', () => {
     client.close();
   });
 
+  it.each([
+    ['&caps=fade', 'TLFVF'],
+    ['&caps=rle,fade', 'TLRVR'],
+    ['', 'TLFF'],
+    ['&caps=rle', 'TLRR'],
+    ['&caps=fades', 'TLFF'],
+    ['&fade=1', 'TLFF'],
+  ])('reads from "%s" whether the wall fades by itself', async (extra, kinds) => {
+    access.approveWall('0a1b2c', 'Hall', '127.0.0.1');
+    hub.show(plainPicture(1), { turn: 1 });
+    const client = openStream(port, `/wall?id=0a1b2c&v=0.1.7${extra}`);
+    try {
+      const heard = () => listen(client.stream).map(({ kind }) => kind);
+      await client.waitUntil(() => heard().some((kind) => kind === 'F' || kind === 'R'));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      hub.show(plainPicture(2), { turn: 2, fade: 0.45 });
+      await client.waitUntil(() => heard().filter((kind) => kind === 'F' || kind === 'R').length === 2);
+      expect(heard().join('')).toBe(kinds);
+    } finally {
+      client.close();
+    }
+  });
+
   it('accepts /alive only for a matching wall address and validates id', async () => {
     const bad = await rawGet(port, '/alive?id=bad');
     expect(bad.statusLine).toContain('400');

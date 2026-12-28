@@ -886,6 +886,45 @@ describe('the fade that walls do themselves', () => {
     expect(turns.every((turn) => turn !== undefined && turn.fade === undefined)).toBe(true);
   });
 
+  it.each([
+    ['skips', (engine: Engine) => engine.skip()],
+    ['is asked for a page', (engine: Engine) => engine.showNow('two/word', { seconds: 5 })],
+  ])(
+    'is left to the server when a theme with its own transition comes and somebody %s at once',
+    (_name, act) => {
+      const drawn: number[] = [];
+      const moves = makePlugin('moves', (wall) => {
+        wall.theme('sliding', { name: 'Sliding', transition: 'moves/slide' });
+        wall.transition('slide', {
+          name: 'Slide',
+          seconds: 2,
+          render: (canvas, { from, to, part }) => {
+            drawn.push(part);
+            canvas.draw(from, Math.round(-128 * part), 0);
+            canvas.draw(to, Math.round(128 - 128 * part), 0);
+          },
+        });
+      });
+      const settings = (theme: string) => ({
+        plugins: on('moves', 'one', 'two'),
+        playlist: [entry('one/word', { seconds: 60 }), entry('two/word', { seconds: 60 })],
+        display: { theme, transition: 'auto' },
+      });
+      const built = build([moves, words('one', ['a']), words('two', ['b'])], settings('none'));
+      const turns: (Turn | undefined)[] = [];
+      built.engine.on('frame', (_frame, turn) => turns.push(turn));
+      built.engine.setAudience(fading);
+      for (let frame = 0; frame < 24; frame += 1) built.at(frame / 12);
+      turns.length = 0;
+      built.engine.configure(configurationOf(settings('moves/sliding')));
+      act(built.engine);
+      for (let frame = 24; frame < 60; frame += 1) built.at(frame / 12);
+      expect(drawn.length).toBeGreaterThan(15);
+      expect(turns.length).toBeGreaterThan(10);
+      expect(turns.every((turn) => turn !== undefined && turn.fade === undefined)).toBe(true);
+    },
+  );
+
   it('numbers the pages of an engine that started again apart from those before', () => {
     const turnsOf = (life: number) => {
       const clock = { now: start };

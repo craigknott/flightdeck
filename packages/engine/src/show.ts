@@ -142,7 +142,7 @@ export class Show {
   private content: Bitmap | undefined;
   private handedOver = false;
   private leaving:
-    { from: Bitmap; at: number; spec: TransitionSpec; plugin: string; isNew: boolean } | undefined;
+    { from: Bitmap; at: number; by: { spec: TransitionSpec; plugin: string } | undefined } | undefined;
   private turns: number;
   private refreshedAt = 0;
   private staleAt = Number.POSITIVE_INFINITY;
@@ -260,7 +260,7 @@ export class Show {
       }
       const content = this.draw(current, theme.active, now);
       if (content) {
-        const fade = this.handedFade(audience);
+        const fade = this.handedFade(audience, now);
         const mixed = this.mix(content, now);
         const turn: Turn = { turn: this.turns, fade };
         this.content = content;
@@ -329,11 +329,11 @@ export class Show {
     this.leaving = undefined;
   }
 
-  private handedFade(audience: Audience): number | undefined {
+  private handedFade(audience: Audience, now: number): number | undefined {
     const { leaving } = this;
-    if (!leaving?.isNew) return undefined;
-    leaving.isNew = false;
-    if (audience.fades !== true || leaving.spec !== fade) return undefined;
+    if (!leaving || leaving.by) return undefined;
+    leaving.by = this.transition(now);
+    if (audience.fades !== true || leaving.by.spec !== fade) return undefined;
     this.leaving = undefined;
     return fade.seconds;
   }
@@ -432,8 +432,7 @@ export class Show {
     const { current, content } = this;
     const same = current?.kind === 'idle' && next.kind === 'idle';
     if (!same) this.turns += 1;
-    if (content && !same)
-      this.leaving = { from: copyOf(content), at: now, ...this.transition(now), isNew: true };
+    if (content && !same) this.leaving = { from: copyOf(content), at: now, by: undefined };
     const { kind, screen, entry, urgent, live, item, seconds } = next;
     const began = same ? current.began : now;
     this.current = { kind, screen, entry, urgent, live, item, seconds, began, until: now + seconds * 1000 };
@@ -596,8 +595,9 @@ export class Show {
 
   private mix(content: Bitmap, now: number): Bitmap {
     const { leaving } = this;
-    if (!leaving) return content;
-    const { from, at, spec, plugin } = leaving;
+    if (!leaving?.by) return content;
+    const { from, at } = leaving;
+    const { spec, plugin } = leaving.by;
     const t = (now - at) / 1000;
     if (t >= spec.seconds || t < 0) {
       this.leaving = undefined;
