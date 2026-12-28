@@ -11,11 +11,13 @@ import {
 import { PictureLink, taggedPipe } from '../../packages/server/src/link.ts';
 import { seal, sessionKeys, streamTag } from '../../packages/server/src/wall-auth.ts';
 import {
+  filmMessage,
   keyMessage,
   lightMessage,
   offerMessage,
   offerText,
   packedPictureMessage,
+  pieceMessage,
   pictureBytes,
   pictureMessage,
   proofMessage,
@@ -61,6 +63,8 @@ interface Told {
   key?: string;
   each?: number[];
   shaOps?: number;
+  wants?: number;
+  pieces?: string[];
 }
 
 interface Locked {
@@ -76,6 +80,7 @@ function readByTheWall(
   program: Program = 'current',
   locked?: Locked,
   shaFailAt?: number,
+  asks?: string,
 ): { told: Told; shown: Buffer[] } {
   runs += 1;
   const out = join(folder, `shown-${runs}.raw`);
@@ -87,7 +92,10 @@ function readByTheWall(
   const keys = locked
     ? [locked.proof, locked.session].map((bytes) => Buffer.from(bytes).toString('hex'))
     : [];
-  const env = shaFailAt === undefined ? {} : { SHA_FAIL_AT: String(shaFailAt) };
+  const env = {
+    ...(shaFailAt !== undefined && { SHA_FAIL_AT: String(shaFailAt) }),
+    ...(asks !== undefined && { ASKS: asks }),
+  };
   const text = runWith(Buffer.concat(input), programs[program], [out, String(seed), ...keys], env).toString();
   const raw = readFileSync(out);
   rmSync(out);
@@ -692,6 +700,134 @@ describe('a wall that holds a key', () => {
       locked,
     );
     expect(told).toMatchObject({ broken: 0, forgets: 0, keys: 0, pictures: 1 });
+  });
+
+  const themeOf = (length: number, step: number) => {
+    const body = Buffer.from(Array.from({ length }, (_, at) => (at * step + (at >> 8)) & 255));
+    const sha256 = createHash('sha256').update(body).digest('hex');
+    return { id: sha256.slice(0, 8), sha256, body };
+  };
+  type Theme = ReturnType<typeof themeOf>;
+  type Ask = { at: number; theme?: Theme; from?: number };
+  const [snow, hearts] = [themeOf(5000, 7), themeOf(6100, 11)];
+  const gone = ({ id: of }: Theme, from: number) => pieceMessage(of, from, Buffer.alloc(0));
+  const bodyOf = (message: Uint8Array) => Buffer.from(message.subarray(3)).toString('hex');
+  const ends = (messages: readonly Uint8Array[]) =>
+    messages.map((_, last) => proof.length + tagged(messages.slice(0, last + 1)).length);
+  const hear = (messages: readonly Uint8Array[], asks: readonly Ask[], seed = 9) =>
+    readByTheWall(
+      [Buffer.concat([proof, tagged(messages)])],
+      seed,
+      'current',
+      locked,
+      undefined,
+      asks.map(({ at, theme, from = 0 }) => `${at}:${theme ? `${theme.id}:${from}` : '-'};`).join(''),
+    ).told;
+
+  it.each(seeds)(
+    'takes the pieces of a theme as it asks for them, wherever the stream is cut (seed %i)',
+    (seed) => {
+      const froms = [0, 2048, 4096];
+      const sent = [
+        filmMessage(snow),
+        ...froms.map((from) => pieceMessage(snow.id, from, snow.body)),
+        pictureNow,
+      ];
+      const asks = froms.map((from, index) => ({ at: ends(sent)[index] ?? 0, theme: snow, from }));
+      expect(hear(sent, asks, seed)).toMatchObject({
+        broken: 0,
+        pictures: 1,
+        wants: 5000,
+        pieces: sent.slice(1, 4).map(bodyOf),
+      });
+    },
+  );
+
+  it.each(Array.from({ length: 150 }, (_, seed) => seed))(
+    'takes the one answer to its open question and nothing else (seed %i)',
+    (seed) => {
+      const random = randomNumbers(seed + 5000);
+      const themes = [snow, hearts];
+      const places = [0, 0, 0, 2048, 4096, 4_294_967_295];
+      const theme = () => themes[random(2)] ?? snow;
+      const place = () => places[random(places.length)] ?? 0;
+      const sent = Array.from({ length: 30 }, () => {
+        const [of, from] = [theme(), place()];
+        const kind = random(10);
+        if (kind < 2) return { message: filmMessage(of), names: of };
+        if (kind < 3) return { message: pictureNow };
+        if (kind < 5) return { message: gone(of, from), of, from, isEmpty: true };
+        return { message: pieceMessage(of.id, from, of.body), of, from, isEmpty: from > of.body.length };
+      });
+      const messages = sent.map(({ message }) => message);
+      const until = ends(messages);
+      const asks: Ask[] = Array.from({ length: 25 }, () => random((until.at(-1) ?? 0) + 1))
+        .sort((one, two) => one - two)
+        .map((at) => (random(4) ? { at, theme: theme(), from: place() } : { at }));
+
+      let question: Ask | undefined;
+      let pending: string | undefined;
+      let wanted: Theme | undefined;
+      const taken: string[] = [];
+      let next = 0;
+      const askUntil = (at: number) => {
+        let isNew = false;
+        for (; (asks[next]?.at ?? Infinity) < at; next += 1) {
+          if (pending) taken.push(pending);
+          pending = undefined;
+          question = asks[next]?.theme ? asks[next] : undefined;
+          isNew = true;
+        }
+        return isNew;
+      };
+      sent.forEach(({ message, names, of, from, isEmpty }, index) => {
+        askUntil((until[index - 1] ?? proof.length) + 3);
+        const before = question;
+        const isLate = askUntil(until[index] ?? 0);
+        if (names) wanted = names;
+        if (!of || isLate || !before || before.theme !== of || before.from !== from) return;
+        question = undefined;
+        if (!isEmpty) pending = bodyOf(message);
+        else if (wanted === of) wanted = undefined;
+      });
+      askUntil(Infinity);
+      if (pending) taken.push(pending);
+      expect(hear(messages, asks, seed)).toMatchObject({
+        broken: 0,
+        wants: wanted?.body.length ?? 0,
+        pieces: taken,
+      });
+    },
+  );
+
+  it('skips a piece of a theme that is too short or too long to be one, and reads on', () => {
+    for (const size of [0, 4, 7, 2057, 9000, 65_535]) {
+      const sent = [raw('G', Buffer.alloc(size, 0x41)), pieceMessage(snow.id, 0, snow.body), pictureNow];
+      expect(hear(sent, [{ at: 0, theme: snow }])).toMatchObject({
+        broken: 0,
+        pictures: 1,
+        pieces: [bodyOf(sent[1] ?? Buffer.alloc(0))],
+      });
+    }
+  });
+
+  it('takes no piece of a theme whose tag is wrong, or that a server without a key sends', () => {
+    const piece = pieceMessage(snow.id, 0, snow.body);
+    const asks = `0:${snow.id}:0;`;
+    for (const at of [3, 7, 11, piece.length - 1]) {
+      const changed = Buffer.concat([proof, oneBitOff(piece, at), tagOf(piece, 0)]);
+      const { told } = readByTheWall([changed], 9, 'current', locked, undefined, asks);
+      expect(told).toMatchObject({ broken: 1, pieces: [] });
+    }
+    const plain = readByTheWall(
+      [Buffer.concat([piece, pictureNow])],
+      9,
+      'current',
+      undefined,
+      undefined,
+      asks,
+    );
+    expect(plain.told).toMatchObject({ broken: 0, pictures: 1, pieces: [] });
   });
 
   it('skips a sealed command that is too long to hold, and reads on', () => {

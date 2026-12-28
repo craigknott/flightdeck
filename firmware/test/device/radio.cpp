@@ -1,4 +1,5 @@
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <WiFiUdp.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -10,10 +11,12 @@
 #include <deque>
 #include <vector>
 #include "bench.h"
+#include "portal.h"
 
 constexpr uint64_t LAG = 2;
 constexpr size_t RATE = 1024;
 constexpr int PATIENCE = 10;
+constexpr uint32_t SHAKING = 500, NAMELESS = 14000;
 
 struct Batch { uint64_t from; size_t size; };
 
@@ -93,11 +96,15 @@ WiFiClient::~WiFiClient() {
   if (wire) forget(wire);
 }
 
-int WiFiClient::connect(const char* host, uint16_t port, int32_t timeoutMs) {
+int WiFiClient::connect(const char* host, uint16_t port, int32_t timeoutMs) { return dial(host, host, port, timeoutMs, "plain"); }
+
+int WiFiClient::dial(const char* address, const char* name, uint16_t port, int32_t timeoutMs, const char* kind) {
   stop();
   in_addr to;
-  if (inet_pton(AF_INET, host, &to) != 1) return 0;
-  bench::Cut cut = bench::cut(std::string(host) + ":" + std::to_string(port));
+  if (inet_pton(AF_INET, address, &to) != 1) return 0;
+  std::string end = std::string(name) + ":" + std::to_string(port);
+  bench::say(std::string("dial ") + kind + " " + end);
+  bench::Cut cut = bench::cut(end);
   if (cut == bench::SILENT || ntohl(to.s_addr) >> 24 != 127) { bench::pass(timeoutMs > 0 ? timeoutMs : 0); return 0; }
   if (cut == bench::REFUSED) { bench::pass(1); return 0; }
   int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -174,6 +181,57 @@ int WiFiClient::read() {
 
 int WiFiClient::setNoDelay(bool) { return 0; }
 
+static int shaken = 0;
+
+int safeWires() { return shaken; }
+
+WiFiClientSecure::WiFiClientSecure() : sslclient(&context) {}
+
+WiFiClientSecure::~WiFiClientSecure() { stop(); }
+
+int WiFiClientSecure::setTimeout(uint32_t seconds) {
+  knock = seconds * 1000;
+  return 0;
+}
+
+void WiFiClientSecure::setHandshakeTimeout(unsigned long seconds) { shake = (uint32_t)seconds * 1000; }
+
+int WiFiClientSecure::connect(IPAddress address, uint16_t port, const char* host, const char* roots, const char* cert, const char* key) {
+  if (portalOpen()) bench::broken("no memory for TLS while the setup page is open");
+  if (shaken) bench::broken("no memory for a second TLS connection");
+  if (!knock || knock > 10000 || !shake || shake > 10000) bench::broken("a TLS connection without a limit for its time");
+  if (!host || !roots || !strstr(roots, "-----BEGIN CERTIFICATE-----") || cert || key) bench::broken("a TLS connection that checks nothing");
+  if (!dial(address.toString().c_str(), host, port, knock, "safe")) return 0;
+  shaken++;
+  up = true;
+  context.socket_timeout = knock;
+  std::string hello = std::string("TLS ") + host + "\n";
+  write((const uint8_t*)hello.data(), hello.size());
+  bench::pass(SHAKING);
+  uint64_t end = bench::now() + shake - SHAKING;
+  while (!available() && connected() && bench::now() < end) bench::pass(10);
+  if (read() == 'Y') {
+    place = std::string(host) + ":" + std::to_string(port);
+    return 1;
+  }
+  stop();
+  return 0;
+}
+
+size_t WiFiClientSecure::write(const uint8_t* data, size_t size) {
+  if (place.empty() || bench::cut(place) != bench::STUCK) return WiFiClient::write(data, size);
+  bench::pass(context.socket_timeout);
+  stop();
+  return 0;
+}
+
+void WiFiClientSecure::stop() {
+  WiFiClient::stop();
+  if (up) shaken--;
+  up = false;
+  place.clear();
+}
+
 struct Listener { WiFiEventSysCb call; arduino_event_id_t event; };
 
 static std::vector<Listener> listeners;
@@ -217,6 +275,17 @@ int WiFiClass::onEvent(WiFiEventSysCb callback, arduino_event_id_t event) {
   Listener listener = {callback, event};
   listeners.push_back(listener);
   return (int)listeners.size();
+}
+
+int WiFiClass::hostByName(const char* name, IPAddress& address) {
+  static const std::string OURS = ".test";
+  std::string host = name;
+  bench::Cut cut = bench::cut(host);
+  bool known = host.size() > OURS.size() && !host.compare(host.size() - OURS.size(), OURS.size(), OURS);
+  bench::pass(cut == bench::SILENT ? NAMELESS : 5);
+  if (cut != bench::REACHED || !known || !joined) return 0;
+  address = IPAddress(127, 0, 0, 1);
+  return 1;
 }
 
 IPAddress WiFiClass::localIP() { return joined ? IPAddress(127, 0, 0, 1) : IPAddress(); }

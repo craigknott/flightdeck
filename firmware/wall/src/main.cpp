@@ -24,6 +24,7 @@ constexpr int BUTTON = 17;                  // S1 on the board
 constexpr int SETUP_LIGHT = 30;
 constexpr uint64_t BUTTON_EVERY = 5000;
 constexpr uint32_t MINUTE = 60000;
+SET_LOOP_TASK_STACK_SIZE(12 * 1024);
 
 enum Mode { JOINING, LIVE, SETUP };
 enum Why { NEW, ASKED, NO_WIFI, NO_SERVER };
@@ -31,7 +32,7 @@ enum Why { NEW, ASKED, NO_WIFI, NO_SERVER };
 static Canvas canvas;
 static Feed feed(canvas);
 static Player player(canvas, feed);
-static WiFiClient server;
+static Cable server;
 static Mode mode;
 static Why why;
 static uint32_t since, lastData, lastGood, lastWord, lastRoom, lastTry, lastWifi, lastTold, noteAt, noteFor;
@@ -54,8 +55,8 @@ static uint8_t sessionKey[KEY_BYTES];
 static Dress dress;
 static Pace pace;
 static Allowance allowance;
-static WiFiClient carrier;
-static bool shelvesReady = false, carrying = false, offeredShelves = false, unsureFilms = false;
+static Cable carrier;
+static bool shelvesReady = false, carrying = false, askedNext = false, offeredShelves = false, unsureFilms = false;
 static uint32_t carried = 0, carrierHeard = 0, lastLoad = 0, slowest = 0, lastWorn = 0;
 static char toldFilms[24] = "";
 
@@ -115,6 +116,7 @@ static void drawSetup() {
 static void stopCarrying() {
   if (carrying) carrier.stop();
   carrying = false;
+  feed.unask();
 }
 
 static void enterSetup(Why w) {
@@ -151,6 +153,24 @@ static bool waitForWifi(uint32_t ms) {
   return false;
 }
 
+static void leavePage() {
+  uint32_t t = millis();
+  while (millis() - t < 5000) { portalRun(); esp_task_wdt_reset(); delay(5); }
+}
+
+static void trySafe(const Wish& w) {
+  String name = bareAddress(w.server.c_str());
+  portalSay("done", "The wall is on " + w.ssid + ". It now closes this page and tries " + name + ". If that doesn't work, it shows the code for this page again.");
+  say("Trying", name, "", AMBER);
+  leavePage();
+  portalStop();
+  bool ok = waitForWifi(12000) && serverAnswers(w.server);
+  if (mayForget(w.fresh, ok ? USE_ADDRESS : NO_SERVER_FOUND)) storeKeyClear();
+  saved.ssid = w.ssid; saved.pass = w.pass; saved.server = w.server; saved.proven = ok;
+  storeSave();
+  if (ok) enterLive(); else enterSetup(NO_SERVER);
+}
+
 static void tryWish(const Wish& w) {
   bool joined = WiFi.status() == WL_CONNECTED && WiFi.localIP() && WiFi.SSID() == w.ssid && saved.ssid == w.ssid && saved.pass == w.pass;
   if (!joined) {
@@ -166,6 +186,7 @@ static void tryWish(const Wish& w) {
     say(key ? "Wrong password" : "Couldn't join", w.ssid, "Try again on your phone", RED, 8000);
     return;
   }
+  if (isSafe(w.server.c_str())) { trySafe(w); return; }
   String address = w.server, found;
   uint8_t unused[KEY_BYTES];
   bool keyed = storeKey(unused) && !w.fresh;
@@ -178,7 +199,7 @@ static void tryWish(const Wish& w) {
   if (mayForget(w.fresh, step)) storeKeyClear();
   bool prove = step == PROVE_LATER;
   saved.ssid = w.ssid; saved.pass = w.pass; saved.proven = ok || prove;
-  if (address.length()) saved.server = address;
+  if (address.length() || isSafe(saved.server.c_str())) saved.server = address;
   storeSave();
   if (step == ASK_OWNER) {
     portalSay("found", found);
@@ -197,24 +218,28 @@ static void tryWish(const Wish& w) {
   if (prove) portalSay("done", "The wall is on " + w.ssid + " and is looking for the Flightdeck server it was paired with. You can close this page.");
   else portalSay("done", "The wall is on " + w.ssid + " and uses Flightdeck at " + address + ". You can close this page.");
   say("Connected", w.ssid, prove ? String("Looking for Flightdeck") : address, GREEN);
-  uint32_t t = millis();                    // leave the phone a moment to read it
-  while (millis() - t < 5000) { portalRun(); esp_task_wdt_reset(); delay(5); }
+  leavePage();
   enterLive();
 }
 
 static void runSetup() {
   Wish w;
-  if (portalWish(w)) { tryWish(w); lastTry = millis(); return; }
+  if (portalWish(w)) {
+    tryWish(w);
+    if (mode == SETUP) lastTry = millis();
+    return;
+  }
   if (noteFor ? millis() - noteAt > noteFor : portalPhone() != shown) drawSetup();
   // Go back by itself when the Wi-Fi returns, unless a phone is busy here.
-  uint32_t pause = why == ASKED ? 5 * MINUTE : MINUTE;
+  bool unchecked = triesUnchecked(saved.proven, isSafe(saved.server.c_str()));
+  uint32_t pause = setupPause(why == ASKED, unchecked);
   if (!saved.ssid.length() || shown != NOBODY || millis() - lastTry < pause) return;
   lastTry = millis();
   if (WiFi.status() != WL_CONNECTED) {
     if (!portalFinds(saved.ssid)) return;     // trying to join takes the radio away from a phone for much longer
     begin(saved.ssid, saved.pass);
   }
-  if (waitForWifi(12000) && (saved.proven || serverAnswers(saved.server))) { enterLive(); return; }
+  if (waitForWifi(12000) && (saved.proven || unchecked || serverAnswers(saved.server))) { enterLive(); return; }
   WiFi.disconnect();
   lastTry = millis();
 }
@@ -230,14 +255,22 @@ static bool sign(char* path, size_t room) {
   return signTarget(sessionKey, path, room);
 }
 
-// How the wall is doing: signal, free memory and the least there ever was. On its own connection, because the feed only goes one way.
+static bool inStream() { return isSafe(serving.c_str()); }
+
+static bool tell(char* path, size_t room, int ms) {
+  if (!sign(path, room)) return false;
+  if (!inStream()) return netGet(serving, path, nullptr, 0, ms) == 200;
+  return server.say(String(path) + "\n", ms);
+}
+
+// How the wall is doing: signal, free memory and the least there ever was. On its own connection, unless the wall has memory for one only.
 static void tellServer(int ms) {
   char path[SIGNED_MOST];
   int n = snprintf(path, sizeof path, "/alive?id=%06x&rssi=%d&heap=%u&low=%u&blk=%u&ch=%d&rc=%u&dr=%d&up=%u", wallId(), (int)WiFi.RSSI(), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getMaxAllocHeap(), (int)WiFi.channel(), (unsigned)rejoins, (int)reason, (unsigned)(millis() / 1000));
   char films[sizeof toldFilms];
   snprintf(films, sizeof films, "%s", shelfList());
   if (offeredShelves) snprintf(path + n, sizeof path - n, "&slow=%u&film=%s", (unsigned)slowest, films);
-  if (!sign(path, sizeof path) || netGet(serving, path, nullptr, 0, ms) != 200) return;
+  if (!tell(path, sizeof path, ms)) return;
   memcpy(toldFilms, films, sizeof films);
   unsureFilms = false;
   slowest = 0;
@@ -247,13 +280,15 @@ static void tellButton(Press p, int ms) {
   if (!signedIn || !feed.proven) return;
   char path[SIGNED_MOST];
   snprintf(path, sizeof path, "/button?id=%06x&e=%d", wallId(), p == DOUBLE_PRESS ? 2 : 1);
-  if (sign(path, sizeof path)) netGet(serving, path, nullptr, 0, ms);
+  tell(path, sizeof path, ms);
 }
 
 static Trouble openFeed(const String& address) {
   char path[SIGNED_MOST], id[8], mine[20];
   uint8_t key[KEY_BYTES], proof[32], session[KEY_BYTES];
-  bool keyed = storeKey(key);
+  bool keyed = storeKey(key), safe = isSafe(address.c_str());
+  uint32_t began = millis();
+  server.stop();
   noKeyThere = false;
   snprintf(id, sizeof id, "%06x", wallId());
   int n = snprintf(path, sizeof path, "/wall?id=%s&v=%s&rssi=%d&heap=%u&starts=%s&caps=%s", id, FW_VERSION, (int)WiFi.RSSI(), (unsigned)ESP.getFreeHeap(), storeNote("why").c_str(), capsFor(keyed, updateState(), shelvesReady));
@@ -266,9 +301,10 @@ static Trouble openFeed(const String& address) {
     String nonce;
     char ask[32];
     snprintf(ask, sizeof ask, "/challenge?id=%s", id);
-    int code = netGet(address, ask, &nonce, 32);
+    int code = netGet(address, ask, &nonce, 32, safe ? 4000 : 1500);
     if (code == 404) { noKeyThere = true; return UNPAIRED; }
     if (code != 200 || nonce.length() != 32 || !isHex(nonce.c_str(), 32)) return code > 0 ? REFUSED : UNREACHABLE;
+    if (!mayDialOn(millis() - began, safe)) return UNREACHABLE;
     esp_task_wdt_reset();
     snprintf(mine, sizeof mine, "%08x%08x", (unsigned)esp_random(), (unsigned)esp_random());
     bool named = namesAddress(keyed, address == saved.server);
@@ -276,7 +312,7 @@ static Trouble openFeed(const String& address) {
     if (more < 0 || (size_t)(n + more) >= sizeof path) return UNREACHABLE;
     if (!signTarget(key, path, sizeof path) || !sessionKeys(key, id, nonce.c_str(), mine, proof, session)) return UNREACHABLE;
   }
-  Trouble result = troubleFor(netOpen(server, address, path, 4000));
+  Trouble result = troubleFor(netOpen(server, address, path, 4000, nullptr, safe), safe);
   if (result != FINE) { server.stop(); return result; }
   feed.restart();
   player.connected();
@@ -325,7 +361,7 @@ static void drawAway(uint32_t now) {
   bool known = player.knows;
   bool unpaired = trouble == UNPAIRED, hint = pairHint(trouble, stranger);
   const char* status = !wifi ? "Wi-Fi down" : unpaired ? (known ? "Not paired: hold button" : "Not paired") : hint ? (known ? "New server: hold button" : "New server found") : waiting ? (known ? "Waiting for approval" : "Not approved") : trouble == TOO_BUSY ? "Server busy" : trouble == REFUSED ? "Server refused" : known ? "Server unreachable" : "No server";
-  String line1 = !wifi ? saved.ssid : hint ? String("Hold the button 3 s") : waiting ? String("Approve this wall") : serving;
+  String line1 = !wifi ? saved.ssid : hint ? String("Hold the button 3 s") : waiting ? String("Approve this wall") : String(bareAddress(serving.c_str()));
   const char* line2 = !wifi ? wifiTrouble(reason) : hint ? "to pair it again" : waiting ? "in Flightdeck" : "Looking for Flightdeck";
   screenAway(canvas, player.local(now), known, feed.style, status, line1.c_str(), line2);
   panelShow(canvas);
@@ -387,6 +423,41 @@ static void failedLoad(uint32_t now) {
   lastLoad = now ? now : 1;
 }
 
+static bool beginFilm() { return allowance.take() && shelfBegin(feed.filmHash, feed.filmSize, lastWorn); }
+
+static int askFilm(int ms) {
+  char path[SIGNED_MOST];
+  int n = snprintf(path, sizeof path, "/film?id=%06x&f=%08x", wallId(), (unsigned)filmId(feed.filmHash));
+  if (inStream()) {
+    snprintf(path + n, sizeof path - n, "&from=%u", (unsigned)carried);
+    feed.ask(filmId(feed.filmHash), carried);
+    return tell(path, sizeof path, ms) ? 200 : -1;
+  }
+  long length = -1;
+  int code = sign(path, sizeof path) ? netOpen(carrier, serving, path, ms, &length) : -1;
+  return code == 200 && (length != (long)feed.filmSize || !beginFilm()) ? -1 : code;
+}
+
+static int nextPart(uint8_t* buf, size_t room) {
+  if (inStream()) {
+    if (!feed.gotPiece) return 0;
+    feed.gotPiece = false;
+    if (feed.pieceSize > room || (!carried && !beginFilm())) return -1;
+    memcpy(buf, feed.piece + PIECE_HEAD, feed.pieceSize);
+    return feed.pieceSize;
+  }
+  int waiting = carrier.available();
+  if (waiting <= 0) return carrier.connected() ? 0 : -1;
+  return max(0, carrier.read(buf, min({(size_t)waiting, room, (size_t)(feed.filmSize - carried), (size_t)1024})));
+}
+
+static void askNext(uint32_t now, int ms) {
+  askedNext = ms > 0;
+  if (!askedNext) return;
+  carrierHeard = now;
+  if (askFilm(ms) != 200) failedLoad(now);
+}
+
 static void carryFilm(uint32_t now, uint8_t* buf, size_t room, int ms) {
   if (feed.gotFilm) {
     feed.gotFilm = false;
@@ -398,34 +469,27 @@ static void carryFilm(uint32_t now, uint8_t* buf, size_t room, int ms) {
     if (shelfFind(filmId(feed.filmHash))) { feed.filmSize = 0; return; }
     bool resting = lastLoad && now - lastLoad < MINUTE;
     if (resting || !ms || feed.next.id != feed.worn.id || feed.filmSize > FILM_MOST || !allowance.left) return;
-    char path[SIGNED_MOST];
-    long length = -1;
-    snprintf(path, sizeof path, "/film?id=%06x&f=%08x", wallId(), (unsigned)filmId(feed.filmHash));
-    int code = sign(path, sizeof path) ? netOpen(carrier, serving, path, ms, &length) : -1;
-    unsureFilms = true;
-    if (code != 200 || length != (long)feed.filmSize || !allowance.take() || !shelfBegin(feed.filmHash, feed.filmSize, lastWorn)) {
-      carrier.stop();
-      failedLoad(now);
-      if (code == 404) feed.filmSize = 0;
-      return;
-    }
     carrying = true;
     carried = 0;
+    askedNext = true;
     carrierHeard = now;
+    int code = askFilm(ms);
+    unsureFilms = true;
+    if (code != 200) failedLoad(now);
+    if (code == 404) feed.filmSize = 0;
     return;
   }
-  int waiting = carrier.available();
-  if (waiting <= 0) {
-    if (!carrier.connected() || now - carrierHeard > 10000) failedLoad(now);
-    return;
-  }
-  size_t most = min((size_t)waiting, min(room, (size_t)(feed.filmSize - carried)));
-  int n = carrier.read(buf, min(most, (size_t)1024));
-  if (n <= 0) return;
+  if (!askedNext) { askNext(now, ms); return; }
+  int n = nextPart(buf, room);
+  if (n < 0 || (!n && now - carrierHeard > 10000)) { failedLoad(now); return; }
+  if (!n) return;
   carrierHeard = now;
   carried += n;
   if (!shelfAdd(buf, n)) { failedLoad(now); return; }
-  if (carried < feed.filmSize) return;
+  if (carried < feed.filmSize) {
+    if (inStream()) askNext(now, ms);
+    return;
+  }
   stopCarrying();
   if (shelfEnd() == DAMAGED) lastLoad = now ? now : 1;
   else feed.filmSize = 0;
@@ -500,7 +564,7 @@ static void runLive() {
     if (link != LINK_STAYS) { if (link == LINK_UNPROVEN && serving == saved.server) trouble = UNPAIRED; dropFeed(); return; }
     bool news = offeredShelves && (unsureFilms || strcmp(toldFilms, shelfList()));
     bool due = lastTold ? now - lastTold > (news ? 5000 : 5 * MINUTE) : now - opened > 3000;
-    if (ms && mayReport(link, signedIn, feed.proven, !n, due)) { lastTold = now ? now : 1; tellServer(ms); return; }
+    if (ms && mayReport(link, signedIn, feed.proven, !n, due, inStream())) { lastTold = now ? now : 1; tellServer(ms); return; }
     if (!n) carryFilm(now, buf, sizeof buf, ms);
     if (!n) delay(2);
     return;
@@ -515,11 +579,11 @@ static void runLive() {
   showPage(now, false, quiet);
   if (quiet && !saved.proven && now - since > 2 * MINUTE) { enterSetup(NO_SERVER); return; }
   uint32_t left = player.cardLeft(now);
-  if (WiFi.status() == WL_CONNECTED && (!lastTry || now - lastTry > 3000) && mayDial(left)) {
+  if (WiFi.status() == WL_CONNECTED && (!lastTry || now - lastTry > dialGap(misses, inStream())) && mayDial(left, inStream())) {
     uint8_t unused[KEY_BYTES];
     bool keyed = storeKey(unused);
     bool found = false;
-    if (shouldSeek(keyed, misses, serving.length(), !lastSeek || millis() - lastSeek > 30000, left)) { found = seekServer(); lastSeek = millis() ? millis() : 1; }
+    if (shouldSeek(keyed, inStream(), misses, serving.length(), !lastSeek || millis() - lastSeek > 30000, left)) { found = seekServer(); lastSeek = millis() ? millis() : 1; }
     if (!found) {
       trouble = serving.length() ? openFeed(serving) : UNREACHABLE;
       disowned = holdsNoKey(trouble, noKeyThere);

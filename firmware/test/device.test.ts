@@ -1,10 +1,17 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { createServer, type RequestListener, type Server, type ServerResponse } from 'node:http';
+import {
+  createServer,
+  type IncomingMessage,
+  type RequestListener,
+  type Server,
+  type ServerResponse,
+} from 'node:http';
 import { type AddressInfo, connect, createServer as createPlainServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Duplex } from 'node:stream';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Film } from '../../packages/engine/src/index.ts';
 import { Access } from '../../packages/server/src/access.ts';
@@ -35,6 +42,18 @@ import {
 import { awayScreen, flashOf, keep, settleBench, startUp, until, Wall, Wires } from './device.ts';
 import { bigFilm, FilmBench, filmOf, liveFilm } from './film.ts';
 import { Script, VirtualWall } from './wall.ts';
+
+vi.mock(import('../../packages/server/src/link.ts'), async (original) => {
+  const { PictureLink, ...rest } = await original();
+  return {
+    ...rest,
+    PictureLink: class extends PictureLink {
+      constructor(...[pipe, options]: ConstructorParameters<typeof PictureLink>) {
+        super(pipe, { ...options, gap: 0 });
+      }
+    },
+  };
+});
 
 const id = 'a1b2c3';
 const settled = wallVersion();
@@ -78,6 +97,18 @@ function image(fill: number): Buffer {
   return bytes;
 }
 
+function streamOver(socket: Duplex): ServerResponse<IncomingMessage> & { req: IncomingMessage } {
+  const stream = {
+    writeHead: (status: number) => {
+      socket.write(`HTTP/1.1 ${status === 200 ? 101 : status} So\r\n\r\n`);
+      return stream;
+    },
+    write: (bytes: Uint8Array) => socket.write(bytes),
+    on: (event: string, done: () => void) => socket.on(event, done),
+  } as unknown as ServerResponse<IncomingMessage> & { req: IncomingMessage };
+  return stream;
+}
+
 const green = picture(0x07e0);
 const blue = picture(0x001f);
 const red = picture(0xf800);
@@ -116,7 +147,16 @@ describe('the files of the bench', () => {
   });
 });
 
-describe('the wall firmware on the bench, against the real server', { timeout: 60_000 }, () => {
+const safeName = 'wall.test';
+const ways = [
+  { way: 'on its own network', isSafe: false },
+  { way: 'over TLS', isSafe: true },
+];
+
+describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 }, ({ isSafe }) => {
+  const onLan = it.skipIf(isSafe);
+  const onSafe = it.skipIf(!isSafe);
+  const opening = isSafe ? 2 * second : second;
   let folder = '';
   let state = '';
   let clock = 0;
@@ -126,6 +166,7 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
   let images: Map<string, string>;
   let secrets: Set<string>;
   let closers: (() => Promise<void>)[];
+  let isTrusted = true;
 
   const program = (version = settled) => programs.get(version) ?? '';
   const flash = () => flashOf(program(), state);
@@ -140,12 +181,27 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       server.closeAllConnections();
       return new Promise<void>((resolve) => server.close(() => resolve()));
     });
+    if (isSafe) {
+      const front = wires.safeDoor(server, safeName, () => isTrusted);
+      await new Promise<void>((resolve) => front.listen(0, '127.0.0.1', resolve));
+      closers.push(() => new Promise<void>((resolve) => front.close(() => resolve())));
+      const { port } = front.address() as AddressInfo;
+      return { port, address: `https://${safeName}:${port}` };
+    }
     const { port } = server.address() as AddressInfo;
     return { port, address: `127.0.0.1:${port}` };
   }
 
-  const listen = (handler: RequestListener) => open(createServer(handler));
-  const door = (hub: WallHub, firmware: FirmwareStore) => open(createWallServer({ hub, firmware }));
+  const listen = (handler: RequestListener) => {
+    const server = createServer(handler);
+    if (isSafe)
+      server.on('upgrade', (request, socket) => {
+        handler(request, streamOver(socket));
+      });
+    return open(server);
+  };
+  const door = (hub: WallHub, firmware: FirmwareStore) =>
+    open(createWallServer({ hub, firmware, allowedHosts: [safeName] }));
 
   function pretender(nonce: string, bytes: Buffer, stream: Buffer): Promise<Door> {
     return listen((request, response) => {
@@ -218,6 +274,7 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     images = new Map([['usb', settled]]);
     secrets = new Set();
     closers = [];
+    isTrusted = true;
     home = await station('home');
   });
 
@@ -236,6 +293,8 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       expect(printed.includes(Buffer.from(key, 'hex'))).toBe(false);
     }
     expect(walls.map((wall) => wall.left)).not.toContain('watchdog');
+    if (isSafe)
+      expect(walls.flatMap((wall) => wall.dialled).filter((end) => !end.startsWith('safe '))).toEqual([]);
     expect(Math.max(0, ...walls.map((wall) => wall.state.gap))).toBeLessThan(watchdog);
   });
 
@@ -473,7 +532,7 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
         await pass(wall, 5 * second, 100);
         const shown = drawn(card, clock);
         const ends = card.card.until;
-        wall.order(`cut ${home.address} silent`);
+        wall.order(`cut ${home.address} ${isSafe ? 'stuck' : 'silent'}`);
         if (pressed !== undefined) {
           await pass(wall, ends + pressed - clock, 100);
           wall.order('button down');
@@ -487,32 +546,38 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       const usual = await lasts();
       expect(usual).toBeGreaterThan(1900);
       expect(usual).toBeLessThan(3100);
-      for (let pressed = -3000; pressed < 1900; pressed += 300)
-        expect([pressed, await lasts(pressed)]).toEqual([pressed, usual]);
+      for (let pressed = -3000; pressed < 1900; pressed += 300) {
+        const lasted = await lasts(pressed);
+        if (isSafe) expect([pressed, lasted <= usual && lasted >= -100]).toEqual([pressed, true]);
+        else expect([pressed, lasted]).toEqual([pressed, usual]);
+      }
     });
 
-    it('takes the page down on time when its first report is due at the end and nobody answers', async () => {
-      paired(home, home.address);
-      const lasts = async (later: number, isSilent: boolean) => {
-        clock += second - (clock % second) + later;
-        const wall = await boot(true);
-        while (first(home)?.connected !== true) await pass(wall, 100, 100);
-        const ends = Math.ceil((clock + 1200) / second) * second;
-        const card = weatherCard({ until: ends });
-        home.hub.showCard(card);
-        await pass(wall, 300, 100);
-        const shown = drawn(card, ends - second);
-        expect(wall.state.panel).toBe(shown);
-        if (isSilent) wall.order(`cut ${home.address} silent`);
-        while (wall.state.panel === shown) await pass(wall, 100, 100);
-        const lasted = clock - ends;
-        await wall.off();
-        await until(() => first(home)?.connected === false, 'for the server to miss the wall');
-        return lasted;
-      };
-      for (let later = 0; later < second; later += 200)
-        expect([later, await lasts(later, true)]).toEqual([later, await lasts(later, false)]);
-    });
+    onLan(
+      'takes the page down on time when its first report is due at the end and nobody answers',
+      async () => {
+        paired(home, home.address);
+        const lasts = async (later: number, isSilent: boolean) => {
+          clock += second - (clock % second) + later;
+          const wall = await boot(true);
+          while (first(home)?.connected !== true) await pass(wall, 100, 100);
+          const ends = Math.ceil((clock + 1200) / second) * second;
+          const card = weatherCard({ until: ends });
+          home.hub.showCard(card);
+          await pass(wall, 300, 100);
+          const shown = drawn(card, ends - second);
+          expect(wall.state.panel).toBe(shown);
+          if (isSilent) wall.order(`cut ${home.address} silent`);
+          while (wall.state.panel === shown) await pass(wall, 100, 100);
+          const lasted = clock - ends;
+          await wall.off();
+          await until(() => first(home)?.connected === false, 'for the server to miss the wall');
+          return lasted;
+        };
+        for (let later = 0; later < second; later += 200)
+          expect([later, await lasts(later, true)]).toEqual([later, await lasts(later, false)]);
+      },
+    );
 
     it('tells about a press at the end of the page once the next page is there', async () => {
       paired(home, home.address);
@@ -528,7 +593,6 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       expect(presses).toEqual([]);
       const next = weatherCard({ until: clock + 10 * minute });
       home.hub.showCard(next);
-      await new Promise((resolve) => setTimeout(resolve, 80));
       while (presses.length === 0 && clock < card.card.until + 2 * second) await pass(wall, 100, 100);
       expect(presses).toEqual([1]);
       expect(wall.state.panel).toBe(drawn(next, clock));
@@ -554,7 +618,6 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
           const until = clock - (clock % second) + second;
           const card = weatherCard({ until, words: `Turn ${turn}` });
           home.hub.showCard(card);
-          await new Promise((resolve) => setTimeout(resolve, 80));
           ends.set(drawn(card, clock), until);
           if (turn === 3) wall.order('button down');
           for (let step = 0; step < 10; step += 1) {
@@ -618,11 +681,7 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       );
       return new Set(bench.draw(film, frames).map(sum));
     };
-    const load = async (wall: Wall, ms = 10 * second) => {
-      await pass(wall, ms);
-      await new Promise((resolve) => setTimeout(resolve, 90));
-      await pass(wall, second);
-    };
+    const load = (wall: Wall, ms = 10 * second) => pass(wall, ms + second);
     const start = async (wall: Wall) => {
       for (let waited = 0; films().length === 0 && waited < 100; waited += 1) await pass(wall, 50, 50);
       await pass(wall, 50, 50);
@@ -657,7 +716,7 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       const all = looks(film);
       set(film);
       const wall = await boot(true);
-      await pass(wall, second);
+      await pass(wall, opening);
       expect(wall.state.panel).toBe(sum(green));
       expect(first(home)).toMatchObject({ secured: true, theme: 'streamed' });
       await load(wall);
@@ -666,7 +725,7 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       expect(all.has(wall.state.panel)).toBe(true);
       expect(films()).toEqual(['/film 200']);
       expect(wires.last('/film')?.target).toMatch(
-        new RegExp(`^/film\\?id=${id}&f=${film.id}&c=\\d+&sig=[0-9a-f]+$`),
+        new RegExp(`^/film\\?id=${id}&f=${film.id}(&from=0)?&c=\\d+&sig=[0-9a-f]+$`),
       );
 
       const { pictures } = first(home) ?? {};
@@ -795,7 +854,7 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       expect(partial.includes(film.body.subarray(-1000))).toBe(false);
 
       const again = await boot(true);
-      await pass(again, second, 100);
+      await pass(again, opening, 100);
       expect(streams().at(-1)?.target).toContain('&film=&n=');
       expect(again.state.panel).toBe(sum(green));
       await load(again);
@@ -803,31 +862,223 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       expect(kept().includes(film.body)).toBe(true);
     });
 
-    it('takes a page down on time when the server names a theme at its end and does not hand it over', async () => {
-      paired(home, home.address);
-      const lasts = async (named?: number) => {
-        const card = weatherCard({ until: clock + 20 * second - (clock % second) });
-        home.hub.setFilm(null);
-        home.hub.showCard(card);
-        const wall = await boot(true);
-        await pass(wall, 5 * second, 100);
-        const shown = wall.state.panel;
-        const ends = card.card.until;
-        wall.order(`cut ${home.address} silent`);
-        if (named !== undefined) {
-          await pass(wall, ends + named - clock, 100);
-          home.hub.setFilm(liveFilm(1, 5));
+    onLan(
+      'takes a page down on time when the server names a theme at its end and does not hand it over',
+      async () => {
+        paired(home, home.address);
+        const lasts = async (named?: number) => {
+          const card = weatherCard({ until: clock + 20 * second - (clock % second) });
+          home.hub.setFilm(null);
+          home.hub.showCard(card);
+          const wall = await boot(true);
+          await pass(wall, 5 * second, 100);
+          const shown = wall.state.panel;
+          const ends = card.card.until;
+          wall.order(`cut ${home.address} silent`);
+          if (named !== undefined) {
+            await pass(wall, ends + named - clock, 100);
+            home.hub.setFilm(liveFilm(1, 5));
+          }
+          while (wall.state.panel === shown) await pass(wall, 100, 100);
+          await wall.off();
+          return clock - ends;
+        };
+        const usual = await lasts();
+        expect(usual).toBeGreaterThan(1900);
+        expect(usual).toBeLessThan(3100);
+        for (let named = -3000; named < 1900; named += 300)
+          expect([named, await lasts(named)]).toEqual([named, usual]);
+        expect(films()).toEqual([]);
+      },
+    );
+
+    onSafe.each([
+      ['goes on', false],
+      ['takes no more bytes', true],
+    ])(
+      'asks for no piece at the end of a page, and takes the page down on time, when the connection %s',
+      async (_what, isStuck) => {
+        paired(home, home.address);
+        const film = bigFilm(9);
+        const give = home.hub.sendPiece.bind(home.hub);
+        const lasts = async (released?: number) => {
+          const card = weatherCard({ until: clock + 20 * second - (clock % second) });
+          home.hub.setFilm(null);
+          home.hub.showCard(card);
+          const wall = await boot(true);
+          await pass(wall, 5 * second, 100);
+          const shown = wall.state.panel;
+          const ends = card.card.until;
+          const asked: number[] = [];
+          let held = true;
+          let release: () => void = () => undefined;
+          const giving = vi.spyOn(home.hub, 'sendPiece').mockImplementation((...piece) => {
+            asked.push(clock - ends);
+            release = () => give(...piece);
+            if (!held) release();
+          });
+          if (released !== undefined) {
+            await pass(wall, ends - 5 * second - clock, 100);
+            home.hub.setFilm(film);
+            await pass(wall, ends + released - clock, 100);
+            expect(asked).toHaveLength(1);
+            if (isStuck) wall.order(`cut ${home.address} stuck`);
+            held = false;
+            release();
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          while (wall.state.panel === shown) await pass(wall, 100, 100);
+          giving.mockRestore();
+          await wall.off();
+          return { lasted: clock - ends, late: asked.filter((at) => at > -900 && at < 1900) };
+        };
+        const usual = (await lasts()).lasted;
+        expect(usual).toBeGreaterThan(1900);
+        expect(usual).toBeLessThan(3100);
+        for (let released = -3000; released < 1900; released += 300) {
+          const { lasted, late } = await lasts(released);
+          expect([released, late]).toEqual([released, []]);
+          if (isStuck) expect([released, lasted >= -100 && lasted <= usual]).toEqual([released, true]);
+          else expect([released, lasted]).toEqual([released, usual]);
         }
-        while (wall.state.panel === shown) await pass(wall, 100, 100);
-        await wall.off();
-        return clock - ends;
-      };
-      const usual = await lasts();
-      expect(usual).toBeGreaterThan(1900);
-      expect(usual).toBeLessThan(3100);
-      for (let named = -3000; named < 1900; named += 300)
-        expect([named, await lasts(named)]).toEqual([named, usual]);
-      expect(films()).toEqual([]);
+      },
+    );
+
+    onSafe('asks again for a theme when an empty piece comes after it gave the load up', async () => {
+      paired(home, home.address);
+      const film = liveFilm(1, 30);
+      const give = home.hub.sendPiece.bind(home.hub);
+      let late: () => void = () => undefined;
+      const giving = vi.spyOn(home.hub, 'sendPiece').mockImplementationOnce((...piece) => {
+        late = () => give(...piece);
+      });
+      home.hub.setFilm(film);
+      const wall = await boot(true);
+      await pass(wall, 15 * second);
+      vi.spyOn(home.hub, 'giveFilm').mockReturnValueOnce(undefined);
+      late();
+      await pass(wall, 5 * second);
+      expect(films()).toHaveLength(1);
+      await load(wall, minute);
+      expect(films()).toHaveLength(2);
+      expect(streams()).toHaveLength(1);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+      giving.mockRestore();
+    });
+
+    onSafe(
+      'keeps its themes when a piece comes after it gave the load up, and the theme is gone then',
+      async () => {
+        paired(home, home.address);
+        const set = wear(home);
+        const [one, two, three, four] = [liveFilm(1, 30), liveFilm(2, 30), liveFilm(3, 30), liveFilm(4, 30)];
+        const wall = await boot(true);
+        for (const film of [one, two]) {
+          set(film);
+          await load(wall);
+          expect(first(home)).toMatchObject({ theme: 'stored' });
+        }
+        const give = home.hub.sendPiece.bind(home.hub);
+        let late: () => void = () => undefined;
+        const giving = vi.spyOn(home.hub, 'sendPiece').mockImplementationOnce((...piece) => {
+          late = () => give(...piece);
+        });
+        set(three);
+        await pass(wall, 12 * second);
+        late();
+        await pass(wall, second);
+        set(null);
+        await pass(wall, 70 * second);
+        expect(giving.mock.calls.map(([, film, from]) => [film, from])).toEqual([
+          [three.id, 0],
+          [three.id, 0],
+        ]);
+        expect(shelved()).toEqual([one.id, two.id].sort());
+        set(four);
+        await load(wall);
+        expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+        expect(shelved()).toEqual([two.id, four.id].sort());
+        giving.mockRestore();
+      },
+    );
+
+    onSafe.each([
+      ['before', true],
+      ['after', false],
+    ])(
+      'goes on with a theme when an empty piece comes that it did not ask for, %s its own',
+      async (_when, isFirst) => {
+        paired(home, home.address);
+        const film = bigFilm(9);
+        const give = home.hub.sendPiece.bind(home.hub);
+        let left = 3;
+        const giving = vi.spyOn(home.hub, 'sendPiece').mockImplementation((wallId, name, from) => {
+          left -= 1;
+          if (!isFirst) give(wallId, name, from);
+          if (left === 0) {
+            vi.spyOn(home.hub, 'giveFilm').mockReturnValueOnce(undefined);
+            give(wallId, name, 0);
+          }
+          if (isFirst) give(wallId, name, from);
+        });
+        home.hub.setFilm(film);
+        const wall = await boot(true);
+        await load(wall);
+        expect(left).toBeLessThan(0);
+        expect(films()).toHaveLength(1);
+        expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+        giving.mockRestore();
+      },
+    );
+
+    onSafe('goes on with a theme after a change of pages that came between two of its pieces', async () => {
+      paired(home, home.address);
+      const film = bigFilm(9);
+      const card = weatherCard({ until: clock + 20 * second - (clock % second) });
+      home.hub.showCard(card);
+      const wall = await boot(true);
+      await pass(wall, card.card.until - 4 * second - clock, 100);
+      const give = home.hub.sendPiece.bind(home.hub);
+      let release: () => void = () => undefined;
+      const giving = vi.spyOn(home.hub, 'sendPiece').mockImplementationOnce((...piece) => {
+        release = () => give(...piece);
+      });
+      home.hub.setFilm(film);
+      await pass(wall, card.card.until - 500 - clock, 100);
+      release();
+      await pass(wall, 1000, 100);
+      expect(giving).toHaveBeenCalledTimes(1);
+      home.hub.showCard(weatherCard({ until: clock + 10 * minute }));
+      await load(wall, 5 * second);
+      expect(giving.mock.calls.map(([, , from]) => from)).toEqual(
+        Array.from({ length: Math.ceil(film.body.length / 2048) }, (_, at) => at * 2048),
+      );
+      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+      giving.mockRestore();
+    });
+
+    onSafe.each([
+      ['another one', true],
+      ['none', false],
+    ])('fetches a theme that was %s for a moment while the wall asked for it', async (_what, isOther) => {
+      paired(home, home.address);
+      const [one, two] = [liveFilm(1, 30), liveFilm(2, 30)];
+      const give = home.hub.sendPiece.bind(home.hub);
+      const giving = vi.spyOn(home.hub, 'sendPiece').mockImplementationOnce((...piece) => {
+        home.hub.setFilm(isOther ? two : null);
+        give(...piece);
+        home.hub.setFilm(one);
+      });
+      home.hub.setFilm(one);
+      const wall = await boot(true);
+      await load(wall, 30 * second);
+      expect(giving.mock.calls.slice(0, 2)).toEqual([
+        [id, one.id, 0],
+        [id, one.id, 0],
+      ]);
+      expect(streams()).toHaveLength(1);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+      giving.mockRestore();
     });
 
     it('writes nothing while new firmware is on trial, and nothing without a key', async () => {
@@ -971,7 +1222,7 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       set(film);
       const missing = vi.spyOn(home.hub, 'giveFilm').mockReturnValue(undefined);
       await pass(wall, 5 * minute);
-      expect(films()).toEqual(['/film 404']);
+      expect(films()).toEqual([isSafe ? '/film 200' : '/film 404']);
       expect(first(home)).toMatchObject({ connected: true, theme: 'streamed' });
       missing.mockRestore();
       set(null);
@@ -1004,7 +1255,7 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       expect(streams().at(-1)?.target).toContain(`&film=${other.id}&n=`);
     });
 
-    it.each([
+    onLan.each([
       ['stops', (response: ServerResponse) => () => response.destroy()],
       ['goes quiet', () => undefined],
     ])('tries again when the server %s in the middle of a theme', async (_what, after) => {
@@ -1031,7 +1282,110 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       expect(looks(film).has(wall.state.panel)).toBe(true);
     });
 
-    it('asks for its stream in fewer bytes than it has room for, with all there is to say', async () => {
+    onSafe.each([
+      ['stops', true],
+      ['goes quiet and answers when nobody waits for it any more', false],
+    ])(
+      'tries again when the server %s in the middle of a theme on their one connection',
+      async (_what, stops) => {
+        const sockets: Duplex[] = [];
+        const server = createWallServer({ hub: home.hub, firmware: home.firmware, allowedHosts: [safeName] });
+        server.on('upgrade', (_request, socket) => sockets.push(socket));
+        paired(home, (await open(server)).address);
+        const give = home.hub.sendPiece.bind(home.hub);
+        let left = 50;
+        let late: () => void = () => undefined;
+        const giving = vi.spyOn(home.hub, 'sendPiece').mockImplementation((...asked) => {
+          left -= 1;
+          if (left > 0) give(...asked);
+          else if (stops) sockets.at(-1)?.destroy();
+          else late = () => give(...asked);
+        });
+        const film = bigFilm(6);
+        const set = wear(home);
+        set(film);
+        const wall = await boot(true);
+        await pass(wall, 8 * second);
+        expect(left).toBe(0);
+        expect(films()).toHaveLength(1);
+        expect(kept().includes(film.body.subarray(4, 1000))).toBe(true);
+        expect(kept().includes(film.body.subarray(-1000))).toBe(false);
+        expect(wall.shown.filter((each) => looks(film).has(each.sum))).toEqual([]);
+        giving.mockRestore();
+        await pass(wall, 10 * second);
+        late();
+        await load(wall, 80 * second);
+        expect(films()).toHaveLength(2);
+        expect(streams()).toHaveLength(stops ? 2 : 1);
+        expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+        expect(looks(film).has(wall.state.panel)).toBe(true);
+      },
+    );
+
+    onSafe.each([
+      ['that it asked for', true],
+      ['from another place', false],
+    ])(
+      'leaves out a piece of the last theme, %s, that arrives together with the name of the next one',
+      async (_which, isAsked) => {
+        paired(home, home.address);
+        const [one, two] = [bigFilm(6), bigFilm(7)];
+        const set = wear(home);
+        const give = home.hub.sendPiece.bind(home.hub);
+        let left = 50;
+        const giving = vi.spyOn(home.hub, 'sendPiece').mockImplementation((id, film, from) => {
+          left -= 1;
+          give(id, film, left === 0 && !isAsked ? 0 : from);
+          if (left === 0) set(two);
+        });
+        set(one);
+        const wall = await boot(true);
+        await load(wall, 30 * second);
+        giving.mockRestore();
+        expect(films()).toEqual(['/film 200', '/film 200']);
+        expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+        expect(looks(two).has(wall.state.panel)).toBe(true);
+      },
+    );
+
+    onSafe(
+      'does everything on one connection: it takes a theme, a new page and a report, and tells of a press',
+      async () => {
+        paired(home, home.address);
+        const presses: number[] = [];
+        home.hub.on('button', (_wall, count) => presses.push(count));
+        const set = wear(home);
+        const film = bigFilm(8);
+        const wall = await boot(true);
+        home.hub.show(green);
+        await pass(wall, opening);
+        expect(wall.dialled).toHaveLength(2);
+        set(film);
+        await start(wall);
+        const { pictures = 0 } = first(home) ?? {};
+        home.hub.show(blue);
+        await until(() => (first(home)?.pictures ?? 0) > pictures, 'for the new page to leave the server');
+        wall.order('button down');
+        await pass(wall, 100, 50);
+        wall.order('button up');
+        await pass(wall, 600, 50);
+        expect(first(home)).toMatchObject({ connected: true, theme: 'streamed' });
+        expect(kept().includes(film.body.subarray(-1000))).toBe(false);
+        expect(wall.state.panel).toBe(sum(blue));
+        expect(presses).toEqual([1]);
+        await load(wall, 20 * second);
+        expect(first(home)).toMatchObject({ connected: true, theme: 'stored', channel: 6 });
+        expect(kept().includes(film.body)).toBe(true);
+        expect(looks(film).has(wall.state.panel)).toBe(true);
+        expect(films()).toHaveLength(1);
+        await pass(wall, 11 * minute, 4 * second);
+        expect(wires.paths().filter((path) => path.startsWith('/alive')).length).toBeGreaterThan(2);
+        expect(wall.dialled).toHaveLength(2);
+        expect(streams()).toHaveLength(1);
+      },
+    );
+
+    onLan('asks for its stream in fewer bytes than it has room for, with all there is to say', async () => {
       paired(home, home.address);
       const set = wear(home);
       const wall = await boot(true);
@@ -1075,6 +1429,144 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     expect(flash().kept).not.toHaveProperty('trying');
   });
 
+  onSafe(
+    'shows nothing from a server whose certificate it does not trust, and never falls back to plain HTTP',
+    async () => {
+      paired(home, home.address);
+      home.hub.show(green);
+      isTrusted = false;
+      const wall = await boot(true);
+      await pass(wall, 5 * minute);
+      expect(wires.asked).toEqual([]);
+      expect(wall.sought).toEqual([]);
+      expect(new Set(wall.dialled)).toEqual(new Set([`safe ${safeName}:${home.port}`]));
+      expect(wall.dialled.length).toBeGreaterThan(8);
+      expect(wall.dialled.length).toBeLessThan(14);
+      expect(wall.state).toMatchObject({
+        setup: false,
+        panel: awayScreen(program(), 'No server', `${safeName}:${home.port}`, 'Looking for Flightdeck'),
+      });
+      isTrusted = true;
+      await pass(wall, 35 * second);
+      expect(wall.state.panel).toBe(sum(green));
+      expect(first(home)).toMatchObject({ secured: true, connected: true });
+    },
+  );
+
+  onSafe('shows nothing from a server that does not know how to share one connection', async () => {
+    const server = createServer((_request, response) => {
+      response.useChunkedEncodingByDefault = false;
+      response.writeHead(200, { 'Content-Length': '32' });
+      response.end('0123456789abcdef0123456789abcdef');
+    });
+    server.on('upgrade', (_request, socket) => {
+      const page = [lightMessage(100), pictureMessage(undefined, red) ?? Buffer.alloc(0)];
+      socket.write(Buffer.concat([Buffer.from('HTTP/1.1 200 OK\r\n\r\n'), ...page]));
+    });
+    const old = await open(server);
+    const key = sum(Buffer.from('a key for an old server'));
+    secrets.add(key);
+    keep(program(), state, { ssid: 'home', tower: old.address });
+    const lives: Record<string, string>[] = [{}, { proven: '1', key }];
+    for (const values of lives) {
+      keep(program(), state, values);
+      const wall = await boot(true);
+      await pass(wall, minute);
+      expect(wires.paths(old.port)).toContain('/wall 200');
+      expect(wall.shown.map((each) => each.sum)).not.toContain(sum(red));
+      expect(wall.state.panel).toBe(
+        awayScreen(program(), 'Server refused', `${safeName}:${old.port}`, 'Looking for Flightdeck'),
+      );
+      await wall.off();
+    }
+  });
+
+  describe('when a phone tells it the address of its server', () => {
+    const wish = async (wall: Wall, pairing: 'fresh' | 'same', server: string, ms = 20 * second) => {
+      expect(wall.state.setup).toBe(true);
+      wall.order(`wish home ${pairing} ${server}`);
+      await pass(wall, ms);
+    };
+    const setup = async () => {
+      const wall = await boot(true);
+      await pass(wall, 5 * second);
+      if (wall.state.setup) return wall;
+      wall.order('button down');
+      await pass(wall, 3500, 100);
+      wall.order('button up');
+      await pass(wall, second);
+      return wall;
+    };
+    const bare = () => home.address.replace('https://', '');
+
+    it('closes the page and shows what that server sends', async () => {
+      home.access.approveWall(id, 'Office', '127.0.0.1');
+      home.hub.show(green);
+      const wall = await setup();
+      await wish(wall, 'same', home.address, 9 * second);
+      expect(wall.page).toEqual([
+        isSafe
+          ? `done The wall is on home. It now closes this page and tries ${bare()}. If that doesn't work, it shows the code for this page again.`
+          : `done The wall is on home and uses Flightdeck at ${bare()}. You can close this page.`,
+      ]);
+      expect(wall.state).toMatchObject({ setup: false, panel: sum(green) });
+      expect(flash().kept).toMatchObject({ ssid: 'home', tower: home.address, proven: 1 });
+      expect(first(home)).toMatchObject({ secured: true, connected: true });
+    });
+
+    onSafe.each(['fresh', 'same'] as const)(
+      'opens the page again when nothing trusted answers there, keeps its key (%s), and tries again by itself',
+      async (pairing) => {
+        paired(home, '127.0.0.1:1');
+        home.hub.show(green);
+        keep(program(), state, { tower: '' });
+        const before = flash().kept.key;
+        isTrusted = false;
+        const wall = await setup();
+        await wish(wall, pairing, home.address, 40 * second);
+        expect(wall.state.setup).toBe(true);
+        expect(wires.asked).toEqual([]);
+        expect(flash().kept).toMatchObject({ tower: home.address, proven: 0, key: before });
+        isTrusted = true;
+        await pass(wall, 6 * minute);
+        expect(wall.state).toMatchObject({ setup: false, panel: sum(green) });
+        expect(flash().kept).toMatchObject({ tower: home.address, proven: 1, key: before });
+      },
+    );
+
+    it('forgets its key when the owner asked for that and the server answers, and takes a new one', async () => {
+      const old = paired(home, home.address);
+      home.hub.show(green);
+      home.hub.resetKey(id);
+      home.access.approveWall(id, 'Office', '127.0.0.1');
+      const wall = await setup();
+      expect(home.book.get(id)).toBeUndefined();
+      await wish(wall, 'fresh', home.address);
+      const key = home.book.get(id) ?? '';
+      expect(key).toMatch(/^[0-9a-f]{64}$/);
+      expect(key).not.toBe(old);
+      expect(flash().kept).toMatchObject({
+        key: { bytes: 32, sum: sum(Buffer.from(key, 'hex')) },
+        proven: 1,
+      });
+      expect(wall.state).toMatchObject({ setup: false, panel: sum(green) });
+    });
+
+    onSafe(
+      'forgets an address on the internet when the owner clears it, and looks on its own network again',
+      async () => {
+        paired(home, home.address);
+        const wall = await setup();
+        const dialled = wall.dialled.length;
+        await wish(wall, 'same', '');
+        expect(wall.sought).not.toEqual([]);
+        expect(wall.dialled).toHaveLength(dialled);
+        expect(wall.page.at(-1)).toMatch(/^error The wall joined home, but found no Flightdeck server there/);
+        expect(flash().kept).toMatchObject({ tower: '', proven: 0 });
+      },
+    );
+  });
+
   it('says that it is not paired when its saved server opens a stream and never proves the key', async () => {
     const fake = await pretender('0123456789abcdef0123456789abcdef', image(0x35), lightMessage(100));
     paired(home, fake.address);
@@ -1102,7 +1594,7 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
 
     const stray = sum(Buffer.from('a key that came too early'));
     secrets.add(stray);
-    wires.last('/wall')?.response.write(keyMessage(Buffer.from(stray, 'hex')));
+    wires.last('/wall')?.write(keyMessage(Buffer.from(stray, 'hex')));
     await pass(wall, 3 * second);
     expect(flash().kept).not.toHaveProperty('key');
     expect(first(home)).toMatchObject({ connected: true });
@@ -1111,8 +1603,8 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     expect(flash().records[1]).toMatchObject({ state: 'pending', slot: 1 });
     expect(flash().kept).toMatchObject({ trying: newer });
     expect(home.book.size).toBe(0);
-    expect(wires.paths().slice(2)).toEqual(['/wall 200', '/alive 200']);
-    expect(wires.last('/alive')?.target).not.toContain('&sig=');
+    expect(wires.paths().slice(2)).toEqual(['/wall 200', ...(isSafe ? [] : ['/alive 200'])]);
+    expect(wires.last('/alive')?.target ?? '').not.toContain('&sig=');
 
     await pass(wall, 15 * second);
     expect(flash().records[1]).toMatchObject({ state: 'valid', slot: 1 });
@@ -1149,7 +1641,12 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     expect(flash().kept).toMatchObject({ bad: newer });
     expect(flash().kept).not.toHaveProperty('trying');
     expect(first(home)).toMatchObject({ version: settled, update: newer, connected: true });
-    expect(wires.paths()).toEqual(['/wall 200', '/firmware.bin 200', '/wall 200', '/alive 200']);
+    expect(wires.paths()).toEqual([
+      '/wall 200',
+      '/firmware.bin 200',
+      '/wall 200',
+      ...(isSafe ? [] : ['/alive 200']),
+    ]);
     expect(wall.said.filter((line) => line.startsWith('update'))).toEqual([]);
     expect(wall.state.panel).toBe(sum(green));
     expect(wall.left).toBeUndefined();
@@ -1193,91 +1690,103 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     expect(wires.paths().filter((path) => path === '/firmware.bin 200')).toHaveLength(2);
   });
 
-  it('does not take an update from a server it found that has no key for it, and saves no address', async () => {
-    const other = await station('other');
-    offer(other, newer, 0x77);
-    other.access.approveWall(id, 'Copy', '127.0.0.1');
-    other.access.changeWall(id, { update: newer });
-    other.hub.show(red);
-    paired(home, home.address);
-    const wall = await boot(true);
-    wall.order(`cut ${home.address} refused`);
-    await find(wall, other);
-    expect(new Set(wires.paths(other.port))).toEqual(new Set(['/challenge 404']));
-    expect(wires.paths(home.port)).toEqual([]);
-    expect(flash()).toMatchObject({ images: ['usb', ''], kept: { tower: home.address } });
-    expect(flash().kept).not.toHaveProperty('trying');
-    expect(wall.state.panel).toBe(
-      awayScreen(program(), 'New server found', 'Hold the button 3 s', 'to pair it again'),
-    );
-    expect(wall.left).toBeUndefined();
-  });
+  onLan(
+    'does not take an update from a server it found that has no key for it, and saves no address',
+    async () => {
+      const other = await station('other');
+      offer(other, newer, 0x77);
+      other.access.approveWall(id, 'Copy', '127.0.0.1');
+      other.access.changeWall(id, { update: newer });
+      other.hub.show(red);
+      paired(home, home.address);
+      const wall = await boot(true);
+      wall.order(`cut ${home.address} refused`);
+      await find(wall, other);
+      expect(new Set(wires.paths(other.port))).toEqual(new Set(['/challenge 404']));
+      expect(wires.paths(home.port)).toEqual([]);
+      expect(flash()).toMatchObject({ images: ['usb', ''], kept: { tower: home.address } });
+      expect(flash().kept).not.toHaveProperty('trying');
+      expect(wall.state.panel).toBe(
+        awayScreen(program(), 'New server found', 'Hold the button 3 s', 'to pair it again'),
+      );
+      expect(wall.left).toBeUndefined();
+    },
+  );
 
-  it('does not take an update from a found server that opens a stream and offers one without proof', async () => {
-    const bytes = image(0x44);
-    const fake = await pretender(
-      'fedcba9876543210fedcba9876543210',
-      bytes,
-      offerMessage({ version: newer, sha256: sum(bytes), size: bytes.length }),
-    );
-    paired(home, home.address);
-    const wall = await boot(true);
-    wall.order(`cut ${home.address} refused`);
-    await find(wall, fake);
-    expect(wires.paths(fake.port)).toContain('/wall 200');
-    expect(wires.last('/wall', fake.port)?.target).toContain(`&at=${fake.address}&sig=`);
-    expect(wires.paths(fake.port)).not.toContain('/firmware.bin 200');
-    expect(flash()).toMatchObject({ images: ['usb', ''], kept: { tower: home.address } });
-    expect(flash().kept).not.toHaveProperty('trying');
-    expect(wall.left).toBeUndefined();
-  });
+  onLan(
+    'does not take an update from a found server that opens a stream and offers one without proof',
+    async () => {
+      const bytes = image(0x44);
+      const fake = await pretender(
+        'fedcba9876543210fedcba9876543210',
+        bytes,
+        offerMessage({ version: newer, sha256: sum(bytes), size: bytes.length }),
+      );
+      paired(home, home.address);
+      const wall = await boot(true);
+      wall.order(`cut ${home.address} refused`);
+      await find(wall, fake);
+      expect(wires.paths(fake.port)).toContain('/wall 200');
+      expect(wires.last('/wall', fake.port)?.target).toContain(`&at=${fake.address}&sig=`);
+      expect(wires.paths(fake.port)).not.toContain('/firmware.bin 200');
+      expect(flash()).toMatchObject({ images: ['usb', ''], kept: { tower: home.address } });
+      expect(flash().kept).not.toHaveProperty('trying');
+      expect(wall.left).toBeUndefined();
+    },
+  );
 
-  it('follows its server to a new address once that server proved the key, and takes its update there', async () => {
-    const bytes = offer(home, newer, 0x66);
-    const key = paired(home, home.address);
-    home.access.changeWall(id, { update: newer });
-    home.hub.show(green);
-    const moved = await door(home.hub, home.firmware);
-    const wall = await boot(true);
-    wall.order(`cut ${home.address} refused`);
-    await find(wall, moved);
-    expect(wires.paths(moved.port)).toEqual(['/challenge 200', '/wall 200', '/firmware.bin 200']);
-    expect(wires.asked[1]?.target).toContain(`&at=${moved.address}&sig=`);
-    expect(wires.asked[2]?.target).toMatch(new RegExp(`^/firmware\\.bin\\?id=${id}&c=1&sig=`));
-    expect(wall.left).toBe('restart');
-    expect(flash()).toMatchObject({
-      images: ['usb', sum(bytes)],
-      kept: { tower: moved.address, trying: newer, key: { sum: sum(Buffer.from(key, 'hex')) } },
-    });
-  });
-
-  it('is refused when it reaches its server through an address that the server does not listen on', async () => {
-    paired(home, home.address);
-    home.hub.show(green);
-    const relay = await listen((request, response) => {
-      const done = wires.hold();
-      const parts: Buffer[] = [];
-      const upstream = connect(home.port, '127.0.0.1', () => {
-        upstream.write(`GET ${request.url ?? '/'} HTTP/1.0\r\nHost: ${home.address}\r\n\r\n`);
+  onLan(
+    'follows its server to a new address once that server proved the key, and takes its update there',
+    async () => {
+      const bytes = offer(home, newer, 0x66);
+      const key = paired(home, home.address);
+      home.access.changeWall(id, { update: newer });
+      home.hub.show(green);
+      const moved = await door(home.hub, home.firmware);
+      const wall = await boot(true);
+      wall.order(`cut ${home.address} refused`);
+      await find(wall, moved);
+      expect(wires.paths(moved.port)).toEqual(['/challenge 200', '/wall 200', '/firmware.bin 200']);
+      expect(wires.asked[1]?.target).toContain(`&at=${moved.address}&sig=`);
+      expect(wires.asked[2]?.target).toMatch(new RegExp(`^/firmware\\.bin\\?id=${id}&c=1&sig=`));
+      expect(wall.left).toBe('restart');
+      expect(flash()).toMatchObject({
+        images: ['usb', sum(bytes)],
+        kept: { tower: moved.address, trying: newer, key: { sum: sum(Buffer.from(key, 'hex')) } },
       });
-      upstream.on('error', () => undefined);
-      upstream.on('data', (part: Buffer) => parts.push(part));
-      upstream.on('close', () => {
-        response.socket?.end(Buffer.concat(parts));
-        done();
+    },
+  );
+
+  onLan(
+    'is refused when it reaches its server through an address that the server does not listen on',
+    async () => {
+      paired(home, home.address);
+      home.hub.show(green);
+      const relay = await listen((request, response) => {
+        const done = wires.hold();
+        const parts: Buffer[] = [];
+        const upstream = connect(home.port, '127.0.0.1', () => {
+          upstream.write(`GET ${request.url ?? '/'} HTTP/1.0\r\nHost: ${home.address}\r\n\r\n`);
+        });
+        upstream.on('error', () => undefined);
+        upstream.on('data', (part: Buffer) => parts.push(part));
+        upstream.on('close', () => {
+          response.socket?.end(Buffer.concat(parts));
+          done();
+        });
       });
-    });
-    const wall = await boot(true);
-    wall.order(`cut ${home.address} refused`);
-    await find(wall, relay);
-    expect(wires.paths(home.port)).toContain('/challenge 200');
-    expect(wires.last('/wall', home.port)).toMatchObject({ status: 401 });
-    expect(wires.last('/wall', home.port)?.target).toContain(`&at=${relay.address}&sig=`);
-    expect(wires.paths(home.port)).not.toContain('/wall 200');
-    expect(flash().kept).toMatchObject({ tower: home.address });
-    expect(wall.shown.map((each) => each.sum)).not.toContain(sum(green));
-    expect(wall.left).toBeUndefined();
-  });
+      const wall = await boot(true);
+      wall.order(`cut ${home.address} refused`);
+      await find(wall, relay);
+      expect(wires.paths(home.port)).toContain('/challenge 200');
+      expect(wires.last('/wall', home.port)).toMatchObject({ status: 401 });
+      expect(wires.last('/wall', home.port)?.target).toContain(`&at=${relay.address}&sig=`);
+      expect(wires.paths(home.port)).not.toContain('/wall 200');
+      expect(flash().kept).toMatchObject({ tower: home.address });
+      expect(wall.shown.map((each) => each.sum)).not.toContain(sum(green));
+      expect(wall.left).toBeUndefined();
+    },
+  );
 
   it('keeps new firmware when its server only lost the key, and says that it is not paired', async () => {
     const bytes = offer(home, newer, 0x21);
@@ -1294,7 +1803,7 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
     const wall = await boot();
     await pass(wall, 299 * second);
     expect(flash().records[1]).toMatchObject({ state: 'pending' });
-    await pass(wall, 5 * second);
+    await pass(wall, isSafe ? 32 * second : 5 * second);
     expect(flash().records[1]).toMatchObject({ state: 'valid' });
     expect(new Set(wires.paths().slice(3))).toEqual(new Set(['/challenge 404']));
     await pass(wall, 90 * second);
@@ -1535,11 +2044,21 @@ describe('the wall firmware on the bench, against the real server', { timeout: 6
       wires.watchPlain(mute);
       closers.push(() => new Promise<void>((resolve) => mute.close(() => resolve())));
       const { port } = mute.address() as AddressInfo;
-      const wall = await start(`127.0.0.1:${port}`);
+      const wall = await start(isSafe ? `https://${safeName}:${port}` : `127.0.0.1:${port}`);
       await pass(wall, 4 * minute);
       expect(wall.left).toBeUndefined();
       expect(wall.state.gap).toBeLessThan(watchdog);
       expect(wall.state.gap).toBeGreaterThan(second);
+    });
+
+    onSafe('feeds its watchdog while nobody answers what the address of its server is', async () => {
+      const wall = await start(home.address);
+      wall.order(`cut ${safeName} silent`);
+      await pass(wall, 4 * minute);
+      expect(wall.left).toBeUndefined();
+      expect(wall.state.gap).toBeLessThan(watchdog);
+      expect(wall.state.gap).toBeGreaterThan(10 * second);
+      expect(wall.dialled).toEqual([]);
     });
 
     it('feeds its watchdog while nothing answers at the address of its server', async () => {

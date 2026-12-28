@@ -1,6 +1,6 @@
 import { type ChildProcessWithoutNullStreams, execFileSync, spawn } from 'node:child_process';
 import type { Server, ServerResponse } from 'node:http';
-import type { Server as PlainServer, Socket } from 'node:net';
+import { createServer as createPlainServer, type Server as PlainServer, type Socket } from 'node:net';
 
 const patience = 10_000;
 const leftOff = 0;
@@ -28,13 +28,14 @@ export interface Asked {
   readonly at: number;
   readonly target: string;
   readonly status: number;
-  readonly response: ServerResponse;
+  readonly write: (bytes: Uint8Array) => void;
 }
 
 interface Line {
   readonly socket: Socket;
   readonly port: number;
   readonly plain: boolean;
+  greeting: number;
   response: ServerResponse | undefined;
   closed: boolean;
   retired: boolean;
@@ -42,6 +43,8 @@ interface Line {
 
 const over = (line: Line) =>
   line.closed || line.socket.destroyed || line.socket.writableEnded || line.response?.writableEnded === true;
+const answered = (line: Line) =>
+  line.greeting > 0 ? line.socket.bytesWritten > 1 : line.plain || line.response?.headersSent === true;
 const flushed = (line: Line) =>
   over(line) || (line.socket.writableLength === 0 && !line.socket.writableNeedDrain);
 
@@ -68,9 +71,56 @@ export class Wires {
         get status() {
           return response.statusCode;
         },
-        response,
+        write: (bytes) => {
+          response.write(bytes);
+        },
       });
     });
+  }
+
+  safeDoor(server: Server, name: string, isTrusted: () => boolean): PlainServer {
+    server.prependListener('upgrade', (request, socket) => {
+      let status = 0;
+      const read =
+        <Parts extends unknown[]>(send: (...parts: Parts) => unknown) =>
+        (...parts: Parts) => {
+          status ||= Number(/^HTTP\/1\.1 (\d{3})/.exec(String(parts[0]))?.[1] ?? 0);
+          return send(...parts);
+        };
+      Object.assign(socket, { write: read(socket.write.bind(socket)), end: read(socket.end.bind(socket)) });
+      const at = request.socket.localPort ?? 0;
+      socket.on('data', (part: Buffer) => {
+        for (const target of part.toString('latin1').split('\n').filter(Boolean)) {
+          if (!/&from=[1-9]/.test(target))
+            this.asked.push({ at, target, status: 200, write: () => undefined });
+        }
+      });
+      this.asked.push({
+        at,
+        target: request.url ?? '',
+        get status() {
+          return status === 101 ? 200 : status;
+        },
+        write: (bytes) => {
+          socket.write(bytes);
+        },
+      });
+    });
+    const door = createPlainServer((socket) => {
+      const line = this.add(socket, true);
+      socket.on('error', () => undefined);
+      socket.once('data', (part: Buffer) => {
+        const hello = `TLS ${name}\n`;
+        line.greeting = hello.length;
+        if (part.toString('latin1') !== hello || !isTrusted()) {
+          socket.end('N');
+          return;
+        }
+        socket.write('Y');
+        server.emit('connection', socket);
+      });
+    });
+    return door;
   }
 
   watchPlain(server: PlainServer): void {
@@ -93,7 +143,9 @@ export class Wires {
     await until(() => {
       const line = this.line(port);
       if (!line) return false;
-      return over(line) || (line.plain ? line.socket.bytesRead >= sent : line.response?.headersSent === true);
+      if (over(line)) return true;
+      if (line.plain && line.socket.bytesRead < sent) return false;
+      return (line.greeting > 0 && sent <= line.greeting) || answered(line);
     }, `for the server to read the ${sent} bytes that port ${port} sent`);
   }
 
@@ -121,11 +173,14 @@ export class Wires {
     return rows.join(' ');
   }
 
-  private add(socket: Socket, plain: boolean): void {
+  private add(socket: Socket, plain: boolean): Line {
+    const known = this.lines.find((each) => each.socket === socket);
+    if (known) return known;
     const line: Line = {
       socket,
       port: socket.remotePort ?? 0,
       plain,
+      greeting: 0,
       response: undefined,
       closed: false,
       retired: false,
@@ -134,6 +189,7 @@ export class Wires {
       line.closed = true;
     });
     this.lines.push(line);
+    return line;
   }
 
   private line(port: number): Line | undefined {
@@ -195,6 +251,8 @@ export class Wall {
   readonly said: string[] = [];
   readonly shown: Shown[] = [];
   readonly sought: string[] = [];
+  readonly dialled: string[] = [];
+  readonly page: string[] = [];
   state: Ran = { t: 0, gap: 0, panel: 'nothing', light: -1, shows: 0, setup: false };
   left: Left | undefined;
   private readonly child: ChildProcessWithoutNullStreams;
@@ -265,6 +323,8 @@ export class Wall {
       else if (word === 'show')
         this.shown.push({ t: Number(rest.split(' ')[0]), sum: rest.split(' ')[1] ?? '' });
       else if (word === 'seek') this.sought.push(rest);
+      else if (word === 'dial') this.dialled.push(rest);
+      else if (word === 'tell') this.page.push(rest);
       else if (word === 'open') this.open.push(Number(rest));
       else if (word === 'gone') {
         const [why = '', t = '', gap = ''] = rest.split(' ');

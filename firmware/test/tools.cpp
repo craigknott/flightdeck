@@ -123,21 +123,22 @@ int main(int count, char** words) {
       std::printf("well %d%d%d %d\n", bits >> 2 & 1, bits >> 1 & 1, bits & 1, heardWell(bits >> 2 & 1, bits >> 1 & 1, bits & 1));
       std::printf("command %d%d%d %s\n", bits >> 2 & 1, bits >> 1 & 1, bits & 1, commands[nextCommand(bits >> 2 & 1, bits >> 1 & 1, bits & 1)]);
     }
-    static const int codes[] = {-1, 0, 200, 204, 301, 401, 403, 404, 500, 503};
-    for (int code : codes) std::printf("code %d %s\n", code, troubles[troubleFor(code)]);
+    static const int codes[] = {-1, 0, 101, 200, 204, 301, 401, 403, 404, 500, 503};
+    for (int code : codes) std::printf("code %d %s %s\n", code, troubles[troubleFor(code, false)], troubles[troubleFor(code, true)]);
     static const int counts[] = {0, 5, 6, 999, 1000};
-    static const uint32_t lefts[] = {0, 1, 2, 13, 14, 52, 53, UINT32_MAX};
+    static const uint32_t lefts[] = {0, 1, 2, 13, 14, 42, 43, 52, 53, UINT32_MAX};
     for (int misses : counts) {
       for (int trouble = 0; trouble < 5; trouble++) {
         for (int keyed = 0; keyed < 2; keyed++) std::printf("misses %d %s %d %d\n", misses, troubles[trouble], keyed, missesAfter(misses, static_cast<Trouble>(trouble), keyed));
       }
       for (int bits = 0; bits < 4; bits++) std::printf("unproven %d %d%d %d\n", misses, bits >> 1 & 1, bits & 1, missesUnproven(misses, bits >> 1 & 1, bits & 1));
       for (int bits = 0; bits < 8; bits++) {
-        for (uint32_t left : lefts) std::printf("seek %d %d%d%d %u %d\n", misses, bits >> 2 & 1, bits >> 1 & 1, bits & 1, left, shouldSeek(bits >> 2 & 1, misses, bits >> 1 & 1, bits & 1, left));
+        for (uint32_t left : lefts) std::printf("seek %d %d%d%d %u %d\n", misses, bits >> 2 & 1, bits >> 1 & 1, bits & 1, left, shouldSeek(bits >> 2 & 1, false, misses, bits >> 1 & 1, bits & 1, left));
+        for (uint32_t left : lefts) std::printf("safeseek %d\n", shouldSeek(bits >> 2 & 1, true, misses, bits >> 1 & 1, bits & 1, left));
       }
     }
     for (uint32_t left : lefts) {
-      std::printf("dial %u %d\n", left, mayDial(left));
+      std::printf("dial %u %d %d\n", left, mayDial(left, false), mayDial(left, true));
       for (uint32_t held : {0u, 5000u, 5001u}) std::printf("call %u %u %d\n", left, held, callTime(left, held));
     }
     for (int boot = 0; boot < 3; boot++) {
@@ -154,7 +155,10 @@ int main(int count, char** words) {
     }
     static const char* marks[] = {"stays", "set", "cleared"};
     for (int bits = 0; bits < 8; bits++) std::printf("mark %d%d%d %s\n", bits >> 2 & 1, bits >> 1 & 1, bits & 1, marks[badMark(bits >> 2 & 1, bits >> 1 & 1, bits & 1)]);
-    for (int keyed = 0; keyed < 2; keyed++) std::printf("found %d look=%d\n", keyed, mayLook(keyed));
+    for (int keyed = 0; keyed < 2; keyed++) std::printf("found %d look=%d safe=%d\n", keyed, mayLook(keyed, false), mayLook(keyed, true));
+    for (int misses : {0, 1, 2, 3, 1000}) std::printf("gap %d %u %u\n", misses, dialGap(misses, false), dialGap(misses, true));
+    for (uint32_t spent : {0u, 14000u, 14001u, UINT32_MAX}) std::printf("on %u %d %d\n", spent, mayDialOn(spent, false), mayDialOn(spent, true));
+    for (int bits = 0; bits < 4; bits++) std::printf("setup %d%d unchecked=%d pause=%u\n", bits >> 1 & 1, bits & 1, triesUnchecked(bits >> 1 & 1, bits & 1), setupPause(bits >> 1 & 1, bits & 1));
     static const uint32_t quiets[] = {0, 6001, 15000, 15001};
     static const uint32_t opens[] = {0, 6000, 6001, 60000};
     static const char* links[] = {"stays", "silent", "unproven"};
@@ -164,7 +168,7 @@ int main(int count, char** words) {
           bool signedIn = bits >> 3 & 1, proven = bits >> 2 & 1, idle = bits >> 1 & 1, due = bits & 1;
           Link link = linkStep(signedIn, proven, quiet, open, 0);
           std::printf("report %d%d%d%d %u %u %s %d\n", signedIn, proven, idle, due, static_cast<unsigned>(quiet), static_cast<unsigned>(open), links[link],
-                      mayReport(link, signedIn, proven, idle, due));
+                      mayReport(link, signedIn, proven, idle, due, false));
         }
       }
     }
@@ -175,13 +179,21 @@ int main(int count, char** words) {
     for (int link = 0; link < 3; link++) {
       for (int bits = 0; bits < 16; bits++) {
         std::printf("after %s %d%d%d%d %d\n", links[link], bits >> 3 & 1, bits >> 2 & 1, bits >> 1 & 1, bits & 1,
-                    mayReport(static_cast<Link>(link), bits >> 3 & 1, bits >> 2 & 1, bits >> 1 & 1, bits & 1));
+                    mayReport(static_cast<Link>(link), bits >> 3 & 1, bits >> 2 & 1, bits >> 1 & 1, bits & 1, false));
+        if (mayReport(static_cast<Link>(link), bits >> 3 & 1, bits >> 2 & 1, bits >> 1 & 1, bits & 1, true)) std::printf("safereport %s %d%d%d%d\n", links[link], bits >> 3 & 1, bits >> 2 & 1, bits >> 1 & 1, bits & 1);
       }
     }
     for (int bits = 0; bits < 64; bits++) {
       std::printf("knows %d%d%d%d%d%d %d\n", bits >> 5 & 1, bits >> 4 & 1, bits >> 3 & 1, bits >> 2 & 1, bits >> 1 & 1, bits & 1,
                   serverKnowsUs(bits >> 5 & 1, bits >> 4 & 1, bits >> 3 & 1, bits >> 2 & 1, bits >> 1 & 1, bits & 1));
     }
+    return 0;
+  }
+  if (what == "address" && count == 3) {
+    std::string host, tidy = tidyHost(words[2]);
+    uint16_t port = 0;
+    bool good = splitAddress(tidy, host, port);
+    std::printf("%s|%s|%s|%d|%d\n", tidy.c_str(), bareAddress(tidy.c_str()), good ? host.c_str() : "", good ? port : 0, isSafe(tidy.c_str()));
     return 0;
   }
   if (what == "reply" && count == 3) {

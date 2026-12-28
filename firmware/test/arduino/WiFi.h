@@ -37,6 +37,7 @@ class WiFiClient : public Stream {
   int available();
   int read();
   int read(uint8_t* buffer, size_t size);
+  size_t write(const uint8_t* data, size_t size);
   int setNoDelay(bool on);
 };
 
@@ -51,6 +52,7 @@ class WiFiClass {
   bool setSleep(bool on);
   bool setAutoReconnect(bool on);
   int onEvent(WiFiEventSysCb callback, arduino_event_id_t event = ARDUINO_EVENT_MAX);
+  int hostByName(const char* name, IPAddress& address);
   IPAddress localIP();
   IPAddress subnetMask();
   IPAddress softAPIP();

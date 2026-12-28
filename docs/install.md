@@ -206,6 +206,24 @@ Presence webhooks away from home without exposing ports on your router:
    `tailscale serve` for HTTPS on port `8771`).
 3. Keep wall port **`8770` strictly LAN-only** — it refuses proxy headers and non-private IPs by design.
 
+## A wall that reaches its server over TLS
+
+A wall with firmware 0.5.0 or newer can use a server that is not on its network, at an address like
+`https://wall.example.com`. You need a name with a certificate from Let's Encrypt or Google Trust Services, and a front end that
+ends TLS and passes the bytes on to the wall port unchanged, such as the `tls` handler of Fly.io, `stunnel`, or an nginx
+`stream` block. A web proxy adds headers or answers by itself, and the wall port refuses that.
+
+1. Pair the wall at home first, so that it has its key. The server that the wall uses later must have the same data folder.
+   **Do not leave such a front end open to the internet while you pair a wall:** a wall without a key is only recognized by
+   its address, and every wall behind the front end has the same one.
+2. Allow the name: `--allow-host wall.example.com` or `FLIGHTDECK_ALLOW_HOSTS=wall.example.com`.
+3. Hold the wall's button for three seconds, join `Flightdeck-Setup`, and type `https://wall.example.com` under **More**.
+   Without a port the wall uses 443. The page closes, and the wall shows the server's page. When it cannot reach the
+   server, it opens `Flightdeck-Setup` again.
+
+An older firmware cannot use such an address. Change the wall back to its address at home before you put one on. The
+[design notes](design.md#a-server-behind-tls) say what the wall checks.
+
 ## Data folder, backups, and upgrades
 
 All mutable state lives in `FLIGHTDECK_DATA` (`~/.flightdeck` by default, `/data` in Docker):

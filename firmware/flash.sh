@@ -14,13 +14,14 @@ flash_size_bytes=8388608
 
 usage() {
   cat <<'EOF'
-Usage: ./firmware/flash.sh [--server <host[:port]>] [options]
+Usage: ./firmware/flash.sh [--server <[https://]host[:port]>] [options]
 
 Builds and optionally flashes firmware/wall to the FlightWall Mini (ESP32-S3).
 Refuses to run unless a verified 8 MB stock backup exists first.
 
 Options:
-  --server <addr>     Flightdeck wall server host[:port], e.g. 192.168.1.5:8770 (env: WALL_SERVER).
+  --server <addr>     Flightdeck wall server host[:port], e.g. 192.168.1.5:8770, or https://name[:port]
+                      for a server behind a TLS front end (env: WALL_SERVER).
                       Without it the wall finds the server on its network by itself.
   --port <device>     USB serial device for flashing (env: FLIGHTDECK_USB_PORT)
   --backup-dir <dir>  Folder containing verified backups (default: firmware/backups)
@@ -80,7 +81,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 validate_server() {
-  local s="$1"
+  local s="${1#https://}"
   local host="$s"
   local port_part=""
   if [[ "$s" == *:* ]]; then
@@ -106,11 +107,14 @@ validate_server() {
   if ! [[ "$host" =~ ^[A-Za-z0-9.-]+$ ]]; then
     return 1
   fi
+  if [[ "$1" == https://* ]] && ! [[ "$host" =~ \.[0-9]*[A-Za-z-][A-Za-z0-9-]*$ ]]; then
+    return 1
+  fi
   return 0
 }
 
 if [[ -n "$server" ]] && ! validate_server "$server"; then
-  echo "Error: --server must match host[:port] (1-64 chars of A-Z, a-z, 0-9, ., - and optional port 1-65535)." >&2
+  echo "Error: --server must match host[:port] (1-64 chars of A-Z, a-z, 0-9, ., - and optional port 1-65535), or https:// and a full name." >&2
   exit 2
 fi
 

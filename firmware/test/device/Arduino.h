@@ -14,6 +14,7 @@ using std::min;
 #define PROGMEM
 #define HEX 16
 #define INPUT_PULLUP 5
+#define SET_LOOP_TASK_STACK_SIZE(size) size_t getArduinoLoopTaskStackSize() { return size; }
 
 class String {
  public:

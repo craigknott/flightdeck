@@ -8,14 +8,14 @@ Nayuki, also MIT.
 Left out from upstream: `builder/`, `build.sh`, and `usb.sh`, because they need Linux and Docker. The scripts in
 [`..`](..) replace them.
 
-## What Flightdeck changed (version 0.4.0)
+## What Flightdeck changed (version 0.5.0)
 
 Unchanged: the pinout and HUB75 timing in `panel.cpp`, `canvas.*`, `font.h`, `trial.h`, `lib/`, `platformio.ini`,
 and `version.py`.
 
 | File | Change |
 |---|---|
-| `feed.*` | Packed pictures (`R`), clock style (`C`), server proof (`A`), key (`K`), sealed commands (`S`), a checked tag after every message of a signed stream (`M`), cards (`P`); a card gives way to a whole picture, and comes back when the link breaks before the picture is whole; all state starts again with each connection |
+| `feed.*` | Packed pictures (`R`), clock style (`C`), server proof (`A`), key (`K`), sealed commands (`S`), a checked tag after every message of a signed stream (`M`), cards (`P`), pieces of a theme (`G`); a card gives way to a whole picture, and comes back when the link breaks before the picture is whole; all state starts again with each connection |
 | `card.*` | New. Reads a card and draws it |
 | `player.*` | New. Keeps the time, also when the chip's timer starts over, and decides whether a card, a picture, or the wall's own clock is on |
 | `film.*` | New. Checks a stored theme, and lays one picture of it behind and around a page, row by row |
@@ -23,14 +23,30 @@ and `version.py`.
 | `panel.*` | Draws a page with or without a theme around it |
 | `sign.*`, `sha.cpp` | New. HMAC-SHA256 over mbedTLS's SHA-256, also piece by piece for the stream tags; request signing, connection keys, and the hash of a downloaded update, which fails as a whole when any step of it fails |
 | `rules.h` | New. What the wall decides about keys, updates, found servers, when a try to connect may start, how long a report, a button request, or the start of a theme download may take, and when to close a link or report on it, apart from the chip so that it can be tested |
-| `discovery.*`, `net.*` | New. One mDNS question and its answer, and small HTTP requests next to the stream. Not named `mdns.h`, which the chip's own software already has |
+| `roots.h` | New. The certificates that the wall trusts, see below |
+| `discovery.*`, `net.*` | New. One mDNS question and its answer, small HTTP requests next to the stream, and `Cable`, a connection with or without TLS. Not named `mdns.h`, which the chip's own software already has |
 | `button.h` | New. Short, double, and long presses, read from a timer every 5 ms so that a hold counts while the main loop waits for the network |
-| `main.cpp` | Discovery, a link that ends when no whole message came for a minute, the note of its starts kept until a server knows the wall, the signed connection with the dialled address inside the signature at a server not yet saved, an offer before a key, button reports, more in `/alive`, clearer words for what is wrong, a hint to pair again when a new server answers, and `Player` to choose what to show |
+| `main.cpp` | Discovery, a link that ends when no whole message came for a minute, the note of its starts kept until a server knows the wall, the signed connection with the dialled address inside the signature at a server not yet saved, an offer before a key, button reports, more in `/alive`, clearer words for what is wrong, a hint to pair again when a new server answers, `Player` to choose what to show, and at an `https://` address one connection for everything, with a setup page that closes before the wall tries it |
 | `store.*` | The wall's key in NVS |
 | `ota.*` | Upstream's `update.*`, renamed because `update.h` hides Arduino's `Update.h` on disks that ignore case (macOS, Windows). The download host, port, and path are passed in, so that the request can be signed and reaches the wall port; the trial reports when it has passed; the chip's answer and its update record are both read, the record as the chip's boot code reads it (checksum, marks for bad firmware, the higher number of two), firmware marked new or pending is on trial, and a trial state that cannot be read blocks keys and updates; the download is hashed through `sign.*`; the update screen is up before the download opens; the mark that keeps a failed version away is cleared when the power comes back, where upstream kept it until another update had passed |
 | `portal.*`, `page.html` | `Flightdeck-Setup`, server address optional, a found server to confirm, "Pair with the server again" |
 | `screens.*`, `words.*` | Date and 24-hour clock, status lines, the reason for a Wi-Fi drop in words |
 | `test/host.cpp` | Follows the new screen functions |
+
+## The certificates in `roots.h`
+
+The roots of two authorities whose certificates most hosting services use. They were downloaded over HTTPS from the authorities
+themselves on 27 December 2026. Four of them are also in the list that Node.js ships. Root YE and Root YR are too new for
+that; ISRG Root X2 and ISRG Root X1 have signed the same public keys. `../test/wall.test.ts` holds the SHA-256 fingerprints
+of all six.
+
+| Certificate | From |
+|---|---|
+| ISRG Root X1, ISRG Root X2, Root YE, Root YR | <https://letsencrypt.org/certificates/> |
+| GTS Root R1, GTS Root R4 | <https://pki.goog/repository/> |
+
+A wall trusts only these. When an authority retires one of them, a wall needs new firmware before its server changes to a
+certificate from another root.
 
 ## The message `P`
 
@@ -67,6 +83,20 @@ The wall drops an `N` when `/film` answers `404`, or when it has the right film 
 until the server names a film again. An `N` for the film that is already on its way changes nothing.
 
 `D` takes effect together with the next `F`, `R`, or `P`, so a page never shows with the wrong theme.
+
+## The message `G`
+
+A piece of a film, for a wall that has one connection for everything. The wall asks for it with a signed line,
+`/film?id=&f=<film>&from=<byte>&c=&sig=`, on the connection of its stream.
+
+| Bytes | Meaning |
+|---|---|
+| 0 to 3 | The film: the first 4 bytes of its SHA-256 |
+| 4 to 7 | Where the piece starts |
+| 8 to the end | At most 2048 bytes of the film. None when the server does not have that film |
+
+The wall takes a piece only when it is the one it asked for last. It skips one that is shorter than 8 bytes or longer than
+2056.
 
 ## A film
 

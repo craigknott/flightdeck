@@ -58,18 +58,25 @@ void set(const std::string&, const std::string&) {}
 }
 
 WiFiClient::~WiFiClient() {}
-size_t WiFiClient::write(const uint8_t*, size_t size) { return size; }
-uint8_t WiFiClient::connected() { return line.open; }
-int WiFiClient::available() { return static_cast<int>(line.coming.size()); }
-int WiFiClient::read(uint8_t* to, size_t most) {
+size_t WiFiClient::write(const uint8_t*, size_t) { return 0; }
+void WiFiClient::stop() {}
+uint8_t WiFiClient::connected() { return 0; }
+int WiFiClient::available() { return 0; }
+int WiFiClient::read() { return -1; }
+int WiFiClient::read(uint8_t*, size_t) { return -1; }
+
+Cable::~Cable() {}
+bool Cable::say(const String&, int) { return false; }
+bool Cable::connected() { return line.open; }
+int Cable::available() { return static_cast<int>(line.coming.size()); }
+int Cable::read(uint8_t* to, size_t most) {
   size_t size = std::min(most, line.coming.size());
   std::memcpy(to, line.coming.data(), size);
   line.coming.erase(0, size);
   return static_cast<int>(size);
 }
-void WiFiClient::stop() {
+void Cable::stop() {
   if (this == &carrier) return;
-  wire = nullptr;
   line.open = false;
   line.coming.clear();
 }
@@ -104,7 +111,7 @@ static bool reaches(uint32_t patience) {
   return line.accepts || host == ANSWERS;
 }
 
-int netOpen(WiFiClient&, const String&, const char* path, int, long*) {
+int netOpen(Cable&, const String&, const char* path, int, long*, bool) {
   if (std::strncmp(path, "/film", 5) == 0) {
     fetched++;
     return 0;

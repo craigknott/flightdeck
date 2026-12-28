@@ -22,6 +22,24 @@ static bool fromHex(const char* text, unsigned char* out, size_t n) {
 }
 #endif
 
+#ifndef LEGACY
+struct Ask { size_t at; bool open; uint32_t film, from; };
+static std::vector<Ask> asks;
+
+static bool readAsks(const char* text) {
+  while (*text) {
+    unsigned long at = 0, from = 0;
+    unsigned film = 0;
+    int used = 0;
+    if (std::sscanf(text, "%lu:-;%n", &at, &used) == 1 && used) asks.push_back({at, false, 0, 0});
+    else if (std::sscanf(text, "%lu:%8x:%lu;%n", &at, &film, &from, &used) == 3 && used) asks.push_back({at, true, film, static_cast<uint32_t>(from)});
+    else return false;
+    text += used;
+  }
+  return true;
+}
+#endif
+
 static void runOnce(const std::vector<std::vector<unsigned char>>& streams, FILE* out, int seed, bool keyed,
                     const unsigned char proof[32], const unsigned char session[32], long failAt) {
   std::srand(seed);
@@ -29,6 +47,15 @@ static void runOnce(const std::vector<std::vector<unsigned char>>& streams, FILE
   canvas.clear();
 #ifndef LEGACY
   int keys = 0, forgets = 0, offers = 0, proven = 0;
+  std::string pieces;
+  size_t nextAsk = 0;
+  auto takePiece = [&] {
+    if (!feed.gotPiece) return;
+    feed.gotPiece = false;
+    char hex[2 * (PIECE_HEAD + PIECE_MOST) + 1] = "";
+    toHex(feed.piece, PIECE_HEAD + feed.pieceSize, hex);
+    pieces += (pieces.empty() ? "\"" : ",\"") + std::string(hex) + "\"";
+  };
   shaOps = 0;
   shaFailAt = failAt;
 #else
@@ -50,6 +77,14 @@ static void runOnce(const std::vector<std::vector<unsigned char>>& streams, FILE
     for (size_t begin = 0; begin < length;) {
       size_t piece = 1 + std::rand() % (std::rand() % 2 ? 2048 : 7);
       if (piece > length - begin) piece = length - begin;
+#ifndef LEGACY
+      for (; nextAsk < asks.size() && asks[nextAsk].at <= begin; nextAsk++) {
+        takePiece();
+        if (asks[nextAsk].open) feed.ask(asks[nextAsk].film, asks[nextAsk].from);
+        else feed.unask();
+      }
+      if (nextAsk < asks.size() && piece > asks[nextAsk].at - begin) piece = asks[nextAsk].at - begin;
+#endif
       std::vector<unsigned char> exact(stream.begin() + begin, stream.begin() + begin + piece);
       begin += piece;
       for (size_t at = 0; at < piece;) {
@@ -72,6 +107,7 @@ static void runOnce(const std::vector<std::vector<unsigned char>>& streams, FILE
       }
     }
 #ifndef LEGACY
+    takePiece();
     if (feed.proven) proven++;
 #endif
     each += (each.empty() ? "" : ",") + std::to_string(feed.pictures - start);
@@ -89,7 +125,7 @@ static void runOnce(const std::vector<std::vector<unsigned char>>& streams, FILE
   if (keys) toHex(feed.key, 32, key);
   std::printf(",\"style\":%d,\"keys\":%d,\"forgets\":%d,\"offers\":%d,\"proven\":%d,\"key\":\"%s\"", feed.style, keys, forgets, offers, proven,
               key);
-  std::printf(",\"shaOps\":%ld", shaOps);
+  std::printf(",\"shaOps\":%ld,\"wants\":%u,\"pieces\":[%s]", shaOps, feed.filmSize, pieces.c_str());
 #endif
   std::printf(",\"each\":[%s]}\n", each.c_str());
 }
@@ -103,6 +139,7 @@ int main(int count, char** words) {
   bool keyed = count == 5;
 #ifndef LEGACY
   if (keyed && (!fromHex(words[3], proof, 32) || !fromHex(words[4], session, 32))) return 2;
+  if (std::getenv("ASKS") && !readAsks(std::getenv("ASKS"))) return 2;
 #endif
   std::vector<std::vector<unsigned char>> streams;
   unsigned char size[4];

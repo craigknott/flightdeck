@@ -1,8 +1,14 @@
 # FlightWall Mini Firmware Guide
 
-This folder contains the thin ESP32-S3 display firmware (`firmware/wall`, version 0.4.0, MIT, based on
+This folder contains the thin ESP32-S3 display firmware (`firmware/wall`, version 0.5.0, MIT, based on
 [pbarcio/flightwall-mini](https://github.com/pbarcio/flightwall-mini) v0.1.7) and safe USB scripts for backing up,
 flashing, and restoring your board. [wall/SOURCE.md](wall/SOURCE.md) lists what differs from upstream.
+
+## What 0.5.0 adds to 0.4.0
+
+- **A server behind TLS.** The server address may start with `https://`. The wall then checks the server's certificate and does
+  everything on one encrypted connection. See [A server behind TLS](../docs/design.md#a-server-behind-tls). Nothing changes for
+  a wall whose server is on its network.
 
 ## What 0.4.0 adds to 0.3.0
 
@@ -31,6 +37,9 @@ flashing, and restoring your board. [wall/SOURCE.md](wall/SOURCE.md) lists what 
 - **Packed pictures.** Rows are sent as runs when that is smaller, which it usually is for drawn screens.
 
 Everything is negotiated. A wall on upstream 0.1.7 keeps getting the stream it always got.
+
+Firmware before 0.5.0 cannot use an `https://` address. Before you go back to one, save an address without it on the
+setup page.
 
 ## Hardware
 
@@ -84,6 +93,9 @@ work, pass the LAN IP and wall port of the machine running Flightdeck:
 ./firmware/flash.sh --server 192.168.1.5:8770
 ```
 
+An address that starts with `https://` and a full name is for a server
+[behind a TLS front end](../docs/install.md#a-wall-that-reaches-its-server-over-tls).
+
 Useful flags:
 
 - `--build-only` compiles `firmware/wall` without uploading over USB.
@@ -112,7 +124,7 @@ Flightdeck only offers firmware from `<data>/firmware/` when:
 
 1. Build and stage: `./firmware/flash.sh --build-only --stage-ota ~/.flightdeck/firmware` (needs a verified backup and
    PlatformIO, but no USB cable).
-2. In the **Walls** tab, click **Update to 0.4.0** for the wall. It downloads the image, checks its SHA-256, and
+2. In the **Walls** tab, click **Update to 0.5.0** for the wall. It downloads the image, checks its SHA-256, and
    restarts.
 3. The new firmware is on trial for five minutes. If it cannot hear the server for six minutes, or crashes, the chip
    starts 0.1.7 again by itself and the wall does not take that version again.

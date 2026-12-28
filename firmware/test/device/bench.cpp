@@ -79,10 +79,13 @@ static void order(const std::string& word, const std::string& rest) {
     return;
   }
   if (word == "cut") {
-    cuts[first] = second == "refused" ? REFUSED : second == "silent" ? SILENT : REACHED;
+    static const std::string SAFE = "https://";
+    if (!first.compare(0, SAFE.size(), SAFE)) first.erase(0, SAFE.size());
+    cuts[first] = second == "refused" ? REFUSED : second == "silent" ? SILENT : second == "stuck" ? STUCK : REACHED;
     return;
   }
   if (word == "refuse") { flash::refuse(rest); return; }
+  if (word == "wish") { portalWants(rest); return; }
   broken("an order that the bench does not know: " + word);
 }
 

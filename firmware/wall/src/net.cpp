@@ -1,19 +1,71 @@
 #include "net.h"
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <WiFiUdp.h>
+#include <esp_task_wdt.h>
 #include <string>
 #include "discovery.h"
+#include "roots.h"
 #include "words.h"
 
-static bool ended(WiFiClient& net) { return !net.connected() && !net.available(); }
+constexpr uint32_t SAFE_KNOCK = 4, SAFE_SHAKE = 6;
 
-int netOpen(WiFiClient& net, const String& address, const char* path, int ms, long* length) {
+struct Safe : WiFiClientSecure {
+  void hurry(int ms) { sslclient->socket_timeout = ms; }
+};
+
+Cable::~Cable() { stop(); }
+
+WiFiClient& Cable::wire() {
+  if (safe) return *safe;
+  return plain;
+}
+
+bool Cable::connect(const String& address, int ms) {
   std::string host;
   uint16_t port;
-  if (!splitHost(address.c_str(), host, port)) return -1;
-  if (!net.connect(host.c_str(), port, ms)) return -1;
-  net.setNoDelay(true);
-  net.printf("GET %s HTTP/1.0\r\nHost: %s\r\n\r\n", path, address.c_str());
+  stop();
+  if (!splitAddress(address.c_str(), host, port)) return false;
+  if (!isSafe(address.c_str())) {
+    if (!plain.connect(host.c_str(), port, ms)) return false;
+    plain.setNoDelay(true);
+    return true;
+  }
+  IPAddress ip;
+  if (!WiFi.hostByName(host.c_str(), ip)) return false;
+  safe = new Safe();
+  safe->setTimeout(SAFE_KNOCK);
+  safe->setHandshakeTimeout(SAFE_SHAKE);
+  bool open = safe->connect(ip, port, host.c_str(), ROOTS, nullptr, nullptr);
+  esp_task_wdt_reset();
+  if (!open) stop();
+  return open;
+}
+
+bool Cable::say(const String& text, int ms) {
+  if (safe) safe->hurry(ms);
+  return wire().write((const uint8_t*)text.c_str(), text.length()) == text.length();
+}
+
+bool Cable::connected() { return wire().connected(); }
+
+int Cable::available() { return max(0, wire().available()); }
+
+int Cable::read() { return wire().read(); }
+
+int Cable::read(uint8_t* into, size_t room) { return wire().read(into, room); }
+
+void Cable::stop() {
+  wire().stop();
+  delete safe;
+  safe = nullptr;
+}
+
+static bool ended(Cable& net) { return !net.connected() && !net.available(); }
+
+int netOpen(Cable& net, const String& address, const char* path, int ms, long* length, bool stays) {
+  if (!net.connect(address, ms)) return -1;
+  net.say(String("GET ") + path + (stays ? " HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: flightdeck-wall" : " HTTP/1.0") + "\r\nHost: " + bareAddress(address.c_str()) + "\r\n\r\n", ms);
   Reply reply;
   uint32_t start = millis();
   while (!reply.done && !reply.bad && millis() - start < (uint32_t)ms) {
@@ -28,7 +80,7 @@ int netOpen(WiFiClient& net, const String& address, const char* path, int ms, lo
 }
 
 int netGet(const String& address, const char* path, String* body, size_t most, int ms) {
-  WiFiClient net;
+  Cable net;
   long length = -1;
   int code = netOpen(net, address, path, ms, &length);
   if (body && code == 200) {
