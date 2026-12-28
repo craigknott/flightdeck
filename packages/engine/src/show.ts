@@ -713,9 +713,11 @@ export class Show {
     const { pixels } = content;
     if (
       isSame &&
-      (plain.content === content || plain.content.pixels.every((value, at) => value === pixels[at]))
+      plain.content !== content &&
+      plain.content.pixels.every((value, at) => value === pixels[at])
     )
-      return plain.picture;
+      plain.content = content;
+    if (isSame && plain.content === content) return plain.picture;
     const scenery = this.scenery(spec, active, filmed, strength);
     let background: Bitmap | undefined;
     let decoration: Bitmap | undefined;
