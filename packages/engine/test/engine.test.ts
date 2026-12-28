@@ -696,6 +696,31 @@ describe('pages that stand still', () => {
     expect(heard).toHaveLength(1);
   });
 
+  it('give the caller and those who listen each a picture of their own', () => {
+    const paints = makePlugin('paint', (wall) => {
+      wall.screen('word', {
+        ...wordScreen(() => [{ id: 'same', data: 'a' }]),
+        still: true,
+        render: (canvas) => canvas.fill('#ff0000'),
+      });
+    });
+    const { engine } = build([paints], {
+      plugins: on('paint'),
+      playlist: [entry('paint/word', { seconds: 300 })],
+      display: { theme: 'none' },
+    });
+    const heard: Uint8Array[] = [];
+    engine.on('frame', (frame) => heard.push(frame));
+    const mine = engine.picture();
+    expect(heard).toHaveLength(1);
+    mine.fill(0);
+    expect(Buffer.from(heard[0] ?? []).readUInt16LE(0)).toBe(0xf800);
+    const again = engine.picture();
+    structuredClone(heard[0], { transfer: [heard[0]?.buffer as ArrayBuffer] });
+    expect(again).toHaveLength(128 * 64 * 2);
+    expect(Buffer.from(again).readUInt16LE(0)).toBe(0xf800);
+  });
+
   it('do not stop the show when reading their mark fails', () => {
     let reads = 0;
     const still = {

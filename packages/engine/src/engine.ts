@@ -523,7 +523,7 @@ export class Engine extends EventEmitter<EngineEvents> {
     const { lastPage } = this;
     if (page && (lastPage?.wears !== page.wears || Buffer.compare(lastPage.picture, page.picture) !== 0)) {
       this.lastPage = page;
-      this.emit('page', page);
+      this.emit('page', { ...page, picture: Uint8Array.from(page.picture) });
     }
     if (!picture) return undefined;
     if (this.last && picture === this.drawn) return Uint8Array.from(this.last);
@@ -531,9 +531,8 @@ export class Engine extends EventEmitter<EngineEvents> {
     const frame = toRgb565(picture);
     if (this.last && Buffer.compare(this.last, frame) === 0) return frame;
     this.last = frame;
-    const sent = Uint8Array.from(frame);
-    this.emit('frame', sent, turn);
-    return sent;
+    this.emit('frame', Uint8Array.from(frame), turn);
+    return Uint8Array.from(frame);
   }
 
   private strip(count: number, draw: (index: number) => Bitmap): Uint8Array {

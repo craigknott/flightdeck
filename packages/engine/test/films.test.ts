@@ -1,5 +1,5 @@
 import type { Mask, Plugin, ScreenSpec, ThemeSpec } from '@flightdeck/sdk';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { maskOf } from '../src/compositor.ts';
 import { Engine } from '../src/engine.ts';
 import type { Film } from '../src/film.ts';
@@ -703,6 +703,39 @@ describe('a page for a wall that keeps the theme', () => {
       if (frame === 30) expect(seen.page).toBe(0xf800);
     }
     expect(seen.page).toBe(0x001f);
+  });
+
+  it('keeps the page it sent when somebody who listens gives the picture away', () => {
+    const red = word(always, { still: true, render: (canvas) => void canvas.fill('#ff0000') });
+    const { engine, at, wear, pages } = build([red, themes({ drift: { background: drift } })]);
+    wear();
+    at(1);
+    expect(pages).toHaveLength(1);
+    const first = pages[0]?.picture;
+    structuredClone(first, { transfer: [first?.buffer as ArrayBuffer] });
+    engine.setAudience(worn);
+    at(1.1);
+    expect(pages).toHaveLength(2);
+    expect(pages[1]?.picture).toHaveLength(128 * 64 * 2);
+    expect(dot(pages[1]?.picture, 4, 4)).toBe(0xf800);
+  });
+
+  it('compares a page that stands still with the one before only once after it was drawn again', () => {
+    const red = word(always, { still: true, render: (canvas) => void canvas.fill('#ff0000') });
+    const { at, wear, pages } = build([red, themes({ drift: { background: drift } })]);
+    wear();
+    at(0.1);
+    const compared = vi.spyOn(Uint8ClampedArray.prototype, 'every');
+    try {
+      at(0.2);
+      at(0.3);
+      expect(compared).toHaveBeenCalledTimes(0);
+      for (const seconds of [1, 1.1, 1.2, 1.3, 1.4]) at(seconds);
+      expect(compared).toHaveBeenCalledTimes(1);
+    } finally {
+      compared.mockRestore();
+    }
+    expect(pages).toHaveLength(1);
   });
 
   it('never comes in the look of the next theme while the wall still has the last one', () => {
