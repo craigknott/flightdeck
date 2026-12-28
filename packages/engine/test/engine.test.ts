@@ -633,6 +633,37 @@ describe('pages that stand still', () => {
     expect(scores(late)).toEqual(scores(early));
   });
 
+  it('show a new item on the tick that brought it, also inside a second', () => {
+    const ticks = (page: ReturnType<typeof still>) =>
+      [0, 1.1, 2.001, 2.101].map((t) => {
+        if (t > 2.05) page.data.value = 'b';
+        return asText(page.at(t));
+      });
+    const [calm, busy] = [ticks(still(true)), ticks(still(undefined))];
+    expect(calm).toEqual(busy);
+    expect(calm[3]).not.toBe(calm[2]);
+  });
+
+  it('follow a theme whose colour changed in place', () => {
+    const palette = { text: [255, 0, 0] as [number, number, number] };
+    const looks = makePlugin('look', (wall) => {
+      wall.theme('one', { name: 'One', palette });
+      wall.screen('word', {
+        ...wordScreen(() => [{ id: 'same', data: 'a' }]),
+        still: true,
+        render: (canvas, { theme }) => void canvas.rect(0, 0, 9, 9, theme.text),
+      });
+    });
+    const { at } = build([looks], {
+      plugins: on('look'),
+      playlist: [entry('look/word', { seconds: 300 })],
+      display: { theme: 'look/one' },
+    });
+    const before = Buffer.from(at(0.1)).readUInt16LE(0);
+    palette.text[1] = 255;
+    expect([before, Buffer.from(at(0.2)).readUInt16LE(0)]).toEqual([0xf800, 0xffe0]);
+  });
+
   it('show within a second what a plugin changed in its data without giving a new item', () => {
     const list = ['old'];
     const [calm, busy] = [still(true, { value: list }), still(undefined, { value: ['new'] })];

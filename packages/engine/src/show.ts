@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from 'node:util';
 import { type Bitmap, bitmap, Canvas, rgb, toRgb565 } from '@flightdeck/canvas';
 import {
   type ActiveTheme,
@@ -117,6 +116,7 @@ export const restsAfter = ({ still }: Pick<ScreenSpec<unknown>, 'still'>): numbe
   still === true ? 0 : still ? still.after : undefined;
 
 const secondOf = (ms: number) => Math.floor(ms / 1000);
+const copyOf = (picture: Bitmap): Bitmap => ({ ...picture, pixels: picture.pixels.slice() });
 
 const themeKey = (id: string) => `${id} (theme)`;
 
@@ -150,7 +150,7 @@ export class Show {
         item: ScreenItem<unknown>;
         clock: number;
         age: number;
-        theme: ActiveTheme;
+        look: string;
         content: Bitmap;
       }
     | undefined;
@@ -408,7 +408,7 @@ export class Show {
   ): void {
     const { current, content } = this;
     const same = current?.kind === 'idle' && next.kind === 'idle';
-    if (content && !same) this.leaving = { from: content, at: now, ...this.transition(now) };
+    if (content && !same) this.leaving = { from: copyOf(content), at: now, ...this.transition(now) };
     const { kind, screen, entry, urgent, live, item, seconds } = next;
     const began = same ? current.began : now;
     this.current = { kind, screen, entry, urgent, live, item, seconds, began, until: now + seconds * 1000 };
@@ -549,11 +549,12 @@ export class Show {
     const scene = this.sceneOf(showing, theme, now);
     try {
       const { item, began } = showing;
+      const look = JSON.stringify(theme);
       this.context.watch.during(pluginOf(showing.screen), () => spec.render(canvas, scene));
       this.recover(showing.screen);
       const content = canvas.bitmap;
       if (rests)
-        this.rested = { showing, item, clock: secondOf(now), age: secondOf(now - began), theme, content };
+        this.rested = { showing, item, clock: secondOf(now), age: secondOf(now - began), look, content };
       return content;
     } catch (cause) {
       this.stumble(showing.screen, messageOf(cause));
@@ -565,7 +566,7 @@ export class Show {
     const { rested } = this;
     if (rested?.showing !== showing || rested.item !== showing.item) return undefined;
     if (rested.clock !== secondOf(now) || rested.age !== secondOf(now - showing.began)) return undefined;
-    return isDeepStrictEqual(rested.theme, theme) ? rested.content : undefined;
+    return rested.look === JSON.stringify(theme) ? rested.content : undefined;
   }
 
   private mix(content: Bitmap, now: number): Bitmap {
@@ -578,7 +579,7 @@ export class Show {
       return content;
     }
     const canvas = new Canvas(content.width, content.height);
-    const to = content === this.rested?.content ? { ...content, pixels: content.pixels.slice() } : content;
+    const to = content === this.rested?.content ? copyOf(content) : content;
     try {
       this.context.watch.during(plugin, () => {
         spec.render(canvas, { from, to, part: t / spec.seconds, t });

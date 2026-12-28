@@ -110,13 +110,14 @@ describe('auditPlugin', () => {
     const marked = (
       still: boolean | { after: number },
       render: (canvas: Canvas, t: number, now: Date) => void,
+      now?: string,
     ) =>
       sound({
         setup: (wall) => {
           wall.screen('main', {
             name: 'Main',
             still,
-            samples: [{ name: 'Example', data: {} }],
+            samples: [{ name: 'Example', data: {}, ...(now === undefined ? {} : { now }) }],
             items: () => [],
             render: (canvas, { t, now }) => render(canvas, t, now),
           });
@@ -134,6 +135,12 @@ describe('auditPlugin', () => {
     const ticks = (canvas: Canvas, _t: number, now: Date) => canvas.text(`${now.getUTCSeconds()} s`, 4, 20);
     const late = (canvas: Canvas, t: number) => canvas.text(t < 7.5 ? 'Before' : 'After', 4, 20);
     expect(found(marked(true, ticks))).toBe('');
+    expect(found(marked(true, ticks, '2026-12-25T18:00:00.500Z'))).toBe('');
+    expect(found(marked(true, late, '2026-12-25T18:00:00.500Z'))).toBe('');
+    const later = (canvas: Canvas, t: number) => canvas.text(t < 7.75 ? 'Before' : 'After', 4, 20);
+    expect(found(marked(true, later, '2026-12-25T18:00:00.500Z'))).toMatch(
+      /moves between two seconds \(7.5 s\)/,
+    );
     expect(found(marked(true, late))).toMatch(/moves between two seconds \(7 s\)/);
   });
 
