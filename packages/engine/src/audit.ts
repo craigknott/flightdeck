@@ -223,7 +223,8 @@ function restless(
   clock: number,
   draw: (t: number) => Bitmap,
 ): string[] {
-  if (!(from >= 0 && from < seconds)) return [`${place}: "still" needs a time from 0 to under ${seconds} s`];
+  if (!Number.isFinite(seconds) || !(from >= 0 && from < seconds))
+    return [`${place}: "still" needs a time from 0 to under ${seconds} s`];
   let kept: { second: string; since: number; picture: Bitmap } | undefined;
   for (let frame = 0; from + frame / 12 < seconds - 1e-6; frame += 1) {
     const t = from + frame / 12;

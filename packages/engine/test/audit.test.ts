@@ -111,12 +111,14 @@ describe('auditPlugin', () => {
       still: boolean | { after: number },
       render: (canvas: Canvas, t: number, now: Date) => void,
       now?: string,
+      seconds?: number,
     ) =>
       sound({
         setup: (wall) => {
           wall.screen('main', {
             name: 'Main',
             still,
+            ...(seconds === undefined ? {} : { seconds }),
             samples: [{ name: 'Example', data: {}, ...(now === undefined ? {} : { now }) }],
             items: () => [],
             render: (canvas, { t, now }) => render(canvas, t, now),
@@ -132,6 +134,17 @@ describe('auditPlugin', () => {
     expect(found(marked({ after: 0.5 }, slides))).toMatch(/moves between two seconds \(0.5 s\)/);
     expect(found(marked({ after: 10 }, fine))).toMatch(/"still" needs a time from 0 to under 10 s/);
     expect(found(marked({ after: -1 }, fine))).toMatch(/"still" needs a time/);
+    expect(found(marked(true, fine, undefined, Number.POSITIVE_INFINITY))).toMatch(/"still" needs a time/);
+    for (const wrong of [
+      null,
+      {},
+      { after: '0' },
+      { after: Number.NaN },
+      { after: Number.POSITIVE_INFINITY },
+      1,
+      'yes',
+    ])
+      expect(found(marked(wrong as unknown as boolean, fine))).toMatch(/"still" needs a time/);
     const ticks = (canvas: Canvas, _t: number, now: Date) => canvas.text(`${now.getUTCSeconds()} s`, 4, 20);
     const late = (canvas: Canvas, t: number) => canvas.text(t < 7.5 ? 'Before' : 'After', 4, 20);
     expect(found(marked(true, ticks))).toBe('');
