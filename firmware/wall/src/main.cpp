@@ -62,14 +62,14 @@ static char toldFilms[24] = "";
 static Veil veil;
 
 static void liftVeil() {
-  veil = Veil();
+  veil.end(millis());
   panelVeil(VEIL_OPEN);
 }
 
 static void say(const char* title, const String& line1, const String& line2, uint16_t color, uint32_t ms = 0) {
   screenNote(canvas, title, line1.c_str(), line2.c_str(), color);
-  panelShow(canvas);
   liftVeil();
+  panelShow(canvas);
   fromServer = false;
   noteAt = millis(); noteFor = ms;
 }
@@ -409,29 +409,31 @@ static void showServed() {
 }
 
 static void endVeil() {
-  if (veil.hides() && fromServer && !feed.torn) showServed();
+  bool whole = veil.stage != Veil::CLEAR && fromServer && !feed.torn;
   liftVeil();
+  if (whole) showServed();
 }
 
 static void takePicture(uint32_t now) {
   uint8_t fade = feed.fading;
   feed.fading = 0;
-  if (veil.hides()) return;
-  if (fade && fromServer && veil.stage == Veil::CLEAR) veil.start(now, fade);
-  else showServed();
+  if (veil.stage != Veil::CLEAR) return;
+  if (!fade || !fromServer || !veil.start(now, fade)) showServed();
 }
 
 static void runVeil(uint32_t now) {
   if (veil.stage == Veil::CLEAR) return;
-  if (veil.step(now, fromServer && !feed.torn)) {
+  bool whole = fromServer && !feed.torn;
+  if (veil.step(now, whole)) {
     panelVeil(0);
     showServed();
   }
   panelVeil(veil.level(millis()));
+  if (veil.stage == Veil::CLEAR && whole) showServed();
 }
 
 static void playFilm(uint32_t now) {
-  if (!fromServer || feed.torn || veil.hides()) return;
+  if (!fromServer || feed.torn || veil.stage != Veil::CLEAR) return;
   Dress* over = dressed();
   if (!over || !pace.due(now, over->film->rate)) return;
   over->frame = (over->frame + 1) % over->film->frames;
@@ -442,7 +444,8 @@ static void playFilm(uint32_t now) {
 static void showPage(uint32_t now, bool linked, bool quiet) {
   static uint32_t drawn = 0;
   Player::View view = player.look(now, linked, quiet);
-  if (view == Player::SERVED) { showServed(); liftVeil(); }
+  if (view != Player::SAME) liftVeil();
+  if (view == Player::SERVED) showServed();
   if (view == Player::AWAY && (fromServer || now - drawn > 1000)) { drawn = now; drawAway(now); }
   playFilm(now);
 }

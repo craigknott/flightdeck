@@ -27,6 +27,7 @@ export interface Seen {
   readonly asked: string;
   readonly films: string;
   readonly fetched: number;
+  readonly told: number;
   readonly frame: number;
   readonly veil: number;
   readonly light: number;

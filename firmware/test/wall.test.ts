@@ -1020,6 +1020,15 @@ describe('what the wall decides by itself', () => {
     expect(rows('gives-up')).toEqual(['0 0 1 0']);
   });
 
+  it('takes one step at most for every 16 ms of a fade, and one more at its end', () => {
+    expect(rows('steps')).toEqual(['1 1', '4 2', '45 15', '100 32']);
+  });
+
+  it('starts no fade inside a fade or in the second after one, also after one that was cut short', () => {
+    expect(rows('rests')).toEqual(['1 0 0 1 0 1']);
+    expect(rows('rests-cut')).toEqual(['0 1 1']);
+  });
+
   it('is as bright as before without a veil, and dark under a closed one', () => {
     expect(rows('glow-as-before')).toEqual(['0']);
     expect(rows('glow')).toEqual([

@@ -177,6 +177,7 @@ int main(int count, char** words) {
       std::printf("\n");
     }
     {
+      auto hides = [](const Veil& veil) { return veil.stage == Veil::OUT || veil.stage == Veil::DARK; };
       Veil veil;
       veil.start(1000, 45);
       int last = VEIL_OPEN, steps = 0, rises = 0, hidden = 0;
@@ -185,16 +186,47 @@ int main(int count, char** words) {
         if (level > last) rises++;
         if (level != last) steps++;
         last = level;
-        if (veil.hides()) hidden++;
+        if (hides(veil)) hidden++;
       }
       std::printf("dims %d %d %d %d\n", steps, rises, last, hidden);
       veil.step(1225, false);
-      std::printf("waits %d %d %d\n", veil.stage == Veil::DARK, veil.level(3000), veil.hides());
+      std::printf("waits %d %d %d\n", veil.stage == Veil::DARK, veil.level(3000), hides(veil));
       bool early = veil.step(3224, false);
       bool late = veil.step(3225, false);
-      std::printf("gives-up %d %d %d %d\n", early, late, veil.stage == Veil::IN, veil.hides());
+      std::printf("gives-up %d %d %d %d\n", early, late, veil.stage == Veil::IN, hides(veil));
       Veil clear;
-      std::printf("clear %d %d %d\n", clear.level(123), clear.hides(), clear.step(456, true));
+      std::printf("clear %d %d %d\n", clear.level(123), hides(clear), clear.step(456, true));
+    }
+    for (int hundredths : {1, 4, 45, 100}) {
+      Veil veil;
+      veil.start(0, static_cast<uint8_t>(hundredths));
+      int last = VEIL_OPEN, steps = 0;
+      for (uint32_t t = 0; t <= veil.half; t++) {
+        if (veil.level(t) != last) steps++;
+        last = veil.level(t);
+      }
+      std::printf("steps %d %d\n", hundredths, steps);
+    }
+    {
+      Veil veil;
+      bool first = veil.start(5000, 45);
+      bool during = veil.start(5100, 45);
+      veil.step(5225, true);
+      bool rising = veil.start(5300, 45);
+      veil.step(5450, true);
+      bool cleared = veil.stage == Veil::CLEAR;
+      bool soon = veil.start(6449, 45);
+      bool later = veil.start(6450, 45);
+      std::printf("rests %d %d %d %d %d %d\n", first, during, rising, cleared, soon, later);
+      Veil cut;
+      cut.start(4294967000u, 45);
+      cut.end(4294967100u);
+      bool early = cut.start(4294967100u + 999, 45);
+      bool after = cut.start(4294967100u + 1000, 45);
+      Veil idle;
+      idle.end(77);
+      bool fresh = idle.start(78, 45);
+      std::printf("rests-cut %d %d %d\n", early, after, fresh);
     }
     for (int percent : {-5, 0, 1, 2, 30, 70, 100}) {
       std::printf("glow %d", percent);

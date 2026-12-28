@@ -160,7 +160,7 @@ int Feed::apply(uint8_t k, uint16_t size) {
   if (k == 'T' && size == 8) { epoch = u32(small); zone = (int32_t)u32(small + 4); gotTime = true; return 1; }
   if (k == 'L' && size == 1) { light = small[0] > 100 ? 100 : small[0]; gotLight = true; }
   if (k == 'C' && size == 1) { style = small[0]; gotStyle = styled = true; }
-  if (k == 'V' && size == 1 && !local) fade = small[0];
+  if (k == 'V') fade = size == 1 && !local ? small[0] : 0;
   if (k == 'P' && size <= sizeof small && readCard(small, size, card)) {
     cards++;
     local = gotCard = true;

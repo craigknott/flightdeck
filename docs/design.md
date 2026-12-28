@@ -120,12 +120,16 @@ after it.
 
 A wall with firmware 0.6.0 says `fade`. For `V` it dims its whole panel to dark in the first half of the time, shows the
 new picture in the dark, and brings the panel back in the second half. It changes only the brightness and draws nothing
-differently, so a theme that the wall keeps dims with the page and stands still until the dark. A picture that arrives
-while the panel dims waits. In the dark the wall shows the newest whole picture, and it waits up to two seconds for one
-that is on its way; after that it comes back with the page it had. The fade ends at once when the link goes, a card
-comes, or an update or the setup page takes the panel: the wall then shows the whole picture it has, or keeps its page
-when a picture was cut short. While it fades the wall asks the server for nothing, because a report, a press of the
-button, or a request for a theme can take up to a second.
+differently, so a theme that the wall keeps dims with the page and stands still for the whole fade. The panel gets a
+picture only in full dark or with no veil on it: a picture that arrives while the panel dims waits for the dark, and
+one that arrives while the panel comes back waits until it is bright. In the dark the wall shows the newest whole
+picture, and it waits up to two seconds for one that is on its way; after that it comes back with the page it had. The
+fade ends at once when the link goes, a card comes, or an update, the wall's own clock, or the setup page takes the
+panel: the wall first makes the panel bright, and then shows the whole picture it has or keeps its page when a picture
+was cut short. While it fades the wall asks the server for nothing, because a report, a press of the button, or a
+request for a theme can take up to a second. So that these get their turn, the wall starts no fade in the second after
+one; a page that changes in that second changes at once. A `V` of another length than one byte takes back the `V`
+before it.
 
 ## The wall protocol
 

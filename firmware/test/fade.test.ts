@@ -40,14 +40,14 @@ class Server {
   private readonly pipe: Pipe;
   readonly link: PictureLink;
 
-  constructor(packed = true) {
+  constructor(packed = true, timed = true) {
     const raw: Pipe = {
       write: (data) => this.parts.push(Buffer.from(data)) > 0,
       close: () => undefined,
     };
     this.pipe = taggedPipe(raw, wallSession.session);
     raw.write(proofMessage(wallSession.proof));
-    this.pipe.write(timeMessage(start, zone));
+    if (timed) this.pipe.write(timeMessage(start, zone));
     this.link = new PictureLink(this.pipe, { gap: 0, packed });
   }
 
@@ -96,6 +96,14 @@ const levelAt = (events: readonly Event[], index: number) =>
 const same = (seen: Seen | undefined, picture: Uint8Array) =>
   expect(seen?.panel.equals(Buffer.from(picture))).toBe(true);
 
+function play(script: Script, paired = false): (Seen | undefined)[] {
+  const seen = wall.play(script, paired);
+  const events = eventsOf(seen);
+  const under = events.flatMap((event, index) => (event.kind === 'show' ? [levelAt(events, index)] : []));
+  expect(under.filter((level) => level !== 0 && level !== 256)).toEqual([]);
+  return seen;
+}
+
 function begun(server = new Server()) {
   const script = new Script()
     .open(0)
@@ -118,7 +126,7 @@ describe('the fade that the wall does itself', () => {
       .walk(2100)
       .look(2100);
     script.walk(2300).look(2300).walk(2700).look(2700);
-    const [before, dimming, rising, after] = wall.play(script, true);
+    const [before, dimming, rising, after] = play(script, true);
     same(before, first);
     expect(before?.veil).toBe(256);
     same(dimming, first);
@@ -150,7 +158,7 @@ describe('the fade that the wall does itself', () => {
       paired ? server.show(picture, { turn }) : (pictureMessage(undefined, picture) ?? Buffer.alloc(0));
     const script = new Script().open(0).bytes(0, page(first, 1)).look(1000);
     script.bytes(2000, page(second, 2)).look(2000).walk(2600).look(2600);
-    const [, changed, later] = wall.play(script, paired);
+    const [, changed, later] = play(script, paired);
     same(changed, second);
     const events = eventsOf([changed, later]);
     expect(veils(events)).toEqual([]);
@@ -166,7 +174,7 @@ describe('the fade that the wall does itself', () => {
       .walk(2700)
       .look(2700);
     script.bytes(3000, picture(third)).look(3000);
-    const [, faded, plain] = wall.play(script);
+    const [, faded, plain] = play(script);
     same(faded, second);
     onlyDarkShows(eventsOf([faded]), second);
     expect(faded?.veil).toBe(256);
@@ -181,7 +189,7 @@ describe('the fade that the wall does itself', () => {
       .open(0)
       .bytes(0, Buffer.concat([fadeMessage(0.45), picture]))
       .look(0);
-    const [, shown] = wall.play(script.walk(600).look(600));
+    const [, shown] = play(script.walk(600).look(600));
     same(shown, first);
     expect(shown?.veil).toBe(256);
   });
@@ -189,7 +197,7 @@ describe('the fade that the wall does itself', () => {
   it('keeps what comes while it dims, and shows the newest whole picture in the dark', () => {
     const { server, script } = begun();
     script.bytes(2000, server.show(second, fading(2))).bytes(2100, server.show(third, { turn: 2 }));
-    const [, after] = wall.play(script.walk(2700).look(2700), true);
+    const [, after] = play(script.walk(2700).look(2700), true);
     same(after, third);
     onlyDarkShows(eventsOf([after]), third);
   });
@@ -197,7 +205,7 @@ describe('the fade that the wall does itself', () => {
   it('takes two pictures that came in one piece with the word as one change', () => {
     const { server, script } = begun();
     const both = Buffer.concat([server.show(second, fading(2)), server.show(third, { turn: 2 })]);
-    const [, after] = wall.play(script.bytes(2000, both).walk(2700).look(2700), true);
+    const [, after] = play(script.bytes(2000, both).walk(2700).look(2700), true);
     same(after, third);
     onlyDarkShows(eventsOf([after]), third);
   });
@@ -208,7 +216,7 @@ describe('the fade that the wall does itself', () => {
     const next = server.show(third, { turn: 2 });
     script.bytes(2000, faded).bytes(2200, next.subarray(0, 700));
     script.walk(2500).look(2500).bytes(2600, next.subarray(700)).walk(3000).look(3000);
-    const [, waiting, after] = wall.play(script, true);
+    const [, waiting, after] = play(script, true);
     same(waiting, first);
     expect(waiting?.veil).toBe(0);
     expect(shows(eventsOf([waiting]))).toEqual([]);
@@ -226,7 +234,7 @@ describe('the fade that the wall does itself', () => {
     const next = server.show(third, { turn: 2 });
     script.bytes(2000, faded).bytes(2200, next.subarray(0, 700));
     script.walk(4200).look(4200).walk(4500).look(4500).bytes(5000, next.subarray(700)).look(5000);
-    const [, dark, back, late] = wall.play(script, true);
+    const [, dark, back, late] = play(script, true);
     expect(dark?.veil).toBe(0);
     same(back, first);
     expect(back?.veil).toBe(256);
@@ -235,6 +243,27 @@ describe('the fade that the wall does itself', () => {
     expect(rise[0]?.at).toBeGreaterThanOrEqual(2000 + half + 2000);
     same(late, third);
     expect(eventsOf([late])).toEqual([{ kind: 'show', value: sumOf(third), at: 5000 }]);
+  });
+
+  it('keeps a picture that ends while the old page comes back until the panel is bright', () => {
+    const { server, script } = begun(new Server(false));
+    const faded = server.show(second, fading(2));
+    const next = server.show(third, { turn: 2 });
+    const back = 2000 + half + 2000;
+    script.bytes(2000, faded).bytes(2200, next.subarray(0, 700));
+    script
+      .walk(back + 70)
+      .bytes(back + 70, next.subarray(700))
+      .look(back + 70);
+    const [, rising, after] = play(script.walk(back + half + 30).look(back + half + 30), true);
+    same(rising, first);
+    expect(rising?.veil).toBeGreaterThan(0);
+    expect(rising?.veil).toBeLessThan(256);
+    same(after, third);
+    const events = eventsOf([rising, after]);
+    expect(shows(events).map(({ value }) => value)).toEqual([sumOf(third)]);
+    expect(events.at(-2)).toMatchObject({ kind: 'veil', value: 256 });
+    expect(events.at(-1)?.kind).toBe('show');
   });
 
   it.each([
@@ -249,14 +278,15 @@ describe('the fade that the wall does itself', () => {
       .cut(at)
       .look(at)
       .look(at + 500);
-    const [, cut, later] = wall.play(script, true);
+    const [, cut, later] = play(script, true);
     const whole = at > 2000 + half ? first : second;
     same(cut, whole);
     same(later, whole);
     expect(cut?.veil).toBe(256);
     const events = eventsOf([cut]);
     expect(shows(events).map(({ value }) => value)).toEqual(at > 2000 + half ? [] : [sumOf(second)]);
-    expect(events.at(-1)).toEqual({ kind: 'veil', value: 256, at });
+    expect(veils(events).at(-1)).toEqual({ kind: 'veil', value: 256, at });
+    expect(events.at(-1)?.kind).toBe(at > 2000 + half ? 'veil' : 'show');
   });
 
   it('keeps the page it shows when a third picture breaks the stream, and is bright again', () => {
@@ -265,7 +295,7 @@ describe('the fade that the wall does itself', () => {
     const next = Buffer.from(server.show(third, { turn: 2 }));
     next.writeUInt8(next.readUInt8(next.length - 1) ^ 1, next.length - 1);
     script.bytes(2000, faded).bytes(2100, next).look(2100).look(2600);
-    const [, broken, later] = wall.play(script, true);
+    const [, broken, later] = play(script, true);
     same(broken, first);
     same(later, first);
     expect(broken).toMatchObject({ veil: 256, linked: false });
@@ -276,7 +306,7 @@ describe('the fade that the wall does itself', () => {
     const { server, script } = begun();
     const next = Buffer.from(server.show(second, fading(2)));
     next.writeUInt8(next.readUInt8(next.length - 1) ^ 1, next.length - 1);
-    const [, broken] = wall.play(script.bytes(2000, next).walk(2600).look(2600), true);
+    const [, broken] = play(script.bytes(2000, next).walk(2600).look(2600), true);
     same(broken, first);
     expect(eventsOf([broken])).toEqual([]);
     expect(broken?.linked).toBe(false);
@@ -289,9 +319,29 @@ describe('the fade that the wall does itself', () => {
       .bytes(2000, server.show(second, fading(2)))
       .walk(2100)
       .bytes(2100, server.tell(card));
-    const [, played, later] = wall.play(script.look(2100).walk(2700).look(2700), true);
+    const [, played, later] = play(script.look(2100).walk(2700).look(2700), true);
     expect(played).toMatchObject({ drawn: true, veil: 256 });
     expect(later).toMatchObject({ drawn: true, veil: 256 });
+    expect(veils(eventsOf([later]))).toEqual([]);
+    const events = eventsOf([played]);
+    expect(shows(events)).toHaveLength(1);
+    expect(events.at(-2)).toMatchObject({ kind: 'veil', value: 256 });
+    expect(events.at(-1)?.kind).toBe('show');
+  });
+
+  it('is bright for its own clock when a card comes in a fade and the wall does not know the time', () => {
+    const { server, script } = begun(new Server(true, false));
+    const card = cardMessage(clockCard({ until: start + 60_000 }));
+    script
+      .bytes(2000, server.show(second, fading(2)))
+      .walk(2100)
+      .bytes(2100, server.tell(card));
+    const [, away, later] = play(script.look(2100).walk(4700).look(4700), true);
+    expect(away).toMatchObject({ source: 'wall', veil: 256 });
+    expect(later).toMatchObject({ source: 'wall', veil: 256 });
+    const events = eventsOf([away]);
+    expect(events.at(-2)).toMatchObject({ kind: 'veil', value: 256 });
+    expect(events.at(-1)?.kind).toBe('show');
     expect(veils(eventsOf([later]))).toEqual([]);
   });
 
@@ -302,23 +352,58 @@ describe('the fade that the wall does itself', () => {
       .walk(2100)
       .pressLong(2100)
       .look(2100);
-    const [, setup] = wall.play(script, true);
+    const [, setup] = play(script, true);
     expect(setup).toMatchObject({ source: 'wall', veil: 256, light: 30 });
     const events = eventsOf([setup]);
     expect(shows(events).map(({ value }) => value)).not.toContain(sumOf(second));
     expect(events.at(-1)?.kind).toBe('show');
+    expect(veils(events).at(-1)?.value).toBe(256);
+    expect(
+      levelAt(
+        events,
+        events.findIndex(({ kind }) => kind === 'show'),
+      ),
+    ).toBe(256);
   });
 
-  it('starts no second fade while the first one comes up', () => {
+  it('starts no second fade while the first one comes up, and keeps the next picture until it is bright', () => {
     const { server, script } = begun();
     script.bytes(2000, server.show(second, fading(2))).walk(2300);
     script.bytes(2300, Buffer.concat([server.tell(fadeMessage(0.45)), server.show(third, { turn: 3 })]));
-    const [, rising, after] = wall.play(script.look(2300).walk(2700).look(2700), true);
-    same(rising, third);
+    const [, rising, after] = play(script.look(2300).walk(2700).look(2700), true);
+    same(rising, second);
     same(after, third);
-    const levels = veils(eventsOf([after])).map(({ value }) => value);
+    const events = eventsOf([after]);
+    const levels = veils(events).map(({ value }) => value);
     expect(levels).toEqual(levels.toSorted((one, two) => one - two));
     expect(after?.veil).toBe(256);
+    expect(shows(events)).toEqual([{ kind: 'show', value: sumOf(third), at: veils(events).at(-1)?.at }]);
+  });
+
+  it('changes the page at once when the word comes in the second after a fade, and fades again after it', () => {
+    const { server, script } = begun();
+    const ended = 2000 + 2 * half + 10;
+    script.bytes(2000, server.show(second, fading(2))).walk(ended);
+    script.bytes(ended, server.show(third, fading(3))).look(ended);
+    script.walk(ended + 990).bytes(ended + 990, server.show(first, fading(4)));
+    script.look(ended + 990).walk(ended + 1010);
+    script.bytes(ended + 1010, server.show(second, fading(5)));
+    const [, soon, still, again] = play(script.walk(ended + 1100).look(ended + 1100), true);
+    same(soon, third);
+    same(still, first);
+    expect(veils(eventsOf([soon, still])).filter(({ at }) => at > ended)).toEqual([]);
+    same(again, first);
+    expect(again?.veil).toBeLessThan(256);
+  });
+
+  it('tells the server of a press between two changes of page that follow each other', () => {
+    const { server, script } = begun();
+    script.bytes(2000, server.show(second, fading(2))).press(2030);
+    for (let turn = 3; turn < 12; turn += 1)
+      script.bytes(2000 + (turn - 2) * 460, server.show(turn % 2 ? third : second, fading(turn)));
+    const [before, pressed] = play(script.walk(2600).look(2600), true);
+    expect(before?.told).toBe(0);
+    expect(pressed?.told).toBe(1);
   });
 
   it('takes a new brightness in the middle of a fade without ending it', () => {
@@ -327,7 +412,7 @@ describe('the fade that the wall does itself', () => {
       .bytes(2000, server.show(second, fading(2)))
       .walk(2100)
       .bytes(2100, server.tell(lightMessage(40)));
-    const [before, dimming, after] = wall.play(script.look(2100).walk(2700).look(2700), true);
+    const [before, dimming, after] = play(script.look(2100).walk(2700).look(2700), true);
     expect(before?.light).toBe(70);
     expect(dimming?.light).toBe(40);
     expect(dimming?.veil).toBeLessThan(256);
@@ -343,7 +428,7 @@ describe('the fade that the wall does itself', () => {
       .look(2000 + half)
       .walk(2800)
       .look(2800);
-    const [before, dimming, after] = wall.play(script, true);
+    const [before, dimming, after] = play(script, true);
     expect(before?.fetched).toBe(0);
     expect(dimming?.fetched).toBe(0);
     expect(after?.fetched).toBe(1);
@@ -353,7 +438,7 @@ describe('the fade that the wall does itself', () => {
       .bytes(2050, calm.server.tell(filmMessage(snow)))
       .walk(2100)
       .look(2100);
-    expect(wall.play(calm.script, true)[1]?.fetched).toBe(1);
+    expect(play(calm.script, true)[1]?.fetched).toBe(1);
   });
 
   it('is bright for an update that comes in the middle of a fade', () => {
@@ -364,7 +449,7 @@ describe('the fade that the wall does itself', () => {
       .bytes(2000, Buffer.concat([fadeMessage(0.45), picture(second)]))
       .walk(2100)
       .bytes(2100, offer);
-    const [, updating] = wall.play(script.look(2100));
+    const [, updating] = play(script.look(2100));
     expect(updating?.veil).toBe(256);
     const events = eventsOf([updating]);
     const last = shows(events).at(-1);
@@ -390,7 +475,7 @@ describe('the fade that the wall does itself', () => {
       .look(2700)
       .walk(3200)
       .look(3200);
-    const [moving, dimming, after, later] = wall.play(script, true);
+    const [moving, dimming, after, later] = play(script, true);
     expect(shows(eventsOf([moving])).length).toBeGreaterThan(15);
     const held = shows(eventsOf([dimming])).at(-1);
     expect(held?.at ?? 2000).toBeLessThanOrEqual(2000);

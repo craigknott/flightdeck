@@ -60,24 +60,32 @@ inline const char* capsFor(bool keyed, Boot boot, bool shelves) {
 }
 
 constexpr int VEIL_OPEN = 256;
-constexpr uint32_t VEIL_HALF_MOST = 500, VEIL_DARK_MOST = 2000, VEIL_EVERY = 16;
+constexpr uint32_t VEIL_HALF_MOST = 500, VEIL_DARK_MOST = 2000, VEIL_EVERY = 16, VEIL_REST = 1000;
 
 struct Veil {
   enum Stage { CLEAR, OUT, DARK, IN };
   Stage stage = CLEAR;
   uint32_t since = 0, half = 0;
+  bool ended = false;
 
-  bool hides() const { return stage == OUT || stage == DARK; }
-  void start(uint32_t now, uint8_t hundredths) {
+  bool start(uint32_t now, uint8_t hundredths) {
+    if (stage != CLEAR || (ended && now - since < VEIL_REST)) return false;
     uint32_t ms = hundredths * 5u;
     half = ms > VEIL_HALF_MOST ? VEIL_HALF_MOST : ms;
     stage = OUT;
     since = now;
+    return true;
+  }
+  void end(uint32_t now) {
+    if (stage == CLEAR) return;
+    stage = CLEAR;
+    since = now;
+    ended = true;
   }
   bool step(uint32_t now, bool whole) {
     if (stage == OUT && now - since >= half) { stage = DARK; since = now; }
     if (stage == DARK && (whole || now - since >= VEIL_DARK_MOST)) { stage = IN; since = now; return whole; }
-    if (stage == IN && now - since >= half) stage = CLEAR;
+    if (stage == IN && now - since >= half) end(now);
     return false;
   }
   int level(uint32_t now) const {

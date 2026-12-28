@@ -947,6 +947,11 @@ describe('the word to fade to the next picture', () => {
     expect(fades([first, raw('V', [255]), second])).toEqual([0, 255]);
   });
 
+  it('takes back the word before it when it has another length than one byte, or no time in it', () => {
+    for (const body of [[], [45, 45], [0]])
+      expect(fades([first, fade, raw('V', body), second])).toEqual([0, 0]);
+  });
+
   it('is dropped by a card, before it and after it', () => {
     const card = cardMessage(clockCard());
     expect(fades([first, fade, card, second])).toEqual([0, 0]);
