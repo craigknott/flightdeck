@@ -10,7 +10,7 @@ import { FirmwareStore } from '../src/firmware.ts';
 import { WallHub } from '../src/hub.ts';
 import { startServer } from '../src/index.ts';
 import { createWallServer } from '../src/wall-server.ts';
-import { pictureBytes, pieceBytes, smallestPictureMessage } from '../src/wire.ts';
+import { pictureBytes, pieceBytes } from '../src/wire.ts';
 import { CrashDisk } from './support/crash-disk.ts';
 import { rawGet, SimWall } from './support/sim-wall.ts';
 
@@ -236,13 +236,11 @@ describe('a wall that keeps to one connection', () => {
   it('catches up with the newest picture after it was slow to read', async () => {
     const feed = await signIn();
     const resume = await fallBehind();
-    const newest = Buffer.alloc(pictureBytes, 0x33);
-    hub.show(newest);
+    const newest = Buffer.concat([Buffer.alloc(8, 0xff), randomBytes(pictureBytes)]);
+    hub.show(newest.subarray(8));
     resume();
-    await feed.until(() => feed.of('R').length === 1);
-    const message = smallestPictureMessage(randomBytes(pictureBytes), newest);
-    expect(feed.of('R')[0]?.equals(message?.subarray(3) ?? Buffer.alloc(0))).toBe(true);
-    expect(feed.of('F')).toHaveLength((hub.list()[0]?.pictures ?? 0) - 1);
+    await feed.until(() => feed.of('F').at(-1)?.equals(newest) === true);
+    expect(feed.of('F')).toHaveLength(hub.list()[0]?.pictures ?? 0);
     expect(feed.ended).toBe(false);
   }, 60_000);
 
@@ -300,22 +298,33 @@ describe('a wall that keeps to one connection', () => {
     }
   });
 
-  it('is told to forget its key as the last word, however slowly it reads and while it still talks', async () => {
-    let served: Socket | undefined;
-    server.on('upgrade', ({ socket }) => {
-      served = socket;
-    });
-    const feed = await signIn();
-    const resume = await fallBehind();
-    const report = wall.sign(`/alive?id=${id}&rssi=-72`);
-    const before = served?.bytesRead ?? 0;
-    access.removeWall(id);
-    wall.say(report);
-    await vi.waitUntil(() => (served?.bytesRead ?? 0) > before);
-    resume();
-    await feed.until(() => feed.ended);
-    expect(wall.unsealed(feed)).toEqual([{ kind: 'K', body: Buffer.alloc(0) }]);
-  }, 60_000);
+  it.each([
+    ['while it still talks', 0, false],
+    ['when it reads nothing for more than two seconds', 2300, false],
+    ['when it has closed its own side', 0, true],
+  ])(
+    'is told to forget its key as the last word, %s',
+    async (_when, waits, closes) => {
+      let served: Socket | undefined;
+      server.on('upgrade', ({ socket }) => {
+        served = socket;
+      });
+      const feed = await signIn();
+      const resume = await fallBehind();
+      const report = wall.sign(`/alive?id=${id}&rssi=-72`);
+      const before = served?.bytesRead ?? 0;
+      access.removeWall(id);
+      wall.say(report);
+      await vi.waitUntil(() => (served?.bytesRead ?? 0) > before);
+      if (closes) wall.end();
+      if (closes) await vi.waitUntil(() => served?.readableEnded === true);
+      await new Promise((resolve) => setTimeout(resolve, waits));
+      resume();
+      await feed.until(() => feed.ended);
+      expect(wall.unsealed(feed)).toEqual([{ kind: 'K', body: Buffer.alloc(0) }]);
+    },
+    60_000,
+  );
 
   it('is not let in while the server stops', async () => {
     const target = await wall.target(caps);
@@ -330,6 +339,18 @@ describe('a wall that keeps to one connection', () => {
     expect(connects).not.toHaveBeenCalled();
     await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve));
   });
+
+  it('does not keep the server from stopping while it is slow to read its last word', async () => {
+    await signIn();
+    await fallBehind();
+    access.removeWall(id);
+    const began = performance.now();
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    server.closeAllConnections();
+    await closed;
+    expect(performance.now() - began).toBeLessThan(2000);
+    await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve));
+  }, 60_000);
 
   it('does not keep the server from stopping', async () => {
     const dataDir = join(folder, 'data');

@@ -6,6 +6,7 @@ import {
   STATUS_CODES,
 } from 'node:http';
 import type { Socket } from 'node:net';
+import type { Duplex } from 'node:stream';
 import { wallId } from './access.ts';
 import type { FirmwareStore } from './firmware.ts';
 import {
@@ -33,6 +34,7 @@ interface Answer {
 export const wallUpgrade = 'flightdeck-wall';
 const lineMost = 512;
 const lingerMs = 2000;
+const lastWordMs = 15_000;
 const ok: Answer = { status: 200, text: 'ok' };
 const badRequest: Answer = { status: 400, text: 'bad request' };
 const badId: Answer = { status: 400, text: 'invalid wall id' };
@@ -182,7 +184,7 @@ function handleStream(req: IncomingMessage, res: ServerResponse, hub: WallHub, t
     finish: () => {
       if (res.destroyed) return;
       res.end();
-      setTimeout(() => res.destroy(), lingerMs).unref();
+      setTimeout(() => res.destroy(), lastWordMs).unref();
     },
   };
 
@@ -299,7 +301,9 @@ function handleUpgrade(
     }
   };
   socket.on('data', (chunk: Buffer) => guarded(() => take(chunk.toString('latin1'))));
-  socket.on('end', () => socket.destroy());
+  socket.on('end', () => {
+    if (!isEnding) socket.destroy();
+  });
 
   const open = () => {
     if (!server.listening) socket.destroy();
@@ -328,7 +332,7 @@ function handleUpgrade(
       finish: () => {
         isEnding = true;
         socket.end();
-        setTimeout(() => socket.destroy(), lingerMs).unref();
+        setTimeout(() => socket.destroy(), lastWordMs).unref();
       },
     });
     if (!made) {
@@ -357,7 +361,15 @@ export function createWallServer(options: WallServerOptions): Server {
       }
     },
   );
+  const upgraded = new Set<Duplex>();
+  const closeOthers = server.closeAllConnections.bind(server);
+  server.closeAllConnections = () => {
+    closeOthers();
+    for (const socket of upgraded) socket.destroy();
+  };
   server.on('upgrade', (req, socket, head) => {
+    upgraded.add(socket);
+    socket.on('close', () => upgraded.delete(socket));
     socket.on('error', () => socket.destroy());
     try {
       handleUpgrade(req, head, server, options);
