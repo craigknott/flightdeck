@@ -271,6 +271,7 @@ export default definePlugin({
 
     const incidentScreen = wall.screen<ServiceState>('incident', {
       name: 'Active incident',
+      still: true,
       summary: 'Detailed card for any degraded or down service.',
       seconds: 12,
       samples: [

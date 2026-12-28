@@ -106,6 +106,36 @@ describe('auditPlugin', () => {
     expect(found(plugin('\u91d1\u66dc\u65e5'))).toMatch(/screen main, sample "Example": .*card.*weekday/);
   });
 
+  it('finds a page that says it stands still and does not', () => {
+    const marked = (
+      still: boolean | { after: number },
+      render: (canvas: Canvas, t: number, now: Date) => void,
+    ) =>
+      sound({
+        setup: (wall) => {
+          wall.screen('main', {
+            name: 'Main',
+            still,
+            samples: [{ name: 'Example', data: {} }],
+            items: () => [],
+            render: (canvas, { t, now }) => render(canvas, t, now),
+          });
+        },
+      });
+    const slides = (canvas: Canvas, t: number) => canvas.text('A fine picture', 4 + Math.min(8, t * 8), 20);
+    expect(found(marked(true, fine))).toBe('');
+    expect(found(marked({ after: 1 }, slides))).toBe('');
+    expect(found(marked(true, slides))).toMatch(/says that it stands still after 0 s, but its picture moves/);
+    expect(found(marked({ after: 0.5 }, slides))).toMatch(/stands still after 0.5 s, but its picture moves/);
+    expect(found(marked({ after: 10 }, fine))).toMatch(/"still" needs a time from 0 to under 10 s/);
+    expect(found(marked({ after: -1 }, fine))).toMatch(/"still" needs a time/);
+    const minutes = (canvas: Canvas, _t: number, now: Date) =>
+      canvas.text(`${now.getUTCMinutes()} min`, 4, 20);
+    const ticks = (canvas: Canvas, _t: number, now: Date) => canvas.text(`${now.getUTCSeconds()} s`, 4, 20);
+    expect(found(marked(true, minutes))).toBe('');
+    expect(found(marked(true, ticks))).toMatch(/stands still, but changes 60 times in a minute/);
+  });
+
   it('finds a drawing that is not the same twice', () => {
     let calls = 0;
     expect(

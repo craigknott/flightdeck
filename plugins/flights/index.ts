@@ -149,6 +149,7 @@ export default definePlugin({
 
     wall.screen<Day>('today', {
       name: 'Sky today',
+      still: true,
       summary: 'Daily aircraft counts and records.',
       samples: daySamples,
       items: () => {

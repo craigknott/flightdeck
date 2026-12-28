@@ -110,6 +110,7 @@ export default definePlugin({
 
     wall.screen<DatadogSummary>('summary', {
       name: 'Monitor health',
+      still: true,
       summary: 'Stacked monitor state bar and top alerting previews.',
       seconds: 12,
       samples: [
@@ -212,6 +213,7 @@ export default definePlugin({
 
     const monitorScreen = wall.screen<DatadogMonitor>('monitor', {
       name: 'Monitor alert',
+      still: true,
       summary: 'Spotlight card for each top firing Datadog monitor.',
       seconds: 10,
       samples: [

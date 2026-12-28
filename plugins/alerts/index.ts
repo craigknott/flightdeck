@@ -350,6 +350,7 @@ export default definePlugin({
 
     const spotlightScreen = wall.screen<AlertItem>('spotlight', {
       name: 'Alert spotlight',
+      still: true,
       summary: 'High-contrast card for active alerts and wall interrupts.',
       seconds: 12,
       samples: [

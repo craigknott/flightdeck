@@ -220,6 +220,7 @@ export default definePlugin({
 
     wall.screen<Happening>('events', {
       name: 'On this day',
+      still: { after: 1 },
       summary: 'What happened on this date, with the number of years since then.',
       seconds: 12,
       samples: [
@@ -240,6 +241,7 @@ export default definePlugin({
 
     wall.screen<Birth>('births', {
       name: 'Born on this day',
+      still: { after: 1 },
       summary: 'People born on this date a round number of years ago.',
       seconds: 10,
       samples: [
@@ -258,6 +260,7 @@ export default definePlugin({
 
     wall.screen<Holiday>('holidays', {
       name: 'Holidays today',
+      still: { after: 1 },
       summary: 'Holidays and observances of today, yours first.',
       seconds: 8,
       samples: [

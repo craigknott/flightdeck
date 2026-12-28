@@ -163,6 +163,7 @@ export default definePlugin({
 
     const incidentScreen = wall.screen<SignalFxIncident>('incident', {
       name: 'Incident detail',
+      still: true,
       summary: 'Spotlight card for each top active detector incident.',
       seconds: 10,
       samples: [

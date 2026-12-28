@@ -210,6 +210,7 @@ export default definePlugin({
 
     wall.screen<JiraBoard>('board', {
       name: 'Tickets in progress',
+      still: true,
       summary: 'Active Jira issues matching your project, assignee, and JQL filters.',
       seconds: 12,
       samples: [
@@ -252,6 +253,7 @@ export default definePlugin({
 
     const ticketScreen = wall.screen<JiraIssue>('ticket', {
       name: 'Active ticket',
+      still: true,
       summary: 'Spotlight card for each top Jira ticket.',
       seconds: 10,
       samples: [
@@ -265,6 +267,7 @@ export default definePlugin({
 
     wall.screen<JiraSprint>('sprint', {
       name: 'Active sprint',
+      still: true,
       summary: 'Active Agile board sprint completion bar and status breakdown.',
       seconds: 12,
       samples: [

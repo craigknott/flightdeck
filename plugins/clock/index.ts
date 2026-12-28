@@ -156,6 +156,7 @@ export default definePlugin({
 
     wall.screen<readonly Zone[]>('world', {
       name: 'World clocks',
+      still: true,
       summary: 'The time in up to eight cities, four at a time.',
       samples: [
         { name: 'Three cities', data: config.parse({}).zones, now: evening },

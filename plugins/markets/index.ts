@@ -169,6 +169,7 @@ export default definePlugin({
 
     wall.screen<Listing>('list', {
       name: 'All symbols',
+      still: true,
       summary: 'Four symbols on a page, and whether the market is open.',
       seconds: 10,
       samples: [

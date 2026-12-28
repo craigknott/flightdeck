@@ -202,6 +202,7 @@ export class Engine extends EventEmitter<EngineEvents> {
   private active: ReadonlySet<string> | undefined;
   private rulesAt = 0;
   private audience: Audience = { pictures: true, cards: false };
+  private drawn: Bitmap | undefined;
   private last: Uint8Array | undefined;
   private lastCard: string | undefined;
   private lastPage: PlainPage | undefined;
@@ -520,6 +521,8 @@ export class Engine extends EventEmitter<EngineEvents> {
       this.emit('page', page);
     }
     if (!picture) return undefined;
+    if (this.last && picture === this.drawn) return this.last;
+    this.drawn = picture;
     const frame = toRgb565(picture);
     if (!this.last || Buffer.compare(this.last, frame) !== 0) {
       this.last = frame;

@@ -545,6 +545,98 @@ describe('secrets', () => {
   });
 });
 
+describe('pages that stand still', () => {
+  function still(mark: boolean | { after: number } | undefined, data: { value: unknown } = { value: 'a' }) {
+    const calls = { render: 0 };
+    const plugin = makePlugin('calm', (wall) => {
+      const word = wordScreen(() => [{ id: 'same', data: data.value }]);
+      wall.screen('word', {
+        ...word,
+        ...(mark === undefined ? {} : { still: mark }),
+        render: (canvas, scene) => {
+          calls.render += 1;
+          canvas.text(JSON.stringify(scene.data) ?? 'none', 2, 2, { font: 'md', color: 'white' });
+        },
+      });
+    });
+    const built = build([plugin], {
+      plugins: on('calm'),
+      playlist: [entry('calm/word', { seconds: 300 })],
+      display: { theme: 'none' },
+    });
+    const run = (from: number, to: number) => {
+      let last: Uint8Array = new Uint8Array();
+      for (let frame = Math.round(from * 12); frame < Math.round(to * 12); frame += 1)
+        last = built.at(frame / 12);
+      return asText(last);
+    };
+    return { ...built, calls, run, data };
+  }
+
+  it('are drawn once, and again when the minute changes', () => {
+    const { calls, run } = still(true);
+    run(0, 59.9);
+    expect(calls.render).toBe(1);
+    run(60, 119.9);
+    expect(calls.render).toBe(2);
+  });
+
+  it('are drawn all the time when the page does not say that it stands still', () => {
+    const { calls, run } = still(undefined);
+    run(0, 10);
+    expect(calls.render).toBe(120);
+  });
+
+  it('are drawn while they come in, and then no more', () => {
+    const { calls, run } = still({ after: 1 });
+    run(0, 1);
+    expect(calls.render).toBe(12);
+    run(1, 30);
+    expect(calls.render).toBe(13);
+  });
+
+  it('show new data within a second, also when the plugin changed it in place', () => {
+    const list = ['old'];
+    const { calls, run, data } = still(true, { value: list });
+    const before = run(0, 5);
+    list[0] = 'new';
+    const changed = run(5, 6.1);
+    expect(changed).not.toBe(before);
+    expect(calls.render).toBe(2);
+    data.value = ['other'];
+    expect(run(6.1, 7.2)).not.toBe(changed);
+    expect(calls.render).toBe(3);
+    data.value = ['other'];
+    run(7.2, 20);
+    expect(calls.render).toBe(3);
+  });
+
+  it('are drawn all the time when their data cannot be copied', () => {
+    const { calls, run } = still(true, { value: { say: () => 'hello' } });
+    run(0, 2);
+    expect(calls.render).toBe(24);
+  });
+
+  it('are drawn again after a change of settings', () => {
+    const { engine, calls, run } = still(true);
+    run(0, 2);
+    engine.configure(
+      configurationOf({
+        plugins: on('calm'),
+        playlist: [entry('calm/word', { seconds: 300 })],
+        display: { theme: 'none', clock: false },
+      }),
+    );
+    run(2, 4);
+    expect(calls.render).toBe(2);
+  });
+
+  it('look the same as a page that is drawn every time', () => {
+    const [calm, busy] = [still(true), still(undefined)];
+    for (const end of [0.5, 30, 61, 90]) expect(calm.run(0, end)).toBe(busy.run(0, end));
+  });
+});
+
 describe('pages that the wall draws itself', () => {
   const cardsOnly = { pictures: false, cards: true };
   const pictures = { pictures: true, cards: false };

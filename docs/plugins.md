@@ -198,6 +198,12 @@ games.alert(game, { id: game.id, seconds: 20, cooldown: '10m' });
 - **`samples`** are the previews in the dashboard and the pictures that tests draw. Give at least two: a normal one and
   the worst one, with long names, large numbers, and missing parts. Use invented people and public places.
 - **`background: 'none'`** keeps themes away from pages that fill the whole wall, such as photos.
+- **`still: true`** says that the page does not move: its picture follows only from `data`, the theme, and the time to
+  the minute. The server then draws it when it comes up, when its `data` changes, and when the minute changes. A text
+  such as "5 min ago" can be up to a minute behind. Use `still: { after: 1 }` for a page that only comes in during its
+  first second. Leave it out when the page uses `t` later than that, shows seconds, scrolls a text, or draws from
+  anything but `data`. `pnpm check:plugin` draws every sample of such a page over its whole time and through a minute,
+  and says when it moves.
 - **`card()`** is optional, and only for a page that looks like the clock or the weather now. It returns values that the
   wall draws itself, or `undefined` to stream the page. `render()` still draws the previews, and the page on walls that
   do not know cards. Text must be plain ASCII of at most 24 characters. `until` is the moment from which the values are

@@ -305,6 +305,7 @@ export default definePlugin({
 
     wall.screen<BoardPage>('board', {
       name: 'Who is home',
+      still: true,
       summary: 'Home and away status for everyone in the house.',
       samples: [
         {
@@ -402,6 +403,7 @@ export default definePlugin({
 
     const eventScreen = wall.screen<EventCard>('event', {
       name: 'Arrival and departure',
+      still: true,
       summary: 'Shown when someone arrives home or leaves.',
       samples: [
         {
