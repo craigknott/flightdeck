@@ -196,6 +196,7 @@ export default definePlugin({
     else if (problem !== undefined) wall.needs(problem);
 
     const results = new Map<string, ServiceState>();
+    const lastConfirmedRank = new Map<string, number>();
     const lifetime = Math.max(15, minutes * 4) * minute;
     let checkedOnce = false;
 
@@ -339,7 +340,12 @@ export default definePlugin({
             results.set(target.id, next);
             successes += 1;
             const previousRank =
-              previous && previous.indicator !== 'unknown' ? severityRank[previous.indicator] : undefined;
+              previous && previous.indicator !== 'unknown'
+                ? severityRank[previous.indicator]
+                : lastConfirmedRank.get(target.id);
+            if (next.indicator !== 'unknown') {
+              lastConfirmedRank.set(target.id, severityRank[next.indicator]);
+            }
             const worsened =
               previousRank !== undefined &&
               isConfirmedDegraded(next.indicator) &&

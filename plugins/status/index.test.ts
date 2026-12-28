@@ -249,5 +249,20 @@ describe('status plugin', () => {
         { signal: controller.signal },
       ),
     ).rejects.toThrow(/took longer than 30 s/i);
+
+    const maintHost = hostPlugin(statusPlugin, {
+      config: {
+        services: [{ name: 'Maint', kind: 'statuspage', url: 'https://maint.example.com' }],
+      },
+      now: '2026-12-25T18:00:00Z',
+      answer: () => ({
+        page: { name: 'Maint' },
+        status: { indicator: 'maintenance', description: 'Scheduled maintenance' },
+        incidents: [{ id: 'm1', name: 'DB upgrade', impact: 'custom_unknown_impact', status: 'in_progress' }],
+      }),
+    });
+    await maintHost.run('check');
+    expect(maintHost.signal('worst-status')).toBe('maintenance');
+    expect(maintHost.items('incident')).toHaveLength(1);
   });
 });

@@ -305,6 +305,7 @@ export default definePlugin({
 
     wall.job('sync', { every: '2m', whileOff: wakeOnP1 }, async () => {
       const before = kept?.value;
+      const beforeRead = kept?.read ?? 0;
       const result = await client.alerts(query, minPriority);
       let onCall: OpsOnCall | undefined;
       if (scheduleId.trim() !== '') {
@@ -327,6 +328,10 @@ export default definePlugin({
         if (alert.priority !== 'P1' && alert.priority !== 'P2') continue;
         const prev = beforeById.get(alert.id);
         const escalated = prev !== undefined && priorityRank[alert.priority] < priorityRank[prev.priority];
+        if (!prev && before.truncated) {
+          const createdMs = Date.parse(alert.createdAt);
+          if (!Number.isFinite(createdMs) || createdMs < beforeRead - 5 * minute) continue;
+        }
         if (!prev || escalated) {
           spotlightScreen.alert(alert, {
             id: `jsm-ops-${alert.id}-${alert.priority}`,

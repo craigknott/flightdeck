@@ -140,16 +140,30 @@ export function drawSpotlight(canvas: Canvas, { data, format, now, theme }: Scen
 }
 
 export function drawOnCall(canvas: Canvas, { data, format, now, theme }: Scene<OnCallBoard>): void {
-  const aside =
-    data.pages > 1
+  const emptyPartial = data.entries.length === 0 && data.truncated;
+  const aside = emptyPartial
+    ? 'PARTIAL'
+    : data.pages > 1
       ? `${data.page + 1}/${data.pages}${data.truncated ? '+' : ''}`
       : `${data.entries.length}${data.truncated ? '+' : ''} ACTIVE`;
   header(canvas, {
     title: 'ON CALL',
     icon: 'person',
-    color: pdGreen,
+    color: emptyPartial ? ackAmber : pdGreen,
     aside: fitAside(aside, 'ON CALL'),
+    asideColor: emptyPartial ? ackAmber : pdGreen,
   });
+
+  if (emptyPartial) {
+    canvas.text('On-call scan capped', 64, 28, { font: 'md', color: ackAmber, align: 'center', max: 122 });
+    canvas.text('Narrow schedule IDs', 64, 43, {
+      font: 'thin',
+      color: theme.soft,
+      align: 'center',
+      max: 122,
+    });
+    return;
+  }
 
   data.entries.slice(0, 4).forEach((entry, row) => {
     const y = 14 + row * 12;

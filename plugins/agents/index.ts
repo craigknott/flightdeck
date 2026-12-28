@@ -587,7 +587,14 @@ export default definePlugin({
           subagentIds = [];
         } else if (event === 'stop') {
           const outcome = payload.status.trim().toLowerCase();
-          if (outcome === 'error' || outcome === 'failed') {
+          const isError = outcome === 'error' || outcome === 'failed';
+          if (!existing && !isError) {
+            return { id, status: 'ignored', subagents: 0 };
+          }
+          if (alreadyClosed && !isError) {
+            return { id, status: existing.status, subagents: 0 };
+          }
+          if (isError) {
             status = 'failed';
             step = 'Failed';
             alertMessage = 'Agent stopped with an error';

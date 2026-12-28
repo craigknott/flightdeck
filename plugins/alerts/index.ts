@@ -87,6 +87,7 @@ const alertmanagerEntry = z.object({
 const minute = 60_000;
 const hour = 60 * minute;
 const undatedRetryWindowMs = 2 * minute;
+const splunkRecurrenceMs = 30 * minute;
 const maxStored = 30;
 const severityRank: Record<AlertSeverity, number> = { critical: 0, high: 1, warning: 2, info: 3 };
 const stateRank: Record<AlertState, number> = { firing: 0, acked: 1, resolved: 2 };
@@ -374,6 +375,7 @@ export default definePlugin({
         readonly state: AlertState;
         readonly startedAt: number | null;
         readonly forceFire?: boolean;
+        readonly recurAfterMs?: number;
       }[],
       upstreamTruncated = 0,
     ) => {
@@ -381,6 +383,7 @@ export default definePlugin({
       const existingVisible = readVisible();
       const initialStateById = new Map(existingVisible.map((entry) => [entry.id, entry.state]));
       const initialSeverityById = new Map(existingVisible.map((entry) => [entry.id, entry.severity]));
+      const initialUpdatedById = new Map(existingVisible.map((entry) => [entry.id, entry.updatedAt]));
       const map = new Map(existingVisible.map((entry) => [entry.id, entry]));
       const tombstones = new Map(readTombstones().map((entry) => [entry.id, entry]));
       const newlyFiring = new Map<string, StoredAlert>();
@@ -422,10 +425,19 @@ export default definePlugin({
           }
         }
 
+        const quietRecurrence =
+          prev !== undefined &&
+          !hasStart &&
+          next.state === 'firing' &&
+          next.recurAfterMs !== undefined &&
+          now - prev.updatedAt >= next.recurAfterMs;
+
         let effectiveState: AlertState = next.state;
         let nextStartedAt: number;
         if (prev?.state === 'acked' && next.state === 'firing' && !next.forceFire) {
-          if (!hasStart || incomingStart <= prev.startedAt) {
+          if (quietRecurrence) {
+            nextStartedAt = incomingStart;
+          } else if (!hasStart || incomingStart <= prev.startedAt) {
             effectiveState = 'acked';
             nextStartedAt = prev.startedAt;
           } else {
@@ -433,11 +445,24 @@ export default definePlugin({
           }
         } else if (prev?.state === 'resolved' && next.state !== 'resolved') {
           nextStartedAt = incomingStart;
+        } else if (quietRecurrence) {
+          nextStartedAt = incomingStart;
         } else if (hasStart) {
           const floor = Math.max(prev?.startedAt ?? 0, tombstone?.startedAt ?? 0);
           nextStartedAt = Math.max(floor, incomingStart);
         } else {
           nextStartedAt = prev ? prev.startedAt : incomingStart;
+        }
+
+        let resolvedAt: number | null = null;
+        if (effectiveState === 'resolved') {
+          if (prev?.state === 'resolved') {
+            resolvedAt = nextStartedAt > prev.startedAt ? now : (prev.resolvedAt ?? now);
+          } else if (!prev && tombstone) {
+            resolvedAt = nextStartedAt > tombstone.startedAt ? now : tombstone.resolvedAt;
+          } else {
+            resolvedAt = now;
+          }
         }
 
         const record: StoredAlert = {
@@ -450,27 +475,39 @@ export default definePlugin({
           state: effectiveState,
           startedAt: nextStartedAt,
           updatedAt: now,
-          resolvedAt: effectiveState === 'resolved' ? (prev?.resolvedAt ?? now) : null,
+          resolvedAt,
         };
         map.set(record.id, record);
 
         if (record.state === 'resolved') {
           const existingTomb = tombstones.get(record.id);
+          const nextTombStart = Math.max(existingTomb?.startedAt ?? 0, record.startedAt);
+          const nextTombResolved =
+            existingTomb && nextTombStart <= existingTomb.startedAt
+              ? existingTomb.resolvedAt
+              : (record.resolvedAt ?? now);
           tombstones.set(record.id, {
             id: record.id,
-            startedAt: Math.max(existingTomb?.startedAt ?? 0, record.startedAt),
-            resolvedAt: record.resolvedAt ?? now,
+            startedAt: nextTombStart,
+            resolvedAt: nextTombResolved,
           });
           newlyFiring.delete(record.id);
         } else {
           tombstones.delete(record.id);
           const wasFiringBefore = initialStateById.get(record.id) === 'firing';
           const prevSev = initialSeverityById.get(record.id);
+          const prevUpdated = initialUpdatedById.get(record.id);
           const escalated =
             wasFiringBefore && prevSev !== undefined && severityRank[record.severity] < severityRank[prevSev];
+          const recurred =
+            wasFiringBefore &&
+            !hasStart &&
+            next.recurAfterMs !== undefined &&
+            prevUpdated !== undefined &&
+            now - prevUpdated >= next.recurAfterMs;
           if (
             record.state === 'firing' &&
-            (!wasFiringBefore || escalated) &&
+            (!wasFiringBefore || escalated || recurred) &&
             (record.severity === 'critical' || record.severity === 'high')
           ) {
             newlyFiring.set(record.id, record);
@@ -549,7 +586,7 @@ export default definePlugin({
       }),
       hook: {
         guide:
-          'Point Alertmanager, Grafana Alerting, Splunk Enterprise webhooks (enable URL ?token= on the hook token for Splunk), or custom scripts here. Raw Splunk result rows and internal URLs are discarded.',
+          'Point Alertmanager, Grafana Alerting, Splunk Enterprise webhooks (enable URL ?token= on the hook token for Splunk), or custom scripts here. Raw Splunk result rows and internal URLs are discarded. Undated retries arriving within 2 minutes of a resolve are deduplicated; include startsAt for rapid flapping.',
         example: {
           status: 'firing',
           alerts: [
@@ -573,6 +610,7 @@ export default definePlugin({
           readonly severity: AlertSeverity;
           readonly state: AlertState;
           readonly startedAt: number | null;
+          readonly recurAfterMs?: number;
         }[] = [];
 
         const topSource = textValue(payload.source);
@@ -619,7 +657,9 @@ export default definePlugin({
           }
         } else if (topSearchName !== '' || topSid !== '') {
           const title = topSearchName || 'Splunk alert';
-          const id = slug(topId || topSearchName || topSid || title) || `splunk-${now}`;
+          const scopedName =
+            topSearchName !== '' ? (topApp !== '' ? `${topApp}-${topSearchName}` : topSearchName) : '';
+          const id = slug(topId || scopedName || topSid || title) || `splunk-${now}`;
           batch.push({
             id,
             title,
@@ -629,6 +669,7 @@ export default definePlugin({
             severity: normalizeSeverity(topSeverity, 'high'),
             state: normalizeState(topStatus || 'firing'),
             startedAt: parseTimestamp(payload.startsAt),
+            recurAfterMs: splunkRecurrenceMs,
           });
         } else if (topTitle !== '' || topId !== '') {
           const id = slug(topId || `${topSource || 'alert'}-${topTitle}`) || `alert-${now}`;

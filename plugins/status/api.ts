@@ -153,13 +153,24 @@ export async function checkService(
         cause instanceof Error && 'status' in cause && typeof cause.status === 'number'
           ? cause.status
           : undefined;
+      const prev = options?.previous;
+      if (status === 429) {
+        return unknownState(target, 'HTTP 429', nowMs);
+      }
+      if (
+        status === undefined &&
+        prev?.kind === 'http' &&
+        prev.indicator === 'unknown' &&
+        prev.summary === 'HTTP 429'
+      ) {
+        return unknownState(target, 'Rate limited', nowMs);
+      }
       const reason =
         status !== undefined
           ? `Endpoint returned HTTP ${status}`
           : cause instanceof Error
             ? cause.message
             : 'Service could not be reached';
-      const prev = options?.previous;
       const incidentSince =
         prev?.kind === 'http' && isConfirmedDegraded(prev.indicator) && prev.incidentSince !== ''
           ? prev.incidentSince
@@ -198,12 +209,23 @@ export async function checkService(
   let indicator: Indicator = normalizeIndicator(data.status.indicator);
   for (const inc of openIncidents) {
     const incInd = normalizeIndicator(inc.impact);
-    if (severityRank[incInd] > severityRank[indicator]) indicator = incInd;
+    if (isConfirmedDegraded(incInd)) {
+      if (!isConfirmedDegraded(indicator) || severityRank[incInd] > severityRank[indicator]) {
+        indicator = incInd;
+      }
+    } else if (incInd === 'unknown' && indicator === 'none') {
+      indicator = 'unknown';
+    }
   }
   if ((indicator === 'none' || indicator === 'unknown') && degradedComponents.length > 0) {
     for (const comp of degradedComponents) {
       const compInd = componentIndicator(comp.status ?? '');
-      if (severityRank[compInd] > severityRank[indicator]) indicator = compInd;
+      if (
+        isConfirmedDegraded(compInd) &&
+        (!isConfirmedDegraded(indicator) || severityRank[compInd] > severityRank[indicator])
+      ) {
+        indicator = compInd;
+      }
     }
   }
 

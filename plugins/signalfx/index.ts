@@ -218,6 +218,7 @@ export default definePlugin({
 
     wall.job('sync', { every: '2m' }, async () => {
       const before = kept?.value;
+      const beforeRead = kept?.read ?? 0;
       const next = await client.incidents({ minSeverity, filter });
       kept = { value: next, read: wall.now().getTime() };
       publish();
@@ -228,6 +229,9 @@ export default definePlugin({
         if (severityRank[incident.severity] > severityRank.Major) continue;
         const prev = beforeById.get(incident.id);
         const escalated = prev !== undefined && severityRank[incident.severity] < severityRank[prev.severity];
+        if (!prev && before.truncated) {
+          if (incident.timestamp === null || incident.timestamp < beforeRead - 5 * minute) continue;
+        }
         if (!prev || escalated) {
           incidentScreen.alert(incident, {
             id: `sfx-${incident.id}-${incident.severity}`,

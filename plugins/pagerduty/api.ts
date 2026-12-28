@@ -225,7 +225,14 @@ export class PagerDutyClient {
       url.searchParams.set('offset', String(offset));
       for (const id of scheduleIds) url.searchParams.append('schedule_ids[]', id);
 
-      const response = await this.ask(url, onCallsAnswer);
+      let response: z.output<typeof onCallsAnswer>;
+      try {
+        response = await this.ask(url, onCallsAnswer);
+      } catch (cause) {
+        if (page === 0) throw cause;
+        truncated = true;
+        break;
+      }
       for (const entry of response.oncalls) {
         const userName = entry.user?.summary?.trim() || entry.user?.name?.trim() || '';
         if (userName === '') continue;

@@ -405,12 +405,20 @@ export default definePlugin({
         example: { state: 'toggle' },
       },
       run: ({ state }) => {
-        settle(false);
+        const before = readSession();
+        const now = wall.now().getTime();
+        const justFinished =
+          before !== undefined &&
+          before.state === 'running' &&
+          before.totalMs > 0 &&
+          before.endsAt !== null &&
+          now >= before.endsAt;
+        settle(true);
+        if (justFinished) throw new Error('This timer has already finished.');
         const session = readSession();
         if (!session || session.state === 'done') throw new Error('There is no active timer to pause.');
         if (session.totalMs === 0)
           throw new Error('An untimed On Air sign cannot be paused. Stop it instead.');
-        const now = wall.now().getTime();
         if (session.state === 'running' && remainingOf(session, now) === 0) {
           throw new Error('This timer has already finished.');
         }

@@ -254,7 +254,11 @@ export default definePlugin({
       items: () => {
         const snap = current();
         const entries = snap?.onCalls ?? [];
-        if (entries.length === 0) return [];
+        if (entries.length === 0) {
+          return snap?.onCallsTruncated
+            ? [{ id: 'oncall-partial', data: { entries: [], truncated: true, page: 0, pages: 1 } }]
+            : [];
+        }
         const pages = Math.ceil(entries.length / 4);
         return Array.from({ length: pages }, (_, page) => ({
           id: `oncall-${page + 1}`,
@@ -337,12 +341,13 @@ export default definePlugin({
       publish();
 
       if (!announce || !before) return;
+      const beforeAllIds = new Set(before.incidents.map(({ id }) => id));
       const seenTriggered = new Set(
         before.incidents.filter((item) => item.status === 'triggered').map(({ id }) => id),
       );
       for (const incident of result.incidents) {
         if (incident.status !== 'triggered' || seenTriggered.has(incident.id)) continue;
-        if (before.truncated) {
+        if (before.truncated && !beforeAllIds.has(incident.id)) {
           const createdMs = Date.parse(incident.createdAt);
           if (!Number.isFinite(createdMs) || createdMs < beforeRead - 5 * minute) continue;
         }

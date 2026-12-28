@@ -577,12 +577,113 @@ describe('alerts plugin', () => {
 
     await host.act('ingest', { sid: 'run-1', search_name: 'Checkout Errors', app: 'payments' }, 'hook');
     await host.act('ingest', { sid: 'run-2', search_name: 'Checkout Errors', app: 'payments' }, 'hook');
+    await host.act('ingest', { sid: 'run-3', search_name: 'Checkout Errors', app: 'warehouse' }, 'hook');
     const stored = host.store.read('alerts', 'alerts') as readonly { id: string }[];
-    expect(stored.filter(({ id }) => id === 'checkout-errors')).toHaveLength(1);
+    expect(stored.filter(({ id }) => id === 'payments-checkout-errors')).toHaveLength(1);
+    expect(stored.filter(({ id }) => id === 'warehouse-checkout-errors')).toHaveLength(1);
+
+    const beforeSplunkRecur = host.alerts.length;
+    host.setNow('2026-12-25T21:00:00Z');
+    await host.act('ingest', { sid: 'run-4', search_name: 'Checkout Errors', app: 'payments' }, 'hook');
+    expect(host.alerts).toHaveLength(beforeSplunkRecur + 1);
 
     await host.act('clear', { id: 'esc-1', onlyResolved: true });
     expect(
       (host.store.read('alerts', 'alerts') as readonly { id: string }[]).some(({ id }) => id === 'esc-1'),
     ).toBe(true);
+  });
+
+  it('resets the undated retry window for a newer resolved occurrence without extending it on resolution replays', async () => {
+    const visibleHost = hostPlugin(alerts, {
+      config: { keepResolvedMinutes: 10 },
+      now: '2026-12-25T18:00:00Z',
+    });
+    await visibleHost.act(
+      'ingest',
+      {
+        status: 'resolved',
+        alerts: [
+          {
+            status: 'resolved',
+            fingerprint: 'fp-win',
+            startsAt: '2026-12-25T17:55:00Z',
+            labels: { alertname: 'WinA' },
+          },
+        ],
+      },
+      'hook',
+    );
+    visibleHost.setNow('2026-12-25T18:03:00Z');
+    await visibleHost.act(
+      'ingest',
+      {
+        status: 'resolved',
+        alerts: [
+          {
+            status: 'resolved',
+            fingerprint: 'fp-win',
+            startsAt: '2026-12-25T18:02:00Z',
+            labels: { alertname: 'WinB' },
+          },
+        ],
+      },
+      'hook',
+    );
+    visibleHost.setNow('2026-12-25T18:03:01Z');
+    const quickUndated = await visibleHost.act(
+      'ingest',
+      {
+        status: 'firing',
+        alerts: [{ status: 'firing', fingerprint: 'fp-win', labels: { alertname: 'WinB' } }],
+      },
+      'hook',
+    );
+    expect(quickUndated).toMatchObject({ suppressed: 1, active: 0 });
+
+    const tombHost = hostPlugin(alerts, {
+      config: { keepResolvedMinutes: 0 },
+      now: '2026-12-25T18:00:00Z',
+    });
+    await tombHost.act(
+      'ingest',
+      {
+        status: 'resolved',
+        alerts: [
+          {
+            status: 'resolved',
+            fingerprint: 'fp-tomb',
+            startsAt: '2026-12-25T17:55:00Z',
+            labels: { alertname: 'TombA' },
+          },
+        ],
+      },
+      'hook',
+    );
+    tombHost.setNow('2026-12-25T18:01:59Z');
+    await tombHost.act(
+      'ingest',
+      {
+        status: 'resolved',
+        alerts: [
+          {
+            status: 'resolved',
+            fingerprint: 'fp-tomb',
+            startsAt: '2026-12-25T17:55:00Z',
+            labels: { alertname: 'TombA' },
+          },
+        ],
+      },
+      'hook',
+    );
+    tombHost.setNow('2026-12-25T18:02:00Z');
+    const allowedRecur = await tombHost.act(
+      'ingest',
+      {
+        status: 'firing',
+        alerts: [{ status: 'firing', fingerprint: 'fp-tomb', labels: { alertname: 'TombA' } }],
+      },
+      'hook',
+    );
+    expect(allowedRecur).toMatchObject({ suppressed: 0, active: 1 });
   });
 });

@@ -204,5 +204,34 @@ describe('pagerduty plugin', () => {
     host.setNow('2026-12-25T18:02:00Z');
     await host.run('sync');
     expect(host.alerts).toHaveLength(0);
+
+    let retriggered = false;
+    const retriggerHost = hostPlugin(pagerduty, {
+      config: { apiKey: 'pd-key', announce: true, wakeOnHigh: true },
+      now: '2026-12-25T18:00:00Z',
+      answer: ({ url }) => {
+        const offset = Number(url.searchParams.get('offset') ?? '0');
+        return {
+          incidents: Array.from({ length: 100 }, (_, index) => ({
+            id: `R-${offset + index}`,
+            incident_number: offset + index,
+            title: `Incident ${offset + index}`,
+            status:
+              offset === 0 && index === 0 ? (retriggered ? 'triggered' : 'acknowledged') : 'acknowledged',
+            urgency: 'high',
+            created_at: '2026-12-20T12:00:00Z',
+          })),
+          more: true,
+          total: 350,
+        };
+      },
+    });
+    await retriggerHost.run('sync');
+    expect(retriggerHost.alerts).toHaveLength(0);
+    retriggered = true;
+    retriggerHost.setNow('2026-12-25T18:02:00Z');
+    await retriggerHost.run('sync');
+    expect(retriggerHost.alerts).toHaveLength(1);
+    expect(retriggerHost.alerts[0]?.options.priority).toBe('urgent');
   });
 });

@@ -108,5 +108,16 @@ describe('focus plugin', () => {
       expect(host.alerts).toHaveLength(1);
       expect(host.alerts[0]?.screen).toBe('focus/finished');
     }
+
+    const pauseHost = hostPlugin(focus, {
+      config: { focusMinutes: 10, announceDone: true, autoAdvance: true },
+      now: '2026-12-25T18:00:00Z',
+    });
+    await pauseHost.act('start', { mode: 'focus', label: 'Deep work' });
+    pauseHost.setNow('2026-12-25T18:10:05Z');
+    await expect(pauseHost.act('pause', { state: 'toggle' })).rejects.toThrow(/already finished/i);
+    expect(pauseHost.signal('sessions-today')).toBe(1);
+    expect(pauseHost.signal('phase')).toBe('break');
+    expect(pauseHost.alerts).toHaveLength(1);
   });
 });
