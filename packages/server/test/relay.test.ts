@@ -164,7 +164,7 @@ class ModelWall {
     if (kind === 'N') this.wanted = body.toString('hex', 0, 4);
     if (kind === 'D') this.next = body.toString('hex');
     const before = this.last;
-    if (kind !== 'D') this.fade(kind);
+    this.fade(kind);
     if (kind === 'F' || kind === 'P' || kind === 'V') this.last = kind;
     if (kind !== 'F' && kind !== 'P') return;
     this.heard.push(kind === 'F' && before === 'V' ? 'VF' : kind);

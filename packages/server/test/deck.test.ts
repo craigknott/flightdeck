@@ -140,6 +140,20 @@ describe('cards in a running server', () => {
     expect(wall.heard().of('F').at(-1)).toHaveLength(8 + pictureBytes);
   });
 
+  it('tells a wall that fades by itself to fade when the page changes', async () => {
+    await start();
+    const wall = connectWall('/wall?id=0a1b2c&v=0.6.0&caps=fade');
+    await vi.waitFor(() => expect(wall.heard().picture.equals(red)).toBe(true));
+    await play('chart');
+    await running.deck.skip();
+    await vi.waitFor(() => expect(wall.heard().picture.equals(blue)).toBe(true));
+    const drawn = wall
+      .heard()
+      .heard.map(({ kind }) => kind)
+      .filter((kind) => kind === 'V' || kind === 'F');
+    expect(drawn.slice(-2)).toEqual(['V', 'F']);
+  });
+
   it('keeps streaming to an old wall next to a new one', async () => {
     await start();
     const modern = connectWall(newWall);
