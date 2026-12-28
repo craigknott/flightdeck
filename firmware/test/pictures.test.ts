@@ -712,7 +712,8 @@ describe('a wall that holds a key', () => {
     expect(froms.map(part)).toEqual(expect.arrayContaining(told.pieces ?? []));
   });
 
-  it('wants a theme from its name until an empty piece says that it is gone, and again after its next name', () => {
+  it('wants a theme from its name until the piece it asked for is empty, and again after its next name', () => {
+    const askedPlace = 2048;
     const sha256 = createHash('sha256').update(film).digest('hex');
     const theme = { id: sha256.slice(0, 8), sha256, body: film };
     const name = filmMessage(theme);
@@ -721,12 +722,12 @@ describe('a wall that holds a key', () => {
     expect(wants(name)).toMatchObject({ wants: 5000, pieces: [] });
     expect(wants(name, piece(0))).toMatchObject({ wants: 5000 });
     expect(wants(name, piece(5000, '01a2b3c4'))).toMatchObject({ wants: 5000, pieces: [] });
-    for (const from of [0, 2048, 5000]) {
-      const gone = pieceMessage(theme.id, from, Buffer.alloc(0));
-      expect(wants(name, gone)).toMatchObject({ broken: 0, wants: 0, pieces: [] });
-      expect(wants(gone, name)).toMatchObject({ broken: 0, wants: 5000, pieces: [] });
-      expect(wants(name, gone, name)).toMatchObject({ broken: 0, wants: 5000, pieces: [] });
-    }
+    const gone = (from: number) => pieceMessage(theme.id, from, Buffer.alloc(0));
+    expect(wants(name, gone(askedPlace))).toMatchObject({ broken: 0, wants: 0, pieces: [] });
+    expect(wants(gone(askedPlace), name)).toMatchObject({ broken: 0, wants: 5000, pieces: [] });
+    expect(wants(name, gone(askedPlace), name)).toMatchObject({ broken: 0, wants: 5000, pieces: [] });
+    for (const from of [0, askedPlace - 1, askedPlace + 1, 5000])
+      expect(wants(name, gone(from))).toMatchObject({ broken: 0, wants: 5000, pieces: [] });
   });
 
   it('skips a piece of a theme that is too short or too long to be one, and reads on', () => {

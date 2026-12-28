@@ -171,7 +171,7 @@ int Feed::apply(uint8_t k, uint16_t size) {
     pieceFilm = filmId(piece); pieceFrom = u32(piece + FILM_ID_BYTES); pieceSize = size - PIECE_HEAD;
     gotPiece = pieceSize > 0;
     if (gotPiece) return 1;
-    if (filmSize && pieceFilm == filmId(filmHash)) { filmSize = 0; gotFilm = true; }
+    if (filmSize && pieceFilm == filmId(filmHash) && pieceFrom == pieceAsked) { filmSize = 0; gotFilm = true; }
   }
   if (k == 'U' && size < sizeof offer && !locked) { memcpy(offer, small, size); offer[size] = 0; gotOffer = true; }
   if (k == 'K' && size == KEY_BYTES && !locked) { memcpy(key, small, KEY_BYTES); forget = false; gotKey = true; }

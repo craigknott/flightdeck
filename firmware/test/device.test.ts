@@ -938,6 +938,50 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
       },
     );
 
+    onSafe('asks again for a theme when an empty piece comes after it gave the load up', async () => {
+      paired(home, home.address);
+      const film = liveFilm(1, 30);
+      const give = home.hub.sendPiece.bind(home.hub);
+      let late: () => void = () => undefined;
+      const giving = vi.spyOn(home.hub, 'sendPiece').mockImplementationOnce((...piece) => {
+        late = () => give(...piece);
+      });
+      home.hub.setFilm(film);
+      const wall = await boot(true);
+      await pass(wall, 15 * second);
+      vi.spyOn(home.hub, 'giveFilm').mockReturnValueOnce(undefined);
+      late();
+      await pass(wall, 5 * second);
+      expect(films()).toHaveLength(1);
+      await load(wall, minute);
+      expect(films()).toHaveLength(2);
+      expect(streams()).toHaveLength(1);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+      giving.mockRestore();
+    });
+
+    onSafe('goes on with a theme when an empty piece comes that it did not ask for', async () => {
+      paired(home, home.address);
+      const film = bigFilm(9);
+      const give = home.hub.sendPiece.bind(home.hub);
+      let left = 3;
+      const giving = vi.spyOn(home.hub, 'sendPiece').mockImplementation((wallId, name, from) => {
+        left -= 1;
+        if (left === 0) {
+          vi.spyOn(home.hub, 'giveFilm').mockReturnValueOnce(undefined);
+          give(wallId, name, 0);
+        }
+        give(wallId, name, from);
+      });
+      home.hub.setFilm(film);
+      const wall = await boot(true);
+      await load(wall);
+      expect(left).toBeLessThan(0);
+      expect(films()).toHaveLength(1);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+      giving.mockRestore();
+    });
+
     onSafe('goes on with a theme after a change of pages that came between two of its pieces', async () => {
       paired(home, home.address);
       const film = bigFilm(9);

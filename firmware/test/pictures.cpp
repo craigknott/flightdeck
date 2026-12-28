@@ -45,6 +45,7 @@ static void runOnce(const std::vector<std::vector<unsigned char>>& streams, FILE
     feed.restart();
 #ifndef LEGACY
     if (keyed) feed.expect(proof, session);
+    feed.pieceAsked = 2048;
 #endif
     sessions++;
     uint32_t start = feed.pictures;

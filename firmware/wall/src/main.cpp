@@ -116,6 +116,7 @@ static void drawSetup() {
 static void stopCarrying() {
   if (carrying) carrier.stop();
   carrying = false;
+  feed.pieceAsked = NOT_ASKED;
 }
 
 static void enterSetup(Why w) {
@@ -429,6 +430,7 @@ static int askFilm(int ms) {
   int n = snprintf(path, sizeof path, "/film?id=%06x&f=%08x", wallId(), (unsigned)filmId(feed.filmHash));
   if (inStream()) {
     snprintf(path + n, sizeof path - n, "&from=%u", (unsigned)carried);
+    feed.pieceAsked = carried;
     return tell(path, sizeof path, ms) ? 200 : -1;
   }
   long length = -1;

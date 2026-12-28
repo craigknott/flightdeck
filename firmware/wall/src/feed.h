@@ -12,6 +12,7 @@
 #include "sign.h"
 
 constexpr size_t PIECE_HEAD = 8, PIECE_MOST = 2048;
+constexpr uint32_t NOT_ASKED = UINT32_MAX;
 
 struct Worn {
   uint32_t id = 0;
@@ -40,7 +41,7 @@ struct Feed {
   uint32_t filmSize = 0;
   bool gotFilm = false;
   uint8_t piece[PIECE_HEAD + PIECE_MOST];
-  uint32_t pieceFilm = 0, pieceFrom = 0;
+  uint32_t pieceFilm = 0, pieceFrom = 0, pieceAsked = NOT_ASKED;
   size_t pieceSize = 0;
   bool gotPiece = false;
 
