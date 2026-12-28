@@ -242,6 +242,22 @@ describe('the fade that a wall does itself', () => {
     expect(kinds(wall)).toBe('FF');
   });
 
+  it.each([
+    [false, 'FDF'],
+    [true, 'RDR'],
+  ])('is not asked for when only the theme changes and the picture stays (packed: %s)', (packed, heard) => {
+    const wall = new FakeWall();
+    const link = new PictureLink(wall, { gap: 75, packed });
+    link.show(plainPicture(1), undefined, { turn: 1 });
+    vi.advanceTimersByTime(100);
+    link.show(plainPicture(1), dress(7), { turn: 2, fade: 0.45 });
+    vi.advanceTimersByTime(100);
+    expect(kinds(wall)).toBe(heard);
+    link.show(plainPicture(2), dress(8), { turn: 3, fade: 0.45 });
+    vi.advanceTimersByTime(100);
+    expect(kinds(wall)).toBe(`${heard}DV${heard[0] ?? ''}`);
+  });
+
   it('comes after the change of theme and before the picture', () => {
     const { wall, link } = started();
     link.show(plainPicture(2), dress(7), { turn: 2, fade: 0.45 });

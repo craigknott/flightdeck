@@ -152,6 +152,7 @@ export class PictureLink {
       for (const part of card) this.write(part);
       return;
     }
+    const isSame = this.sent !== undefined && Buffer.compare(this.sent, newest) === 0;
     if (this.changes) this.sent = undefined;
     const message = this.packed
       ? smallestPictureMessage(this.sent, newest)
@@ -164,7 +165,7 @@ export class PictureLink {
     this.sentAt = performance.now();
     this.pictures += 1;
     this.change();
-    if (fade && this.pictured) this.write(fadeMessage(fade.seconds));
+    if (fade && this.pictured && !isSame) this.write(fadeMessage(fade.seconds));
     this.pictured = true;
     this.write(message);
   }
