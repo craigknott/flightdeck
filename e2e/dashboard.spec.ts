@@ -593,8 +593,11 @@ test('secret replace/clear safety and revision conflict recovery', async ({ page
     await expect(page.getByRole('heading', { name: 'Live console' })).toBeVisible();
 
     await nav.getByRole('button', { name: 'Plugins' }).click();
-    await page.getByRole('button', { name: /GitHub/i }).click();
-    await expect(page.getByRole('heading', { name: 'GitHub' })).toBeVisible();
+    await page
+      .locator('.plugin-item')
+      .filter({ has: page.locator('.plugin-item-name', { hasText: /^GitHub$/ }) })
+      .click();
+    await expect(page.getByRole('heading', { name: 'GitHub', exact: true })).toBeVisible();
 
     await page.getByLabel('Access token', { exact: true }).fill('ghp_example_secret_123456');
     await page.getByRole('button', { name: 'Save', exact: true }).click();

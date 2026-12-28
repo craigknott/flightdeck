@@ -58,27 +58,38 @@ docker logs flightdeck
 For `docker-compose.yml`, `systemd`, `launchd`, Tailscale, password resets, and troubleshooting, see
 [docs/install.md](docs/install.md).
 
-## Built-in plugins (18)
+## Built-in plugins (29)
 
 ![Gallery of 12 Flightdeck plugins rendered on 128x64 LEDs](docs/assets/plugins-gallery.png)
 
 | Plugin | Category | Network | Summary |
 |---|---|---|---|
+| `agents` | tools | Local only | Live active AI coding agents, waiting approvals, and completed runs from hooks or scripts. |
+| `alerts` | tools | Local only | Universal alert inbox for Prometheus Alertmanager, Grafana Alerting, Splunk Enterprise webhooks, and scripts. |
 | `calendar` | home | `*` | Today, up next, and a week overview from your private ICS calendar links. |
 | `clock` | time | Local only | The time and date in several styles, and the time in other cities. |
 | `countdown` | time | Local only | Days remaining until trips, birthdays, and upcoming events. |
 | `crib` | home | `integrations.cradlewise.com` | Whether the baby in a Cradlewise crib is asleep, and for how long. Minutes behind; never raises an alert. |
+| `datadog` | tools | `api.datadoghq.com`, `api.us3.datadoghq.com`, `api.us5.datadoghq.com`, `api.datadoghq.eu`, `api.ap1.datadoghq.com`, `api.ap2.datadoghq.com`, `api.uk1.datadoghq.com`, `api.ddog-gov.com`, `api.us2.ddog-gov.com` | Datadog monitor health bar, alerting monitors, and wall interrupts on new alerts. |
 | `flights` | sky | `opendata.adsb.fi`, `api.adsb.lol`, `api.adsbdb.com`, `vrs-standing-data.adsb.lol` | The aircraft in the sky around your home, with a radar and the records of the day. |
+| `focus` | time | Local only | Pomodoro countdown, deep work sessions, and an on-air desk sign controlled from the dashboard or hooks. |
 | `github` | news | `api.github.com`, `github.com` | Pull requests waiting for your review, notifications, failing checks, stars, and your contribution calendar. |
+| `github-projects` | tools | `api.github.com` | Active items, status columns, and board progress from GitHub Projects v2. |
 | `guest-wifi` | home | Local only | A code that guests scan with their phone camera to join your guest network or open a link. |
 | `holidays` | looks | Local only | Festive themes, seasonal looks, and household celebration greetings throughout the year. |
+| `jira` | tools | `*` | Tickets in progress, project queues, and active sprint progress from Jira. |
+| `jsm-ops` | tools | `api.atlassian.com`, `api.opsgenie.com`, `api.eu.opsgenie.com` | Open P1-P5 alerts, on-call schedules, and incident interrupts from JSM Operations or Opsgenie. |
 | `launches` | sky | `fdo.rocketlaunch.live` | The next rocket launches with a countdown, and a warning shortly before liftoff. |
+| `linear` | tools | `api.linear.app` | Issues in progress, your assigned queue, and active cycle progress from Linear. |
 | `markets` | news | `query1.finance.yahoo.com`, `api.exchange.coinbase.com`, `api.frankfurter.dev` | Stocks, funds, indexes, currencies, and coins with the change of the day and a small chart. |
 | `messages` | home | Local only | Pinned notes and quick announcements sent from phones or scripts. |
 | `on-this-day` | news | `en.wikipedia.org` | Cheerful events, round birthdays, and holidays of today, from Wikipedia. |
+| `pagerduty` | tools | `api.pagerduty.com`, `api.eu.pagerduty.com` | Triggered and acknowledged incidents, high-urgency page alerts, and current on-call schedules. |
 | `presence` | home | Local only | Who is home right now, updated privately from phone shortcuts. |
+| `signalfx` | tools | `*.signalfx.com` | Active Splunk Observability Cloud (SignalFx) detector incidents, severities, and critical alerts. |
 | `sonos` | media | `home`, `*` | The song that plays on your Sonos speakers, with its cover, the room, and how far along it is. |
 | `sports` | sports | `site.api.espn.com`, `a.espncdn.com` | Live scores, upcoming schedules, close-game alerts, and standings across 17 leagues. |
+| `status` | tools | `*`, `home` | Health of developer and AI status pages plus custom uptime checks, with outage alerts. |
 | `tiles` | tools | `*`, `home` | Your own numbers and texts from any web address or script, without writing a plugin. |
 | `weather` | weather | `api.open-meteo.com`, `api.weather.gov` | The weather now, the next hours and days, rain on the way, and severe weather warnings. |
 | `word-clock` | time | Local only | The time in words: a grid of letters, a sentence in large type, or a playful guess. |
