@@ -853,6 +853,39 @@ describe('the fade that walls do themselves', () => {
     expect(heard.map(({ turn }) => turn?.fade)).toEqual([0.45]);
   });
 
+  it.each([
+    ['chosen for the display', { theme: 'none', transition: 'moves/slide' }],
+    ['of the theme', { theme: 'moves/sliding', transition: 'auto' }],
+  ])('is left to the server when the transition %s is not the plain fade', (_name, display) => {
+    const drawn: number[] = [];
+    const moves = makePlugin('moves', (wall) => {
+      wall.theme('sliding', { name: 'Sliding', transition: 'moves/slide' });
+      wall.transition('slide', {
+        name: 'Slide',
+        seconds: 2,
+        render: (canvas, { from, to, part }) => {
+          drawn.push(part);
+          canvas.draw(from, Math.round(-128 * part), 0);
+          canvas.draw(to, Math.round(128 - 128 * part), 0);
+        },
+      });
+    });
+    const built = build([moves, words('one', ['a']), words('two', ['b'])], {
+      plugins: on('moves', 'one', 'two'),
+      playlist: [entry('one/word', { seconds: 5 }), entry('two/word', { seconds: 5 })],
+      display,
+    });
+    const turns: (Turn | undefined)[] = [];
+    built.engine.on('frame', (_frame, turn) => turns.push(turn));
+    built.engine.setAudience(fading);
+    for (let frame = 0; frame < 4.9 * 12; frame += 1) built.at(frame / 12);
+    turns.length = drawn.length = 0;
+    for (let frame = Math.round(4.9 * 12); frame < 9.9 * 12; frame += 1) built.at(frame / 12);
+    expect(drawn.length).toBeGreaterThan(20);
+    expect(turns.length).toBeGreaterThan(10);
+    expect(turns.every((turn) => turn !== undefined && turn.fade === undefined)).toBe(true);
+  });
+
   it('numbers the pages of an engine that started again apart from those before', () => {
     const turnsOf = (life: number) => {
       const clock = { now: start };

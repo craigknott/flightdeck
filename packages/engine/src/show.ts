@@ -333,9 +333,9 @@ export class Show {
     const { leaving } = this;
     if (!leaving?.isNew) return undefined;
     leaving.isNew = false;
-    if (audience.fades !== true) return undefined;
+    if (audience.fades !== true || leaving.spec !== fade) return undefined;
     this.leaving = undefined;
-    return leaving.spec.seconds > 0 ? leaving.spec.seconds : undefined;
+    return fade.seconds;
   }
 
   private advance(now: number): void {

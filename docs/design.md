@@ -109,7 +109,8 @@ picture for every viewer that cannot keep the theme, because the theme moves.
 The change from one page to the next is a fade through black. The engine draws it, 12 pictures a second, for a wall that
 cannot fade itself and for the dashboard. When every wall that is connected sent `fade` and nobody watches the dashboard,
 the engine sends the next page as it is, marked with the length of the fade, and each wall gets `V` directly before that
-picture. A change of page then costs one picture. The engine chooses once for every change of page, with the first
+picture. This holds for the plain fade only: a transition that a plugin brings, such as a slide, is always drawn by the
+engine, because a wall cannot draw it. A change of page then costs one picture. The engine chooses once for every change of page, with the first
 picture of the new page; whoever joins or leaves after that does not change it. The first picture of a connection, a
 picture after a card, and a picture that is the same as the one before come without `V`, and one change of page gives a
 connection at most one: a wall that already got a picture of the new page, with or without its theme, gets no `V` for
