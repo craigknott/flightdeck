@@ -472,6 +472,19 @@ describe('the fade that the wall does itself', () => {
     expect(veils(events).at(-1)?.value).toBe(256);
   });
 
+  it('stays dark for a moment after the picture was shown, also when the showing took longer than half the fade', () => {
+    const { server, script } = begun();
+    script.showsTake(1000, 60).bytes(2000, server.show(second, { turn: 2, fade: 0.04 }));
+    const [, after] = play(script.walk(2400).look(2400), true);
+    same(after, second);
+    const events = eventsOf([after]);
+    const shown = events.findIndex(({ kind, value }) => kind === 'show' && value === sumOf(second));
+    const rise = events.slice(shown).find(({ kind, value }) => kind === 'veil' && value > 0);
+    expect(levelAt(events, shown)).toBe(0);
+    expect((rise?.at ?? 0) - (events[shown]?.at ?? 0)).toBeGreaterThanOrEqual(16);
+    expect(veils(events).at(-1)?.value).toBe(256);
+  });
+
   it('is bright for an update that comes in the middle of a fade', () => {
     const picture = (value: Uint8Array) => pictureMessage(undefined, value) ?? Buffer.alloc(0);
     const offer = offerMessage({ version: '9.9.9', sha256: 'c'.repeat(64), size: 900_000 });
