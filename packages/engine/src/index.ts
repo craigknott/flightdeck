@@ -8,6 +8,6 @@ export { type Media, toPicture } from './pictures.ts';
 export { checkConfig, checkPlugin, type ConfigIssue, InputError, type PluginStatus } from './plugins.ts';
 export type { DisplayState } from './rules.ts';
 export * from './settings.ts';
-export type { Audience, PlainPage, ShowingState, WallCard } from './show.ts';
+export type { Audience, PlainPage, ShowingState, Turn, WallCard } from './show.ts';
 export { openStore, type Store } from './store.ts';
 export { messageOf } from './work.ts';

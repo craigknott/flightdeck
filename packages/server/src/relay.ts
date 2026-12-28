@@ -1,4 +1,4 @@
-import type { Audience, Film, PlainPage, WallCard } from '@flightdeck/engine';
+import type { Audience, Film, PlainPage, Turn, WallCard } from '@flightdeck/engine';
 import type { WallHub } from './hub.ts';
 import { pictureBytes } from './wire.ts';
 
@@ -8,7 +8,10 @@ export interface Drawer {
 }
 
 const isSame = (one: Audience, two: Audience): boolean =>
-  one.cards === two.cards && one.pictures === two.pictures && one.films?.worn === two.films?.worn;
+  one.cards === two.cards &&
+  one.pictures === two.pictures &&
+  one.films?.worn === two.films?.worn &&
+  (one.fades === true) === (two.fades === true);
 
 export class Relay {
   private readonly drawer: Drawer;
@@ -53,15 +56,20 @@ export class Relay {
     if (page.picture.length === pictureBytes) this.hub.showPage(page);
   }
 
-  takeFrame(frame: Uint8Array): void {
+  takeFrame(frame: Uint8Array, turn?: Turn): void {
     this.isWaiting = false;
     this.lastFrame = frame;
-    if (frame.length === pictureBytes) this.hub.show(frame);
+    if (frame.length === pictureBytes) this.hub.show(frame, turn);
   }
 
   private sync(): void {
-    const { cards, films, pictures: streaming } = this.hub.audience;
-    const wanted = { cards, pictures: streaming || this.viewers > 0, films };
+    const { cards, films, pictures: streaming, fades } = this.hub.audience;
+    const wanted = {
+      cards,
+      pictures: streaming || this.viewers > 0,
+      films,
+      ...(fades === true && this.viewers === 0 && { fades }),
+    };
     if (isSame(wanted, this.drawer.audience) && (this.isWaiting || !this.hub.isStarved)) return;
     if (this.liveFrame === undefined) this.lastFrame = undefined;
     this.isWaiting = true;

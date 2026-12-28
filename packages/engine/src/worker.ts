@@ -13,7 +13,7 @@ if (!port) throw new Error('worker.ts runs only as a worker thread.');
 
 const beatMs = 200;
 const mediaName = /^[\w-]{1,80}\.[a-z0-9]{1,8}$/;
-const { folders, held, store: storePath, media, memory } = workerData as WorkerSetup;
+const { folders, held, store: storePath, media, memory, life } = workerData as WorkerSetup;
 const watch = new SharedWatch(memory);
 const post = (message: FromWorker) => port.postMessage(message);
 const current: { engine?: Engine } = {};
@@ -41,6 +41,7 @@ const engine = new Engine({
   library,
   store,
   watch,
+  life,
   media: {
     read: async (id) => {
       if (!mediaName.test(id)) return undefined;
@@ -53,7 +54,7 @@ current.engine = engine;
 engine.on('audience', (value) => post({ type: 'event', name: 'audience', value }));
 engine.on('card', (value) => post({ type: 'event', name: 'card', value }));
 engine.on('film', (value) => post({ type: 'event', name: 'film', value }));
-engine.on('frame', (value) => post({ type: 'event', name: 'frame', value }));
+engine.on('frame', (value, turn) => post({ type: 'event', name: 'frame', value, turn }));
 engine.on('page', (value) => post({ type: 'event', name: 'page', value }));
 engine.on('state', (value) => post({ type: 'event', name: 'state', value }));
 engine.on('log', (value) => post({ type: 'event', name: 'log', value }));

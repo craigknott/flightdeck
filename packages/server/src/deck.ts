@@ -348,8 +348,8 @@ export class Deck extends EventEmitter<DeckEvents> {
     this.host.on('card', (card) => this.relay.takeCard(card));
     this.host.on('film', (film) => this.relay.takeFilm(film));
     this.host.on('page', (page) => this.relay.takePage(page));
-    this.host.on('frame', (frame) => {
-      this.relay.takeFrame(frame);
+    this.host.on('frame', (frame, turn) => {
+      this.relay.takeFrame(frame, turn);
       this.emit('frame', frame);
     });
     this.host.on('state', (state) => {

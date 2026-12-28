@@ -60,6 +60,12 @@ export interface Audience {
   readonly pictures: boolean;
   readonly cards: boolean;
   readonly films?: { readonly worn: boolean } | undefined;
+  readonly fades?: boolean | undefined;
+}
+
+export interface Turn {
+  readonly turn: number;
+  readonly fade?: number | undefined;
 }
 
 export interface WallCard {
@@ -71,12 +77,14 @@ export interface WallCard {
 export interface PlainPage {
   readonly picture: Uint8Array;
   readonly wears: Wears;
+  readonly turn?: Turn | undefined;
 }
 
 export interface Shown {
   readonly picture?: Bitmap | undefined;
   readonly page?: PlainPage | undefined;
   readonly card?: WallCard | undefined;
+  readonly turn?: Turn | undefined;
 }
 
 export interface Backdrop {
@@ -100,6 +108,7 @@ export interface ShowContext {
 }
 
 const mostAttempts = 5;
+const turnsInLife = 2 ** 32;
 const dimmestBackground = 15;
 const shortestRest = 1500;
 const alertSeconds = 12;
@@ -139,7 +148,9 @@ export class Show {
   private readonly explained = new Set<string>();
   private content: Bitmap | undefined;
   private handedOver = false;
-  private leaving: { from: Bitmap; at: number; spec: TransitionSpec; plugin: string } | undefined;
+  private leaving:
+    { from: Bitmap; at: number; by: { spec: TransitionSpec; plugin: string } | undefined } | undefined;
+  private turns: number;
   private refreshedAt = 0;
   private staleAt = Number.POSITIVE_INFINITY;
   private clock = 0;
@@ -170,9 +181,10 @@ export class Show {
       }
     | undefined;
 
-  constructor(context: ShowContext, now: number) {
+  constructor(context: ShowContext, now: number, life = 0) {
     this.context = context;
     this.started = now;
+    this.turns = life * turnsInLife;
   }
 
   update(context: ShowContext): void {
@@ -263,7 +275,9 @@ export class Show {
       }
       const content = this.draw(current, theme.active, now);
       if (content) {
+        const fade = this.handedFade(audience, now);
         const mixed = this.mix(content, now);
+        const turn: Turn = { turn: this.turns, fade };
         this.content = content;
         const strength = dim ? 0 : this.context.display.themeStrength;
         const isFinished = audience.pictures || (!card && (audience.cards || !worn));
@@ -273,7 +287,7 @@ export class Show {
             spec
               ? this.undress(mixed, spec, theme.active, strength, filmed)
               : toRgb565(this.dress(mixed, spec, theme.active, now));
-          return { picture, page: worn && !card ? { picture: plain(), wears } : undefined, card };
+          return { picture, page: worn && !card ? { picture: plain(), wears, turn } : undefined, card, turn };
         });
       }
       this.current = undefined;
@@ -328,6 +342,17 @@ export class Show {
     this.paused = undefined;
     this.content = undefined;
     this.leaving = undefined;
+  }
+
+  private handedFade(audience: Audience, now: number): number | undefined {
+    const { leaving } = this;
+    if (!leaving || leaving.by) return undefined;
+    leaving.by = this.transition(now);
+    leaving.at = Math.min(leaving.at, now);
+    if (audience.fades !== true || leaving.by.spec !== fade) return undefined;
+    if (now - leaving.at >= fade.seconds * 1000) return undefined;
+    this.leaving = undefined;
+    return fade.seconds;
   }
 
   private advance(now: number): void {
@@ -423,7 +448,8 @@ export class Show {
   ): void {
     const { current, content } = this;
     const same = current?.kind === 'idle' && next.kind === 'idle';
-    if (content && !same) this.leaving = { from: copyOf(content), at: now, ...this.transition(now) };
+    if (!same) this.turns += 1;
+    if (content && !same) this.leaving = { from: copyOf(content), at: now, by: undefined };
     const { kind, screen, entry, urgent, live, item, seconds } = next;
     const began = same ? current.began : now;
     this.current = { kind, screen, entry, urgent, live, item, seconds, began, until: now + seconds * 1000 };
@@ -588,8 +614,9 @@ export class Show {
 
   private mix(content: Bitmap, now: number): Bitmap {
     const { leaving } = this;
-    if (!leaving) return content;
-    const { from, at, spec, plugin } = leaving;
+    if (!leaving?.by) return content;
+    const { from, at } = leaving;
+    const { spec, plugin } = leaving.by;
     const t = (now - at) / 1000;
     if (t >= spec.seconds || t < 0) {
       this.leaving = undefined;

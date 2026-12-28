@@ -35,6 +35,7 @@ import {
   type ShowContext,
   type ShowingState,
   type Shown,
+  type Turn,
   type WallCard,
 } from './show.ts';
 import { SignalBoard } from './signals.ts';
@@ -123,7 +124,7 @@ export interface EngineEvents {
   audience: [audience: Audience];
   card: [card: WallCard | null];
   film: [film: Film | null];
-  frame: [picture: Uint8Array];
+  frame: [picture: Uint8Array, turn?: Turn];
   page: [page: PlainPage];
   state: [state: EngineState];
   log: [entry: LogEntry];
@@ -136,6 +137,7 @@ export interface EngineOptions {
   readonly request?: Requester;
   readonly now?: () => number;
   readonly watch?: Watch;
+  readonly life?: number;
 }
 
 export interface PreviewRequest {
@@ -214,6 +216,7 @@ export class Engine extends EventEmitter<EngineEvents> {
   private pruner: NodeJS.Timeout | undefined;
   private running = false;
   private complaint = { message: '', at: 0 };
+  private readonly life: number;
 
   constructor({
     library,
@@ -222,6 +225,7 @@ export class Engine extends EventEmitter<EngineEvents> {
     request = createRequester(),
     now = Date.now,
     watch = quietWatch,
+    life = 0,
   }: EngineOptions) {
     super();
     this.library = library;
@@ -230,6 +234,7 @@ export class Engine extends EventEmitter<EngineEvents> {
     this.request = request;
     this.clock = now;
     this.watch = watch;
+    this.life = life;
   }
 
   configure(configuration: Configuration): void {
@@ -271,7 +276,7 @@ export class Engine extends EventEmitter<EngineEvents> {
       log: (plugin, level, message) => this.note(plugin, level, message),
     };
     if (this.show) this.show.update(context);
-    else this.show = new Show(context, this.clock());
+    else this.show = new Show(context, this.clock(), this.life);
     this.rulesAt = 0;
     this.changed();
   }
@@ -361,7 +366,7 @@ export class Engine extends EventEmitter<EngineEvents> {
 
   private reached(audience: Audience): Audience {
     if (this.film || !audience.films?.worn) return audience;
-    return { cards: true, pictures: audience.pictures, films: { worn: false } };
+    return { cards: true, pictures: audience.pictures, films: { worn: false }, fades: audience.fades };
   }
 
   picture(): Uint8Array {
@@ -507,7 +512,7 @@ export class Engine extends EventEmitter<EngineEvents> {
     this.note('flightdeck', 'error', `The picture could not be drawn: ${message}`);
   }
 
-  private send({ picture, page, card }: Shown): Uint8Array | undefined {
+  private send({ picture, page, card, turn }: Shown): Uint8Array | undefined {
     const key = card ? JSON.stringify(card) : noCard;
     if (key !== this.lastCard) {
       this.lastCard = key;
@@ -526,7 +531,7 @@ export class Engine extends EventEmitter<EngineEvents> {
     const frame = toRgb565(picture);
     if (this.last && Buffer.compare(this.last, frame) === 0) return frame;
     this.last = frame;
-    this.emit('frame', Uint8Array.from(frame));
+    this.emit('frame', Uint8Array.from(frame), turn);
     return Uint8Array.from(frame);
   }
 

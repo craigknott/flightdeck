@@ -1,6 +1,6 @@
 import { randomInt } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import type { Audience, Film, PlainPage, WallCard, Wears } from '@flightdeck/engine';
+import type { Audience, Film, PlainPage, Turn, WallCard, Wears } from '@flightdeck/engine';
 import { Canvas, header, toRgb565 } from '@flightdeck/sdk';
 import type { Access, Wall } from './access.ts';
 import { PictureLink, taggedPipe, type Pipe } from './link.ts';
@@ -31,7 +31,7 @@ import {
   timeMessage,
 } from './wire.ts';
 
-export const wallCaps = ['rle', 'state', 'btn', 'hmac', 'card', 'film'] as const;
+export const wallCaps = ['rle', 'state', 'btn', 'hmac', 'card', 'film', 'fade'] as const;
 export type WallCap = (typeof wallCaps)[number];
 
 export interface WallHello {
@@ -156,6 +156,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   private readonly numbers = new Map<string, string>();
   private readonly challenges: Challenges;
   private picture: Uint8Array | undefined;
+  private turn: number | undefined;
   private page: PlainPage | undefined;
   private card: Uint8Array | undefined;
   private cardEnds = 0;
@@ -351,12 +352,13 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     return !this.draws(known) || (this.drawnForCards && !this.card);
   }
 
-  show(picture: Uint8Array): void {
+  show(picture: Uint8Array, turn?: Turn): void {
     this.picture = picture;
+    this.turn = turn?.turn ?? this.turn;
     this.forgetOld();
     for (const known of this.known.values()) {
       if (known.approved && !this.wearing(known) && this.getsPictures(known)) {
-        known.link?.show(picture, this.dressFor(known, 'none'));
+        known.link?.show(picture, this.dressFor(known, 'none'), this.turnFor(known, turn));
       }
     }
   }
@@ -364,9 +366,11 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   showPage(page: PlainPage): void {
     this.picture = undefined;
     this.page = page;
+    this.turn = page.turn?.turn ?? this.turn;
     this.forgetOld();
     for (const known of this.known.values()) {
-      if (this.wearing(known)) known.link?.show(page.picture, this.dressFor(known, page.wears));
+      if (this.wearing(known))
+        known.link?.show(page.picture, this.dressFor(known, page.wears), this.turnFor(known, page.turn));
     }
   }
 
@@ -434,7 +438,8 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     const cards = others.some((known) => this.draws(known));
     const pictures = others.some((known) => !this.draws(known)) || (!cards && !worn);
     const films = watching.some((known) => this.stores(known)) ? { worn } : undefined;
-    return { cards, pictures, films };
+    const fades = watching.length > 0 && watching.every((known) => this.fades(known));
+    return { cards, pictures, films, ...(fades && { fades }) };
   }
 
   setLight(light: Light): void {
@@ -569,6 +574,14 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     return film !== undefined && known.approved && this.stores(known) && known.films.includes(film.id);
   }
 
+  private fades({ hello }: Known): boolean {
+    return hello.caps?.includes('fade') === true;
+  }
+
+  private turnFor(known: Known, turn: Turn | undefined): Turn | undefined {
+    return turn && !this.fades(known) ? { turn: turn.turn } : turn;
+  }
+
   private dressFor(known: Known, wears: Wears): Uint8Array | undefined {
     if (!this.stores(known)) return undefined;
     return dressMessage(this.wearing(known) ? this.film : undefined, wears);
@@ -580,12 +593,13 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
 
   private present(known: Known): void {
     const { link } = known;
+    const turn = this.turn === undefined ? undefined : { turn: this.turn };
     if (this.card && this.draws(known)) {
       if (this.now() < this.cardEnds) this.playCard(known);
     } else if (this.wearing(known)) {
-      if (this.page) link?.show(this.page.picture, this.dressFor(known, this.page.wears));
+      if (this.page) link?.show(this.page.picture, this.dressFor(known, this.page.wears), turn);
     } else if (this.picture && this.getsPictures(known))
-      link?.show(this.picture, this.dressFor(known, 'none'));
+      link?.show(this.picture, this.dressFor(known, 'none'), turn);
   }
 
   private nameFilm(known: Known): void {

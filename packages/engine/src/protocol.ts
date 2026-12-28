@@ -1,5 +1,6 @@
 import type { Engine, EngineEvents } from './engine.ts';
 import type { PluginFolder } from './loader.ts';
+import type { Turn } from './show.ts';
 
 export type Method =
   | 'act'
@@ -26,6 +27,7 @@ export interface WorkerSetup {
   readonly store: string;
   readonly media: string;
   readonly memory: SharedArrayBuffer;
+  readonly life: number;
 }
 
 export type ToWorker =
@@ -42,6 +44,7 @@ type EventMessage = {
     readonly type: 'event';
     readonly name: Name;
     readonly value: EngineEvents[Name][0];
+    readonly turn?: Turn | undefined;
   };
 }[keyof EngineEvents];
 

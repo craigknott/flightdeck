@@ -65,6 +65,17 @@ describe('plugins in their own thread', () => {
     await expect(host.call('act', 'one/none', {}, 'dashboard')).rejects.toMatchObject({ name: 'InputError' });
   });
 
+  it('numbers the pages of each start of the plugins apart', async () => {
+    const { host } = make({ one: source('one', word('hello')) });
+    const lives: number[] = [];
+    host.on('frame', (_frame, turn) => lives.push(Math.floor((turn?.turn ?? 0) / 2 ** 32)));
+    await host.start(configured('one'));
+    await vi.waitFor(() => expect(lives).toContain(1));
+    await host.reload();
+    await vi.waitFor(() => expect(lives).toContain(2));
+    expect([...new Set(lives)]).toEqual([1, 2]);
+  });
+
   it('turns off a plugin that never returns from drawing, and keeps the others on the wall', async () => {
     const { host, restarts, frames } = make({
       frozen: source('frozen', word('x').replace("canvas.text('x', 2, 2);", 'while (true) {}')),

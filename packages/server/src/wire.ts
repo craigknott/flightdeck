@@ -178,6 +178,11 @@ export interface ClockStyle {
 export const styleMessage = ({ hour24, dayFirst }: ClockStyle, pending: boolean): Buffer =>
   message('C', Uint8Array.of((hour24 ? 1 : 0) | (dayFirst ? 2 : 0) | (pending ? 4 : 0)));
 
+const mostFade = 100;
+
+export const fadeMessage = (seconds: number): Buffer =>
+  message('V', Buffer.from([Math.min(mostFade, Math.max(1, Math.round(seconds * 100)))]));
+
 export const proofMessage = (proof: Uint8Array): Buffer => message('A', proof);
 
 export const tagMessage = (tag: Uint8Array): Buffer => message('M', tag);

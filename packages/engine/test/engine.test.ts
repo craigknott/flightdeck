@@ -12,7 +12,7 @@ import {
 } from '@flightdeck/sdk';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Engine } from '../src/engine.ts';
-import type { WallCard } from '../src/show.ts';
+import type { Turn, WallCard } from '../src/show.ts';
 import { openStore } from '../src/store.ts';
 import { configurationOf, makePlugin, wordScreen } from './helpers.ts';
 
@@ -24,14 +24,17 @@ afterEach(async () => {
   await Promise.all(engines.splice(0).map((engine) => engine.stop()));
 });
 
-function build(plugins: readonly Plugin[], input: Record<string, unknown>) {
+function build(plugins: readonly Plugin[], input: Record<string, unknown>, readTakes = 0) {
   const clock = { now: start };
   const logs: string[] = [];
   const engine = new Engine({
     library: { plugins: plugins.map((plugin) => ({ plugin, folder: '', builtIn: true })), broken: [] },
     store: openStore(':memory:'),
     media: { read: async () => undefined },
-    now: () => clock.now,
+    now: () => {
+      clock.now += readTakes;
+      return clock.now - readTakes;
+    },
   });
   engines.push(engine);
   engine.on('log', ({ plugin, level, message }) => logs.push(`${level} ${plugin}: ${message}`));
@@ -833,6 +836,320 @@ describe('pages that stand still', () => {
     const [calm, busy] = [pages(true), pages(undefined)];
     expect(calm).toEqual(busy);
     expect(new Set(busy).size).toBeGreaterThan(3);
+  });
+});
+
+describe('the fade that walls do themselves', () => {
+  const fading = { pictures: true, cards: false, fades: true };
+  const blending = { pictures: true, cards: false };
+
+  function pages(input: Record<string, unknown> = {}, second: readonly string[] = ['b']) {
+    const built = build([words('one', ['a']), words('two', [...second])], {
+      plugins: on('one', 'two'),
+      playlist: [entry('one/word', { seconds: 5 }), entry('two/word', { seconds: 5 })],
+      display: { theme: 'none' },
+      ...input,
+    });
+    const heard: { readonly at: number; readonly text: string; readonly turn: Turn | undefined }[] = [];
+    built.engine.on('frame', (frame, turn) =>
+      heard.push({ at: (built.clock.now - start) / 1000, text: asText(frame), turn }),
+    );
+    const run = (from: number, to: number) => {
+      for (let frame = Math.round(from * 12); frame < Math.round(to * 12); frame += 1) built.at(frame / 12);
+    };
+    return { ...built, heard, run };
+  }
+
+  it('costs one picture for a change of page, marked with the length of the fade', () => {
+    const { engine, heard, run } = pages();
+    engine.setAudience(fading);
+    run(0, 4.9);
+    heard.length = 0;
+    run(4.9, 9.9);
+    expect(heard).toHaveLength(1);
+    expect(heard[0]).toMatchObject({ at: 5, turn: { fade: 0.45 } });
+    run(9.9, 14.9);
+    expect(heard.map(({ turn }) => turn?.fade)).toEqual([0.45, 0.45]);
+    expect((heard[1]?.turn?.turn ?? 0) - (heard[0]?.turn?.turn ?? 0)).toBe(1);
+  });
+
+  it.each([
+    ['at once', 2, 0.45],
+    ['after the time of the fade', 5, undefined],
+  ])('is asked for when the first picture of the page comes %s', (_name, next, fade) => {
+    const { engine, heard, run, at } = pages();
+    engine.setAudience(fading);
+    run(0, 2);
+    heard.length = 0;
+    engine.skip();
+    at(next);
+    expect(heard).toHaveLength(1);
+    expect(heard[0]?.turn).toBeDefined();
+    expect(heard[0]?.turn?.fade).toBe(fade);
+    expect(engine.state().showing.screen).toBe('two/word');
+  });
+
+  it('is done by the server for an audience that cannot fade', () => {
+    const { engine, heard, run } = pages();
+    engine.setAudience(blending);
+    run(0, 4.9);
+    heard.length = 0;
+    run(4.9, 9.9);
+    expect(heard.length).toBeGreaterThan(3);
+    expect(heard.every(({ turn }) => turn !== undefined && turn.fade === undefined)).toBe(true);
+    expect(new Set(heard.map(({ turn }) => turn?.turn)).size).toBe(1);
+  });
+
+  it('is left out when the pages change without a transition', () => {
+    const { engine, heard, run } = pages({ display: { theme: 'none', transition: 'none' } });
+    engine.setAudience(fading);
+    run(0, 4.9);
+    heard.length = 0;
+    run(4.9, 9.9);
+    expect(heard).toHaveLength(1);
+    expect(heard[0]?.turn?.fade).toBeUndefined();
+  });
+
+  it('sends nothing at all when the next page looks the same', () => {
+    const { engine, heard, run } = pages({}, ['a']);
+    engine.setAudience(fading);
+    run(0, 4.9);
+    heard.length = 0;
+    run(4.9, 9.9);
+    expect(heard).toHaveLength(0);
+    run(9.9, 14.9);
+    expect(heard).toHaveLength(0);
+  });
+
+  it('is chosen once for a change of page, whatever the audience does after it', () => {
+    const { engine, heard, run } = pages();
+    engine.setAudience(fading);
+    run(0, 4.9);
+    heard.length = 0;
+    run(4.9, 5.05);
+    engine.setAudience(blending);
+    run(5.05, 9.9);
+    expect(heard.map(({ turn }) => turn?.fade)).toEqual([0.45, undefined]);
+    expect(new Set(heard.map(({ text }) => text)).size).toBe(1);
+    heard.length = 0;
+    run(9.9, 10.2);
+    engine.setAudience(fading);
+    run(10.2, 14.9);
+    expect(heard.length).toBeGreaterThan(3);
+    expect(heard.every(({ turn }) => turn?.fade === undefined)).toBe(true);
+    expect(new Set(heard.map(({ text }) => text)).size).toBeGreaterThan(2);
+  });
+
+  it.each([
+    ['skips', (engine: Engine) => engine.skip()],
+    [
+      'is asked for a page',
+      (engine: Engine) => {
+        const other = engine.state().showing.screen === 'one/word' ? 'two/word' : 'one/word';
+        engine.showNow(other, { seconds: 5 });
+      },
+    ],
+  ])('goes by the audience of the moment when somebody %s', (_name, change) => {
+    const { engine, heard, run } = pages();
+    engine.setAudience(fading);
+    run(0, 2);
+    heard.length = 0;
+    engine.setAudience(blending);
+    change(engine);
+    run(2, 4);
+    expect(heard.length).toBeGreaterThan(3);
+    expect(heard.every(({ turn }) => turn?.fade === undefined)).toBe(true);
+    run(4, 4.9);
+    heard.length = 0;
+    engine.setAudience(fading);
+    change(engine);
+    run(4.9, 5.9);
+    expect(heard.map(({ turn }) => turn?.fade)).toEqual([0.45]);
+  });
+
+  it.each([
+    ['chosen for the display', { theme: 'none', transition: 'moves/slide' }],
+    ['of the theme', { theme: 'moves/sliding', transition: 'auto' }],
+  ])('is left to the server when the transition %s is not the plain fade', (_name, display) => {
+    const drawn: number[] = [];
+    const moves = makePlugin('moves', (wall) => {
+      wall.theme('sliding', { name: 'Sliding', transition: 'moves/slide' });
+      wall.transition('slide', {
+        name: 'Slide',
+        seconds: 2,
+        render: (canvas, { from, to, part }) => {
+          drawn.push(part);
+          canvas.draw(from, Math.round(-128 * part), 0);
+          canvas.draw(to, Math.round(128 - 128 * part), 0);
+        },
+      });
+    });
+    const built = build([moves, words('one', ['a']), words('two', ['b'])], {
+      plugins: on('moves', 'one', 'two'),
+      playlist: [entry('one/word', { seconds: 5 }), entry('two/word', { seconds: 5 })],
+      display,
+    });
+    const turns: (Turn | undefined)[] = [];
+    built.engine.on('frame', (_frame, turn) => turns.push(turn));
+    built.engine.setAudience(fading);
+    for (let frame = 0; frame < 4.9 * 12; frame += 1) built.at(frame / 12);
+    turns.length = drawn.length = 0;
+    for (let frame = Math.round(4.9 * 12); frame < 9.9 * 12; frame += 1) built.at(frame / 12);
+    expect(drawn.length).toBeGreaterThan(20);
+    expect(turns.length).toBeGreaterThan(10);
+    expect(turns.every((turn) => turn !== undefined && turn.fade === undefined)).toBe(true);
+  });
+
+  it.each([
+    ['skips', (engine: Engine) => engine.skip()],
+    ['is asked for a page', (engine: Engine) => engine.showNow('two/word', { seconds: 5 })],
+  ])(
+    'is left to the server when a theme with its own transition comes and somebody %s at once',
+    (_name, act) => {
+      const drawn: number[] = [];
+      const moves = makePlugin('moves', (wall) => {
+        wall.theme('sliding', { name: 'Sliding', transition: 'moves/slide' });
+        wall.transition('slide', {
+          name: 'Slide',
+          seconds: 2,
+          render: (canvas, { from, to, part }) => {
+            drawn.push(part);
+            canvas.draw(from, Math.round(-128 * part), 0);
+            canvas.draw(to, Math.round(128 - 128 * part), 0);
+          },
+        });
+      });
+      const settings = (theme: string) => ({
+        plugins: on('moves', 'one', 'two'),
+        playlist: [entry('one/word', { seconds: 60 }), entry('two/word', { seconds: 60 })],
+        display: { theme, transition: 'auto' },
+      });
+      const built = build([moves, words('one', ['a']), words('two', ['b'])], settings('none'));
+      const turns: (Turn | undefined)[] = [];
+      built.engine.on('frame', (_frame, turn) => turns.push(turn));
+      built.engine.setAudience(fading);
+      for (let frame = 0; frame < 24; frame += 1) built.at(frame / 12);
+      turns.length = 0;
+      built.engine.configure(configurationOf(settings('moves/sliding')));
+      act(built.engine);
+      for (let frame = 24; frame < 60; frame += 1) built.at(frame / 12);
+      expect(drawn.length).toBeGreaterThan(15);
+      expect(turns.length).toBeGreaterThan(10);
+      expect(turns.every((turn) => turn !== undefined && turn.fade === undefined)).toBe(true);
+    },
+  );
+
+  it('is left to the server when an automation brings such a theme and a page, and the clock moves between the two', () => {
+    const drawn: number[] = [];
+    const made: { home?: Signal<'boolean'> } = {};
+    const moves = makePlugin('moves', (wall) => {
+      made.home = wall.signal('anyone', { name: 'Someone is home', type: 'boolean' });
+      wall.theme('sliding', { name: 'Sliding', transition: 'moves/slide' });
+      wall.transition('slide', {
+        name: 'Slide',
+        seconds: 2,
+        render: (canvas, { from, to, part }) => {
+          drawn.push(part);
+          canvas.draw(from, Math.round(-128 * part), 0);
+          canvas.draw(to, Math.round(128 - 128 * part), 0);
+        },
+      });
+    });
+    const built = build(
+      [moves, words('one', ['a']), words('two', ['b'])],
+      {
+        plugins: on('moves', 'one', 'two'),
+        playlist: [entry('one/word', { seconds: 60 })],
+        display: { theme: 'none', transition: 'auto' },
+        automations: [
+          {
+            id: 'home',
+            name: 'Slide in when somebody comes home',
+            when: [{ type: 'signal', signal: 'moves/anyone', test: 'is', value: true }],
+            then: [
+              { type: 'theme', theme: 'moves/sliding' },
+              { type: 'show', screen: 'two/word', seconds: 20 },
+            ],
+          },
+        ],
+      },
+      1,
+    );
+    const turns: (Turn | undefined)[] = [];
+    built.engine.on('frame', (_frame, turn) => turns.push(turn));
+    built.engine.setAudience(fading);
+    for (let frame = 0; frame < 24; frame += 1) built.at(frame / 12);
+    turns.length = 0;
+    made.home?.set(true);
+    for (let frame = 24; frame < 72; frame += 1) built.at(frame / 12);
+    expect(built.engine.state().showing.screen).toBe('two/word');
+    expect(drawn.length).toBeGreaterThan(15);
+    expect(turns.length).toBeGreaterThan(10);
+    expect(turns.every((turn) => turn !== undefined && turn.fade === undefined)).toBe(true);
+  });
+
+  it('numbers the pages of an engine that started again apart from those before', () => {
+    const turnsOf = (life: number) => {
+      const clock = { now: start };
+      const plugins = [words('one', ['a']), words('two', ['b'])];
+      const engine = new Engine({
+        library: { plugins: plugins.map((plugin) => ({ plugin, folder: '', builtIn: true })), broken: [] },
+        store: openStore(':memory:'),
+        media: { read: async () => undefined },
+        now: () => clock.now,
+        life,
+      });
+      engines.push(engine);
+      const turns: number[] = [];
+      engine.on('frame', (_frame, turn) => turns.push(turn?.turn ?? -1));
+      engine.configure(
+        configurationOf({
+          plugins: on('one', 'two'),
+          playlist: [entry('one/word', { seconds: 5 }), entry('two/word', { seconds: 5 })],
+          display: { theme: 'none', transition: 'none' },
+        }),
+      );
+      for (let at = 0; at < 60; at += 1) {
+        clock.now = start + at * second;
+        engine.tick();
+      }
+      return turns;
+    };
+    const [first, again, later] = [turnsOf(1), turnsOf(2), turnsOf(3)];
+    expect(first.length).toBeGreaterThan(10);
+    expect(new Set(first).size).toBe(first.length);
+    expect(first.filter((turn) => again.includes(turn) || later.includes(turn))).toEqual([]);
+    expect(again.filter((turn) => later.includes(turn))).toEqual([]);
+  });
+
+  it('is not asked for after a page that the walls drew themselves, or when such a page ends early', () => {
+    const made = makePlugin('face', (wall) => {
+      const word = wordScreen(() => [{ id: 'now', data: 'server' }]);
+      wall.screen('clock', {
+        ...word,
+        card: () => ({
+          kind: 'clock',
+          until: start + 7_000,
+          weekday: 'FRIDAY',
+          date: 'DEC 25',
+          hour12: true,
+          seconds: true,
+        }),
+      });
+    });
+    const built = build([made, words('one', ['a'])], {
+      plugins: on('face', 'one'),
+      playlist: [entry('one/word', { seconds: 5 }), entry('face/clock', { seconds: 5 })],
+      display: { theme: 'none' },
+    });
+    const heard: string[] = [];
+    built.engine.on('card', (card) => heard.push(card ? 'card' : 'no card'));
+    built.engine.on('frame', (_frame, turn) =>
+      heard.push(turn?.fade === undefined ? 'picture' : 'faded picture'),
+    );
+    built.engine.setAudience({ pictures: false, cards: true, fades: true });
+    for (let frame = 0; frame < 9.9 * 12; frame += 1) built.at(frame / 12);
+    expect(heard).toEqual(['no card', 'picture', 'card', 'no card', 'picture']);
   });
 });
 

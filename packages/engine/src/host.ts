@@ -60,6 +60,7 @@ export class PluginHost extends EventEmitter<HostEvents> {
   private trouble = '';
   private stopped = false;
   private generation = 0;
+  private lives = 0;
   private sleepStopper = new AbortController();
   private readonly terminating = new Set<Promise<unknown>>();
 
@@ -160,7 +161,15 @@ export class PluginHost extends EventEmitter<HostEvents> {
     const early = [...this.held]
       .filter(([, hold]) => hold.early)
       .map(([id, { reason }]) => [id, reason] as const);
-    const setup: WorkerSetup = { folders, store, media, memory, held: Object.fromEntries(early) };
+    this.lives += 1;
+    const setup: WorkerSetup = {
+      folders,
+      store,
+      media,
+      memory,
+      held: Object.fromEntries(early),
+      life: this.lives,
+    };
     const worker = new Worker(new URL('./worker.ts', import.meta.url), {
       workerData: setup,
       resourceLimits: { maxOldGenerationSizeMb: memoryMb },
@@ -206,7 +215,7 @@ export class PluginHost extends EventEmitter<HostEvents> {
       if (message.name === 'audience') this.emit('audience', message.value);
       else if (message.name === 'card') this.emit('card', message.value);
       else if (message.name === 'film') this.emit('film', message.value);
-      else if (message.name === 'frame') this.emit('frame', message.value);
+      else if (message.name === 'frame') this.emit('frame', message.value, message.turn);
       else if (message.name === 'page') this.emit('page', message.value);
       else if (message.name === 'state') this.emit('state', message.value);
       else this.emit('log', message.value);
