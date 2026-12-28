@@ -59,9 +59,16 @@ static Cable carrier;
 static bool shelvesReady = false, carrying = false, askedNext = false, offeredShelves = false, unsureFilms = false;
 static uint32_t carried = 0, carrierHeard = 0, lastLoad = 0, slowest = 0, lastWorn = 0;
 static char toldFilms[24] = "";
+static Veil veil;
+
+static void liftVeil() {
+  veil.end(millis());
+  panelVeil(VEIL_OPEN);
+}
 
 static void say(const char* title, const String& line1, const String& line2, uint16_t color, uint32_t ms = 0) {
   screenNote(canvas, title, line1.c_str(), line2.c_str(), color);
+  liftVeil();
   panelShow(canvas);
   fromServer = false;
   noteAt = millis(); noteFor = ms;
@@ -401,8 +408,33 @@ static void showServed() {
   showDressed();
 }
 
+static void endVeil() {
+  bool whole = veil.stage != Veil::CLEAR && fromServer && !feed.torn;
+  liftVeil();
+  if (whole) showServed();
+}
+
+static void takePicture() {
+  uint8_t fade = feed.fading;
+  feed.fading = 0;
+  if (veil.stage != Veil::CLEAR) return;
+  if (!fade || !fromServer || !veil.start(millis(), fade)) showServed();
+}
+
+static void runVeil() {
+  if (veil.stage == Veil::CLEAR) return;
+  bool whole = fromServer && !feed.torn;
+  if (veil.step(millis(), whole)) {
+    panelVeil(0);
+    showServed();
+    veil.shown(millis());
+  }
+  panelVeil(veil.level(millis()));
+  if (veil.stage == Veil::CLEAR && whole) showServed();
+}
+
 static void playFilm(uint32_t now) {
-  if (!fromServer || feed.torn) return;
+  if (!fromServer || feed.torn || veil.stage != Veil::CLEAR) return;
   Dress* over = dressed();
   if (!over || !pace.due(now, over->film->rate)) return;
   over->frame = (over->frame + 1) % over->film->frames;
@@ -413,6 +445,7 @@ static void playFilm(uint32_t now) {
 static void showPage(uint32_t now, bool linked, bool quiet) {
   static uint32_t drawn = 0;
   Player::View view = player.look(now, linked, quiet);
+  if (view != Player::SAME) liftVeil();
   if (view == Player::SERVED) showServed();
   if (view == Player::AWAY && (fromServer || now - drawn > 1000)) { drawn = now; drawAway(now); }
   playFilm(now);
@@ -504,6 +537,7 @@ static void runLive() {
   static uint8_t buf[2048];
   if (server.connected() || server.available()) {
     if (player.overdue(now)) { dropFeed(); lastTry = 0; return; }
+    runVeil();
     if (fromServer || !server.available()) showPage(now, true, false);
     int n = server.available() ? server.read(buf, sizeof buf) : 0;
     if (n > 0) lastData = now;
@@ -520,7 +554,7 @@ static void runLive() {
       }
       at += used;
       if (feed.gotTime) { feed.gotTime = false; timed = true; player.hear(feed.epoch, now); }  // comes every 5 seconds
-      if (feed.pictures != before) { showServed(); pictured = true; }
+      if (feed.pictures != before) { takePicture(); pictured = true; }
       showPage(now, true, false);
     }
     if (feed.cards != cards) pictured = true;
@@ -544,6 +578,7 @@ static void runLive() {
         char path[SIGNED_MOST];
         if (signedIn) snprintf(path, sizeof path, "/firmware.bin?id=%06x", wallId()); else snprintf(path, sizeof path, "/firmware.bin");
         bool ok = sign(path, sizeof path);
+        liftVeil();
         server.stop();
         stopCarrying();
         if (ok) updateInstall(feed.offer, canvas, serving, path);
@@ -558,7 +593,7 @@ static void runLive() {
     }
     uint32_t left = player.cardLeft(now);
     if (left > 1) lastRoom = now;
-    int ms = callTime(left, now - lastRoom);
+    int ms = veil.stage == Veil::CLEAR ? callTime(left, now - lastRoom) : 0;
     if (pressed != NO_PRESS && ms) { tellButton(pressed, ms); pressed = NO_PRESS; return; }
     Link link = linkStep(signedIn, feed.proven, now - lastData, now - opened, now - lastWord);
     if (link != LINK_STAYS) { if (link == LINK_UNPROVEN && serving == saved.server) trouble = UNPAIRED; dropFeed(); return; }
@@ -573,6 +608,7 @@ static void runLive() {
   // No link: keep the last picture for a moment, then show our own clock.
   pressed = NO_PRESS;
   if (signedIn || serving != saved.server) dropFeed();
+  endVeil();
   feed.cut();
   bool quiet = now - lastGood > 12000;
   if (quiet && !mayKeepPage(trouble, stranger)) feed.drop();

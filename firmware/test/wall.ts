@@ -27,7 +27,11 @@ export interface Seen {
   readonly asked: string;
   readonly films: string;
   readonly fetched: number;
+  readonly told: number;
   readonly frame: number;
+  readonly veil: number;
+  readonly light: number;
+  readonly seen: string;
   readonly card: {
     readonly kind: number;
     readonly until: number;
@@ -52,7 +56,7 @@ export class Script {
 
   private add(
     at: number,
-    event: 'O' | 'B' | 'X' | 'N' | 'R' | 'S' | 'H' | 'G' | 'W',
+    event: 'O' | 'B' | 'X' | 'N' | 'R' | 'S' | 'H' | 'G' | 'L' | 'T' | 'D' | 'W',
     bytes: Uint8Array = Buffer.alloc(0),
   ): this {
     const head = Buffer.alloc(9);
@@ -89,6 +93,18 @@ export class Script {
 
   press(at: number): this {
     return this.add(at, 'G');
+  }
+
+  readsTake(at: number, ms: number): this {
+    return this.add(at, 'T', Buffer.from([ms]));
+  }
+
+  showsTake(at: number, ms: number): this {
+    return this.add(at, 'D', Buffer.from([ms]));
+  }
+
+  pressLong(at: number): this {
+    return this.add(at, 'L');
   }
 
   walk(to: number): this {

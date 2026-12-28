@@ -97,7 +97,7 @@ For `docker-compose.yml`, `systemd`, `launchd`, Tailscale, password resets, and 
 ## Hardware
 
 - **Display:** FlightWall Mini / Huidu HD-WF2 (`esp32-s3-devkitc-1`, 8 MB flash, `dio`, no PSRAM, 128×64 HUB75 panel)
-- **Wall firmware:** Thin MIT firmware 0.5.0 in `firmware/wall`, based on
+- **Wall firmware:** Thin MIT firmware 0.6.0 in `firmware/wall`, based on
   [pbarcio/flightwall-mini](https://github.com/pbarcio/flightwall-mini) v0.1.7. It adds zero-config discovery, a
   signing key for each wall, button presses, packed pictures, an offline clock, and
   [cards](docs/design.md#cards), pages that the wall draws itself, and

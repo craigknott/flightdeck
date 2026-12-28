@@ -47,7 +47,7 @@ static void runOnce(const std::vector<std::vector<unsigned char>>& streams, FILE
   canvas.clear();
 #ifndef LEGACY
   int keys = 0, forgets = 0, offers = 0, proven = 0;
-  std::string pieces;
+  std::string pieces, fades;
   size_t nextAsk = 0;
   auto takePiece = [&] {
     if (!feed.gotPiece) return;
@@ -98,6 +98,10 @@ static void runOnce(const std::vector<std::vector<unsigned char>>& streams, FILE
         at += used;
         if (feed.pictures != before) std::fwrite(canvas.px, 1, sizeof canvas.px, out);
 #ifndef LEGACY
+        if (feed.pictures != before) {
+          fades += (fades.empty() ? "" : ",") + std::to_string(feed.fading);
+          feed.fading = 0;
+        }
         if (feed.gotKey) {
           feed.gotKey = false;
           if (feed.forget) forgets++; else keys++;
@@ -125,7 +129,7 @@ static void runOnce(const std::vector<std::vector<unsigned char>>& streams, FILE
   if (keys) toHex(feed.key, 32, key);
   std::printf(",\"style\":%d,\"keys\":%d,\"forgets\":%d,\"offers\":%d,\"proven\":%d,\"key\":\"%s\"", feed.style, keys, forgets, offers, proven,
               key);
-  std::printf(",\"shaOps\":%ld,\"wants\":%u,\"pieces\":[%s]", shaOps, feed.filmSize, pieces.c_str());
+  std::printf(",\"shaOps\":%ld,\"wants\":%u,\"pieces\":[%s],\"fades\":[%s]", shaOps, feed.filmSize, pieces.c_str(), fades.c_str());
 #endif
   std::printf(",\"each\":[%s]}\n", each.c_str());
 }

@@ -4,7 +4,7 @@
 static uint32_t u32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 
 void Feed::cut() {
-  have = 0; kind = 0; length = done = 0;
+  have = 0; kind = 0; length = done = 0; fade = 0;
   if (interrupted) local = gotCard = true;
   interrupted = awaiting = false;
 }
@@ -150,6 +150,7 @@ int Feed::apply(uint8_t k, uint16_t size) {
     pictures++;
     interrupted = torn = false;
     worn = next;
+    fading = fade; fade = 0;
     return 1;
   }
   if (k == 'A' && locked) {
@@ -159,10 +160,12 @@ int Feed::apply(uint8_t k, uint16_t size) {
   if (k == 'T' && size == 8) { epoch = u32(small); zone = (int32_t)u32(small + 4); gotTime = true; return 1; }
   if (k == 'L' && size == 1) { light = small[0] > 100 ? 100 : small[0]; gotLight = true; }
   if (k == 'C' && size == 1) { style = small[0]; gotStyle = styled = true; }
+  if (k == 'V') fade = size == 1 && !local ? small[0] : 0;
   if (k == 'P' && size <= sizeof small && readCard(small, size, card)) {
     cards++;
     local = gotCard = true;
     covered = false;
+    fade = 0;
     was = worn;
     worn = next; worn.drawn = true;
     return 1;

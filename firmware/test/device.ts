@@ -236,6 +236,7 @@ export interface Ran {
   readonly gap: number;
   readonly panel: string;
   readonly light: number;
+  readonly veil: number;
   readonly shows: number;
   readonly setup: boolean;
 }
@@ -250,10 +251,11 @@ export type Left = 'off' | 'restart' | 'rollback' | 'watchdog';
 export class Wall {
   readonly said: string[] = [];
   readonly shown: Shown[] = [];
+  readonly trail: string[] = [];
   readonly sought: string[] = [];
   readonly dialled: string[] = [];
   readonly page: string[] = [];
-  state: Ran = { t: 0, gap: 0, panel: 'nothing', light: -1, shows: 0, setup: false };
+  state: Ran = { t: 0, gap: 0, panel: 'nothing', light: -1, veil: 256, shows: 0, setup: false };
   left: Left | undefined;
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly wires: Wires;
@@ -320,8 +322,10 @@ export class Wall {
       const word = space < 0 ? line : line.slice(0, space);
       const rest = space < 0 ? '' : line.slice(space + 1);
       if (word === '#') this.said.push(rest);
-      else if (word === 'show')
+      else if (word === 'show') {
         this.shown.push({ t: Number(rest.split(' ')[0]), sum: rest.split(' ')[1] ?? '' });
+        this.trail.push(`show ${rest.split(' ')[1] ?? ''}`);
+      } else if (word === 'veil') this.trail.push(`veil ${rest.split(' ')[1] ?? ''}`);
       else if (word === 'seek') this.sought.push(rest);
       else if (word === 'dial') this.dialled.push(rest);
       else if (word === 'tell') this.page.push(rest);

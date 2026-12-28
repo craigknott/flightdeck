@@ -14,7 +14,9 @@ static uint32_t clockNow = 0;
 static bool near = true, joined = false, paired = false;
 static Line line = {false, false, "", ""};
 static uint16_t lamps[H][W];
-static int credits = 0, opens = 0;
+static int credits = 0, opens = 0, veiled = VEIL_OPEN, lit = -1, told = 0;
+static uint32_t readTakes = 0, showTakes = 0;
+static std::string seen;
 constexpr uint32_t DIAL_LONGEST = 12500, SEEK_LONGEST = 51500;
 enum Host { REFUSES, ANSWERS, SILENT };
 static Host host = REFUSES;
@@ -66,10 +68,14 @@ int WiFiClient::read() { return -1; }
 int WiFiClient::read(uint8_t*, size_t) { return -1; }
 
 Cable::~Cable() {}
-bool Cable::say(const String&, int) { return false; }
+bool Cable::say(const String& text, int) {
+  if (std::strncmp(text.c_str(), "/button", 7) == 0) told++;
+  return false;
+}
 bool Cable::connected() { return line.open; }
 int Cable::available() { return static_cast<int>(line.coming.size()); }
 int Cable::read(uint8_t* to, size_t most) {
+  clockNow += readTakes;
   size_t size = std::min(most, line.coming.size());
   std::memcpy(to, line.coming.data(), size);
   line.coming.erase(0, size);
@@ -123,6 +129,7 @@ int netOpen(Cable&, const String&, const char* path, int, long*, bool) {
 }
 int netGet(const String&, const char* path, String* body, size_t, int ms) {
   bool dials = std::strncmp(path, "/challenge", 10) == 0;
+  if (std::strncmp(path, "/button", 7) == 0) told++;
   if (!reaches(dials ? DIAL_LONGEST : 2 * ms)) return 0;
   if (dials && body) *body = "0123456789abcdef0123456789abcdef";
   return 200;
@@ -132,13 +139,30 @@ int netFind(String*, void (*)()) {
   return 0;
 }
 
+static void note(char kind, uint32_t value) {
+  char text[40];
+  std::snprintf(text, sizeof text, "%s%c%u@%u", seen.empty() ? "" : " ", kind, value, clockNow);
+  seen += text;
+}
+
 bool panelStart() { return true; }
-void panelLight(int) {}
+void panelLight(int percent) { lit = percent; }
+void panelVeil(int level) {
+  if (level == veiled) return;
+  veiled = level;
+  note('v', level);
+}
 void panelShow(Canvas& c, Dress* dress) {
-  if (dress && c.changed) dress->open(c);
+  if (!c.changed) return;
+  if (dress) dress->open(c);
   for (int row = 0; row < H; row++)
     if (c.changed >> row & 1) std::memcpy(lamps[row], dress ? dress->row(row) : c.px[row], sizeof lamps[row]);
   c.changed = 0;
+  clockNow += showTakes;
+  uint32_t sum = 2166136261u;
+  const uint8_t* bytes = reinterpret_cast<const uint8_t*>(lamps);
+  for (size_t at = 0; at < sizeof lamps; at++) sum = (sum ^ bytes[at]) * 16777619u;
+  note('s', sum);
 }
 
 void portalStart(bool) {}
@@ -220,6 +244,11 @@ int main(int count, char** words) {
       case 'N': near = bytes[0]; break;
       case 'H': hold(bytes); break;
       case 'G': pressed = SHORT_PRESS; break;
+      case 'T': readTakes = bytes[0]; break;
+      case 'D': showTakes = bytes[0]; break;
+      case 'L':
+        if (mode != SETUP) enterSetup(ASKED);
+        break;
       case 'R': host = static_cast<Host>(bytes[0]); break;
       case 'B':
         if (line.open) line.coming += bytes;
@@ -235,14 +264,15 @@ int main(int count, char** words) {
     const Card& card = feed.card;
     std::printf(
         "{\"source\":\"%s\",\"drawn\":%s,\"busy\":%s,\"unread\":%zu,\"opens\":%d,\"epoch\":%u,\"linked\":%s,\"proven\":%s,\"credits\":%d,\"asked\":\"%s\","
-        "\"films\":\"%s\",\"fetched\":%d,\"frame\":%d,\"card\":{\"kind\":%d,\"until\":%u,\"colors\":[%d,%d,%d,%d],\"hour12\":%s,\"seconds\":%s,\"look\":%d,"
+        "\"films\":\"%s\",\"fetched\":%d,\"told\":%d,\"frame\":%d,\"veil\":%d,\"light\":%d,\"seen\":\"%s\",\"card\":{\"kind\":%d,\"until\":%u,\"colors\":[%d,%d,%d,%d],\"hour12\":%s,\"seconds\":%s,\"look\":%d,"
         "\"degrees\":[%d,%d,%d,%d],\"feels\":%s,\"range\":%s,\"left\":\"%s\",\"right\":\"%s\"}}\n",
         fromServer ? "server" : "wall", showsCard() ? "true" : "false", stuck ? "true" : "false", line.coming.size(), opens,
         player.epoch(clockNow), line.open ? "true" : "false",
-        feed.proven ? "true" : "false", credits, line.asked.c_str(), shelfList(), fetched, dress.film ? dress.frame : -1, card.kind, card.until, card.text, card.accent,
+        feed.proven ? "true" : "false", credits, line.asked.c_str(), shelfList(), fetched, told, dress.film ? dress.frame : -1, veiled, lit, seen.c_str(), card.kind, card.until, card.text, card.accent,
         card.second, card.soft, card.hour12 ? "true" : "false", card.seconds ? "true" : "false", card.look,
         card.degrees, card.feelsLike, card.high, card.low, card.feels ? "true" : "false",
         card.range ? "true" : "false", card.left, card.right);
+    seen.clear();
     std::fflush(out);
     std::fflush(stdout);
   }

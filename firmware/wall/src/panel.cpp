@@ -1,6 +1,7 @@
 #include "panel.h"
 #include <Arduino.h>
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
+#include "rules.h"
 
 // Pins of the 75EX1 connector on the Huidu HD-WF2 (from mrcodetastic/HD-WF1-WF2-LED-MatrixPanel-DMA).
 static const HUB75_I2S_CFG::i2s_pins PINS = {2, 6, 10, 3, 7, 11, 39, 38, 37, 36, 21, 33, 35, 34};  // R1 G1 B1 R2 G2 B2 A B C D E LAT OE CLK
@@ -8,7 +9,7 @@ constexpr int BRIGHTEST = 128;   // of 255. Half is bright indoors and keeps the
 
 static MatrixPanel_I2S_DMA* panel;
 static uint64_t waiting[2];      // rows each of the two buffers still has to get
-static int back = 0, light = -1;
+static int back = 0, light = -1, percent = 0, veil = VEIL_OPEN;
 static uint32_t flipped = 0;
 
 bool panelStart() {
@@ -45,9 +46,19 @@ void panelShow(Canvas& c, Dress* dress) {
   flipped = millis();
 }
 
-void panelLight(int percent) {
-  int v = percent <= 0 ? 0 : max(2, percent * BRIGHTEST / 100);
+static void glow() {
+  int v = panelGlow(percent, veil, BRIGHTEST);
   if (v == light) return;
   light = v;
   panel->setBrightness8(v);
+}
+
+void panelLight(int p) {
+  percent = p;
+  glow();
+}
+
+void panelVeil(int level) {
+  veil = level;
+  glow();
 }

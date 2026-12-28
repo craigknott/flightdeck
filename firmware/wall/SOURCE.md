@@ -8,25 +8,25 @@ Nayuki, also MIT.
 Left out from upstream: `builder/`, `build.sh`, and `usb.sh`, because they need Linux and Docker. The scripts in
 [`..`](..) replace them.
 
-## What Flightdeck changed (version 0.5.0)
+## What Flightdeck changed (version 0.6.0)
 
 Unchanged: the pinout and HUB75 timing in `panel.cpp`, `canvas.*`, `font.h`, `trial.h`, `lib/`, `platformio.ini`,
 and `version.py`.
 
 | File | Change |
 |---|---|
-| `feed.*` | Packed pictures (`R`), clock style (`C`), server proof (`A`), key (`K`), sealed commands (`S`), a checked tag after every message of a signed stream (`M`), cards (`P`), pieces of a theme (`G`); a card gives way to a whole picture, and comes back when the link breaks before the picture is whole; all state starts again with each connection |
+| `feed.*` | Packed pictures (`R`), clock style (`C`), server proof (`A`), key (`K`), sealed commands (`S`), a checked tag after every message of a signed stream (`M`), cards (`P`), pieces of a theme (`G`), the word to fade to the next picture (`V`); a card gives way to a whole picture, and comes back when the link breaks before the picture is whole; all state starts again with each connection |
 | `card.*` | New. Reads a card and draws it |
 | `player.*` | New. Keeps the time, also when the chip's timer starts over, and decides whether a card, a picture, or the wall's own clock is on |
 | `film.*` | New. Checks a stored theme, and lays one picture of it behind and around a page, row by row |
 | `shelf.*` | New. Two places of 768 KB for themes in the flash partition `spiffs`, which nothing else uses. A theme counts only once all of it is there and its hash and form are right. All of them count as gone when the wall cannot write down which one it wears |
-| `panel.*` | Draws a page with or without a theme around it |
+| `panel.*` | Draws a page with or without a theme around it; a veil that dims the whole panel for a fade, on top of the brightness that the server set |
 | `sign.*`, `sha.cpp` | New. HMAC-SHA256 over mbedTLS's SHA-256, also piece by piece for the stream tags; request signing, connection keys, and the hash of a downloaded update, which fails as a whole when any step of it fails |
-| `rules.h` | New. What the wall decides about keys, updates, found servers, when a try to connect may start, how long a report, a button request, or the start of a theme download may take, and when to close a link or report on it, apart from the chip so that it can be tested |
+| `rules.h` | New. What the wall decides about keys, updates, found servers, when a try to connect may start, how long a report, a button request, or the start of a theme download may take, and when to close a link or report on it, apart from the chip so that it can be tested; how the wall fades from one page to the next (`Veil`) |
 | `roots.h` | New. The certificates that the wall trusts, see below |
 | `discovery.*`, `net.*` | New. One mDNS question and its answer, small HTTP requests next to the stream, and `Cable`, a connection with or without TLS. Not named `mdns.h`, which the chip's own software already has |
 | `button.h` | New. Short, double, and long presses, read from a timer every 5 ms so that a hold counts while the main loop waits for the network |
-| `main.cpp` | Discovery, a link that ends when no whole message came for a minute, the note of its starts kept until a server knows the wall, the signed connection with the dialled address inside the signature at a server not yet saved, an offer before a key, button reports, more in `/alive`, clearer words for what is wrong, a hint to pair again when a new server answers, `Player` to choose what to show, and at an `https://` address one connection for everything, with a setup page that closes before the wall tries it |
+| `main.cpp` | Discovery, a link that ends when no whole message came for a minute, the note of its starts kept until a server knows the wall, the signed connection with the dialled address inside the signature at a server not yet saved, an offer before a key, button reports, more in `/alive`, clearer words for what is wrong, a hint to pair again when a new server answers, `Player` to choose what to show, and at an `https://` address one connection for everything, with a setup page that closes before the wall tries it; the fade between two pages, which ends at once when the link goes, a card comes, or the wall draws a screen of its own |
 | `store.*` | The wall's key in NVS |
 | `ota.*` | Upstream's `update.*`, renamed because `update.h` hides Arduino's `Update.h` on disks that ignore case (macOS, Windows). The download host, port, and path are passed in, so that the request can be signed and reaches the wall port; the trial reports when it has passed; the chip's answer and its update record are both read, the record as the chip's boot code reads it (checksum, marks for bad firmware, the higher number of two), firmware marked new or pending is on trial, and a trial state that cannot be read blocks keys and updates; the download is hashed through `sign.*`; the update screen is up before the download opens; the mark that keeps a failed version away is cleared when the power comes back, where upstream kept it until another update had passed |
 | `portal.*`, `page.html` | `Flightdeck-Setup`, server address optional, a found server to confirm, "Pair with the server again" |

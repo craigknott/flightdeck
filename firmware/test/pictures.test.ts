@@ -11,6 +11,8 @@ import {
 import { PictureLink, taggedPipe } from '../../packages/server/src/link.ts';
 import { seal, sessionKeys, streamTag } from '../../packages/server/src/wall-auth.ts';
 import {
+  cardMessage,
+  fadeMessage,
   filmMessage,
   keyMessage,
   lightMessage,
@@ -27,6 +29,7 @@ import {
   tagMessage,
   timeMessage,
 } from '../../packages/server/src/wire.ts';
+import { clockCard } from '../../packages/server/test/support/wall.ts';
 import { buildLegacyPictureReader, buildPictureReader } from './build.ts';
 import { runWith } from './run.ts';
 
@@ -64,6 +67,7 @@ interface Told {
   each?: number[];
   shaOps?: number;
   wants?: number;
+  fades?: number[];
   pieces?: string[];
 }
 
@@ -909,5 +913,99 @@ describe('a wall without a key', () => {
     [{ hour24: true, dayFirst: true }, true, 7],
   ])('learns how to write the time from %o (not approved yet: %s)', (style, pending, expected) => {
     expect(readByTheWall([styleMessage(style, pending)], 3).told.style).toBe(expected);
+  });
+});
+
+describe('the word to fade to the next picture', () => {
+  const pictures = [0x1111, 0x2222, 0x3333].map(
+    (color) => pictureMessage(undefined, pictureOf(color)) ?? Buffer.alloc(0),
+  );
+  const [first = Buffer.alloc(0), second = Buffer.alloc(0), third = Buffer.alloc(0)] = pictures;
+  const fade = fadeMessage(0.45);
+  const fades = (stream: readonly Uint8Array[], seed = 1) => {
+    const { told } = readByTheWall([Buffer.concat(stream)], seed);
+    expect(told.broken).toBe(0);
+    return told.fades;
+  };
+
+  it.each([1, 2, 3, 4, 5])('belongs to the one picture that follows it (seed %i)', (seed) => {
+    expect(fades([first, fade, second, third], seed)).toEqual([0, 45, 0]);
+    expect(fades([fade, first, second, fade, third], seed)).toEqual([45, 0, 45]);
+  });
+
+  it('counts once however often it comes, with the length that came last', () => {
+    const many = Array.from({ length: 1000 }, () => fade);
+    expect(fades([first, ...many, second, third])).toEqual([0, 45, 0]);
+    expect(fades([first, fadeMessage(0.1), fadeMessage(1), second])).toEqual([0, 100]);
+    expect(fades([first, fade, lightMessage(40), timeMessage(1_798_221_600_000, 'UTC'), second])).toEqual([
+      0, 45,
+    ]);
+  });
+
+  it('means nothing with another length than one byte, or with no time in it', () => {
+    for (const body of [[], [45, 45], [0]]) expect(fades([first, raw('V', body), second])).toEqual([0, 0]);
+    expect(fades([first, raw('V', [255]), second])).toEqual([0, 255]);
+  });
+
+  it('takes back the word before it when it has another length than one byte, or no time in it', () => {
+    for (const body of [[], [45, 45], [0]])
+      expect(fades([first, fade, raw('V', body), second])).toEqual([0, 0]);
+  });
+
+  it('is dropped by a card, before it and after it', () => {
+    const card = cardMessage(clockCard());
+    expect(fades([first, fade, card, second])).toEqual([0, 0]);
+    expect(fades([first, card, fade, second])).toEqual([0, 0]);
+    expect(fades([first, card, second, fade, third])).toEqual([0, 0, 45]);
+  });
+
+  it('does not outlive its connection', () => {
+    const { told } = readByTheWall([Buffer.concat([first, fade]), Buffer.concat([second, third])], 1);
+    expect(told).toMatchObject({ broken: 0, sessions: 2, fades: [0, 0, 0] });
+    const cut = Buffer.concat([first, fade, second.subarray(0, 700)]);
+    expect(readByTheWall([cut, Buffer.concat([second, third])], 1).told.fades).toEqual([0, 0, 0]);
+  });
+
+  it('is skipped by the 0.1.7 program', () => {
+    const { told, shown } = readByTheWall([Buffer.concat([first, fade, second])], 1, 'legacy');
+    expect(told).toMatchObject({ broken: 0, pictures: 2 });
+    expect(shown[1]?.equals(pictureOf(0x2222))).toBe(true);
+  });
+
+  describe('for a wall that holds a key', () => {
+    const locked = sessionKeys(
+      Buffer.alloc(32, 7),
+      'a1b2c3',
+      '0123456789abcdef'.repeat(2),
+      'fedcba9876543210',
+    );
+    const proof = proofMessage(locked.proof);
+    const tagOf = (message: Uint8Array, number: number) =>
+      tagMessage(streamTag(locked.session, number, message));
+    const tagged = (messages: readonly Uint8Array[]) =>
+      messages.flatMap((message, index) => [message, tagOf(message, index)]);
+    const read = (stream: readonly Uint8Array[]) =>
+      readByTheWall([Buffer.concat([proof, ...stream])], 2, 'current', locked).told;
+
+    it('counts after its tag', () => {
+      expect(read(tagged([first, fade, second, third]))).toMatchObject({ broken: 0, fades: [0, 45, 0] });
+    });
+
+    it('breaks the stream with a wrong tag, and then fades nothing', () => {
+      const parts = tagged([first, fade, second]);
+      const wrong = Buffer.from(parts[3] ?? Buffer.alloc(0));
+      wrong.writeUInt8(wrong.readUInt8(5) ^ 1, 5);
+      expect(read([...parts.slice(0, 3), wrong, ...parts.slice(4)])).toMatchObject({
+        broken: 1,
+        pictures: 1,
+        fades: [0],
+      });
+    });
+
+    it('does not count without its tag', () => {
+      const parts = tagged([first, fade]);
+      const next = [second, tagOf(second, 1)];
+      expect(read([...parts.slice(0, 3), ...next])).toMatchObject({ broken: 1, pictures: 1, fades: [0] });
+    });
   });
 });
