@@ -149,7 +149,15 @@ export class Show {
   private readonly started: number;
   private fault: string | undefined;
   private plain:
-    { content: Bitmap; spec: ThemeSpec; hour: number; strength: number; picture: Uint8Array } | undefined;
+    | {
+        shot: Uint8ClampedArray;
+        kept: Bitmap | undefined;
+        spec: ThemeSpec;
+        hour: number;
+        strength: number;
+        picture: Uint8Array;
+      }
+    | undefined;
   private bare: { content: Bitmap; picture: Bitmap } | undefined;
   private rested:
     | {
@@ -711,13 +719,12 @@ export class Show {
     const hour = this.hourOf(filmed);
     const isSame = plain?.spec === spec && plain.hour === hour && plain.strength === strength;
     const { pixels } = content;
-    if (
-      isSame &&
-      plain.content !== content &&
-      plain.content.pixels.every((value, at) => value === pixels[at])
-    )
-      plain.content = content;
-    if (isSame && plain.content === content) return plain.picture;
+    const kept = content === this.rested?.content ? content : undefined;
+    if (isSame && kept && plain.kept === kept) return plain.picture;
+    if (isSame && plain.shot.every((value, at) => value === pixels[at])) {
+      plain.kept = kept;
+      return plain.picture;
+    }
     const scenery = this.scenery(spec, active, filmed, strength);
     let background: Bitmap | undefined;
     let decoration: Bitmap | undefined;
@@ -729,7 +736,7 @@ export class Show {
       return plainPage({ content, background, strength });
     }
     const picture = plainPage({ content, background, decoration, strength });
-    this.plain = { content, spec, hour, strength, picture };
+    this.plain = { shot: pixels.slice(), kept, spec, hour, strength, picture };
     return picture;
   }
 

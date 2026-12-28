@@ -720,6 +720,34 @@ describe('a page for a wall that keeps the theme', () => {
     expect(dot(pages[1]?.picture, 4, 4)).toBe(0xf800);
   });
 
+  it.each(['first', 'latest'] as const)(
+    'follows a page whose plugin painted the %s canvas it got in the colour that the page takes next',
+    (which) => {
+      const look = { colour: '#ff0000' };
+      const canvases: { fill: (colour: string) => unknown }[] = [];
+      const page = word(always, {
+        still: { after: 1 },
+        render: (canvas) => {
+          canvases.push(canvas);
+          canvas.fill(look.colour);
+        },
+      });
+      const { at, wear, pages } = build([page, themes({ drift: { background: drift } })]);
+      wear();
+      canvases.length = 0;
+      at(0.1);
+      at(0.2);
+      expect(canvases).toHaveLength(2);
+      expect(dot(pages.at(-1)?.picture, 4, 4)).toBe(0xf800);
+      look.colour = '#0000ff';
+      (which === 'first' ? canvases[0] : canvases.at(-1))?.fill(look.colour);
+      for (const seconds of [1, 1.1, 2]) {
+        at(seconds);
+        expect(dot(pages.at(-1)?.picture, 4, 4)).toBe(0x001f);
+      }
+    },
+  );
+
   it('compares a page that stands still with the one before only once after it was drawn again', () => {
     const red = word(always, { still: true, render: (canvas) => void canvas.fill('#ff0000') });
     const { at, wear, pages } = build([red, themes({ drift: { background: drift } })]);
