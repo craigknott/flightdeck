@@ -1020,8 +1020,8 @@ describe('what the wall decides by itself', () => {
     expect(rows('gives-up')).toEqual(['0 0 1 0']);
   });
 
-  it('takes one step at most for every 16 ms of a fade, and one more at its end', () => {
-    expect(rows('steps')).toEqual(['1 1', '4 2', '45 15', '100 32']);
+  it('takes one step at most for every 16 ms of each half of a fade, and one more at its end', () => {
+    expect(rows('steps')).toEqual(['1 1 1 1', '4 2 2 2', '45 15 15 15', '100 32 32 32']);
   });
 
   it('starts no fade inside a fade or in the second after one, also after one that was cut short', () => {

@@ -406,6 +406,24 @@ describe('the fade that the wall does itself', () => {
     expect(pressed?.told).toBe(1);
   });
 
+  it('rests after a fade that a card ended, also when time passes while it reads', () => {
+    const { server, script } = begun();
+    const card = cardMessage(clockCard({ until: start + 60_000 }));
+    script
+      .readsTake(1500, 1)
+      .bytes(2000, server.show(second, fading(2)))
+      .press(2050)
+      .walk(2100);
+    const batch = [server.tell(card), server.show(third, { turn: 3 }), server.show(second, fading(4))];
+    const [before, after] = play(script.bytes(2100, Buffer.concat(batch)).look(2100), true);
+    expect(before?.told).toBe(0);
+    same(after, second);
+    expect(after).toMatchObject({ veil: 256, told: 1 });
+    const events = eventsOf([after]);
+    const lifted = events.findLastIndex(({ kind, value }) => kind === 'veil' && value === 256);
+    expect(events.slice(lifted + 1).map(({ kind }) => kind)).toEqual(['show', 'show', 'show']);
+  });
+
   it('takes a new brightness in the middle of a fade without ending it', () => {
     const { server, script } = begun();
     script

@@ -200,12 +200,17 @@ int main(int count, char** words) {
     for (int hundredths : {1, 4, 45, 100}) {
       Veil veil;
       veil.start(0, static_cast<uint8_t>(hundredths));
-      int last = VEIL_OPEN, steps = 0;
+      int last = VEIL_OPEN, down = 0, up = 0;
       for (uint32_t t = 0; t <= veil.half; t++) {
-        if (veil.level(t) != last) steps++;
+        if (veil.level(t) != last) down++;
         last = veil.level(t);
       }
-      std::printf("steps %d %d\n", hundredths, steps);
+      veil.step(veil.half, true);
+      for (uint32_t t = veil.half; t <= 2 * veil.half; t++) {
+        if (veil.level(t) != last) up++;
+        last = veil.level(t);
+      }
+      std::printf("steps %d %d %d %d\n", hundredths, down, up, static_cast<int>(veil.half / VEIL_EVERY) + 1);
     }
     {
       Veil veil;

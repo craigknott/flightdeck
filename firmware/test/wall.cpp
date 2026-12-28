@@ -15,6 +15,7 @@ static bool near = true, joined = false, paired = false;
 static Line line = {false, false, "", ""};
 static uint16_t lamps[H][W];
 static int credits = 0, opens = 0, veiled = VEIL_OPEN, lit = -1, told = 0;
+static uint32_t readTakes = 0;
 static std::string seen;
 constexpr uint32_t DIAL_LONGEST = 12500, SEEK_LONGEST = 51500;
 enum Host { REFUSES, ANSWERS, SILENT };
@@ -74,6 +75,7 @@ bool Cable::say(const String& text, int) {
 bool Cable::connected() { return line.open; }
 int Cable::available() { return static_cast<int>(line.coming.size()); }
 int Cable::read(uint8_t* to, size_t most) {
+  clockNow += readTakes;
   size_t size = std::min(most, line.coming.size());
   std::memcpy(to, line.coming.data(), size);
   line.coming.erase(0, size);
@@ -241,6 +243,7 @@ int main(int count, char** words) {
       case 'N': near = bytes[0]; break;
       case 'H': hold(bytes); break;
       case 'G': pressed = SHORT_PRESS; break;
+      case 'T': readTakes = bytes[0]; break;
       case 'L':
         if (mode != SETUP) enterSetup(ASKED);
         break;

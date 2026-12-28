@@ -414,17 +414,17 @@ static void endVeil() {
   if (whole) showServed();
 }
 
-static void takePicture(uint32_t now) {
+static void takePicture() {
   uint8_t fade = feed.fading;
   feed.fading = 0;
   if (veil.stage != Veil::CLEAR) return;
-  if (!fade || !fromServer || !veil.start(now, fade)) showServed();
+  if (!fade || !fromServer || !veil.start(millis(), fade)) showServed();
 }
 
-static void runVeil(uint32_t now) {
+static void runVeil() {
   if (veil.stage == Veil::CLEAR) return;
   bool whole = fromServer && !feed.torn;
-  if (veil.step(now, whole)) {
+  if (veil.step(millis(), whole)) {
     panelVeil(0);
     showServed();
   }
@@ -536,7 +536,7 @@ static void runLive() {
   static uint8_t buf[2048];
   if (server.connected() || server.available()) {
     if (player.overdue(now)) { dropFeed(); lastTry = 0; return; }
-    runVeil(now);
+    runVeil();
     if (fromServer || !server.available()) showPage(now, true, false);
     int n = server.available() ? server.read(buf, sizeof buf) : 0;
     if (n > 0) lastData = now;
@@ -553,7 +553,7 @@ static void runLive() {
       }
       at += used;
       if (feed.gotTime) { feed.gotTime = false; timed = true; player.hear(feed.epoch, now); }  // comes every 5 seconds
-      if (feed.pictures != before) { takePicture(now); pictured = true; }
+      if (feed.pictures != before) { takePicture(); pictured = true; }
       showPage(now, true, false);
     }
     if (feed.cards != cards) pictured = true;

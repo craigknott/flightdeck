@@ -127,8 +127,9 @@ picture, and it waits up to two seconds for one that is on its way; after that i
 fade ends at once when the link goes, a card comes, or an update, the wall's own clock, or the setup page takes the
 panel: the wall first makes the panel bright, and then shows the whole picture it has or keeps its page when a picture
 was cut short. While it fades the wall asks the server for nothing, because a report, a press of the button, or a
-request for a theme can take up to a second. So that these get their turn, the wall starts no fade in the second after
-one; a page that changes in that second changes at once. A `V` of another length than one byte takes back the `V`
+request for a theme waits for the network: the wall allows each up to a second, and a connection of its own that opens
+slowly can take about twice that. So that these get their turn, the wall starts no fade in the second after one; a page
+that changes in that second changes at once. A `V` of another length than one byte takes back the `V`
 before it.
 
 ## The wall protocol
