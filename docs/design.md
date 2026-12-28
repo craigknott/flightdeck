@@ -251,7 +251,29 @@ The server closes the connection at a line without a right signature, with a cou
 else in it, or with more than 512 bytes. A wall without a key therefore cannot send any. The challenge comes before the
 stream and the firmware ends it, so both keep their own requests.
 
-The server does not end TLS itself; a front end in front of the wall port does, and passes the bytes on unchanged. All walls
+### A server behind TLS
+
+A wall with firmware 0.5.0 also takes a server address that starts with `https://`, such as `https://wall.example.com`. You
+type it on the setup page or build it in; the wall never finds one by itself. The rules for it:
+
+- **It checks who answers.** The certificate must be for that name and must lead to one of six roots of Let's Encrypt and Google
+  Trust Services, which are in the firmware. The wall speaks TLS 1.2. It does not check the dates of a certificate, because it
+  has no clock that it could trust before it talks to its server.
+- **It never falls back.** At such an address the wall sends nothing without TLS, and it does not look for another server
+  on its own network, however long that server is away. To go back to a server at home, clear or change the address on
+  the setup page.
+- **It holds one encrypted connection.** Everything goes over the [one connection](#one-connection) of its stream. The
+  challenge before it and a firmware download each have their own, one after the other, never two at once.
+- **It has no memory for its setup page and TLS together.** So the page closes before the wall tries such an address. When
+  the address does not work, the wall opens the page again, with a new code. It keeps an address that it could not check,
+  and tries it again by itself every five minutes.
+- **It takes its time.** Looking up the name, connecting, and the handshake have a limit each. A wall whose server is away
+  tries every 10 seconds, and every 30 seconds after three misses, because each try costs the server a handshake.
+- **A wall without a key sends no reports** there, because a line on that connection must be signed.
+
+The server does not end TLS itself; a front end in front of the wall port does, and passes the bytes on unchanged. It must not
+add headers or answer by itself, so a web proxy does not work, and the name must be on the server's list of
+[allowed hosts](install.md#a-wall-that-reaches-its-server-over-tls). All walls
 then arrive from the address of that front end. A wall that signs is as safe as at home, but approving a wall "at its
 address" says nothing any more: anybody who can reach the front end could pose as a wall without a key, and take the key
 of a wall that is being paired. Pair walls at home, and do not open such a front end to the internet before pairing has a
@@ -291,8 +313,9 @@ pictures a second. Two pages have one: the digital clock and the weather now. Al
 - **The wall looks at its panel after every page and every time that arrives**, and once before it reads, so that it
   does the same however the network cuts or joins the messages.
 - **A wall starts nothing that could outlast its card.** One try to connect can keep the wall busy for up to 13 seconds,
-  and a search for another server for up to 52. When the card ends sooner than that, the wall first takes it down and
-  then tries. A wall that lost the server right before the end of a card can therefore come back up to 13 seconds later.
+  or 42 at an `https://` address, and a search for another server for up to 52. When the card ends sooner than that, the
+  wall first takes it down and then tries. A wall that lost the server right before the end of a card can therefore come
+  back that much later.
   A report, a button press, or a request for a theme that comes up in the last second of a card or during the hand-over
   goes out once the next page is there, also when what ended is a card that came too late. When nothing but pages of one
   second came for five seconds, it goes out anyway, and waits half as long for its answer. An update takes the page down
@@ -394,9 +417,9 @@ The dashboard can show where people are, so it is locked by default.
   adds, and a wall that you have not approved sees only its pairing number. A front end that passes bytes on without
   a word cannot be noticed, see [One connection](#one-connection).
 - A wall with our firmware signs its requests with its own key, and shows pictures only from a server that proved the
-  same key. See [The wall protocol](#the-wall-protocol). The pictures themselves still travel as plain HTTP: someone
+  same key. See [The wall protocol](#the-wall-protocol). At home the pictures themselves travel as plain HTTP: someone
   who can read the traffic of your network can see them, but cannot pose as the wall or as the server, and cannot
-  change what the server sends.
+  change what the server sends. [Behind TLS](#a-server-behind-tls) nobody on the way can read them.
 - A wall with the unchanged upstream firmware sends only an id. It is trusted by its address, so someone on your own
   network who copies the id and the address of such a wall could still watch its pictures. The **Walls** page shows
   which walls are signed.
@@ -415,8 +438,8 @@ The dashboard can show where people are, so it is locked by default.
 |---|---|---|
 | **A. On a computer at home (recommended)** | Yes | Fast, private, free, and reaches Sonos, TVs, and phones on the network |
 | **B. A, plus Tailscale** | Yes | Adds the dashboard and phone hooks away from home, with nothing public |
-| C. In the cloud, with a relay at home | The server runs in a container today. The relay is future work | The wall speaks plain HTTP, so something at home must pass the pictures on. Presence and calendars leave the house |
-| D. A service for many homes | No | Needs accounts, isolation for plugins from strangers, TLS on the wall, and support |
+| C. In the cloud, for one home | The server runs in a container, and a wall reaches it [over TLS](#a-server-behind-tls) | Pairing a wall there is not safe yet, so pair it at home first. Things on your home network, such as Sonos and TVs, are out of reach. Presence and calendars leave the house |
+| D. A service for many homes | No | Needs accounts, isolation for plugins from strangers, pairing over the internet, and support |
 
 Use A, and add B when you want hooks from outside. The design keeps C open: one process, one data folder, all settings
 through the environment, and no assumption that the wall is local except in the wall hub. D would be a product, and the
@@ -437,7 +460,8 @@ One command, `pnpm verify`, runs everything that CI runs:
   and runs every start of the wall as a process against the real wall server: pairing, the key, signed reports, an
   update with its trial and its roll back, finding the server, a hold of the button while no server answers, a stream
   that stalls, a card with and without its server, a theme that is fetched, replaced, cut off, or damaged, and the
-  watchdog, on a clock that the test moves;
+  watchdog, on a clock that the test moves. All of it runs twice, on the home network and behind a stand-in for TLS that
+  fails the test at a second connection, at a connection without TLS, and at one next to the setup page;
 - a test that plays scripted streams to the same main loop in one process, with and without a key: cards and pictures
   that alternate, themes that change with their pages, a link that breaks in the middle of a message, and weeks without a
   server;

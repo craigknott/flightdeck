@@ -16,6 +16,8 @@ import {
   offerMessage,
   offerText,
   packedPictureMessage,
+  pieceBytes,
+  pieceMessage,
   pictureBytes,
   pictureMessage,
   proofMessage,
@@ -61,6 +63,7 @@ interface Told {
   key?: string;
   each?: number[];
   shaOps?: number;
+  pieces?: string[];
 }
 
 interface Locked {
@@ -692,6 +695,43 @@ describe('a wall that holds a key', () => {
       locked,
     );
     expect(told).toMatchObject({ broken: 0, forgets: 0, keys: 0, pictures: 1 });
+  });
+
+  const film = Buffer.from(Array.from({ length: 5000 }, (_, at) => (at * 7 + (at >> 8)) & 255));
+  const pieces = (messages: readonly Uint8Array[], seed = 9) =>
+    readByTheWall([Buffer.concat([proof, tagged(messages)])], seed, 'current', locked).told;
+  const part = (from: number) => `01a2b3c4 ${from} ${film.subarray(from, from + pieceBytes).toString('hex')}`;
+
+  it.each(seeds)('takes the pieces of a theme, wherever the stream is cut (seed %i)', (seed) => {
+    const froms = [0, 2048, 4096, 5000, 6000];
+    const told = pieces([...froms.map((from) => pieceMessage('01a2b3c4', from, film)), pictureNow], seed);
+    expect(told).toMatchObject({ broken: 0, pictures: 1 });
+    expect(told.pieces?.at(-1)).toBe(part(6000));
+    expect(froms.map(part)).toEqual(expect.arrayContaining(told.pieces ?? []));
+  });
+
+  it('skips a piece of a theme that is too short or too long to be one, and reads on', () => {
+    for (const size of [0, 4, 7, 2057, 9000, 65_535]) {
+      const told = pieces([
+        raw('G', Buffer.alloc(size, 0x41)),
+        pieceMessage('01a2b3c4', 0, film),
+        pictureNow,
+      ]);
+      expect(told).toMatchObject({ broken: 0, pictures: 1, pieces: [part(0)] });
+    }
+  });
+
+  it('takes no piece of a theme whose tag is wrong, or that a server without a key sends', () => {
+    const piece = pieceMessage('01a2b3c4', 0, film);
+    for (const at of [3, 7, 11, piece.length - 1]) {
+      const changed = Buffer.concat([proof, oneBitOff(piece, at), tagOf(piece, 0)]);
+      expect(readByTheWall([changed], 9, 'current', locked).told).toMatchObject({ broken: 1, pieces: [] });
+    }
+    expect(readByTheWall([Buffer.concat([piece, pictureNow])], 9).told).toMatchObject({
+      broken: 0,
+      pictures: 1,
+      pieces: [],
+    });
   });
 
   it('skips a sealed command that is too long to hold, and reads on', () => {

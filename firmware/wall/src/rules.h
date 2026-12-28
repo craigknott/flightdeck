@@ -9,7 +9,7 @@ enum Trouble { FINE, UNREACHABLE, TOO_BUSY, REFUSED, UNPAIRED };
 
 constexpr uint32_t RECORD_BYTES = 32, RECORD_BLANK = 0xFFFFFFFFu, IMAGE_NEW = 0, IMAGE_PENDING = 1, IMAGE_INVALID = 3, IMAGE_ABORTED = 4, IMAGE_UNSET = 0xFFFFFFFFu;
 constexpr int MISSES_TO_SEEK = 6, MISSES_MOST = 1000;
-constexpr uint32_t HANDOVER = 2, HELD_MOST = 5000, DIAL_MOST = 13, SEEK_MOST = 52;
+constexpr uint32_t HANDOVER = 2, HELD_MOST = 5000, DIAL_MOST = 13, SAFE_DIAL_MOST = 42, SAFE_ASK_MOST = 14000, SEEK_MOST = 52;
 
 inline uint32_t recordWord(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 
@@ -84,7 +84,7 @@ enum Mark { MARK_STAYS, MARK_SET, MARK_CLEARED };
 
 inline Mark badMark(bool tried, bool runsIt, bool powerOn) { return powerOn ? MARK_CLEARED : tried && !runsIt ? MARK_SET : MARK_STAYS; }
 
-inline bool mayLook(bool keyed) { return keyed; }
+inline bool mayLook(bool keyed, bool safe) { return keyed && !safe; }
 
 inline int missesAfter(int misses, Trouble opened, bool keyed) {
   if (opened == FINE) return keyed ? misses : 0;
@@ -97,14 +97,18 @@ inline int missesUnproven(int misses, bool signedIn, bool proven) {
 
 inline int callTime(uint32_t cardLeft, uint32_t held) { return cardLeft > 1 ? 1000 : cardLeft && held > HELD_MOST ? 500 : 0; }
 
-inline bool mayDial(uint32_t cardLeft) { return cardLeft > DIAL_MOST; }
+inline bool mayDial(uint32_t cardLeft, bool safe) { return cardLeft > (safe ? SAFE_DIAL_MOST : DIAL_MOST); }
 
-inline bool shouldSeek(bool keyed, int misses, bool hasAddress, bool rested, uint32_t cardLeft) {
-  return mayLook(keyed) && rested && cardLeft > SEEK_MOST && (misses >= MISSES_TO_SEEK || !hasAddress);
+inline bool mayDialOn(uint32_t spent, bool safe) { return !safe || spent <= SAFE_ASK_MOST; }
+
+inline uint32_t dialGap(int misses, bool safe) { return !safe ? 3000 : misses < 3 ? 10000 : 30000; }
+
+inline bool shouldSeek(bool keyed, bool safe, int misses, bool hasAddress, bool rested, uint32_t cardLeft) {
+  return mayLook(keyed, safe) && rested && cardLeft > SEEK_MOST && (misses >= MISSES_TO_SEEK || !hasAddress);
 }
 
-inline Trouble troubleFor(int code) {
-  if (code == 200) return FINE;
+inline Trouble troubleFor(int code, bool safe) {
+  if (code == (safe ? 101 : 200)) return FINE;
   if (code <= 0) return UNREACHABLE;
   return code == 503 ? TOO_BUSY : code == 401 ? UNPAIRED : REFUSED;
 }
@@ -122,6 +126,10 @@ inline Step setupStep(bool answers, bool found, bool keyed) {
   if (!found) return NO_SERVER_FOUND;
   return keyed ? PROVE_LATER : ASK_OWNER;
 }
+
+inline bool triesUnchecked(bool proven, bool safe) { return safe && !proven; }
+
+inline uint32_t setupPause(bool asked, bool unchecked) { return asked || unchecked ? 300000 : 60000; }
 
 inline bool mayForget(bool fresh, Step step) { return fresh && step == USE_ADDRESS; }
 
@@ -161,6 +169,6 @@ inline Link linkStep(bool signedIn, bool proven, uint32_t quiet, uint32_t open, 
   return LINK_STAYS;
 }
 
-inline bool mayReport(Link link, bool signedIn, bool proven, bool idle, bool due) {
-  return link == LINK_STAYS && idle && due && (!signedIn || proven);
+inline bool mayReport(Link link, bool signedIn, bool proven, bool idle, bool due, bool safe) {
+  return link == LINK_STAYS && idle && due && (signedIn ? proven : !safe);
 }

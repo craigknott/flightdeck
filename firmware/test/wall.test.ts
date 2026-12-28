@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, X509Certificate } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -614,6 +614,83 @@ describe('the hash of a downloaded update', () => {
   });
 });
 
+describe('the address of a server', () => {
+  const read = (typed: string) => run(['address', typed]).trimEnd();
+
+  it.each([
+    ['192.168.1.5:8772', '192.168.1.5:8772|192.168.1.5:8772|192.168.1.5|8772|0'],
+    [' Http://Server.local/ ', 'Server.local|Server.local|Server.local|8770|0'],
+    ['https://wall.example.com', 'https://wall.example.com|wall.example.com|wall.example.com|443|1'],
+    [
+      ' HTTPS://wall.example.com:8443// ',
+      'https://wall.example.com:8443|wall.example.com:8443|wall.example.com|8443|1',
+    ],
+    ['https://1.2.3.example4', 'https://1.2.3.example4|1.2.3.example4|1.2.3.example4|443|1'],
+  ])('is read from %s', (typed, wanted) => {
+    expect(read(typed)).toBe(wanted);
+  });
+
+  it.each([
+    'https://192.168.1.5',
+    'https://192.168.1.5:443',
+    'https://wall',
+    'https://wall.example.com.',
+    'https://wall.example.com/path',
+    'https://user@wall.example.com',
+    'https://wall.example.com:0',
+    'https://',
+    'https://https://wall.example.com',
+    'ftp://wall.example.com',
+    '',
+  ])('is refused when it is %s', (typed) => {
+    expect(read(typed)).toMatch(/\|\|0\|[01]$/);
+  });
+});
+
+describe('the certificates that the wall trusts', () => {
+  const text = wallSource('roots.h');
+  const roots = (text.match(/-----BEGIN CERTIFICATE-----[^-]+-----END CERTIFICATE-----/g) ?? []).map(
+    (pem) => new X509Certificate(pem),
+  );
+
+  it('are the six roots of two authorities, and no other', () => {
+    expect(roots.map((root) => [root.subject.split('\n').at(-1), root.fingerprint256])).toEqual([
+      [
+        'CN=ISRG Root X1',
+        '96:BC:EC:06:26:49:76:F3:74:60:77:9A:CF:28:C5:A7:CF:E8:A3:C0:AA:E1:1A:8F:FC:EE:05:C0:BD:DF:08:C6',
+      ],
+      [
+        'CN=ISRG Root X2',
+        '69:72:9B:8E:15:A8:6E:FC:17:7A:57:AF:B7:17:1D:FC:64:AD:D2:8C:2F:CA:8C:F1:50:7E:34:45:3C:CB:14:70',
+      ],
+      [
+        'CN=Root YE',
+        'E1:4F:FC:AD:5B:00:25:73:10:06:CA:A4:3A:12:1A:22:D8:E9:70:0F:4F:B9:CF:85:2F:02:A7:08:AA:5D:56:66',
+      ],
+      [
+        'CN=Root YR',
+        'E5:7B:7E:6F:15:0C:41:91:02:E8:D5:C0:55:72:9F:F9:67:B9:D1:A8:29:BF:00:CE:C8:9C:A6:04:EB:F4:A8:6F',
+      ],
+      [
+        'CN=GTS Root R1',
+        'D9:47:43:2A:BD:E7:B7:FA:90:FC:2E:6B:59:10:1B:12:80:E0:E1:C7:E4:E4:0F:A3:C6:88:7F:FF:57:A7:F4:CF',
+      ],
+      [
+        'CN=GTS Root R4',
+        '34:9D:FA:40:58:C5:E2:63:12:3B:39:8A:E7:95:57:3C:4E:13:13:C8:3F:E6:8F:93:55:6C:D5:E8:03:1B:3C:7D',
+      ],
+    ]);
+    expect(text.split('-----BEGIN').length - 1).toBe(roots.length);
+  });
+
+  it('are roots that signed themselves and still count for years', () => {
+    for (const root of roots) {
+      expect([root.subject, root.ca, root.verify(root.publicKey)]).toEqual([root.issuer, true, true]);
+      expect(root.validToDate.getUTCFullYear()).toBeGreaterThan(2034);
+    }
+  });
+});
+
 describe('what the wall decides by itself', () => {
   const table = () => lines(run(['rules']));
   const rows = (start: string) =>
@@ -792,7 +869,32 @@ describe('what the wall decides by itself', () => {
   });
 
   it('looks for another server by itself only with a key', () => {
-    expect(rows('found')).toEqual(['0 look=0', '1 look=1']);
+    expect(rows('found')).toEqual(['0 look=0 safe=0', '1 look=1 safe=0']);
+  });
+
+  it('never looks for another server than the one it reaches over TLS, and sends that one nothing without a signature', () => {
+    expect(new Set(rows('safeseek'))).toEqual(new Set(['0']));
+    expect(rows('safereport')).toEqual(['stays 1111']);
+  });
+
+  it('gives a server on the internet more time, and asks it less often while it is away', () => {
+    expect(rows('gap')).toEqual([
+      '0 3000 10000',
+      '1 3000 10000',
+      '2 3000 10000',
+      '3 3000 30000',
+      '1000 3000 30000',
+    ]);
+    expect(rows('on')).toEqual(['0 1 1', '14000 1 1', '14001 1 0', '4294967295 1 0']);
+  });
+
+  it('tries an address that it could not check during setup after five minutes, and no other address without a check', () => {
+    expect(rows('setup')).toEqual([
+      '00 unchecked=0 pause=60000',
+      '01 unchecked=1 pause=300000',
+      '10 unchecked=0 pause=300000',
+      '11 unchecked=0 pause=300000',
+    ]);
   });
 
   it('closes a link on which no whole message came for a minute, signed or not', () => {
@@ -930,16 +1032,17 @@ describe('what the wall decides by itself', () => {
 
   it('reads the answer of the server to its request as fine, unreachable, busy, unpaired or refused', () => {
     expect(rows('code')).toEqual([
-      '-1 unreachable',
-      '0 unreachable',
-      '200 fine',
-      '204 refused',
-      '301 refused',
-      '401 unpaired',
-      '403 refused',
-      '404 refused',
-      '500 refused',
-      '503 busy',
+      '-1 unreachable unreachable',
+      '0 unreachable unreachable',
+      '101 refused fine',
+      '200 fine refused',
+      '204 refused refused',
+      '301 refused refused',
+      '401 unpaired unpaired',
+      '403 refused refused',
+      '404 refused refused',
+      '500 refused refused',
+      '503 busy busy',
     ]);
   });
 
@@ -984,7 +1087,7 @@ describe('what the wall decides by itself', () => {
 
   it('looks for another server only with a key, after six misses or with no address, and not more often than it may', () => {
     const seeks = rows('seek');
-    expect(seeks).toHaveLength(320);
+    expect(seeks).toHaveLength(400);
     for (const line of seeks) {
       const [misses = '', bits = '', left = '', seek = ''] = line.split(' ');
       const [keyed, hasAddress, rested] = [...bits].map((bit) => bit === '1');
@@ -1000,14 +1103,14 @@ describe('what the wall decides by itself', () => {
   });
 
   it('starts nothing that could keep it busy past the end of the card it draws', () => {
-    const lefts = ['0', '1', '2', '13', '14', '52', '53', '4294967295'];
+    const lefts = ['0', '1', '2', '13', '14', '42', '43', '52', '53', '4294967295'];
     const from = (least: number) => lefts.map((left) => `${left} ${Number(left) >= least ? 1 : 0}`);
     const longest = (left: string, held: number) =>
       Number(left) > 1 ? 1000 : left === '1' && held > 5000 ? 500 : 0;
     expect(rows('call')).toEqual(
       lefts.flatMap((left) => [0, 5000, 5001].map((held) => `${left} ${held} ${longest(left, held)}`)),
     );
-    expect(rows('dial')).toEqual(from(14));
+    expect(rows('dial')).toEqual(from(14).map((line, at) => `${line} ${at >= 6 ? 1 : 0}`));
     const seeks = rows('seek').filter((line) => line.startsWith('6 111 '));
     expect(seeks).toEqual(from(53).map((end) => `6 111 ${end}`));
   });

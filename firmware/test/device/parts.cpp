@@ -7,7 +7,10 @@ static std::string shown = "nothing";
 static int light = -1;
 static unsigned long shows = 0;
 static uint32_t flipped = 0;
-static bool portal = false;
+static bool portal = false, wished = false;
+static Wish wish;
+
+int safeWires();
 
 bool panelStart() { return true; }
 
@@ -32,7 +35,10 @@ std::string panelState() {
   return "\"panel\":\"" + shown + "\",\"light\":" + std::to_string(light) + ",\"shows\":" + std::to_string(shows) + ",\"setup\":" + (portal ? "true" : "false");
 }
 
-void portalStart(bool) { portal = true; }
+void portalStart(bool) {
+  if (safeWires()) bench::broken("no memory for the setup page while a TLS connection is open");
+  portal = true;
+}
 
 void portalStop() { portal = false; }
 
@@ -46,6 +52,23 @@ Phone portalPhone() { return NOBODY; }
 
 bool portalFinds(const String&) { return portal; }
 
-bool portalWish(Wish&) { return false; }
+void portalWants(const std::string& text) {
+  std::string parts[3];
+  size_t at = 0;
+  for (std::string& part : parts) {
+    size_t space = text.find(' ', at);
+    part = text.substr(at, space - at);
+    at = space == std::string::npos ? text.size() : space + 1;
+  }
+  wish.ssid = parts[0].c_str(); wish.pass = "password"; wish.fresh = parts[1] == "fresh"; wish.server = parts[2].c_str();
+  wished = true;
+}
 
-void portalSay(const char*, const String&) {}
+bool portalWish(Wish& to) {
+  if (!portal || !wished) return false;
+  wished = false;
+  to = wish;
+  return true;
+}
+
+void portalSay(const char* state, const String& text) { bench::say(std::string("tell ") + state + " " + text.c_str()); }

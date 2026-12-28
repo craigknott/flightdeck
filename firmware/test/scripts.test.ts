@@ -190,7 +190,20 @@ fi
     const digest = sha256(bytes);
     writeBackup('valid.bin', bytes, `${digest}  valid.bin\n`);
 
-    for (const bad of ['flightdeck:65536', 'bad_host', 'flightdeck:', 'flightdeck:abc', 'flightdeck:0']) {
+    for (const bad of [
+      'flightdeck:65536',
+      'bad_host',
+      'flightdeck:',
+      'flightdeck:abc',
+      'flightdeck:0',
+      'https://',
+      'https://192.168.1.5',
+      'https://flightdeck:443',
+      'https://wall.example.com.',
+      'https://wall.example.com/',
+      'https://https://wall.example.com',
+      'http://wall.example.com',
+    ]) {
       const result = spawnSync(isolatedFlash, ['--server', bad, '--backup-dir', backupDir, '--build-only'], {
         env: envWithStubs(),
         encoding: 'utf8',
@@ -204,6 +217,15 @@ fi
     });
     expect(found.status, found.stderr).toBe(0);
     expect(found.stdout).toContain('found by the wall on its network');
+
+    for (const good of ['https://wall.example.com', 'https://wall.example.com:8443', 'https://1.2.3.4x']) {
+      const safe = spawnSync(isolatedFlash, ['--server', good, '--backup-dir', backupDir, '--build-only'], {
+        env: envWithStubs(),
+        encoding: 'utf8',
+      });
+      expect(safe.status, safe.stderr).toBe(0);
+      expect(safe.stdout).toContain(`Building firmware for server ${good}...`);
+    }
 
     const repoBin = join(repoRoot, 'firmware', 'wall', '.pio', 'build', 'wall', 'firmware.bin');
     const beforeRepoBin = existsSync(repoBin) ? sha256(readFileSync(repoBin)) : null;

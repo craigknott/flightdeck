@@ -13,7 +13,7 @@ void Feed::restart() {
   cut();
   mask = 0; row = col = left = 0; run = op = half = low = 0;
   locked = proven = covered = styled = false;
-  gotTime = gotLight = gotOffer = gotStyle = gotKey = forget = gotFilm = false;
+  gotTime = gotLight = gotOffer = gotStyle = gotKey = forget = gotFilm = gotPiece = false;
   next = Worn();
   filmSize = 0;
   number = 0; words = 0;
@@ -41,6 +41,7 @@ int Feed::take(const uint8_t* data, size_t n) {
       if (kind == 'F' && (length < 8 || (length - 8) % 256)) return -1;
       if (kind == 'R' && length < 8) return -1;
       if (kind == 'F' || kind == 'R') torn = true;
+      if (kind == 'G') gotPiece = false;
       if ((kind == 'F' || kind == 'R') && local) { interrupted = true; local = false; }
       if (length) continue;
     }
@@ -59,6 +60,11 @@ int Feed::take(const uint8_t* data, size_t n) {
         done++;
         if (packed(data[i++]) < 0) return -1;
       }
+    } else if (kind == 'G' && done < length) {
+      size_t some = length - done, room = done < sizeof piece ? sizeof piece - done : 0;
+      if (some > n - i) some = n - i;
+      memcpy(piece + (room ? done : 0), data + i, some < room ? some : room);
+      i += some; done += some;
     } else if (done < length) {
       if (kind == 'M' && proven) { if (done < sizeof tag) tag[done] = data[i]; }
       else if (done < sizeof small) small[done] = data[i];
@@ -160,6 +166,11 @@ int Feed::apply(uint8_t k, uint16_t size) {
     if (bytes != filmSize || memcmp(filmHash, small, sizeof filmHash)) gotFilm = true;
     memcpy(filmHash, small, sizeof filmHash);
     filmSize = bytes;
+  }
+  if (k == 'G' && proven && size >= PIECE_HEAD && size <= sizeof piece) {
+    pieceFilm = filmId(piece); pieceFrom = u32(piece + FILM_ID_BYTES); pieceSize = size - PIECE_HEAD;
+    gotPiece = true;
+    return 1;
   }
   if (k == 'U' && size < sizeof offer && !locked) { memcpy(offer, small, size); offer[size] = 0; gotOffer = true; }
   if (k == 'K' && size == KEY_BYTES && !locked) { memcpy(key, small, KEY_BYTES); forget = false; gotKey = true; }

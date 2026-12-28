@@ -45,12 +45,15 @@ class WiFiClient : public Print {
   ~WiFiClient() override;
   int connect(const char* host, uint16_t port, int32_t timeoutMs);
   size_t write(const uint8_t* data, size_t size) override;
-  void stop();
-  uint8_t connected();
-  int available();
-  int read();
-  int read(uint8_t* buffer, size_t size);
+  virtual void stop();
+  virtual uint8_t connected();
+  virtual int available();
+  virtual int read();
+  virtual int read(uint8_t* buffer, size_t size);
   int setNoDelay(bool on);
+
+ protected:
+  int dial(const char* address, const char* name, uint16_t port, int32_t timeoutMs, const char* kind);
 
  private:
   Wire* wire;
@@ -66,6 +69,7 @@ class WiFiClass {
   bool setHostname(const char* name);
   bool setSleep(bool on);
   int onEvent(WiFiEventSysCb callback, arduino_event_id_t event = ARDUINO_EVENT_MAX);
+  int hostByName(const char* name, IPAddress& address);
   IPAddress localIP();
   IPAddress subnetMask();
   String SSID();

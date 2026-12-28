@@ -30,6 +30,23 @@ bool splitHost(const std::string& s, std::string& host, uint16_t& port) {
   return n > 0 && n < 65536;
 }
 
+static const char SAFE[] = "https://", OPEN[] = "http://";
+
+static bool startsWith(const std::string& s, const char* start) { return !strncasecmp(s.c_str(), start, strlen(start)); }
+
+bool isSafe(const char* address) { return startsWith(address, SAFE); }
+
+const char* bareAddress(const char* address) { return isSafe(address) ? address + strlen(SAFE) : address; }
+
+bool splitAddress(const std::string& s, std::string& host, uint16_t& port) {
+  std::string bare = bareAddress(s.c_str());
+  if (!splitHost(bare, host, port)) return false;
+  if (!isSafe(s.c_str())) return true;
+  if (bare.find(':') == std::string::npos) port = 443;
+  size_t dot = host.rfind('.');
+  return dot != std::string::npos && host.find_first_not_of("0123456789", dot + 1) != std::string::npos;
+}
+
 bool readOffer(const char* s, std::string& version, std::string& sha, uint32_t& size) {
   char v[24], h[65];
   unsigned n;
@@ -55,7 +72,8 @@ std::string tidyHost(std::string s) {
   auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
   while (s.size() && space(s.back())) s.pop_back();
   while (s.size() && space(s.front())) s.erase(0, 1);
-  if (s.compare(0, 7, "http://") == 0) s.erase(0, 7);
+  if (startsWith(s, OPEN)) s.erase(0, strlen(OPEN));
+  if (isSafe(s.c_str())) s.replace(0, strlen(SAFE), SAFE);
   while (s.size() && s.back() == '/') s.pop_back();
   return s;
 }

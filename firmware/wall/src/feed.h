@@ -11,6 +11,8 @@
 #include "film.h"
 #include "sign.h"
 
+constexpr size_t PIECE_HEAD = 8, PIECE_MOST = 2048;
+
 struct Worn {
   uint32_t id = 0;
   bool bare = false, drawn = false;
@@ -37,6 +39,10 @@ struct Feed {
   uint8_t filmHash[FILM_HASH_BYTES];
   uint32_t filmSize = 0;
   bool gotFilm = false;
+  uint8_t piece[PIECE_HEAD + PIECE_MOST];
+  uint32_t pieceFilm = 0, pieceFrom = 0;
+  size_t pieceSize = 0;
+  bool gotPiece = false;
 
   explicit Feed(Canvas& c) : canvas(c) {}
   void restart();

@@ -35,3 +35,4 @@ std::string sum(const uint8_t* data, size_t size);
 
 void radioTold(const std::string& table);
 std::string panelState();
+void portalWants(const std::string& text);

@@ -68,7 +68,7 @@ void updateMind() {
 }
 
 static bool install(const std::string& sha, uint32_t size, Canvas& c, const String& address, const char* path) {
-  WiFiClient net;
+  Cable net;
   long length = -1;
   if (netOpen(net, address, path, 10000, &length) != 200 || length != (long)size) { net.stop(); return false; }
   if (!Update.begin(size)) { net.stop(); return false; }

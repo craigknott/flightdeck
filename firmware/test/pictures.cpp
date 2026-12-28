@@ -29,6 +29,7 @@ static void runOnce(const std::vector<std::vector<unsigned char>>& streams, FILE
   canvas.clear();
 #ifndef LEGACY
   int keys = 0, forgets = 0, offers = 0, proven = 0;
+  std::string pieces;
   shaOps = 0;
   shaFailAt = failAt;
 #else
@@ -70,6 +71,15 @@ static void runOnce(const std::vector<std::vector<unsigned char>>& streams, FILE
         if (feed.gotOffer) { feed.gotOffer = false; offers++; }
 #endif
       }
+#ifndef LEGACY
+      if (feed.gotPiece) {
+        feed.gotPiece = false;
+        char hex[2 * PIECE_MOST + 1] = "", head[32];
+        toHex(feed.piece + PIECE_HEAD, feed.pieceSize, hex);
+        std::snprintf(head, sizeof head, "%08x %u ", feed.pieceFilm, feed.pieceFrom);
+        pieces += (pieces.empty() ? "\"" : ",\"") + std::string(head) + hex + "\"";
+      }
+#endif
     }
 #ifndef LEGACY
     if (feed.proven) proven++;
@@ -89,7 +99,7 @@ static void runOnce(const std::vector<std::vector<unsigned char>>& streams, FILE
   if (keys) toHex(feed.key, 32, key);
   std::printf(",\"style\":%d,\"keys\":%d,\"forgets\":%d,\"offers\":%d,\"proven\":%d,\"key\":\"%s\"", feed.style, keys, forgets, offers, proven,
               key);
-  std::printf(",\"shaOps\":%ld", shaOps);
+  std::printf(",\"shaOps\":%ld,\"pieces\":[%s]", shaOps, pieces.c_str());
 #endif
   std::printf(",\"each\":[%s]}\n", each.c_str());
 }
