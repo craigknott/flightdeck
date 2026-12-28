@@ -645,7 +645,78 @@ describe('pages that stand still', () => {
     expect(calm[3]).not.toBe(calm[2]);
   });
 
-  it('keep their picture when the plugin draws on the canvas later, or the caller on the picture it got', () => {
+  it.each(['none', 'paint/plain'])(
+    'keep their picture when the plugin draws on the canvas later (theme: %s)',
+    (theme) => {
+      const held: { canvas?: Canvas } = {};
+      const paints = makePlugin('paint', (wall) => {
+        wall.theme('plain', { name: 'Plain', palette: { text: [255, 255, 255] } });
+        wall.screen('word', {
+          ...wordScreen(() => [{ id: 'same', data: 'a' }]),
+          still: true,
+          render: (canvas) => {
+            held.canvas = canvas;
+            canvas.fill('#ff0000');
+          },
+        });
+      });
+      const { at } = build([paints], {
+        plugins: on('paint'),
+        playlist: [entry('paint/word', { seconds: 300 })],
+        display: { theme },
+      });
+      expect(Buffer.from(at(0.1)).readUInt16LE(0)).toBe(0xf800);
+      held.canvas?.fill('#0000ff');
+      expect(Buffer.from(at(0.2)).readUInt16LE(0)).toBe(0xf800);
+    },
+  );
+
+  it('keep their picture when somebody who listens changes the picture it got, or gives it away', () => {
+    const paints = makePlugin('paint', (wall) => {
+      wall.screen('word', {
+        ...wordScreen(() => [{ id: 'same', data: 'a' }]),
+        still: true,
+        render: (canvas) => canvas.fill('#ff0000'),
+      });
+    });
+    const { at, engine } = build([paints], {
+      plugins: on('paint'),
+      playlist: [entry('paint/word', { seconds: 300 })],
+      display: { theme: 'none' },
+    });
+    const heard: Uint8Array[] = [];
+    engine.on('frame', (frame) => heard.push(frame));
+    at(0.1);
+    expect(heard).toHaveLength(1);
+    heard[0]?.fill(0);
+    expect(Buffer.from(at(0.2)).readUInt16LE(0)).toBe(0xf800);
+    structuredClone(heard[0], { transfer: [heard[0]?.buffer as ArrayBuffer] });
+    expect(Buffer.from(at(0.3)).readUInt16LE(0)).toBe(0xf800);
+    expect(Buffer.from(at(1.1)).readUInt16LE(0)).toBe(0xf800);
+    expect(heard).toHaveLength(1);
+  });
+
+  it('do not stop the show when reading their mark fails', () => {
+    let reads = 0;
+    const still = {
+      get after(): number {
+        reads += 1;
+        if (reads > 1) throw new Error('no mark today');
+        return 0;
+      },
+    };
+    const odd = makePlugin('odd', (wall) => {
+      wall.screen('word', { ...wordScreen(() => [{ id: 'same', data: 'a' }]), still });
+    });
+    const { showing, logs } = build([odd, words('two', ['b'])], {
+      plugins: on('odd', 'two'),
+      playlist: [entry('odd/word', { seconds: 5 }), entry('two/word', { seconds: 5 })],
+    });
+    expect(showing(0)).toBe('turn two/word b');
+    expect(logs.join('\n')).toContain('no mark today');
+  });
+
+  it('keep their picture when the caller draws on the picture it got', () => {
     const held: { canvas?: Canvas } = {};
     const paints = makePlugin('paint', (wall) => {
       wall.screen('word', {
@@ -664,7 +735,6 @@ describe('pages that stand still', () => {
     });
     const first = at(0.1);
     expect(Buffer.from(first).readUInt16LE(0)).toBe(0xf800);
-    held.canvas?.fill('#0000ff');
     first.fill(0);
     expect(Buffer.from(at(0.2)).readUInt16LE(0)).toBe(0xf800);
     at(0.3).fill(0);

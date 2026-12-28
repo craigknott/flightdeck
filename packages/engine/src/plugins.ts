@@ -27,6 +27,7 @@ import { JobRunner, type JobState } from './jobs.ts';
 import type { Requester } from './network.ts';
 import { createPictures, type Media } from './pictures.ts';
 import { pluginId } from './settings.ts';
+import { isStillMark } from './show.ts';
 import type { SignalBoard } from './signals.ts';
 import type { Store } from './store.ts';
 import type { Watch } from './watch.ts';
@@ -372,6 +373,10 @@ export class PluginInstance {
       },
       screen: <Data>(id: string, spec: ScreenSpec<Data>): Screen<Data> => {
         if (spec.samples.length === 0) throw new Error(`The screen "${id}" needs at least one sample.`);
+        if (!isStillMark(spec.still))
+          throw new Error(
+            `The screen "${id}": "still" needs a time from 0 up, as { after: seconds }, or true.`,
+          );
         this.once('screen', this.screens, id, spec as unknown as ScreenSpec<unknown>);
         const key = `${plugin.id}/${id}`;
         return {

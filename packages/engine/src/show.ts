@@ -115,6 +115,13 @@ const pluginOf = (key: string) => key.split('/')[0] ?? '';
 export const restsAfter = ({ still }: Pick<ScreenSpec<unknown>, 'still'>): number | undefined =>
   still === true ? 0 : still ? still.after : undefined;
 
+export function isStillMark(still: unknown): boolean {
+  if (still === undefined || typeof still === 'boolean') return true;
+  if (typeof still !== 'object' || still === null || !('after' in still)) return false;
+  const { after } = still;
+  return typeof after === 'number' && Number.isFinite(after) && after >= 0;
+}
+
 export const secondOf = (ms: number) => Math.floor(Math.trunc(ms) / 1000);
 const copyOf = (picture: Bitmap): Bitmap => ({ ...picture, pixels: picture.pixels.slice() });
 
@@ -535,19 +542,21 @@ export class Show {
   }
 
   private draw(showing: Showing, theme: ActiveTheme, now: number): Bitmap | undefined {
-    const canvas = new Canvas(this.context.panel.width, this.context.panel.height);
+    const { width, height } = this.context.panel;
     if (showing.kind === 'idle') {
+      const canvas = new Canvas(width, height);
       idlePicture(canvas, new Date(now), this.context.format, theme, 'Turn on a plugin to begin');
       return canvas.bitmap;
     }
     const spec = this.spec(showing.screen);
     if (!spec) return undefined;
-    const rests = (now - showing.began) / 1000 >= (restsAfter(spec) ?? Number.POSITIVE_INFINITY);
-    const kept = rests ? this.keptPage(showing, theme, now) : undefined;
-    if (kept) return kept;
-    this.rested = undefined;
-    const scene = this.sceneOf(showing, theme, now);
     try {
+      const rests = (now - showing.began) / 1000 >= (restsAfter(spec) ?? Number.POSITIVE_INFINITY);
+      const kept = rests ? this.keptPage(showing, theme, now) : undefined;
+      if (kept) return kept;
+      this.rested = undefined;
+      const canvas = new Canvas(width, height);
+      const scene = this.sceneOf(showing, theme, now);
       const { item, began } = showing;
       const look = JSON.stringify(theme);
       this.context.watch.during(pluginOf(showing.screen), () => spec.render(canvas, scene));
@@ -701,7 +710,11 @@ export class Show {
     const { plain } = this;
     const hour = this.hourOf(filmed);
     const isSame = plain?.spec === spec && plain.hour === hour && plain.strength === strength;
-    if (isSame && plain.content.pixels.every((value, index) => value === content.pixels[index]))
+    const { pixels } = content;
+    if (
+      isSame &&
+      (plain.content === content || plain.content.pixels.every((value, at) => value === pixels[at]))
+    )
       return plain.picture;
     const scenery = this.scenery(spec, active, filmed, strength);
     let background: Bitmap | undefined;

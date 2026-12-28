@@ -526,8 +526,9 @@ export class Engine extends EventEmitter<EngineEvents> {
     const frame = toRgb565(picture);
     if (this.last && Buffer.compare(this.last, frame) === 0) return frame;
     this.last = frame;
-    this.emit('frame', frame);
-    return Uint8Array.from(frame);
+    const sent = Uint8Array.from(frame);
+    this.emit('frame', sent);
+    return sent;
   }
 
   private strip(count: number, draw: (index: number) => Bitmap): Uint8Array {
