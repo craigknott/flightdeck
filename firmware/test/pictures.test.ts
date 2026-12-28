@@ -11,6 +11,7 @@ import {
 import { PictureLink, taggedPipe } from '../../packages/server/src/link.ts';
 import { seal, sessionKeys, streamTag } from '../../packages/server/src/wall-auth.ts';
 import {
+  filmMessage,
   keyMessage,
   lightMessage,
   offerMessage,
@@ -63,6 +64,7 @@ interface Told {
   key?: string;
   each?: number[];
   shaOps?: number;
+  wants?: number;
   pieces?: string[];
 }
 
@@ -703,11 +705,28 @@ describe('a wall that holds a key', () => {
   const part = (from: number) => `01a2b3c4 ${from} ${film.subarray(from, from + pieceBytes).toString('hex')}`;
 
   it.each(seeds)('takes the pieces of a theme, wherever the stream is cut (seed %i)', (seed) => {
-    const froms = [0, 2048, 4096, 5000, 6000];
+    const froms = [0, 2048, 4096];
     const told = pieces([...froms.map((from) => pieceMessage('01a2b3c4', from, film)), pictureNow], seed);
     expect(told).toMatchObject({ broken: 0, pictures: 1 });
-    expect(told.pieces?.at(-1)).toBe(part(6000));
+    expect(told.pieces?.at(-1)).toBe(part(4096));
     expect(froms.map(part)).toEqual(expect.arrayContaining(told.pieces ?? []));
+  });
+
+  it('wants a theme from its name until an empty piece says that it is gone, and again after its next name', () => {
+    const sha256 = createHash('sha256').update(film).digest('hex');
+    const theme = { id: sha256.slice(0, 8), sha256, body: film };
+    const name = filmMessage(theme);
+    const piece = (from: number, of = theme.id) => pieceMessage(of, from, film);
+    const wants = (...messages: Uint8Array[]) => pieces([...messages, pictureNow]);
+    expect(wants(name)).toMatchObject({ wants: 5000, pieces: [] });
+    expect(wants(name, piece(0))).toMatchObject({ wants: 5000 });
+    expect(wants(name, piece(5000, '01a2b3c4'))).toMatchObject({ wants: 5000, pieces: [] });
+    for (const from of [0, 2048, 5000]) {
+      const gone = pieceMessage(theme.id, from, Buffer.alloc(0));
+      expect(wants(name, gone)).toMatchObject({ broken: 0, wants: 0, pieces: [] });
+      expect(wants(gone, name)).toMatchObject({ broken: 0, wants: 5000, pieces: [] });
+      expect(wants(name, gone, name)).toMatchObject({ broken: 0, wants: 5000, pieces: [] });
+    }
   });
 
   it('skips a piece of a theme that is too short or too long to be one, and reads on', () => {

@@ -270,6 +270,11 @@ type it on the setup page or build it in; the wall never finds one by itself. Th
 - **It takes its time.** Looking up the name, connecting, and the handshake have a limit each. A wall whose server is away
   tries every 10 seconds, and every 30 seconds after three misses, because each try costs the server a handshake.
 - **A wall without a key sends no reports** there, because a line on that connection must be signed.
+- **It costs every wall 6 KB,** also one with its server at home: 4 KB for a larger stack, which a handshake needs, and 2 KB
+  for the piece of a theme that is on its way. Both are fixed when the firmware is built, before the wall knows its address.
+
+Measured on one HD-WF2 with the certificates of test sites on the internet: connecting took between 0.6 and 2.4 seconds.
+About 88 KB are free without a connection, about 45 KB while it streams, and for a moment during a handshake 15 KB.
 
 The server does not end TLS itself; a front end in front of the wall port does, and passes the bytes on unchanged. It must not
 add headers or answer by itself, so a web proxy does not work, and the name must be on the server's list of
@@ -318,8 +323,9 @@ pictures a second. Two pages have one: the digital clock and the weather now. Al
   back that much later.
   A report, a button press, or a request for a theme that comes up in the last second of a card or during the hand-over
   goes out once the next page is there, also when what ended is a card that came too late. When nothing but pages of one
-  second came for five seconds, it goes out anyway, and waits half as long for its answer. An update takes the page down
-  before its download starts.
+  second came for five seconds, it goes out anyway, and waits half as long for its answer. On an encrypted connection
+  there is no answer to wait for, so the same time limits the sending: a wall gives up a connection that takes none of
+  its bytes for that long. An update takes the page down before its download starts.
 - **A new wall waits for the first page that was drawn for it.** The engine says from which moment on it draws for walls
   that know cards. Until then such a wall gets no picture, because the same page may follow as a card.
 - **A card gives way to news.** When the server refuses the wall, says that it is busy, or no longer holds its key, or

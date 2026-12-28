@@ -8,7 +8,7 @@ namespace bench {
 constexpr int LEFT_OFF = 0, LEFT_RESTART = 10, LEFT_ROLLBACK = 11, LEFT_WATCHDOG = 12, LEFT_BROKEN = 13;
 
 struct Answer { uint32_t from; std::string bytes; };
-enum Cut { REACHED, REFUSED, SILENT };
+enum Cut { REACHED, REFUSED, SILENT, STUCK };
 
 uint64_t now();
 void pass(uint32_t ms);

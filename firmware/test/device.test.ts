@@ -520,7 +520,7 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
         await pass(wall, 5 * second, 100);
         const shown = drawn(card, clock);
         const ends = card.card.until;
-        wall.order(`cut ${home.address} silent`);
+        wall.order(`cut ${home.address} ${isSafe ? 'stuck' : 'silent'}`);
         if (pressed !== undefined) {
           await pass(wall, ends + pressed - clock, 100);
           wall.order('button down');
@@ -534,8 +534,11 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
       const usual = await lasts();
       expect(usual).toBeGreaterThan(1900);
       expect(usual).toBeLessThan(3100);
-      for (let pressed = -3000; pressed < 1900; pressed += 300)
-        expect([pressed, await lasts(pressed)]).toEqual([pressed, usual]);
+      for (let pressed = -3000; pressed < 1900; pressed += 300) {
+        const lasted = await lasts(pressed);
+        if (isSafe) expect([pressed, lasted <= usual && lasted >= -100]).toEqual([pressed, true]);
+        else expect([pressed, lasted]).toEqual([pressed, usual]);
+      }
     });
 
     onLan(
@@ -882,6 +885,108 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
         expect(films()).toEqual([]);
       },
     );
+
+    onSafe.each([
+      ['goes on', false],
+      ['takes no more bytes', true],
+    ])(
+      'asks for no piece at the end of a page, and takes the page down on time, when the connection %s',
+      async (_what, isStuck) => {
+        paired(home, home.address);
+        const film = bigFilm(9);
+        const give = home.hub.sendPiece.bind(home.hub);
+        const lasts = async (released?: number) => {
+          const card = weatherCard({ until: clock + 20 * second - (clock % second) });
+          home.hub.setFilm(null);
+          home.hub.showCard(card);
+          const wall = await boot(true);
+          await pass(wall, 5 * second, 100);
+          const shown = wall.state.panel;
+          const ends = card.card.until;
+          const asked: number[] = [];
+          let held = true;
+          let release: () => void = () => undefined;
+          const giving = vi.spyOn(home.hub, 'sendPiece').mockImplementation((...piece) => {
+            asked.push(clock - ends);
+            release = () => give(...piece);
+            if (!held) release();
+          });
+          if (released !== undefined) {
+            await pass(wall, ends - 5 * second - clock, 100);
+            home.hub.setFilm(film);
+            await pass(wall, ends + released - clock, 100);
+            expect(asked).toHaveLength(1);
+            if (isStuck) wall.order(`cut ${home.address} stuck`);
+            held = false;
+            release();
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          while (wall.state.panel === shown) await pass(wall, 100, 100);
+          giving.mockRestore();
+          await wall.off();
+          return { lasted: clock - ends, late: asked.filter((at) => at > -900 && at < 1900) };
+        };
+        const usual = (await lasts()).lasted;
+        expect(usual).toBeGreaterThan(1900);
+        expect(usual).toBeLessThan(3100);
+        for (let released = -3000; released < 1900; released += 300) {
+          const { lasted, late } = await lasts(released);
+          expect([released, late]).toEqual([released, []]);
+          if (isStuck) expect([released, lasted >= -100 && lasted <= usual]).toEqual([released, true]);
+          else expect([released, lasted]).toEqual([released, usual]);
+        }
+      },
+    );
+
+    onSafe('goes on with a theme after a change of pages that came between two of its pieces', async () => {
+      paired(home, home.address);
+      const film = bigFilm(9);
+      const card = weatherCard({ until: clock + 20 * second - (clock % second) });
+      home.hub.showCard(card);
+      const wall = await boot(true);
+      await pass(wall, card.card.until - 4 * second - clock, 100);
+      const give = home.hub.sendPiece.bind(home.hub);
+      let release: () => void = () => undefined;
+      const giving = vi.spyOn(home.hub, 'sendPiece').mockImplementationOnce((...piece) => {
+        release = () => give(...piece);
+      });
+      home.hub.setFilm(film);
+      await pass(wall, card.card.until - 500 - clock, 100);
+      release();
+      await pass(wall, 1000, 100);
+      expect(giving).toHaveBeenCalledTimes(1);
+      home.hub.showCard(weatherCard({ until: clock + 10 * minute }));
+      await load(wall, 5 * second);
+      expect(giving.mock.calls.map(([, , from]) => from)).toEqual(
+        Array.from({ length: Math.ceil(film.body.length / 2048) }, (_, at) => at * 2048),
+      );
+      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+      giving.mockRestore();
+    });
+
+    onSafe.each([
+      ['another one', true],
+      ['none', false],
+    ])('fetches a theme that was %s for a moment while the wall asked for it', async (_what, isOther) => {
+      paired(home, home.address);
+      const [one, two] = [liveFilm(1, 30), liveFilm(2, 30)];
+      const give = home.hub.sendPiece.bind(home.hub);
+      const giving = vi.spyOn(home.hub, 'sendPiece').mockImplementationOnce((...piece) => {
+        home.hub.setFilm(isOther ? two : null);
+        give(...piece);
+        home.hub.setFilm(one);
+      });
+      home.hub.setFilm(one);
+      const wall = await boot(true);
+      await load(wall, 30 * second);
+      expect(giving.mock.calls.slice(0, 2)).toEqual([
+        [id, one.id, 0],
+        [id, one.id, 0],
+      ]);
+      expect(streams()).toHaveLength(1);
+      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+      giving.mockRestore();
+    });
 
     it('writes nothing while new firmware is on trial, and nothing without a key', async () => {
       const film = liveFilm(1, 30);

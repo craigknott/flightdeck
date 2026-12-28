@@ -81,7 +81,7 @@ static void order(const std::string& word, const std::string& rest) {
   if (word == "cut") {
     static const std::string SAFE = "https://";
     if (!first.compare(0, SAFE.size(), SAFE)) first.erase(0, SAFE.size());
-    cuts[first] = second == "refused" ? REFUSED : second == "silent" ? SILENT : REACHED;
+    cuts[first] = second == "refused" ? REFUSED : second == "silent" ? SILENT : second == "stuck" ? STUCK : REACHED;
     return;
   }
   if (word == "refuse") { flash::refuse(rest); return; }

@@ -185,7 +185,7 @@ static int shaken = 0;
 
 int safeWires() { return shaken; }
 
-WiFiClientSecure::WiFiClientSecure() {}
+WiFiClientSecure::WiFiClientSecure() : sslclient(&context) {}
 
 WiFiClientSecure::~WiFiClientSecure() { stop(); }
 
@@ -204,12 +204,23 @@ int WiFiClientSecure::connect(IPAddress address, uint16_t port, const char* host
   if (!dial(address.toString().c_str(), host, port, knock, "safe")) return 0;
   shaken++;
   up = true;
+  context.socket_timeout = knock;
   std::string hello = std::string("TLS ") + host + "\n";
   write((const uint8_t*)hello.data(), hello.size());
   bench::pass(SHAKING);
   uint64_t end = bench::now() + shake - SHAKING;
   while (!available() && connected() && bench::now() < end) bench::pass(10);
-  if (read() == 'Y') return 1;
+  if (read() == 'Y') {
+    place = std::string(host) + ":" + std::to_string(port);
+    return 1;
+  }
+  stop();
+  return 0;
+}
+
+size_t WiFiClientSecure::write(const uint8_t* data, size_t size) {
+  if (place.empty() || bench::cut(place) != bench::STUCK) return WiFiClient::write(data, size);
+  bench::pass(context.socket_timeout);
   stop();
   return 0;
 }
@@ -218,6 +229,7 @@ void WiFiClientSecure::stop() {
   WiFiClient::stop();
   if (up) shaken--;
   up = false;
+  place.clear();
 }
 
 struct Listener { WiFiEventSysCb call; arduino_event_id_t event; };

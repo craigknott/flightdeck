@@ -56,7 +56,7 @@ static Dress dress;
 static Pace pace;
 static Allowance allowance;
 static Cable carrier;
-static bool shelvesReady = false, carrying = false, offeredShelves = false, unsureFilms = false;
+static bool shelvesReady = false, carrying = false, askedNext = false, offeredShelves = false, unsureFilms = false;
 static uint32_t carried = 0, carrierHeard = 0, lastLoad = 0, slowest = 0, lastWorn = 0;
 static char toldFilms[24] = "";
 
@@ -259,7 +259,7 @@ static bool inStream() { return isSafe(serving.c_str()); }
 static bool tell(char* path, size_t room, int ms) {
   if (!sign(path, room)) return false;
   if (!inStream()) return netGet(serving, path, nullptr, 0, ms) == 200;
-  return server.say(String(path) + "\n");
+  return server.say(String(path) + "\n", ms);
 }
 
 // How the wall is doing: signal, free memory and the least there ever was. On its own connection, unless the wall has memory for one only.
@@ -441,7 +441,6 @@ static int nextPart(uint8_t* buf, size_t room) {
     if (!feed.gotPiece) return 0;
     feed.gotPiece = false;
     if (feed.pieceFilm != filmId(feed.filmHash) || feed.pieceFrom != carried) return 0;
-    if (!feed.pieceSize) { feed.filmSize = 0; return -1; }
     if (feed.pieceSize > room || (!carried && !beginFilm())) return -1;
     memcpy(buf, feed.piece + PIECE_HEAD, feed.pieceSize);
     return feed.pieceSize;
@@ -449,6 +448,13 @@ static int nextPart(uint8_t* buf, size_t room) {
   int waiting = carrier.available();
   if (waiting <= 0) return carrier.connected() ? 0 : -1;
   return max(0, carrier.read(buf, min({(size_t)waiting, room, (size_t)(feed.filmSize - carried), (size_t)1024})));
+}
+
+static void askNext(uint32_t now, int ms) {
+  askedNext = ms > 0;
+  if (!askedNext) return;
+  carrierHeard = now;
+  if (askFilm(ms) != 200) failedLoad(now);
 }
 
 static void carryFilm(uint32_t now, uint8_t* buf, size_t room, int ms) {
@@ -464,6 +470,7 @@ static void carryFilm(uint32_t now, uint8_t* buf, size_t room, int ms) {
     if (resting || !ms || feed.next.id != feed.worn.id || feed.filmSize > FILM_MOST || !allowance.left) return;
     carrying = true;
     carried = 0;
+    askedNext = true;
     carrierHeard = now;
     int code = askFilm(ms);
     unsureFilms = true;
@@ -471,6 +478,7 @@ static void carryFilm(uint32_t now, uint8_t* buf, size_t room, int ms) {
     if (code == 404) feed.filmSize = 0;
     return;
   }
+  if (!askedNext) { askNext(now, ms); return; }
   int n = nextPart(buf, room);
   if (n < 0 || (!n && now - carrierHeard > 10000)) { failedLoad(now); return; }
   if (!n) return;
@@ -478,7 +486,7 @@ static void carryFilm(uint32_t now, uint8_t* buf, size_t room, int ms) {
   carried += n;
   if (!shelfAdd(buf, n)) { failedLoad(now); return; }
   if (carried < feed.filmSize) {
-    if (inStream() && askFilm(ms) != 200) failedLoad(now);
+    if (inStream()) askNext(now, ms);
     return;
   }
   stopCarrying();

@@ -10,6 +10,10 @@
 
 constexpr uint32_t SAFE_KNOCK = 4, SAFE_SHAKE = 6;
 
+struct Safe : WiFiClientSecure {
+  void hurry(int ms) { sslclient->socket_timeout = ms; }
+};
+
 Cable::~Cable() { stop(); }
 
 WiFiClient& Cable::wire() {
@@ -29,7 +33,7 @@ bool Cable::connect(const String& address, int ms) {
   }
   IPAddress ip;
   if (!WiFi.hostByName(host.c_str(), ip)) return false;
-  safe = new WiFiClientSecure();
+  safe = new Safe();
   safe->setTimeout(SAFE_KNOCK);
   safe->setHandshakeTimeout(SAFE_SHAKE);
   bool open = safe->connect(ip, port, host.c_str(), ROOTS, nullptr, nullptr);
@@ -38,7 +42,10 @@ bool Cable::connect(const String& address, int ms) {
   return open;
 }
 
-bool Cable::say(const String& text) { return wire().write((const uint8_t*)text.c_str(), text.length()) == text.length(); }
+bool Cable::say(const String& text, int ms) {
+  if (safe) safe->hurry(ms);
+  return wire().write((const uint8_t*)text.c_str(), text.length()) == text.length();
+}
 
 bool Cable::connected() { return wire().connected(); }
 
@@ -58,7 +65,7 @@ static bool ended(Cable& net) { return !net.connected() && !net.available(); }
 
 int netOpen(Cable& net, const String& address, const char* path, int ms, long* length, bool stays) {
   if (!net.connect(address, ms)) return -1;
-  net.say(String("GET ") + path + (stays ? " HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: flightdeck-wall" : " HTTP/1.0") + "\r\nHost: " + bareAddress(address.c_str()) + "\r\n\r\n");
+  net.say(String("GET ") + path + (stays ? " HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: flightdeck-wall" : " HTTP/1.0") + "\r\nHost: " + bareAddress(address.c_str()) + "\r\n\r\n", ms);
   Reply reply;
   uint32_t start = millis();
   while (!reply.done && !reply.bad && millis() - start < (uint32_t)ms) {

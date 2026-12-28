@@ -66,7 +66,7 @@ int WiFiClient::read() { return -1; }
 int WiFiClient::read(uint8_t*, size_t) { return -1; }
 
 Cable::~Cable() {}
-bool Cable::say(const String&) { return false; }
+bool Cable::say(const String&, int) { return false; }
 bool Cable::connected() { return line.open; }
 int Cable::available() { return static_cast<int>(line.coming.size()); }
 int Cable::read(uint8_t* to, size_t most) {

@@ -2,7 +2,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 
-class WiFiClientSecure;
+struct Safe;
 
 constexpr int FOUND_MOST = 3;
 
@@ -13,7 +13,7 @@ class Cable {
   Cable& operator=(const Cable&) = delete;
   ~Cable();
   bool connect(const String& address, int ms);
-  bool say(const String& text);
+  bool say(const String& text, int ms);
   bool connected();
   int available();
   int read();
@@ -22,7 +22,7 @@ class Cable {
 
  private:
   WiFiClient plain;
-  WiFiClientSecure* safe = nullptr;
+  Safe* safe = nullptr;
   WiFiClient& wire();
 };
 

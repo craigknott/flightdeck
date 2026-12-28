@@ -99,7 +99,7 @@ static void runOnce(const std::vector<std::vector<unsigned char>>& streams, FILE
   if (keys) toHex(feed.key, 32, key);
   std::printf(",\"style\":%d,\"keys\":%d,\"forgets\":%d,\"offers\":%d,\"proven\":%d,\"key\":\"%s\"", feed.style, keys, forgets, offers, proven,
               key);
-  std::printf(",\"shaOps\":%ld,\"pieces\":[%s]", shaOps, pieces.c_str());
+  std::printf(",\"shaOps\":%ld,\"wants\":%u,\"pieces\":[%s]", shaOps, feed.filmSize, pieces.c_str());
 #endif
   std::printf(",\"each\":[%s]}\n", each.c_str());
 }
