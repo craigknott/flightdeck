@@ -125,6 +125,7 @@ export default definePlugin({
 
     wall.screen<AgendaPage>('agenda', {
       name: 'Agenda',
+      still: true,
       summary: 'Today and tomorrow, four entries per page.',
       samples: [
         {
@@ -144,6 +145,7 @@ export default definePlugin({
 
     const nextScreen = wall.screen<Entry>('next', {
       name: 'Up next',
+      still: true,
       summary: 'The current or next upcoming event.',
       samples: [
         { name: 'Upcoming meeting', now: sampleMoment, data: sampleEntries[1]! },
@@ -156,6 +158,7 @@ export default definePlugin({
 
     wall.screen<Week>('week', {
       name: 'Week overview',
+      still: true,
       summary: 'A seven-day timeline of busy blocks and all-day bands.',
       samples: [
         { name: 'Busy week', now: sampleMoment, data: sampleWeek },

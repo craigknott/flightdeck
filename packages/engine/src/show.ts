@@ -111,6 +111,20 @@ const defaultMost = 2;
 const idleItem: ScreenItem<unknown> = { id: 'idle', data: null };
 
 const pluginOf = (key: string) => key.split('/')[0] ?? '';
+
+export const restsAfter = ({ still }: Pick<ScreenSpec<unknown>, 'still'>): number | undefined =>
+  still === true ? 0 : still ? still.after : undefined;
+
+export function isStillMark(still: unknown): boolean {
+  if (still === undefined || typeof still === 'boolean') return true;
+  if (typeof still !== 'object' || still === null || !('after' in still)) return false;
+  const { after } = still;
+  return typeof after === 'number' && Number.isFinite(after) && after >= 0;
+}
+
+export const secondOf = (ms: number) => Math.floor(Math.trunc(ms) / 1000);
+const copyOf = (picture: Bitmap): Bitmap => ({ ...picture, pixels: picture.pixels.slice() });
+
 const themeKey = (id: string) => `${id} (theme)`;
 
 export class Show {
@@ -135,7 +149,26 @@ export class Show {
   private readonly started: number;
   private fault: string | undefined;
   private plain:
-    { content: Bitmap; spec: ThemeSpec; hour: number; strength: number; picture: Uint8Array } | undefined;
+    | {
+        shot: Uint8ClampedArray;
+        kept: Bitmap | undefined;
+        spec: ThemeSpec;
+        hour: number;
+        strength: number;
+        picture: Uint8Array;
+      }
+    | undefined;
+  private bare: { content: Bitmap; picture: Bitmap } | undefined;
+  private rested:
+    | {
+        showing: Showing;
+        item: ScreenItem<unknown>;
+        clock: number;
+        age: number;
+        look: string;
+        content: Bitmap;
+      }
+    | undefined;
 
   constructor(context: ShowContext, now: number) {
     this.context = context;
@@ -146,6 +179,7 @@ export class Show {
     this.context = context;
     this.themeCache = undefined;
     this.plain = undefined;
+    this.rested = undefined;
     if (this.current?.kind === 'idle') this.current.until = 0;
   }
 
@@ -389,7 +423,7 @@ export class Show {
   ): void {
     const { current, content } = this;
     const same = current?.kind === 'idle' && next.kind === 'idle';
-    if (content && !same) this.leaving = { from: content, at: now, ...this.transition(now) };
+    if (content && !same) this.leaving = { from: copyOf(content), at: now, ...this.transition(now) };
     const { kind, screen, entry, urgent, live, item, seconds } = next;
     const began = same ? current.began : now;
     this.current = { kind, screen, entry, urgent, live, item, seconds, began, until: now + seconds * 1000 };
@@ -516,22 +550,40 @@ export class Show {
   }
 
   private draw(showing: Showing, theme: ActiveTheme, now: number): Bitmap | undefined {
-    const canvas = new Canvas(this.context.panel.width, this.context.panel.height);
+    const { width, height } = this.context.panel;
     if (showing.kind === 'idle') {
+      const canvas = new Canvas(width, height);
       idlePicture(canvas, new Date(now), this.context.format, theme, 'Turn on a plugin to begin');
       return canvas.bitmap;
     }
     const spec = this.spec(showing.screen);
     if (!spec) return undefined;
-    const scene = this.sceneOf(showing, theme, now);
     try {
+      const rests = (now - showing.began) / 1000 >= (restsAfter(spec) ?? Number.POSITIVE_INFINITY);
+      const kept = rests ? this.keptPage(showing, theme, now) : undefined;
+      if (kept) return kept;
+      this.rested = undefined;
+      const canvas = new Canvas(width, height);
+      const scene = this.sceneOf(showing, theme, now);
+      const { item, began } = showing;
+      const look = JSON.stringify(theme);
       this.context.watch.during(pluginOf(showing.screen), () => spec.render(canvas, scene));
       this.recover(showing.screen);
-      return canvas.bitmap;
+      const content = rests ? copyOf(canvas.bitmap) : canvas.bitmap;
+      if (rests)
+        this.rested = { showing, item, clock: secondOf(now), age: secondOf(now - began), look, content };
+      return content;
     } catch (cause) {
       this.stumble(showing.screen, messageOf(cause));
       return undefined;
     }
+  }
+
+  private keptPage(showing: Showing, theme: ActiveTheme, now: number): Bitmap | undefined {
+    const { rested } = this;
+    if (rested?.showing !== showing || rested.item !== showing.item) return undefined;
+    if (rested.clock !== secondOf(now) || rested.age !== secondOf(now - showing.began)) return undefined;
+    return rested.look === JSON.stringify(theme) ? rested.content : undefined;
   }
 
   private mix(content: Bitmap, now: number): Bitmap {
@@ -544,9 +596,10 @@ export class Show {
       return content;
     }
     const canvas = new Canvas(content.width, content.height);
+    const to = content === this.rested?.content ? copyOf(content) : content;
     try {
       this.context.watch.during(plugin, () => {
-        spec.render(canvas, { from, to: content, part: t / spec.seconds, t });
+        spec.render(canvas, { from, to, part: t / spec.seconds, t });
       });
       return canvas.bitmap;
     } catch (cause) {
@@ -572,7 +625,10 @@ export class Show {
     strength = this.context.display.themeStrength,
   ): Bitmap {
     const { panel, place, format } = this.context;
-    if (!spec) return compose({ content, strength: 0 });
+    if (!spec) {
+      if (this.bare?.content !== content) this.bare = { content, picture: compose({ content, strength: 0 }) };
+      return this.bare.picture;
+    }
     const scene = { t: (now - this.started) / 1000, now: new Date(now), place, format, theme: active };
     const layer = (paint: ((canvas: Canvas) => void) | undefined) => {
       if (!paint) return undefined;
@@ -662,8 +718,13 @@ export class Show {
     const { plain } = this;
     const hour = this.hourOf(filmed);
     const isSame = plain?.spec === spec && plain.hour === hour && plain.strength === strength;
-    if (isSame && plain.content.pixels.every((value, index) => value === content.pixels[index]))
+    const { pixels } = content;
+    const kept = content === this.rested?.content ? content : undefined;
+    if (isSame && kept && plain.kept === kept) return plain.picture;
+    if (isSame && plain.shot.every((value, at) => value === pixels[at])) {
+      plain.kept = kept;
       return plain.picture;
+    }
     const scenery = this.scenery(spec, active, filmed, strength);
     let background: Bitmap | undefined;
     let decoration: Bitmap | undefined;
@@ -675,7 +736,7 @@ export class Show {
       return plainPage({ content, background, strength });
     }
     const picture = plainPage({ content, background, decoration, strength });
-    this.plain = { content, spec, hour, strength, picture };
+    this.plain = { shot: pixels.slice(), kept, spec, hour, strength, picture };
     return picture;
   }
 

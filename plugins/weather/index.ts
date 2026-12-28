@@ -87,6 +87,7 @@ export default definePlugin({
 
     wall.screen<readonly HourPoint[]>('hours', {
       name: 'Next hours',
+      still: { after: 1 },
       summary: 'The temperature as a curve, with the chance of rain below it.',
       samples: samples.hours,
       items: () => one('hours', forecast && hoursPage(forecast, time())),
@@ -95,6 +96,7 @@ export default definePlugin({
 
     wall.screen<readonly DayColumn[]>('days', {
       name: 'Next days',
+      still: { after: 1 },
       summary: 'Six days with the sky and the high and low on one scale.',
       samples: samples.days,
       items: () => one('days', forecast && daysPage(forecast, time(), format)),

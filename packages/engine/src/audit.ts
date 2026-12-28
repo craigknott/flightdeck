@@ -11,6 +11,7 @@ import {
 import { compose, maskOf } from './compositor.ts';
 import { activeTheme } from './looks.ts';
 import { checkPlugin } from './plugins.ts';
+import { restsAfter, secondOf } from './show.ts';
 import { hostPlugin, type TestHost, testPlace } from './testing.ts';
 import { messageOf } from './work.ts';
 
@@ -215,6 +216,29 @@ function untitled(node: FormNode, path: string): string[] {
   return node.items ? [...below, ...untitled(node.items, path)] : below;
 }
 
+function restless(
+  place: string,
+  from: number,
+  seconds: number,
+  clock: number,
+  draw: (t: number) => Bitmap,
+): string[] {
+  if (!Number.isFinite(seconds) || !(from >= 0 && from < seconds))
+    return [`${place}: "still" needs a time from 0 to under ${seconds} s`];
+  let kept: { second: string; since: number; picture: Bitmap } | undefined;
+  for (let frame = 0; from + frame / 12 < seconds - 1e-6; frame += 1) {
+    const t = from + frame / 12;
+    const second = `${Math.floor(t)} ${secondOf(clock + t * 1000)}`;
+    const picture = draw(t);
+    if (kept?.second !== second) kept = { second, since: t, picture };
+    else if (!same(kept.picture, picture)) {
+      const since = Math.round(kept.since * 100) / 100;
+      return [`${place}: says that it stands still, but its picture moves between two seconds (${since} s)`];
+    }
+  }
+  return [];
+}
+
 function auditScreens(host: TestHost, where: string, slowMs: number): string[] {
   const problems: string[] = [];
   for (const [id, spec] of host.instance.screens) {
@@ -258,6 +282,11 @@ function auditScreens(host: TestHost, where: string, slowMs: number): string[] {
         const flashes = flashesPerSecond((t) => draw(t));
         if (flashes > strobeLimit)
           problems.push(`${place}: flashes ${flashes} times in a second (at most 3)`);
+        const rests = restsAfter(spec);
+        if (rests !== undefined) {
+          const clock = Date.parse(sample.now ?? '2026-12-25T18:00:00Z');
+          problems.push(...restless(place, rests, spec.seconds ?? 10, clock, (t) => draw(t)));
+        }
       } catch (cause) {
         problems.push(`${place}: ${messageOf(cause)}`);
       }

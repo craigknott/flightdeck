@@ -1,6 +1,7 @@
 import { hash } from 'node:crypto';
 import { type Bitmap, fromRgb565, toAscii } from '@flightdeck/canvas';
 import {
+  type Canvas,
   type ClockCard,
   definePlugin,
   type Plugin,
@@ -542,6 +543,296 @@ describe('secrets', () => {
     expect(everything).toContain('render ***');
     expect(everything).toContain('setup ***');
     expect(everything).not.toContain('private-abc');
+  });
+});
+
+describe('pages that stand still', () => {
+  type Mark = boolean | { after: number } | undefined;
+
+  function still(
+    mark: Mark,
+    data: { value: unknown } = { value: 'a' },
+    others: readonly Plugin[] = [],
+    input: Record<string, unknown> = {},
+  ) {
+    const calls = { render: 0 };
+    const items = new Map<unknown, { id: string; data: unknown }>();
+    const itemOf = (value: unknown) => {
+      const item = items.get(value) ?? { id: 'same', data: value };
+      items.set(value, item);
+      return item;
+    };
+    const plugin = makePlugin('calm', (wall) => {
+      const word = wordScreen(() => [itemOf(data.value)]);
+      wall.screen('word', {
+        ...word,
+        ...(mark === undefined ? {} : { still: mark }),
+        render: (canvas, scene) => {
+          calls.render += 1;
+          const seen = `${JSON.stringify(scene.data)} ${Math.floor(scene.t)} ${scene.now.getUTCSeconds()}`;
+          canvas.text(seen, 2, 2, { font: 'md', color: 'white' });
+        },
+      });
+    });
+    const built = build([plugin, ...others], {
+      plugins: on('calm', ...others.map(({ id }) => id)),
+      playlist: [entry('calm/word', { seconds: 300 })],
+      display: { theme: 'none' },
+      ...input,
+    });
+    const run = (from: number, to: number, each: (t: number) => void = () => undefined) => {
+      const frames: string[] = [];
+      for (let frame = Math.round(from * 12); frame < Math.round(to * 12); frame += 1) {
+        each(frame / 12);
+        frames.push(asText(built.at(frame / 12)));
+      }
+      return frames;
+    };
+    return { ...built, calls, run, data };
+  }
+
+  it('are drawn once a second', () => {
+    const { calls, run } = still(true);
+    run(0, 10);
+    expect(calls.render).toBe(10);
+    run(10, 60);
+    expect(calls.render).toBe(60);
+  });
+
+  it('are drawn all the time when the page does not say that it stands still', () => {
+    const { calls, run } = still(undefined);
+    run(0, 10);
+    expect(calls.render).toBe(120);
+  });
+
+  it('are drawn all the time while they come in, and then once a second', () => {
+    const { calls, run } = still({ after: 1 });
+    run(0, 1);
+    expect(calls.render).toBe(12);
+    run(1, 10);
+    expect(calls.render).toBe(21);
+  });
+
+  it('are drawn when the second of the clock changes and when the second of the page does', () => {
+    const { calls, run } = still(true);
+    run(0.5, 10.5);
+    expect(calls.render).toBe(20);
+  });
+
+  it('look on every tick like a page that is drawn every time, also when the data changes', () => {
+    const list = ['c'];
+    const scores = (page: ReturnType<typeof still>) =>
+      page.run(0.5, 125, (t) => {
+        if (t >= 3.5) page.data.value = 'b';
+        if (t >= 61.25) page.data.value = list;
+        if (t >= 90) page.data.value = 'd';
+      });
+    const [calm, busy] = [still(true), still(undefined)];
+    expect(scores(calm)).toEqual(scores(busy));
+    expect(calm.calls.render).toBeLessThan(busy.calls.render / 4);
+    const [late, early] = [still({ after: 2 }), still(undefined)];
+    expect(scores(late)).toEqual(scores(early));
+  });
+
+  it('show a new item on the tick that brought it, also inside a second', () => {
+    const ticks = (page: ReturnType<typeof still>) =>
+      [0, 1.1, 2.001, 2.101].map((t) => {
+        if (t > 2.05) page.data.value = 'b';
+        return asText(page.at(t));
+      });
+    const [calm, busy] = [ticks(still(true)), ticks(still(undefined))];
+    expect(calm).toEqual(busy);
+    expect(calm[3]).not.toBe(calm[2]);
+  });
+
+  it.each(['none', 'paint/plain'])(
+    'keep their picture when the plugin draws on the canvas later (theme: %s)',
+    (theme) => {
+      const held: { canvas?: Canvas } = {};
+      const paints = makePlugin('paint', (wall) => {
+        wall.theme('plain', { name: 'Plain', palette: { text: [255, 255, 255] } });
+        wall.screen('word', {
+          ...wordScreen(() => [{ id: 'same', data: 'a' }]),
+          still: true,
+          render: (canvas) => {
+            held.canvas = canvas;
+            canvas.fill('#ff0000');
+          },
+        });
+      });
+      const { at } = build([paints], {
+        plugins: on('paint'),
+        playlist: [entry('paint/word', { seconds: 300 })],
+        display: { theme },
+      });
+      expect(Buffer.from(at(0.1)).readUInt16LE(0)).toBe(0xf800);
+      held.canvas?.fill('#0000ff');
+      expect(Buffer.from(at(0.2)).readUInt16LE(0)).toBe(0xf800);
+    },
+  );
+
+  it('keep their picture when somebody who listens changes the picture it got, or gives it away', () => {
+    const paints = makePlugin('paint', (wall) => {
+      wall.screen('word', {
+        ...wordScreen(() => [{ id: 'same', data: 'a' }]),
+        still: true,
+        render: (canvas) => canvas.fill('#ff0000'),
+      });
+    });
+    const { at, engine } = build([paints], {
+      plugins: on('paint'),
+      playlist: [entry('paint/word', { seconds: 300 })],
+      display: { theme: 'none' },
+    });
+    const heard: Uint8Array[] = [];
+    engine.on('frame', (frame) => heard.push(frame));
+    at(0.1);
+    expect(heard).toHaveLength(1);
+    heard[0]?.fill(0);
+    expect(Buffer.from(at(0.2)).readUInt16LE(0)).toBe(0xf800);
+    structuredClone(heard[0], { transfer: [heard[0]?.buffer as ArrayBuffer] });
+    expect(Buffer.from(at(0.3)).readUInt16LE(0)).toBe(0xf800);
+    expect(Buffer.from(at(1.1)).readUInt16LE(0)).toBe(0xf800);
+    expect(heard).toHaveLength(1);
+  });
+
+  it('give the caller and those who listen each a picture of their own', () => {
+    const paints = makePlugin('paint', (wall) => {
+      wall.screen('word', {
+        ...wordScreen(() => [{ id: 'same', data: 'a' }]),
+        still: true,
+        render: (canvas) => canvas.fill('#ff0000'),
+      });
+    });
+    const { engine } = build([paints], {
+      plugins: on('paint'),
+      playlist: [entry('paint/word', { seconds: 300 })],
+      display: { theme: 'none' },
+    });
+    const heard: Uint8Array[] = [];
+    engine.on('frame', (frame) => heard.push(frame));
+    const mine = engine.picture();
+    expect(heard).toHaveLength(1);
+    mine.fill(0);
+    expect(Buffer.from(heard[0] ?? []).readUInt16LE(0)).toBe(0xf800);
+    const again = engine.picture();
+    structuredClone(heard[0], { transfer: [heard[0]?.buffer as ArrayBuffer] });
+    expect(again).toHaveLength(128 * 64 * 2);
+    expect(Buffer.from(again).readUInt16LE(0)).toBe(0xf800);
+  });
+
+  it('do not stop the show when reading their mark fails', () => {
+    let reads = 0;
+    const still = {
+      get after(): number {
+        reads += 1;
+        if (reads > 1) throw new Error('no mark today');
+        return 0;
+      },
+    };
+    const odd = makePlugin('odd', (wall) => {
+      wall.screen('word', { ...wordScreen(() => [{ id: 'same', data: 'a' }]), still });
+    });
+    const { showing, logs } = build([odd, words('two', ['b'])], {
+      plugins: on('odd', 'two'),
+      playlist: [entry('odd/word', { seconds: 5 }), entry('two/word', { seconds: 5 })],
+    });
+    expect(showing(0)).toBe('turn two/word b');
+    expect(logs.join('\n')).toContain('no mark today');
+  });
+
+  it('keep their picture when the caller draws on the picture it got', () => {
+    const held: { canvas?: Canvas } = {};
+    const paints = makePlugin('paint', (wall) => {
+      wall.screen('word', {
+        ...wordScreen(() => [{ id: 'same', data: 'a' }]),
+        still: true,
+        render: (canvas) => {
+          held.canvas = canvas;
+          canvas.fill('#ff0000');
+        },
+      });
+    });
+    const { at } = build([paints], {
+      plugins: on('paint'),
+      playlist: [entry('paint/word', { seconds: 300 })],
+      display: { theme: 'none' },
+    });
+    const first = at(0.1);
+    expect(Buffer.from(first).readUInt16LE(0)).toBe(0xf800);
+    first.fill(0);
+    expect(Buffer.from(at(0.2)).readUInt16LE(0)).toBe(0xf800);
+    at(0.3).fill(0);
+    expect(Buffer.from(at(0.4)).readUInt16LE(0)).toBe(0xf800);
+  });
+
+  it('follow a theme whose colour changed in place', () => {
+    const palette = { text: [255, 0, 0] as [number, number, number] };
+    const looks = makePlugin('look', (wall) => {
+      wall.theme('one', { name: 'One', palette });
+      wall.screen('word', {
+        ...wordScreen(() => [{ id: 'same', data: 'a' }]),
+        still: true,
+        render: (canvas, { theme }) => void canvas.rect(0, 0, 9, 9, theme.text),
+      });
+    });
+    const { at } = build([looks], {
+      plugins: on('look'),
+      playlist: [entry('look/word', { seconds: 300 })],
+      display: { theme: 'look/one' },
+    });
+    const before = Buffer.from(at(0.1)).readUInt16LE(0);
+    palette.text[1] = 255;
+    expect([before, Buffer.from(at(0.2)).readUInt16LE(0)]).toEqual([0xf800, 0xffe0]);
+  });
+
+  it('show within a second what a plugin changed in its data without giving a new item', () => {
+    const list = ['old'];
+    const [calm, busy] = [still(true, { value: list }), still(undefined, { value: ['new'] })];
+    const before = calm.run(0, 5.5).at(-1);
+    list[0] = 'new';
+    expect(calm.run(5.5, 6).at(-1)).toBe(before);
+    busy.run(0, 6);
+    expect(calm.run(6, 6.1)).toEqual(busy.run(6, 6.1));
+  });
+
+  it('are drawn again after a change of settings', () => {
+    const { engine, calls, run } = still(true);
+    run(0, 0.5);
+    engine.configure(
+      configurationOf({
+        plugins: on('calm'),
+        playlist: [entry('calm/word', { seconds: 300 })],
+        display: { theme: 'none', clock: false },
+      }),
+    );
+    run(0.5, 1);
+    expect(calls.render).toBe(2);
+  });
+
+  it('are not changed by a transition that paints on the page it gets', () => {
+    const stains = makePlugin('stain', (wall) => {
+      wall.screen(
+        'word',
+        wordScreen(() => [{ id: 'first', data: 'first' }]),
+      );
+      wall.transition('red', {
+        name: 'Red',
+        seconds: 0.5,
+        render: (canvas, { to }) => {
+          to.pixels.fill(255);
+          canvas.fill('#ff0000');
+        },
+      });
+    });
+    const pages = (mark: Mark) =>
+      still(mark, { value: 'a' }, [stains], {
+        playlist: [entry('stain/word', { seconds: 3 }), entry('calm/word', { seconds: 300 })],
+        display: { theme: 'none', transition: 'stain/red' },
+      }).run(0, 7);
+    const [calm, busy] = [pages(true), pages(undefined)];
+    expect(calm).toEqual(busy);
+    expect(new Set(busy).size).toBeGreaterThan(3);
   });
 });
 

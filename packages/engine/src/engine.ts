@@ -202,6 +202,7 @@ export class Engine extends EventEmitter<EngineEvents> {
   private active: ReadonlySet<string> | undefined;
   private rulesAt = 0;
   private audience: Audience = { pictures: true, cards: false };
+  private drawn: Bitmap | undefined;
   private last: Uint8Array | undefined;
   private lastCard: string | undefined;
   private lastPage: PlainPage | undefined;
@@ -517,15 +518,16 @@ export class Engine extends EventEmitter<EngineEvents> {
     const { lastPage } = this;
     if (page && (lastPage?.wears !== page.wears || Buffer.compare(lastPage.picture, page.picture) !== 0)) {
       this.lastPage = page;
-      this.emit('page', page);
+      this.emit('page', { ...page, picture: Uint8Array.from(page.picture) });
     }
     if (!picture) return undefined;
+    if (this.last && picture === this.drawn) return Uint8Array.from(this.last);
+    this.drawn = picture;
     const frame = toRgb565(picture);
-    if (!this.last || Buffer.compare(this.last, frame) !== 0) {
-      this.last = frame;
-      this.emit('frame', frame);
-    }
-    return frame;
+    if (this.last && Buffer.compare(this.last, frame) === 0) return frame;
+    this.last = frame;
+    this.emit('frame', Uint8Array.from(frame));
+    return Uint8Array.from(frame);
   }
 
   private strip(count: number, draw: (index: number) => Bitmap): Uint8Array {

@@ -1,5 +1,5 @@
 import type { Mask, Plugin, ScreenSpec, ThemeSpec } from '@flightdeck/sdk';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { maskOf } from '../src/compositor.ts';
 import { Engine } from '../src/engine.ts';
 import type { Film } from '../src/film.ts';
@@ -668,6 +668,102 @@ describe('a page for a wall that keeps the theme', () => {
     expect(pages[0]?.wears).toBe('none');
     expect(Buffer.from(pages[0]?.picture ?? []).equals(Buffer.from(picture ?? []))).toBe(true);
     expect(dot(picture, 5, 5)).toBeGreaterThan(0);
+  });
+
+  it('follows a transition that paints on the page that leaves, also when that page stands still', () => {
+    const first = { colour: '#00ff00' };
+    const colours = () => [
+      { id: 'first', data: first.colour, seconds: 3 },
+      { id: 'blue', data: '#0000ff', seconds: 30 },
+    ];
+    const copies = makePlugin('mix', (wall) => {
+      wall.transition('copy', {
+        name: 'Copy',
+        seconds: 0.5,
+        render: (canvas, { from, to, part }) => {
+          if (part >= 0.5) from.pixels.set(to.pixels);
+          canvas.draw(from, 0, 0);
+        },
+      });
+    });
+    const page: Partial<ScreenSpec<unknown>> = {
+      still: true,
+      render: (canvas, { data }) => void canvas.fill(String(data)),
+    };
+    const { engine, at, wear } = build(
+      [word(colours, page), themes({ drift: { background: drift } }), copies],
+      { transition: 'mix/copy' },
+    );
+    wear();
+    const seen = { page: 0 };
+    engine.on('page', ({ picture }) => (seen.page = dot(picture, 4, 4)));
+    for (let frame = 0; frame <= 60; frame += 1) {
+      if (frame === 24) first.colour = '#ff0000';
+      at(frame / 12);
+      if (frame === 30) expect(seen.page).toBe(0xf800);
+    }
+    expect(seen.page).toBe(0x001f);
+  });
+
+  it('keeps the page it sent when somebody who listens gives the picture away', () => {
+    const red = word(always, { still: true, render: (canvas) => void canvas.fill('#ff0000') });
+    const { engine, at, wear, pages } = build([red, themes({ drift: { background: drift } })]);
+    wear();
+    at(1);
+    expect(pages).toHaveLength(1);
+    const first = pages[0]?.picture;
+    structuredClone(first, { transfer: [first?.buffer as ArrayBuffer] });
+    engine.setAudience(worn);
+    at(1.1);
+    expect(pages).toHaveLength(2);
+    expect(pages[1]?.picture).toHaveLength(128 * 64 * 2);
+    expect(dot(pages[1]?.picture, 4, 4)).toBe(0xf800);
+  });
+
+  it.each(['first', 'latest'] as const)(
+    'follows a page whose plugin painted the %s canvas it got in the colour that the page takes next',
+    (which) => {
+      const look = { colour: '#ff0000' };
+      const canvases: { fill: (colour: string) => unknown }[] = [];
+      const page = word(always, {
+        still: { after: 1 },
+        render: (canvas) => {
+          canvases.push(canvas);
+          canvas.fill(look.colour);
+        },
+      });
+      const { at, wear, pages } = build([page, themes({ drift: { background: drift } })]);
+      wear();
+      canvases.length = 0;
+      at(0.1);
+      at(0.2);
+      expect(canvases).toHaveLength(2);
+      expect(dot(pages.at(-1)?.picture, 4, 4)).toBe(0xf800);
+      look.colour = '#0000ff';
+      (which === 'first' ? canvases[0] : canvases.at(-1))?.fill(look.colour);
+      for (const seconds of [1, 1.1, 2]) {
+        at(seconds);
+        expect(dot(pages.at(-1)?.picture, 4, 4)).toBe(0x001f);
+      }
+    },
+  );
+
+  it('compares a page that stands still with the one before only once after it was drawn again', () => {
+    const red = word(always, { still: true, render: (canvas) => void canvas.fill('#ff0000') });
+    const { at, wear, pages } = build([red, themes({ drift: { background: drift } })]);
+    wear();
+    at(0.1);
+    const compared = vi.spyOn(Uint8ClampedArray.prototype, 'every');
+    try {
+      at(0.2);
+      at(0.3);
+      expect(compared).toHaveBeenCalledTimes(0);
+      for (const seconds of [1, 1.1, 1.2, 1.3, 1.4]) at(seconds);
+      expect(compared).toHaveBeenCalledTimes(1);
+    } finally {
+      compared.mockRestore();
+    }
+    expect(pages).toHaveLength(1);
   });
 
   it('never comes in the look of the next theme while the wall still has the last one', () => {

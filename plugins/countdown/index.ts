@@ -133,6 +133,7 @@ export default definePlugin({
 
     wall.screen<CountdownItem>('countdown', {
       name: 'Countdown',
+      still: true,
       summary: 'A big counter for each upcoming event.',
       samples: [
         {

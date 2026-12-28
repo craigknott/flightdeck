@@ -208,6 +208,7 @@ export default definePlugin({
 
     const spotlightScreen = wall.screen<PagerDutyIncident>('spotlight', {
       name: 'Incident spotlight',
+      still: true,
       summary: 'Detailed card for each open PagerDuty incident.',
       seconds: 12,
       samples: [
@@ -223,6 +224,7 @@ export default definePlugin({
 
     wall.screen<OnCallBoard>('oncall', {
       name: 'On call now',
+      still: true,
       summary: 'Responders currently on call for your configured schedules.',
       seconds: 10,
       samples: [

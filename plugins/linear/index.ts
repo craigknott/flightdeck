@@ -175,6 +175,7 @@ export default definePlugin({
 
     wall.screen<LinearBoard>('queue', {
       name: 'Tickets in progress',
+      still: true,
       summary: 'Active Linear issues with priority and workflow state.',
       seconds: 12,
       samples: [
@@ -216,6 +217,7 @@ export default definePlugin({
 
     const ticketScreen = wall.screen<LinearIssue>('ticket', {
       name: 'Active ticket',
+      still: true,
       summary: 'Spotlight card for each top active issue.',
       seconds: 10,
       samples: [
@@ -229,6 +231,7 @@ export default definePlugin({
 
     wall.screen<LinearCycle>('cycle', {
       name: 'Active cycle',
+      still: true,
       summary: 'Cycle progress percentage, burn-up sparkline, and days remaining.',
       seconds: 12,
       samples: [

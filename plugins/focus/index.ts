@@ -251,6 +251,7 @@ export default definePlugin({
 
     const finishedScreen = wall.screen<FocusFinished>('finished', {
       name: 'Timer finished',
+      still: true,
       summary: 'Alert shown when a focus sprint or break ends.',
       samples: [
         {

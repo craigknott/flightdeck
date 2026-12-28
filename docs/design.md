@@ -101,6 +101,11 @@ Rules that keep plugins simple and safe to change:
 The engine draws up to 12 pictures a second, the rate the firmware was tested with, and sends only the rows that
 changed. When a wall is slow it gets the newest picture next, not every picture late.
 
+Most pages do not move between two seconds. A page that says `still` is drawn when the second of the clock changes and when the second of the page does, so once or
+twice a second, and at once when its plugin gives it a new item, and not in between. 39 of the 70 pages that ship with Flightdeck say so. For one of them the engine
+then needs about a quarter of the time that drawing it 12 times a second took. A page with a theme around it still costs a
+picture for every viewer that cannot keep the theme, because the theme moves.
+
 ## The wall protocol
 
 The wall opens one plain HTTP/1.0 request, `GET /wall?id=<6 hex>&v=<version>&rssi=&heap=&starts=`, and the server

@@ -182,6 +182,7 @@ export default definePlugin({
 
     wall.screen<ProjectBoard>('board', {
       name: 'Project board',
+      still: true,
       summary: 'Completion bar, status counts, and top active items for each project.',
       seconds: 12,
       samples: [
@@ -195,6 +196,7 @@ export default definePlugin({
 
     wall.screen<ActiveList>('active', {
       name: 'Active project items',
+      still: true,
       summary: 'Compact list of items in your active status columns.',
       seconds: 12,
       samples: [
@@ -231,6 +233,7 @@ export default definePlugin({
 
     wall.screen<ProjectItem>('item', {
       name: 'Active project item',
+      still: true,
       summary: 'Spotlight card for each active issue, pull request, or draft item.',
       seconds: 10,
       samples: [

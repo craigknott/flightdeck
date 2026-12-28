@@ -172,6 +172,7 @@ export default definePlugin({
 
     wall.screen<Review>('reviews', {
       name: 'Reviews that wait for you',
+      still: true,
       summary: 'Up to three pull requests where someone asked for your review.',
       samples: [
         { name: 'Asked this morning', data: samples.review },
@@ -183,6 +184,7 @@ export default definePlugin({
 
     wall.screen<Inbox>('notifications', {
       name: 'Notifications',
+      still: true,
       summary: 'How many are unread, and where.',
       samples: [
         { name: 'Seven unread', data: samples.inbox },
@@ -208,6 +210,7 @@ export default definePlugin({
 
     wall.screen<Repository>('repository', {
       name: 'Stars and releases',
+      still: true,
       samples: [
         { name: 'A large project', data: samples.repository },
         { name: 'No release, long name', data: samples.newRepository },

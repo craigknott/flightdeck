@@ -107,6 +107,7 @@ export default definePlugin({
 
     wall.screen<Slate>('around', {
       name: 'Around the league',
+      still: true,
       summary: 'Up to three games per league on a single scoreboard.',
       samples: slateSamples,
       items: () => {
@@ -135,6 +136,7 @@ export default definePlugin({
 
     wall.screen<Ladder>('standings', {
       name: 'Standings',
+      still: true,
       summary: 'Top four teams in each conference or league table.',
       samples: standingsSamples,
       items: () => {

@@ -69,6 +69,7 @@ export interface ScreenSpec<Data> {
   readonly summary?: string;
   readonly seconds?: number;
   readonly background?: 'theme' | 'none';
+  readonly still?: boolean | { readonly after: number };
   readonly samples: readonly Sample<Data>[];
   items(): readonly ScreenItem<Data>[];
   render(canvas: Canvas, scene: Scene<Data>): void;

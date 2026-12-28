@@ -169,6 +169,7 @@ export default definePlugin({
 
     wall.screen<null>('sentence', {
       name: 'Time as a sentence',
+      still: { after: 1 },
       summary: 'The exact time in large words.',
       samples: [
         { name: 'Evening', data: null, now: '2026-12-26T01:23:20Z' },

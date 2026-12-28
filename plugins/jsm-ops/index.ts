@@ -244,6 +244,7 @@ export default definePlugin({
 
     const spotlightScreen = wall.screen<OpsAlert>('spotlight', {
       name: 'Alert spotlight',
+      still: true,
       summary: 'Detailed card for top open alerts.',
       seconds: 12,
       samples: [
@@ -257,6 +258,7 @@ export default definePlugin({
 
     wall.screen<OpsOnCall>('oncall', {
       name: 'On call now',
+      still: true,
       summary: 'Current on-call responders for the configured schedule.',
       seconds: 10,
       samples: [

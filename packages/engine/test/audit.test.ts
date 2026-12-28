@@ -106,6 +106,58 @@ describe('auditPlugin', () => {
     expect(found(plugin('\u91d1\u66dc\u65e5'))).toMatch(/screen main, sample "Example": .*card.*weekday/);
   });
 
+  it('finds a page that says it stands still and does not', () => {
+    const marked = (
+      still: boolean | { after: number },
+      render: (canvas: Canvas, t: number, now: Date) => void,
+      now?: string,
+      seconds?: number,
+    ) =>
+      sound({
+        setup: (wall) => {
+          wall.screen('main', {
+            name: 'Main',
+            still,
+            ...(seconds === undefined ? {} : { seconds }),
+            samples: [{ name: 'Example', data: {}, ...(now === undefined ? {} : { now }) }],
+            items: () => [],
+            render: (canvas, { t, now }) => render(canvas, t, now),
+          });
+        },
+      });
+    const slides = (canvas: Canvas, t: number) => canvas.text('A fine picture', 4 + Math.min(8, t * 8), 20);
+    expect(found(marked(true, fine))).toBe('');
+    expect(found(marked({ after: 1 }, slides))).toBe('');
+    expect(found(marked(true, slides))).toMatch(
+      /stands still, but its picture moves between two seconds \(0 s\)/,
+    );
+    expect(found(marked({ after: 0.5 }, slides))).toMatch(/moves between two seconds \(0.5 s\)/);
+    expect(found(marked({ after: 10 }, fine))).toMatch(/"still" needs a time from 0 to under 10 s/);
+    expect(found(marked({ after: -1 }, fine))).toMatch(/"still" needs a time/);
+    expect(found(marked(true, fine, undefined, Number.POSITIVE_INFINITY))).toMatch(/"still" needs a time/);
+    for (const wrong of [
+      null,
+      {},
+      { after: '0' },
+      { after: Number.NaN },
+      { after: Number.POSITIVE_INFINITY },
+      1,
+      'yes',
+    ])
+      expect(found(marked(wrong as unknown as boolean, fine))).toMatch(/"still" needs a time/);
+    const ticks = (canvas: Canvas, _t: number, now: Date) => canvas.text(`${now.getUTCSeconds()} s`, 4, 20);
+    const late = (canvas: Canvas, t: number) => canvas.text(t < 7.5 ? 'Before' : 'After', 4, 20);
+    expect(found(marked(true, ticks))).toBe('');
+    expect(found(marked(true, ticks, '2026-12-25T18:00:00.500Z'))).toBe('');
+    expect(found(marked(true, ticks, '1969-12-31T23:59:59.916Z'))).toBe('');
+    expect(found(marked(true, late, '2026-12-25T18:00:00.500Z'))).toBe('');
+    const later = (canvas: Canvas, t: number) => canvas.text(t < 7.75 ? 'Before' : 'After', 4, 20);
+    expect(found(marked(true, later, '2026-12-25T18:00:00.500Z'))).toMatch(
+      /moves between two seconds \(7.5 s\)/,
+    );
+    expect(found(marked(true, late))).toMatch(/moves between two seconds \(7 s\)/);
+  });
+
   it('finds a drawing that is not the same twice', () => {
     let calls = 0;
     expect(
