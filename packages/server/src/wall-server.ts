@@ -42,6 +42,7 @@ const notFound: Answer = { status: 404, text: 'not found' };
 const busy: Answer = { status: 503, text: 'busy' };
 const integerPattern = /^-?\d+$/;
 const startsPattern = /^[0-9a-fA-F]{0,24}$/;
+const filmPattern = /^[0-9a-f]{8}$/;
 const filmsPattern = /^(?:[0-9a-f]{8}(?:,[0-9a-f]{8})?)?$/;
 const versionPattern = /^[0-9A-Za-z._-]{1,32}$/;
 
@@ -234,9 +235,10 @@ function hearSigned(hub: WallHub, id: string, target: string): Answer {
     return ok;
   }
   if (signed.startsWith('/film?')) {
+    const film = params.get('f') ?? '';
     const from = parseIntParam(params.get('from'), 0, 100_000_000);
-    if (from === null) return badRequest;
-    hub.sendPiece(id, params.get('f') ?? '', from);
+    if (!filmPattern.test(film) || from === null) return badRequest;
+    hub.sendPiece(id, film, from);
     return ok;
   }
   const presses = params.get('e');
@@ -274,8 +276,10 @@ function handleUpgrade(
 
   let id = '';
   let link: PictureLink | undefined;
+  let isEnding = false;
   let pending = head.toString('latin1');
   const take = (text: string) => {
+    if (isEnding) return;
     pending += text;
     for (let end = pending.indexOf('\n'); link && end >= 0; end = pending.indexOf('\n')) {
       const line = pending.slice(0, end);
@@ -322,6 +326,7 @@ function handleUpgrade(
       write,
       close: () => socket.destroy(),
       finish: () => {
+        isEnding = true;
         socket.end();
         setTimeout(() => socket.destroy(), lingerMs).unref();
       },

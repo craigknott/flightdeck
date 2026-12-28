@@ -412,7 +412,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   sendPiece(id: string, film: string, from: number): void {
     const known = this.known.get(id);
     const body = from === 0 ? this.giveFilm(id, film) : this.filmFor(known, film);
-    known?.link?.tell('piece', pieceMessage(from, body ?? Buffer.alloc(0)));
+    known?.link?.tell('piece', pieceMessage(film, from, body ?? Buffer.alloc(0)));
   }
 
   private filmFor(known: Known | undefined, film: string): Uint8Array | undefined {

@@ -125,7 +125,7 @@ wall gave up on it and opened the stream it now uses.
 | `P` | A [card](#cards): a page that the wall draws itself | Walls that sent `card` |
 | `N` | The [stored theme](#stored-themes) that the wall should fetch: SHA-256 and size | Walls that sent `film` in a signed request |
 | `D` | Which stored theme the next page wears | The same walls |
-| `G` | A piece of that theme: where it starts (four bytes, low byte first), then up to 2048 bytes. With no bytes, the theme cannot be had, or the start is at or past its end | Walls that asked for it on [one connection](#one-connection) |
+| `G` | A piece of a theme: the first four bytes of its SHA-256, where the piece starts (four bytes, low byte first), then up to 2048 bytes. With none of those, the server does not have that theme any more, or the start is at or past its end | Walls that asked for it on [one connection](#one-connection) |
 | `M` | A tag of 16 bytes for the message before it | Walls that signed their request, after every message that follows `A` |
 
 What the wall can do it says in `&caps=rle,state,btn,hmac,card,film`. A wall that sends no `caps` and no signature gets exactly the
@@ -245,7 +245,7 @@ the same way with the same counter, and ends in a line feed:
 |---|---|
 | `/alive?id=&...&c=&sig=` | The report. No answer |
 | `/button?id=&e=&c=&sig=` | A press. No answer |
-| `/film?id=&f=<film>&from=<byte>&c=&sig=` | Asks for the piece of a theme that starts there. The answer is a `G`, among the other messages and with its tag |
+| `/film?id=&f=<film>&from=<byte>&c=&sig=` | Asks for the piece of a theme that starts there. The answer is a `G`, among the other messages and with its tag. A wall asks for one piece at a time: when the network is slow and it asks again before the answer has left, it gets only the newest answer |
 
 The server closes the connection at a line without a right signature, with a counter that did not grow, with anything
 else in it, or with more than 512 bytes. A wall without a key therefore cannot send any. The challenge comes before the
@@ -390,8 +390,9 @@ The dashboard can show where people are, so it is locked by default.
   hash.
 - A request that changes something must come from the same origin or carry a token. The `Host` header must be an IP
   address, a local name, a Tailscale name, or a name you allowed, which stops DNS rebinding.
-- The wall endpoints answer only to private addresses, never to a request that came through a proxy or a tunnel, and
-  a wall that you have not approved sees only its pairing number.
+- The wall endpoints answer only to private addresses, never to a request with the headers that a proxy or a tunnel
+  adds, and a wall that you have not approved sees only its pairing number. A front end that passes bytes on without
+  a word cannot be noticed, see [One connection](#one-connection).
 - A wall with our firmware signs its requests with its own key, and shows pictures only from a server that proved the
   same key. See [The wall protocol](#the-wall-protocol). The pictures themselves still travel as plain HTTP: someone
   who can read the traffic of your network can see them, but cannot pose as the wall or as the server, and cannot

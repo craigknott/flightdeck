@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import type { Server } from 'node:http';
-import { type AddressInfo, connect } from 'node:net';
+import { type AddressInfo, connect, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10,7 +10,7 @@ import { FirmwareStore } from '../src/firmware.ts';
 import { WallHub } from '../src/hub.ts';
 import { startServer } from '../src/index.ts';
 import { createWallServer } from '../src/wall-server.ts';
-import { pictureBytes, pieceBytes } from '../src/wire.ts';
+import { pictureBytes, pieceBytes, smallestPictureMessage } from '../src/wire.ts';
 import { CrashDisk } from './support/crash-disk.ts';
 import { rawGet, SimWall } from './support/sim-wall.ts';
 
@@ -85,12 +85,10 @@ describe('a wall that keeps to one connection', () => {
 
   async function fallBehind(): Promise<() => void> {
     const resume = wall.pause();
-    const noise = (step: number) => Buffer.alloc(pictureBytes).map((_, at) => (at * (step + 7)) & 255);
     const sent = () => hub.list()[0]?.pictures ?? 0;
-    let shown = 0;
     for (let before = -1; before !== sent();) {
       before = sent();
-      hub.show(noise((shown += 1)));
+      hub.show(randomBytes(pictureBytes));
       await new Promise((resolve) => setTimeout(resolve, 80));
     }
     return resume;
@@ -149,6 +147,7 @@ describe('a wall that keeps to one connection', () => {
     ],
     ['names something that is not asked this way', () => [wall.sign(`/firmware.bin?id=${id}&e=1`)]],
     ['asks for a theme from nowhere', () => [wall.sign(`/film?id=${id}&f=00000000&from=-1`)]],
+    ['asks for a theme that cannot be', () => [wall.sign(`/film?id=${id}&f=0000&from=0`)]],
     ['has a press that does not exist', () => [wall.sign(`/button?id=${id}&e=3`)]],
     ['is empty', () => ['']],
     ['never ends', () => ['/alive?'.padEnd(600, 'x')]],
@@ -237,9 +236,12 @@ describe('a wall that keeps to one connection', () => {
   it('catches up with the newest picture after it was slow to read', async () => {
     const feed = await signIn();
     const resume = await fallBehind();
-    hub.show(Buffer.alloc(pictureBytes, 0x33));
+    const newest = Buffer.alloc(pictureBytes, 0x33);
+    hub.show(newest);
     resume();
     await feed.until(() => feed.of('R').length === 1);
+    const message = smallestPictureMessage(randomBytes(pictureBytes), newest);
+    expect(feed.of('R')[0]?.equals(message?.subarray(3) ?? Buffer.alloc(0))).toBe(true);
     expect(feed.of('F')).toHaveLength((hub.list()[0]?.pictures ?? 0) - 1);
     expect(feed.ended).toBe(false);
   }, 60_000);
@@ -259,8 +261,9 @@ describe('a wall that keeps to one connection', () => {
       hub.setLight({ on: true, brightness: 20 + got.length, alert: false });
       await feed.until(() => feed.of('G').length === got.length + 1);
       const piece = feed.of('G').at(-1) ?? Buffer.alloc(0);
-      expect(piece.readUInt32LE(0)).toBe(from);
-      got.push(piece.subarray(4));
+      expect(piece.toString('hex', 0, 4)).toBe(film.id);
+      expect(piece.readUInt32LE(4)).toBe(from);
+      got.push(piece.subarray(8));
     }
     expect(got.map(({ length }) => length)).toEqual([pieceBytes, pieceBytes, 700]);
     expect(Buffer.concat(got).equals(body)).toBe(true);
@@ -283,18 +286,32 @@ describe('a wall that keeps to one connection', () => {
     const film = { id: sha256.slice(0, 8), sha256, body };
     hub.setFilm(film);
     const feed = await signIn(able);
-    for (const query of [`f=00000000&from=0`, `f=00000000&from=2048`, `f=${film.id}&from=5000`]) {
+    for (const [asked, from] of [
+      ['0badf00d', 0],
+      ['0badf00d', 2048],
+      [film.id, 5000],
+    ] as const) {
       const before = feed.of('G').length;
-      wall.say(wall.sign(`/film?id=${id}&${query}`));
+      wall.say(wall.sign(`/film?id=${id}&f=${asked}&from=${from}`));
       await feed.until(() => feed.of('G').length === before + 1);
-      expect(feed.of('G').at(-1)).toHaveLength(4);
+      const start = Buffer.alloc(4);
+      start.writeUInt32LE(from);
+      expect(feed.of('G').at(-1)).toEqual(Buffer.concat([Buffer.from(asked, 'hex'), start]));
     }
   });
 
-  it('is told to forget its key before the server ends the connection, however slowly it reads', async () => {
+  it('is told to forget its key as the last word, however slowly it reads and while it still talks', async () => {
+    let served: Socket | undefined;
+    server.on('upgrade', ({ socket }) => {
+      served = socket;
+    });
     const feed = await signIn();
     const resume = await fallBehind();
+    const report = wall.sign(`/alive?id=${id}&rssi=-72`);
+    const before = served?.bytesRead ?? 0;
     access.removeWall(id);
+    wall.say(report);
+    await vi.waitUntil(() => (served?.bytesRead ?? 0) > before);
     resume();
     await feed.until(() => feed.ended);
     expect(wall.unsealed(feed)).toEqual([{ kind: 'K', body: Buffer.alloc(0) }]);
