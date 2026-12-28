@@ -216,28 +216,16 @@ function untitled(node: FormNode, path: string): string[] {
   return node.items ? [...below, ...untitled(node.items, path)] : below;
 }
 
-function restless(
-  place: string,
-  from: number,
-  seconds: number,
-  draw: (t: number, second: number) => Bitmap,
-): string[] {
+function restless(place: string, from: number, seconds: number, draw: (t: number) => Bitmap): string[] {
   if (!(from >= 0 && from < seconds)) return [`${place}: "still" needs a time from 0 to under ${seconds} s`];
-  const first = draw(from, 0);
-  const frames = Math.floor((seconds - from) * 12);
-  const moves = Array.from({ length: frames }, (_, index) => from + (index + 1) / 12).some(
-    (t) => !same(first, draw(t, 0)),
-  );
-  let [changes, before] = [0, first];
-  for (let second = 1; second <= 60; second += 1) {
-    const next = draw(from, second);
-    if (!same(before, next)) changes += 1;
-    before = next;
+  for (let start = from; start < seconds; start = Math.floor(start) + 1) {
+    const first = draw(start);
+    for (let t = start + 1 / 12; t < Math.min(Math.floor(start) + 1, seconds) - 1e-6; t += 1 / 12) {
+      if (same(first, draw(t))) continue;
+      return [`${place}: says that it stands still, but its picture moves between two seconds (${start} s)`];
+    }
   }
-  return [
-    ...(moves ? [`${place}: says that it stands still after ${from} s, but its picture moves later`] : []),
-    ...(changes > 2 ? [`${place}: says that it stands still, but changes ${changes} times in a minute`] : []),
-  ];
+  return [];
 }
 
 function auditScreens(host: TestHost, where: string, slowMs: number): string[] {
@@ -284,12 +272,7 @@ function auditScreens(host: TestHost, where: string, slowMs: number): string[] {
         if (flashes > strobeLimit)
           problems.push(`${place}: flashes ${flashes} times in a second (at most 3)`);
         const rests = restsAfter(spec);
-        if (rests !== undefined) {
-          const start = Date.parse(sample.now ?? '2026-12-25T18:00:00Z');
-          const at = (t: number, second: number) =>
-            host.render(id, sample.data, { t, now: start + second * 1000 });
-          problems.push(...restless(place, rests, spec.seconds ?? 10, at));
-        }
+        if (rests !== undefined) problems.push(...restless(place, rests, spec.seconds ?? 10, (t) => draw(t)));
       } catch (cause) {
         problems.push(`${place}: ${messageOf(cause)}`);
       }

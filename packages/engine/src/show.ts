@@ -116,17 +116,8 @@ const pluginOf = (key: string) => key.split('/')[0] ?? '';
 export const restsAfter = ({ still }: Pick<ScreenSpec<unknown>, 'still'>): number | undefined =>
   still === true ? 0 : still ? still.after : undefined;
 
-const dataAge = 1000;
-const uncopied = Symbol('uncopied');
-const minuteOf = (now: number) => Math.floor(now / 60_000);
+const secondOf = (ms: number) => Math.floor(ms / 1000);
 
-function copyOf(data: unknown): unknown {
-  try {
-    return structuredClone(data);
-  } catch {
-    return uncopied;
-  }
-}
 const themeKey = (id: string) => `${id} (theme)`;
 
 export class Show {
@@ -154,7 +145,14 @@ export class Show {
     { content: Bitmap; spec: ThemeSpec; hour: number; strength: number; picture: Uint8Array } | undefined;
   private bare: { content: Bitmap; picture: Bitmap } | undefined;
   private rested:
-    | { showing: Showing; data: unknown; readAt: number; minute: number; theme: ActiveTheme; content: Bitmap }
+    | {
+        showing: Showing;
+        item: ScreenItem<unknown>;
+        clock: number;
+        age: number;
+        theme: ActiveTheme;
+        content: Bitmap;
+      }
     | undefined;
 
   constructor(context: ShowContext, now: number) {
@@ -550,12 +548,12 @@ export class Show {
     this.rested = undefined;
     const scene = this.sceneOf(showing, theme, now);
     try {
-      const data = rests ? copyOf(showing.item.data) : uncopied;
+      const { item, began } = showing;
       this.context.watch.during(pluginOf(showing.screen), () => spec.render(canvas, scene));
       this.recover(showing.screen);
       const content = canvas.bitmap;
-      if (data !== uncopied)
-        this.rested = { showing, data, readAt: now, minute: minuteOf(now), theme, content };
+      if (rests)
+        this.rested = { showing, item, clock: secondOf(now), age: secondOf(now - began), theme, content };
       return content;
     } catch (cause) {
       this.stumble(showing.screen, messageOf(cause));
@@ -565,13 +563,9 @@ export class Show {
 
   private keptPage(showing: Showing, theme: ActiveTheme, now: number): Bitmap | undefined {
     const { rested } = this;
-    if (rested?.showing !== showing || rested.minute !== minuteOf(now)) return undefined;
-    if (!isDeepStrictEqual(rested.theme, theme)) return undefined;
-    if (now - rested.readAt >= dataAge || now < rested.readAt) {
-      if (!isDeepStrictEqual(rested.data, showing.item.data)) return undefined;
-      rested.readAt = now;
-    }
-    return rested.content;
+    if (rested?.showing !== showing || rested.item !== showing.item) return undefined;
+    if (rested.clock !== secondOf(now) || rested.age !== secondOf(now - showing.began)) return undefined;
+    return isDeepStrictEqual(rested.theme, theme) ? rested.content : undefined;
   }
 
   private mix(content: Bitmap, now: number): Bitmap {
@@ -584,9 +578,10 @@ export class Show {
       return content;
     }
     const canvas = new Canvas(content.width, content.height);
+    const to = content === this.rested?.content ? { ...content, pixels: content.pixels.slice() } : content;
     try {
       this.context.watch.during(plugin, () => {
-        spec.render(canvas, { from, to: content, part: t / spec.seconds, t });
+        spec.render(canvas, { from, to, part: t / spec.seconds, t });
       });
       return canvas.bitmap;
     } catch (cause) {

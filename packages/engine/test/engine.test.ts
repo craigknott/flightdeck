@@ -546,39 +546,56 @@ describe('secrets', () => {
 });
 
 describe('pages that stand still', () => {
-  function still(mark: boolean | { after: number } | undefined, data: { value: unknown } = { value: 'a' }) {
+  type Mark = boolean | { after: number } | undefined;
+
+  function still(
+    mark: Mark,
+    data: { value: unknown } = { value: 'a' },
+    others: readonly Plugin[] = [],
+    input: Record<string, unknown> = {},
+  ) {
     const calls = { render: 0 };
+    const items = new Map<unknown, { id: string; data: unknown }>();
+    const itemOf = (value: unknown) => {
+      const item = items.get(value) ?? { id: 'same', data: value };
+      items.set(value, item);
+      return item;
+    };
     const plugin = makePlugin('calm', (wall) => {
-      const word = wordScreen(() => [{ id: 'same', data: data.value }]);
+      const word = wordScreen(() => [itemOf(data.value)]);
       wall.screen('word', {
         ...word,
         ...(mark === undefined ? {} : { still: mark }),
         render: (canvas, scene) => {
           calls.render += 1;
-          canvas.text(JSON.stringify(scene.data) ?? 'none', 2, 2, { font: 'md', color: 'white' });
+          const seen = `${JSON.stringify(scene.data)} ${Math.floor(scene.t)} ${scene.now.getUTCSeconds()}`;
+          canvas.text(seen, 2, 2, { font: 'md', color: 'white' });
         },
       });
     });
-    const built = build([plugin], {
-      plugins: on('calm'),
+    const built = build([plugin, ...others], {
+      plugins: on('calm', ...others.map(({ id }) => id)),
       playlist: [entry('calm/word', { seconds: 300 })],
       display: { theme: 'none' },
+      ...input,
     });
-    const run = (from: number, to: number) => {
-      let last: Uint8Array = new Uint8Array();
-      for (let frame = Math.round(from * 12); frame < Math.round(to * 12); frame += 1)
-        last = built.at(frame / 12);
-      return asText(last);
+    const run = (from: number, to: number, each: (t: number) => void = () => undefined) => {
+      const frames: string[] = [];
+      for (let frame = Math.round(from * 12); frame < Math.round(to * 12); frame += 1) {
+        each(frame / 12);
+        frames.push(asText(built.at(frame / 12)));
+      }
+      return frames;
     };
     return { ...built, calls, run, data };
   }
 
-  it('are drawn once, and again when the minute changes', () => {
+  it('are drawn once a second', () => {
     const { calls, run } = still(true);
-    run(0, 59.9);
-    expect(calls.render).toBe(1);
-    run(60, 119.9);
-    expect(calls.render).toBe(2);
+    run(0, 10);
+    expect(calls.render).toBe(10);
+    run(10, 60);
+    expect(calls.render).toBe(60);
   });
 
   it('are drawn all the time when the page does not say that it stands still', () => {
@@ -587,39 +604,48 @@ describe('pages that stand still', () => {
     expect(calls.render).toBe(120);
   });
 
-  it('are drawn while they come in, and then no more', () => {
+  it('are drawn all the time while they come in, and then once a second', () => {
     const { calls, run } = still({ after: 1 });
     run(0, 1);
     expect(calls.render).toBe(12);
-    run(1, 30);
-    expect(calls.render).toBe(13);
+    run(1, 10);
+    expect(calls.render).toBe(21);
   });
 
-  it('show new data within a second, also when the plugin changed it in place', () => {
+  it('are drawn when the second of the clock changes and when the second of the page does', () => {
+    const { calls, run } = still(true);
+    run(0.5, 10.5);
+    expect(calls.render).toBe(20);
+  });
+
+  it('look on every tick like a page that is drawn every time, also when the data changes', () => {
+    const list = ['c'];
+    const scores = (page: ReturnType<typeof still>) =>
+      page.run(0.5, 125, (t) => {
+        if (t >= 3.5) page.data.value = 'b';
+        if (t >= 61.25) page.data.value = list;
+        if (t >= 90) page.data.value = 'd';
+      });
+    const [calm, busy] = [still(true), still(undefined)];
+    expect(scores(calm)).toEqual(scores(busy));
+    expect(calm.calls.render).toBeLessThan(busy.calls.render / 4);
+    const [late, early] = [still({ after: 2 }), still(undefined)];
+    expect(scores(late)).toEqual(scores(early));
+  });
+
+  it('show within a second what a plugin changed in its data without giving a new item', () => {
     const list = ['old'];
-    const { calls, run, data } = still(true, { value: list });
-    const before = run(0, 5);
+    const [calm, busy] = [still(true, { value: list }), still(undefined, { value: ['new'] })];
+    const before = calm.run(0, 5.5).at(-1);
     list[0] = 'new';
-    const changed = run(5, 6.1);
-    expect(changed).not.toBe(before);
-    expect(calls.render).toBe(2);
-    data.value = ['other'];
-    expect(run(6.1, 7.2)).not.toBe(changed);
-    expect(calls.render).toBe(3);
-    data.value = ['other'];
-    run(7.2, 20);
-    expect(calls.render).toBe(3);
-  });
-
-  it('are drawn all the time when their data cannot be copied', () => {
-    const { calls, run } = still(true, { value: { say: () => 'hello' } });
-    run(0, 2);
-    expect(calls.render).toBe(24);
+    expect(calm.run(5.5, 6).at(-1)).toBe(before);
+    busy.run(0, 6);
+    expect(calm.run(6, 6.1)).toEqual(busy.run(6, 6.1));
   });
 
   it('are drawn again after a change of settings', () => {
     const { engine, calls, run } = still(true);
-    run(0, 2);
+    run(0, 0.5);
     engine.configure(
       configurationOf({
         plugins: on('calm'),
@@ -627,13 +653,33 @@ describe('pages that stand still', () => {
         display: { theme: 'none', clock: false },
       }),
     );
-    run(2, 4);
+    run(0.5, 1);
     expect(calls.render).toBe(2);
   });
 
-  it('look the same as a page that is drawn every time', () => {
-    const [calm, busy] = [still(true), still(undefined)];
-    for (const end of [0.5, 30, 61, 90]) expect(calm.run(0, end)).toBe(busy.run(0, end));
+  it('are not changed by a transition that paints on the page it gets', () => {
+    const stains = makePlugin('stain', (wall) => {
+      wall.screen(
+        'word',
+        wordScreen(() => [{ id: 'first', data: 'first' }]),
+      );
+      wall.transition('red', {
+        name: 'Red',
+        seconds: 0.5,
+        render: (canvas, { to }) => {
+          to.pixels.fill(255);
+          canvas.fill('#ff0000');
+        },
+      });
+    });
+    const pages = (mark: Mark) =>
+      still(mark, { value: 'a' }, [stains], {
+        playlist: [entry('stain/word', { seconds: 3 }), entry('calm/word', { seconds: 300 })],
+        display: { theme: 'none', transition: 'stain/red' },
+      }).run(0, 7);
+    const [calm, busy] = [pages(true), pages(undefined)];
+    expect(calm).toEqual(busy);
+    expect(new Set(busy).size).toBeGreaterThan(3);
   });
 });
 

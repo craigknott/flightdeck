@@ -125,15 +125,16 @@ describe('auditPlugin', () => {
     const slides = (canvas: Canvas, t: number) => canvas.text('A fine picture', 4 + Math.min(8, t * 8), 20);
     expect(found(marked(true, fine))).toBe('');
     expect(found(marked({ after: 1 }, slides))).toBe('');
-    expect(found(marked(true, slides))).toMatch(/says that it stands still after 0 s, but its picture moves/);
-    expect(found(marked({ after: 0.5 }, slides))).toMatch(/stands still after 0.5 s, but its picture moves/);
+    expect(found(marked(true, slides))).toMatch(
+      /stands still, but its picture moves between two seconds \(0 s\)/,
+    );
+    expect(found(marked({ after: 0.5 }, slides))).toMatch(/moves between two seconds \(0.5 s\)/);
     expect(found(marked({ after: 10 }, fine))).toMatch(/"still" needs a time from 0 to under 10 s/);
     expect(found(marked({ after: -1 }, fine))).toMatch(/"still" needs a time/);
-    const minutes = (canvas: Canvas, _t: number, now: Date) =>
-      canvas.text(`${now.getUTCMinutes()} min`, 4, 20);
     const ticks = (canvas: Canvas, _t: number, now: Date) => canvas.text(`${now.getUTCSeconds()} s`, 4, 20);
-    expect(found(marked(true, minutes))).toBe('');
-    expect(found(marked(true, ticks))).toMatch(/stands still, but changes 60 times in a minute/);
+    const late = (canvas: Canvas, t: number) => canvas.text(t < 7.5 ? 'Before' : 'After', 4, 20);
+    expect(found(marked(true, ticks))).toBe('');
+    expect(found(marked(true, late))).toMatch(/moves between two seconds \(7 s\)/);
   });
 
   it('finds a drawing that is not the same twice', () => {
