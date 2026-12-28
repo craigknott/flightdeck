@@ -11,7 +11,7 @@ import {
 import { compose, maskOf } from './compositor.ts';
 import { activeTheme } from './looks.ts';
 import { checkPlugin } from './plugins.ts';
-import { restsAfter } from './show.ts';
+import { restsAfter, secondOf } from './show.ts';
 import { hostPlugin, type TestHost, testPlace } from './testing.ts';
 import { messageOf } from './work.ts';
 
@@ -227,7 +227,7 @@ function restless(
   let kept: { second: string; since: number; picture: Bitmap } | undefined;
   for (let frame = 0; from + frame / 12 < seconds - 1e-6; frame += 1) {
     const t = from + frame / 12;
-    const second = `${Math.floor(t)} ${Math.floor((clock + t * 1000) / 1000)}`;
+    const second = `${Math.floor(t)} ${secondOf(clock + t * 1000)}`;
     const picture = draw(t);
     if (kept?.second !== second) kept = { second, since: t, picture };
     else if (!same(kept.picture, picture)) {

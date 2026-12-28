@@ -103,7 +103,7 @@ changed. When a wall is slow it gets the newest picture next, not every picture 
 
 Most pages do not move between two seconds. A page that says `still` is drawn once a second, and at once when its plugin
 gives it a new item, and not in between. 39 of the 70 pages that ship with Flightdeck say so. For one of them the engine
-then needs about a fifth of the time that drawing it 12 times a second took. A page with a theme around it still costs a
+then needs about a quarter of the time that drawing it 12 times a second took. A page with a theme around it still costs a
 picture for every viewer that cannot keep the theme, because the theme moves.
 
 ## The wall protocol

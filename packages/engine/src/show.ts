@@ -115,7 +115,7 @@ const pluginOf = (key: string) => key.split('/')[0] ?? '';
 export const restsAfter = ({ still }: Pick<ScreenSpec<unknown>, 'still'>): number | undefined =>
   still === true ? 0 : still ? still.after : undefined;
 
-const secondOf = (ms: number) => Math.floor(ms / 1000);
+export const secondOf = (ms: number) => Math.floor(Math.trunc(ms) / 1000);
 const copyOf = (picture: Bitmap): Bitmap => ({ ...picture, pixels: picture.pixels.slice() });
 
 const themeKey = (id: string) => `${id} (theme)`;
@@ -552,7 +552,7 @@ export class Show {
       const look = JSON.stringify(theme);
       this.context.watch.during(pluginOf(showing.screen), () => spec.render(canvas, scene));
       this.recover(showing.screen);
-      const content = canvas.bitmap;
+      const content = rests ? copyOf(canvas.bitmap) : canvas.bitmap;
       if (rests)
         this.rested = { showing, item, clock: secondOf(now), age: secondOf(now - began), look, content };
       return content;

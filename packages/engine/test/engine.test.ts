@@ -1,6 +1,7 @@
 import { hash } from 'node:crypto';
 import { type Bitmap, fromRgb565, toAscii } from '@flightdeck/canvas';
 import {
+  type Canvas,
   type ClockCard,
   definePlugin,
   type Plugin,
@@ -642,6 +643,32 @@ describe('pages that stand still', () => {
     const [calm, busy] = [ticks(still(true)), ticks(still(undefined))];
     expect(calm).toEqual(busy);
     expect(calm[3]).not.toBe(calm[2]);
+  });
+
+  it('keep their picture when the plugin draws on the canvas later, or the caller on the picture it got', () => {
+    const held: { canvas?: Canvas } = {};
+    const paints = makePlugin('paint', (wall) => {
+      wall.screen('word', {
+        ...wordScreen(() => [{ id: 'same', data: 'a' }]),
+        still: true,
+        render: (canvas) => {
+          held.canvas = canvas;
+          canvas.fill('#ff0000');
+        },
+      });
+    });
+    const { at } = build([paints], {
+      plugins: on('paint'),
+      playlist: [entry('paint/word', { seconds: 300 })],
+      display: { theme: 'none' },
+    });
+    const first = at(0.1);
+    expect(Buffer.from(first).readUInt16LE(0)).toBe(0xf800);
+    held.canvas?.fill('#0000ff');
+    first.fill(0);
+    expect(Buffer.from(at(0.2)).readUInt16LE(0)).toBe(0xf800);
+    at(0.3).fill(0);
+    expect(Buffer.from(at(0.4)).readUInt16LE(0)).toBe(0xf800);
   });
 
   it('follow a theme whose colour changed in place', () => {

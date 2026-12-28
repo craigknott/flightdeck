@@ -136,6 +136,7 @@ describe('auditPlugin', () => {
     const late = (canvas: Canvas, t: number) => canvas.text(t < 7.5 ? 'Before' : 'After', 4, 20);
     expect(found(marked(true, ticks))).toBe('');
     expect(found(marked(true, ticks, '2026-12-25T18:00:00.500Z'))).toBe('');
+    expect(found(marked(true, ticks, '1969-12-31T23:59:59.916Z'))).toBe('');
     expect(found(marked(true, late, '2026-12-25T18:00:00.500Z'))).toBe('');
     const later = (canvas: Canvas, t: number) => canvas.text(t < 7.75 ? 'Before' : 'After', 4, 20);
     expect(found(marked(true, later, '2026-12-25T18:00:00.500Z'))).toMatch(

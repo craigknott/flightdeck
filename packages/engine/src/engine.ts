@@ -521,14 +521,13 @@ export class Engine extends EventEmitter<EngineEvents> {
       this.emit('page', page);
     }
     if (!picture) return undefined;
-    if (this.last && picture === this.drawn) return this.last;
+    if (this.last && picture === this.drawn) return Uint8Array.from(this.last);
     this.drawn = picture;
     const frame = toRgb565(picture);
-    if (!this.last || Buffer.compare(this.last, frame) !== 0) {
-      this.last = frame;
-      this.emit('frame', frame);
-    }
-    return frame;
+    if (this.last && Buffer.compare(this.last, frame) === 0) return frame;
+    this.last = frame;
+    this.emit('frame', frame);
+    return Uint8Array.from(frame);
   }
 
   private strip(count: number, draw: (index: number) => Bitmap): Uint8Array {
