@@ -24,14 +24,17 @@ afterEach(async () => {
   await Promise.all(engines.splice(0).map((engine) => engine.stop()));
 });
 
-function build(plugins: readonly Plugin[], input: Record<string, unknown>) {
+function build(plugins: readonly Plugin[], input: Record<string, unknown>, readTakes = 0) {
   const clock = { now: start };
   const logs: string[] = [];
   const engine = new Engine({
     library: { plugins: plugins.map((plugin) => ({ plugin, folder: '', builtIn: true })), broken: [] },
     store: openStore(':memory:'),
     media: { read: async () => undefined },
-    now: () => clock.now,
+    now: () => {
+      clock.now += readTakes;
+      return clock.now - readTakes;
+    },
   });
   engines.push(engine);
   engine.on('log', ({ plugin, level, message }) => logs.push(`${level} ${plugin}: ${message}`));
@@ -1019,6 +1022,55 @@ describe('the fade that walls do themselves', () => {
       expect(turns.every((turn) => turn !== undefined && turn.fade === undefined)).toBe(true);
     },
   );
+
+  it('is left to the server when an automation brings such a theme and a page, and the clock moves between the two', () => {
+    const drawn: number[] = [];
+    const made: { home?: Signal<'boolean'> } = {};
+    const moves = makePlugin('moves', (wall) => {
+      made.home = wall.signal('anyone', { name: 'Someone is home', type: 'boolean' });
+      wall.theme('sliding', { name: 'Sliding', transition: 'moves/slide' });
+      wall.transition('slide', {
+        name: 'Slide',
+        seconds: 2,
+        render: (canvas, { from, to, part }) => {
+          drawn.push(part);
+          canvas.draw(from, Math.round(-128 * part), 0);
+          canvas.draw(to, Math.round(128 - 128 * part), 0);
+        },
+      });
+    });
+    const built = build(
+      [moves, words('one', ['a']), words('two', ['b'])],
+      {
+        plugins: on('moves', 'one', 'two'),
+        playlist: [entry('one/word', { seconds: 60 })],
+        display: { theme: 'none', transition: 'auto' },
+        automations: [
+          {
+            id: 'home',
+            name: 'Slide in when somebody comes home',
+            when: [{ type: 'signal', signal: 'moves/anyone', test: 'is', value: true }],
+            then: [
+              { type: 'theme', theme: 'moves/sliding' },
+              { type: 'show', screen: 'two/word', seconds: 20 },
+            ],
+          },
+        ],
+      },
+      1,
+    );
+    const turns: (Turn | undefined)[] = [];
+    built.engine.on('frame', (_frame, turn) => turns.push(turn));
+    built.engine.setAudience(fading);
+    for (let frame = 0; frame < 24; frame += 1) built.at(frame / 12);
+    turns.length = 0;
+    made.home?.set(true);
+    for (let frame = 24; frame < 72; frame += 1) built.at(frame / 12);
+    expect(built.engine.state().showing.screen).toBe('two/word');
+    expect(drawn.length).toBeGreaterThan(15);
+    expect(turns.length).toBeGreaterThan(10);
+    expect(turns.every((turn) => turn !== undefined && turn.fade === undefined)).toBe(true);
+  });
 
   it('numbers the pages of an engine that started again apart from those before', () => {
     const turnsOf = (life: number) => {

@@ -158,7 +158,16 @@ describe('wall server HTTP/1.0 protocol', () => {
     hub.show(plainPicture(1), { turn: 1 });
     const client = openStream(port, `/wall?id=0a1b2c&v=0.1.7${extra}`);
     try {
-      const heard = () => listen(client.stream).map(({ kind }) => kind);
+      const whole = () => {
+        let end = 0;
+        while (end + 3 <= client.stream.length) {
+          const size = client.stream.readUInt16LE(end + 1) + 3;
+          if (end + size > client.stream.length) break;
+          end += size;
+        }
+        return client.stream.subarray(0, end);
+      };
+      const heard = () => listen(whole()).map(({ kind }) => kind);
       await client.waitUntil(() => heard().some((kind) => kind === 'F' || kind === 'R'));
       await new Promise((resolve) => setTimeout(resolve, 100));
       hub.show(plainPicture(2), { turn: 2, fade: 0.45 });
