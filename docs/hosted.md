@@ -120,7 +120,7 @@ With the switch on, these rules hold:
    wait, and takes a number and a name. A wrong number counts against the same brake as a wrong password.
 6. **The key goes down that connection and no other.** The server handles one typed number at a time. It saves the new
    key as _waiting_, makes the wall's record when there is none, sends `K`, and closes that connection once `K` has
-   left, so that the wall connects again at once whether it could keep the key or not. Only then is the number used up.
+   left, so that the wall connects again by itself, within seconds, whether it could keep the key or not. Only then is the number used up.
    The key and its state are one entry in one file, written in one step. When that cannot be written, nothing has
    changed. When the record of a new wall cannot be written, the server takes the waiting key out again; there was no
    older key to lose. In both cases it says so, sends nothing, and the number stays good. A server that stops between
@@ -307,7 +307,7 @@ sequenceDiagram
   The home then sets the session cookie and sends the browser on to `/`, so the ticket does not stay in the address
   bar. The answer is not stored and names no referrer.
 - **Somebody who starts at the front door** is sent to their home after the sign-in, without a ticket. The home starts
-  the sign-in from there, and the sign-in service answers at once the second time.
+  the sign-in from there, and the sign-in service may answer at once the second time or ask the person again.
 - **A first sign-in** makes the account and its home when the verified e-mail address has an invitation. After that the
   e-mail address is only for display; the account is the subject that the sign-in service names.
 - **One home for each account** to start with. The directory can hold several people for one home, and no page offers
