@@ -960,27 +960,70 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
       giving.mockRestore();
     });
 
-    onSafe('goes on with a theme when an empty piece comes that it did not ask for', async () => {
-      paired(home, home.address);
-      const film = bigFilm(9);
-      const give = home.hub.sendPiece.bind(home.hub);
-      let left = 3;
-      const giving = vi.spyOn(home.hub, 'sendPiece').mockImplementation((wallId, name, from) => {
-        left -= 1;
-        if (left === 0) {
-          vi.spyOn(home.hub, 'giveFilm').mockReturnValueOnce(undefined);
-          give(wallId, name, 0);
+    onSafe(
+      'keeps its themes when a piece comes after it gave the load up, and the theme is gone then',
+      async () => {
+        paired(home, home.address);
+        const set = wear(home);
+        const [one, two, three, four] = [liveFilm(1, 30), liveFilm(2, 30), liveFilm(3, 30), liveFilm(4, 30)];
+        const wall = await boot(true);
+        for (const film of [one, two]) {
+          set(film);
+          await load(wall);
+          expect(first(home)).toMatchObject({ theme: 'stored' });
         }
-        give(wallId, name, from);
-      });
-      home.hub.setFilm(film);
-      const wall = await boot(true);
-      await load(wall);
-      expect(left).toBeLessThan(0);
-      expect(films()).toHaveLength(1);
-      expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
-      giving.mockRestore();
-    });
+        const give = home.hub.sendPiece.bind(home.hub);
+        let late: () => void = () => undefined;
+        const giving = vi.spyOn(home.hub, 'sendPiece').mockImplementationOnce((...piece) => {
+          late = () => give(...piece);
+        });
+        set(three);
+        await pass(wall, 12 * second);
+        late();
+        await pass(wall, second);
+        set(null);
+        await pass(wall, 70 * second);
+        expect(giving.mock.calls.map(([, film, from]) => [film, from])).toEqual([
+          [three.id, 0],
+          [three.id, 0],
+        ]);
+        expect(shelved()).toEqual([one.id, two.id].sort());
+        set(four);
+        await load(wall);
+        expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+        expect(shelved()).toEqual([two.id, four.id].sort());
+        giving.mockRestore();
+      },
+    );
+
+    onSafe.each([
+      ['before', true],
+      ['after', false],
+    ])(
+      'goes on with a theme when an empty piece comes that it did not ask for, %s its own',
+      async (_when, isFirst) => {
+        paired(home, home.address);
+        const film = bigFilm(9);
+        const give = home.hub.sendPiece.bind(home.hub);
+        let left = 3;
+        const giving = vi.spyOn(home.hub, 'sendPiece').mockImplementation((wallId, name, from) => {
+          left -= 1;
+          if (!isFirst) give(wallId, name, from);
+          if (left === 0) {
+            vi.spyOn(home.hub, 'giveFilm').mockReturnValueOnce(undefined);
+            give(wallId, name, 0);
+          }
+          if (isFirst) give(wallId, name, from);
+        });
+        home.hub.setFilm(film);
+        const wall = await boot(true);
+        await load(wall);
+        expect(left).toBeLessThan(0);
+        expect(films()).toHaveLength(1);
+        expect(first(home)).toMatchObject({ connected: true, theme: 'stored' });
+        giving.mockRestore();
+      },
+    );
 
     onSafe('goes on with a theme after a change of pages that came between two of its pieces', async () => {
       paired(home, home.address);
@@ -1273,9 +1316,12 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
       },
     );
 
-    onSafe(
-      'leaves out a piece of the last theme that arrives together with the name of the next one',
-      async () => {
+    onSafe.each([
+      ['that it asked for', true],
+      ['from another place', false],
+    ])(
+      'leaves out a piece of the last theme, %s, that arrives together with the name of the next one',
+      async (_which, isAsked) => {
         paired(home, home.address);
         const [one, two] = [bigFilm(6), bigFilm(7)];
         const set = wear(home);
@@ -1283,7 +1329,7 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
         let left = 50;
         const giving = vi.spyOn(home.hub, 'sendPiece').mockImplementation((id, film, from) => {
           left -= 1;
-          give(id, film, left === 0 ? 0 : from);
+          give(id, film, left === 0 && !isAsked ? 0 : from);
           if (left === 0) set(two);
         });
         set(one);

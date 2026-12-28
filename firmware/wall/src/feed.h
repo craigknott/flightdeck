@@ -12,7 +12,6 @@
 #include "sign.h"
 
 constexpr size_t PIECE_HEAD = 8, PIECE_MOST = 2048;
-constexpr uint32_t NOT_ASKED = UINT32_MAX;
 
 struct Worn {
   uint32_t id = 0;
@@ -37,11 +36,10 @@ struct Feed {
   bool local = false, gotCard = false;
   Worn worn, next, was;
   bool torn = false;
-  uint8_t filmHash[FILM_HASH_BYTES];
+  uint8_t filmHash[FILM_HASH_BYTES] = {0};
   uint32_t filmSize = 0;
   bool gotFilm = false;
   uint8_t piece[PIECE_HEAD + PIECE_MOST];
-  uint32_t pieceFilm = 0, pieceFrom = 0, pieceAsked = NOT_ASKED;
   size_t pieceSize = 0;
   bool gotPiece = false;
 
@@ -53,6 +51,8 @@ struct Feed {
   void cut();
   void drop() { local = interrupted = gotCard = false; }
   void refuse() { drop(); worn = was; }
+  void ask(uint32_t film, uint32_t from);
+  void unask() { asking = taking = gotPiece = false; }
   bool waiting() const { return local && gotCard; }
   bool painting() const { uint8_t k = awaiting ? heldKind : kind ? kind : have ? head[0] : 0; return k == 'F' || k == 'R'; }
 
@@ -66,7 +66,8 @@ struct Feed {
   uint8_t wanted[32], session[KEY_BYTES];
   uint8_t due[16], tag[16], heldKind = 0;
   uint16_t heldLength = 0;
-  uint32_t number = 0;
+  uint32_t number = 0, askedFilm = 0, askedFrom = 0;
+  bool asking = false, taking = false;
   int packed(uint8_t b);
   int finish();
   int apply(uint8_t k, uint16_t size);

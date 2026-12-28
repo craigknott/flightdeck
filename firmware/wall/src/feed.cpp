@@ -13,10 +13,17 @@ void Feed::restart() {
   cut();
   mask = 0; row = col = left = 0; run = op = half = low = 0;
   locked = proven = covered = styled = false;
-  gotTime = gotLight = gotOffer = gotStyle = gotKey = forget = gotFilm = gotPiece = false;
+  gotTime = gotLight = gotOffer = gotStyle = gotKey = forget = gotFilm = false;
+  unask();
   next = Worn();
   filmSize = 0;
   number = 0; words = 0;
+}
+
+void Feed::ask(uint32_t film, uint32_t from) {
+  unask();
+  askedFilm = film; askedFrom = from;
+  asking = true;
 }
 
 void Feed::expect(const uint8_t proof[32], const uint8_t key_[KEY_BYTES]) {
@@ -41,7 +48,7 @@ int Feed::take(const uint8_t* data, size_t n) {
       if (kind == 'F' && (length < 8 || (length - 8) % 256)) return -1;
       if (kind == 'R' && length < 8) return -1;
       if (kind == 'F' || kind == 'R') torn = true;
-      if (kind == 'G') gotPiece = false;
+      if (kind == 'G') taking = asking;
       if ((kind == 'F' || kind == 'R') && local) { interrupted = true; local = false; }
       if (length) continue;
     }
@@ -63,7 +70,7 @@ int Feed::take(const uint8_t* data, size_t n) {
     } else if (kind == 'G' && done < length) {
       size_t some = length - done, room = done < sizeof piece ? sizeof piece - done : 0;
       if (some > n - i) some = n - i;
-      memcpy(piece + (room ? done : 0), data + i, some < room ? some : room);
+      if (taking) memcpy(piece + (room ? done : 0), data + i, some < room ? some : room);
       i += some; done += some;
     } else if (done < length) {
       if (kind == 'M' && proven) { if (done < sizeof tag) tag[done] = data[i]; }
@@ -167,11 +174,11 @@ int Feed::apply(uint8_t k, uint16_t size) {
     memcpy(filmHash, small, sizeof filmHash);
     filmSize = bytes;
   }
-  if (k == 'G' && proven && size >= PIECE_HEAD && size <= sizeof piece) {
-    pieceFilm = filmId(piece); pieceFrom = u32(piece + FILM_ID_BYTES); pieceSize = size - PIECE_HEAD;
+  if (k == 'G' && proven && taking && size >= PIECE_HEAD && size <= sizeof piece && filmId(piece) == askedFilm && u32(piece + FILM_ID_BYTES) == askedFrom) {
+    unask();
+    pieceSize = size - PIECE_HEAD;
     gotPiece = pieceSize > 0;
-    if (gotPiece) return 1;
-    if (filmSize && pieceFilm == filmId(filmHash) && pieceFrom == pieceAsked) { filmSize = 0; gotFilm = true; }
+    if (!gotPiece && askedFilm == filmId(filmHash)) filmSize = 0;
   }
   if (k == 'U' && size < sizeof offer && !locked) { memcpy(offer, small, size); offer[size] = 0; gotOffer = true; }
   if (k == 'K' && size == KEY_BYTES && !locked) { memcpy(key, small, KEY_BYTES); forget = false; gotKey = true; }

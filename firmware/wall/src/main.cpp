@@ -116,7 +116,7 @@ static void drawSetup() {
 static void stopCarrying() {
   if (carrying) carrier.stop();
   carrying = false;
-  feed.pieceAsked = NOT_ASKED;
+  feed.unask();
 }
 
 static void enterSetup(Why w) {
@@ -430,7 +430,7 @@ static int askFilm(int ms) {
   int n = snprintf(path, sizeof path, "/film?id=%06x&f=%08x", wallId(), (unsigned)filmId(feed.filmHash));
   if (inStream()) {
     snprintf(path + n, sizeof path - n, "&from=%u", (unsigned)carried);
-    feed.pieceAsked = carried;
+    feed.ask(filmId(feed.filmHash), carried);
     return tell(path, sizeof path, ms) ? 200 : -1;
   }
   long length = -1;
@@ -442,7 +442,6 @@ static int nextPart(uint8_t* buf, size_t room) {
   if (inStream()) {
     if (!feed.gotPiece) return 0;
     feed.gotPiece = false;
-    if (feed.pieceFilm != filmId(feed.filmHash) || feed.pieceFrom != carried) return 0;
     if (feed.pieceSize > room || (!carried && !beginFilm())) return -1;
     memcpy(buf, feed.piece + PIECE_HEAD, feed.pieceSize);
     return feed.pieceSize;
