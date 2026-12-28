@@ -4,7 +4,7 @@
 #include "portal.h"
 
 static std::string shown = "nothing";
-static int light = -1;
+static int light = -1, veil = 256;
 static unsigned long shows = 0;
 static uint32_t flipped = 0;
 static bool portal = false, wished = false;
@@ -24,15 +24,21 @@ void panelShow(Canvas& c, Dress* dress) {
   flipped = millis();
   shows++;
   std::string now = bench::sum((const uint8_t*)lamps, sizeof lamps);
-  if (now == shown) return;
+  if (now == shown && veil == 256) return;
   shown = now;
   bench::say("show " + std::to_string(bench::now()) + " " + shown);
 }
 
 void panelLight(int percent) { light = percent < 0 ? 0 : percent; }
 
+void panelVeil(int level) {
+  if (level == veil) return;
+  veil = level;
+  bench::say("veil " + std::to_string(bench::now()) + " " + std::to_string(level));
+}
+
 std::string panelState() {
-  return "\"panel\":\"" + shown + "\",\"light\":" + std::to_string(light) + ",\"shows\":" + std::to_string(shows) + ",\"setup\":" + (portal ? "true" : "false");
+  return "\"panel\":\"" + shown + "\",\"light\":" + std::to_string(light) + ",\"veil\":" + std::to_string(veil) + ",\"shows\":" + std::to_string(shows) + ",\"setup\":" + (portal ? "true" : "false");
 }
 
 void portalStart(bool) {

@@ -379,7 +379,7 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
     await pass(wall, 3 * second);
     const pending = first(home);
     expect(pending).toMatchObject({ id, approved: false, version: settled });
-    expect(pending?.caps).toEqual(['rle', 'state', 'btn', 'hmac', 'card']);
+    expect(pending?.caps).toEqual(['rle', 'state', 'btn', 'hmac', 'card', 'fade']);
     expect(wall.state.panel).toBe(sum(pairingPicture(pending?.number ?? '')));
     expect(flash().kept).not.toHaveProperty('key');
     expect(home.book.size).toBe(0);
@@ -418,6 +418,35 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
     ]);
     expect(wires.paths().slice(3)).toEqual(['/alive 200', '/button 200', '/button 200']);
     expect(wires.last('/button')?.target).toContain('&e=2&c=3&sig=');
+    expect(wall.left).toBeUndefined();
+  });
+
+  it('fades to the next page by itself when the server says so', async () => {
+    paired(home, home.address);
+    home.hub.show(green, { turn: 1 });
+    const wall = await boot(true);
+    await pass(wall, 3 * second);
+    expect(first(home)?.caps).toContain('fade');
+    expect(wall.state).toMatchObject({ panel: sum(green), veil: 256 });
+    const { pictures = 0 } = first(home) ?? {};
+    wall.trail.length = 0;
+    home.hub.show(blue, { turn: 2, fade: 0.45 });
+    await until(() => (first(home)?.pictures ?? 0) > pictures, 'for the new page to leave the server');
+    for (let slice = 0; slice < 50 && wall.state.veil === 256; slice += 1) await pass(wall, 10, 10);
+    expect(wall.state.panel).toBe(sum(green));
+    expect(wall.state.veil).toBeLessThan(256);
+    await pass(wall, 900, 10);
+    expect(wall.state).toMatchObject({ panel: sum(blue), veil: 256 });
+    const change = wall.trail.indexOf(`show ${sum(blue)}`);
+    expect(wall.trail.filter((each) => each.startsWith('show '))).toEqual([`show ${sum(blue)}`]);
+    expect(wall.trail[change - 1]).toBe('veil 0');
+    const levels = (trail: readonly string[]) => trail.map((each) => Number(each.split(' ')[1]));
+    const [down, up] = [levels(wall.trail.slice(0, change)), levels(wall.trail.slice(change + 1))];
+    expect(down.length).toBeGreaterThan(8);
+    expect(up.length).toBeGreaterThan(8);
+    expect(down).toEqual(down.toSorted((one, two) => two - one));
+    expect(up).toEqual(up.toSorted((one, two) => one - two));
+    expect(up.at(-1)).toBe(256);
     expect(wall.left).toBeUndefined();
   });
 
@@ -1089,7 +1118,7 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
       const wall = await boot();
       await pass(wall, 295 * second);
       expect(flash().records[1]).toMatchObject({ state: 'pending', slot: 1 });
-      expect(first(home)?.caps).toEqual(['rle', 'state', 'card']);
+      expect(first(home)?.caps).toEqual(['rle', 'state', 'card', 'fade']);
       expect(films()).toEqual([]);
       expect(kept()).toHaveLength(0);
       await pass(wall, 30 * second);
@@ -1112,7 +1141,7 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
       const wall = await boot();
       await pass(wall, 295 * second);
       expect(flash().records[1]).toMatchObject({ state: 'pending' });
-      expect(first(home)?.caps).toEqual(['rle', 'state', 'btn', 'hmac', 'card']);
+      expect(first(home)?.caps).toEqual(['rle', 'state', 'btn', 'hmac', 'card', 'fade']);
       expect(wall.state.panel).toBe(sum(green));
       expect(kept().equals(before[0])).toBe(true);
       expect(films()).toHaveLength(before[1]);
@@ -1580,7 +1609,7 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
   it('installs an update from its saved server, keeps it after five minutes of hearing that server, and takes a key only then', async () => {
     const bytes = await install();
     expect(wires.paths()).toEqual(['/wall 200', '/firmware.bin 200']);
-    expect(wires.last('/wall')?.target).toContain('&caps=rle,state,btn,hmac,card');
+    expect(wires.last('/wall')?.target).toContain('&caps=rle,state,btn,hmac,card,fade');
     expect(flash()).toMatchObject({ slot: 0, images: ['usb', sum(bytes)], kept: { trying: newer } });
     expect(flash().records.map((each) => `${each.state} ${String(each.slot)}`)).toEqual(['unset 0', 'new 1']);
     expect(home.book.size).toBe(0);
@@ -1588,8 +1617,14 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
     const wall = await boot();
     await pass(wall, 2 * second);
     expect(wall.said).toContain(`wall ${newer}, 180000 bytes free`);
-    expect(wires.last('/wall')?.target).toMatch(new RegExp(`\\?id=${id}&v=${newer}&.*&caps=rle,state,card$`));
-    expect(first(home)).toMatchObject({ version: newer, caps: ['rle', 'state', 'card'], secured: false });
+    expect(wires.last('/wall')?.target).toMatch(
+      new RegExp(`\\?id=${id}&v=${newer}&.*&caps=rle,state,card,fade$`),
+    );
+    expect(first(home)).toMatchObject({
+      version: newer,
+      caps: ['rle', 'state', 'card', 'fade'],
+      secured: false,
+    });
     expect(wall.state.panel).toBe(sum(green));
 
     const stray = sum(Buffer.from('a key that came too early'));
@@ -1612,7 +1647,7 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
     const key = home.book.get(id) ?? '';
     expect(flash().kept).toMatchObject({ key: { bytes: 32, sum: sum(Buffer.from(key, 'hex')) } });
     expect(besidesReports().slice(3)).toEqual(['/wall 200', '/challenge 200', '/wall 200']);
-    expect(streams()[2]?.target).toContain('&caps=rle,state,btn,hmac,card');
+    expect(streams()[2]?.target).toContain('&caps=rle,state,btn,hmac,card,fade');
     expect(streams()[3]?.target).toContain('&sig=');
     expect(first(home)).toMatchObject({ version: newer, secured: true, connected: true });
     expect(wall.left).toBeUndefined();

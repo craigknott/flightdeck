@@ -36,6 +36,7 @@ struct Feed {
   bool local = false, gotCard = false;
   Worn worn, next, was;
   bool torn = false;
+  uint8_t fading = 0;
   uint8_t filmHash[FILM_HASH_BYTES] = {0};
   uint32_t filmSize = 0;
   bool gotFilm = false;
@@ -61,7 +62,7 @@ struct Feed {
   uint16_t length = 0, done = 0, have = 0;
   uint64_t mask = 0;
   int row = 0, col = 0, left = 0;
-  uint8_t run = 0, op = 0, half = 0, low = 0;
+  uint8_t run = 0, op = 0, half = 0, low = 0, fade = 0;
   bool locked = false, covered = false, awaiting = false, interrupted = false;
   uint8_t wanted[32], session[KEY_BYTES];
   uint8_t due[16], tag[16], heldKind = 0;

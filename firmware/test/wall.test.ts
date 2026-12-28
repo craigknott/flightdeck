@@ -814,7 +814,7 @@ describe('what the wall decides by itself', () => {
   });
 
   it('neither asks for a key nor takes an update while a state it does not know leaves it unsure', () => {
-    expect(rows('wall')).toContain('unsure 0 caps=rle,state,card enrol=00');
+    expect(rows('wall')).toContain('unsure 0 caps=rle,state,card,fade enrol=00');
     expect(rows('update').filter((line) => line.startsWith('unsure ') && line.endsWith(' 1'))).toEqual([]);
   });
 
@@ -840,12 +840,12 @@ describe('what the wall decides by itself', () => {
 
   it('asks for a key only when it has none and its firmware is settled, and takes one only from its saved server', () => {
     expect(rows('wall')).toEqual([
-      'settled 0 caps=rle,state,btn,hmac,card enrol=01',
-      'settled 1 caps=rle,state,btn,hmac,card enrol=00',
-      'trying 0 caps=rle,state,card enrol=00',
-      'trying 1 caps=rle,state,btn,hmac,card enrol=00',
-      'unsure 0 caps=rle,state,card enrol=00',
-      'unsure 1 caps=rle,state,btn,hmac,card enrol=00',
+      'settled 0 caps=rle,state,btn,hmac,card,fade enrol=01',
+      'settled 1 caps=rle,state,btn,hmac,card,fade enrol=00',
+      'trying 0 caps=rle,state,card,fade enrol=00',
+      'trying 1 caps=rle,state,btn,hmac,card,fade enrol=00',
+      'unsure 0 caps=rle,state,card,fade enrol=00',
+      'unsure 1 caps=rle,state,btn,hmac,card,fade enrol=00',
     ]);
   });
 
@@ -989,9 +989,48 @@ describe('what the wall decides by itself', () => {
     const films = rows('films');
     expect(films).toHaveLength(12);
     expect(films.filter((line) => line.includes(' 1 ') || line.includes('film'))).toEqual([
-      'settled 11 1 rle,state,btn,hmac,card,film',
+      'settled 11 1 rle,state,btn,hmac,card,film,fade',
     ]);
     expect(rows('reopen').filter((line) => line.endsWith(' 1'))).toEqual(['settled 1101 1']);
+  });
+
+  it('says in every state that it can fade by itself', () => {
+    const said = [...rows('films'), ...rows('wall')];
+    expect(said).toHaveLength(18);
+    expect(said.filter((line) => !/,fade( |$)/.test(line))).toEqual([]);
+  });
+
+  it('dims for half of a fade, waits in the dark for a whole picture, and comes back in the other half', () => {
+    expect(rows('veil')).toEqual([
+      '1 256@0 dark@5 in@700 shows@700 clear@705',
+      '4 256@0 dark@20 in@700 shows@700 clear@720',
+      '45 256@0 147@100 38@200 dark@225 in@700 shows@700 54@750 163@850 clear@925',
+      '100 256@0 207@100 158@200 109@300 52@400 dark@500 0@500 in@700 shows@700 24@750 73@850 122@950 172@1050 229@1150 clear@1200',
+      '255 256@0 207@100 158@200 109@300 52@400 dark@500 0@500 in@700 shows@700 24@750 73@850 122@950 172@1050 229@1150 clear@1200',
+    ]);
+  });
+
+  it('dims in steps that only go down, and hides the new picture until the dark', () => {
+    expect(rows('dims')).toEqual(['15 0 0 226']);
+    expect(rows('clear')).toEqual(['256 0 0']);
+  });
+
+  it('stays dark for two seconds at most when no whole picture comes, then comes back without one', () => {
+    expect(rows('waits')).toEqual(['1 0 1']);
+    expect(rows('gives-up')).toEqual(['0 0 1 0']);
+  });
+
+  it('is as bright as before without a veil, and dark under a closed one', () => {
+    expect(rows('glow-as-before')).toEqual(['0']);
+    expect(rows('glow')).toEqual([
+      '-5 0 0 0 0 0 0 0 0',
+      '0 0 0 0 0 0 0 0 0',
+      '1 0 0 0 0 1 1 2 2',
+      '2 0 0 0 0 1 1 2 2',
+      '30 0 0 0 9 19 37 38 38',
+      '70 0 0 0 22 44 88 89 89',
+      '100 0 0 0 32 64 127 128 128',
+    ]);
   });
 
   it('writes three themes after a start and one an hour after that, and saves up at most four', () => {

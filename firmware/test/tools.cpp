@@ -157,6 +157,58 @@ int main(int count, char** words) {
     for (int bits = 0; bits < 8; bits++) std::printf("mark %d%d%d %s\n", bits >> 2 & 1, bits >> 1 & 1, bits & 1, marks[badMark(bits >> 2 & 1, bits >> 1 & 1, bits & 1)]);
     for (int keyed = 0; keyed < 2; keyed++) std::printf("found %d look=%d safe=%d\n", keyed, mayLook(keyed, false), mayLook(keyed, true));
     for (int misses : {0, 1, 2, 3, 1000}) std::printf("gap %d %u %u\n", misses, dialGap(misses, false), dialGap(misses, true));
+    for (int hundredths : {1, 4, 45, 100, 255}) {
+      Veil veil;
+      uint32_t began = 4294967000u;
+      veil.start(began, static_cast<uint8_t>(hundredths));
+      std::printf("veil %d", hundredths);
+      static const char* stages[] = {"clear", "out", "dark", "in"};
+      bool shown = false;
+      for (uint32_t t = 0; t <= 4000; t++) {
+        Veil::Stage before = veil.stage;
+        int level = veil.level(began + t);
+        bool shows = veil.step(began + t, t >= 700);
+        if (shows) shown = true;
+        if (veil.stage != before) std::printf(" %s@%u", stages[veil.stage], static_cast<unsigned>(t));
+        if (shows) std::printf(" shows@%u", static_cast<unsigned>(t));
+        if (before == Veil::OUT && t % 100 == 0) std::printf(" %d@%u", level, static_cast<unsigned>(t));
+        if (veil.stage == Veil::IN && shown && t % 100 == 50) std::printf(" %d@%u", veil.level(began + t), static_cast<unsigned>(t));
+      }
+      std::printf("\n");
+    }
+    {
+      Veil veil;
+      veil.start(1000, 45);
+      int last = VEIL_OPEN, steps = 0, rises = 0, hidden = 0;
+      for (uint32_t t = 1000; t <= 1225; t++) {
+        int level = veil.level(t);
+        if (level > last) rises++;
+        if (level != last) steps++;
+        last = level;
+        if (veil.hides()) hidden++;
+      }
+      std::printf("dims %d %d %d %d\n", steps, rises, last, hidden);
+      veil.step(1225, false);
+      std::printf("waits %d %d %d\n", veil.stage == Veil::DARK, veil.level(3000), veil.hides());
+      bool early = veil.step(3224, false);
+      bool late = veil.step(3225, false);
+      std::printf("gives-up %d %d %d %d\n", early, late, veil.stage == Veil::IN, veil.hides());
+      Veil clear;
+      std::printf("clear %d %d %d\n", clear.level(123), clear.hides(), clear.step(456, true));
+    }
+    for (int percent : {-5, 0, 1, 2, 30, 70, 100}) {
+      std::printf("glow %d", percent);
+      for (int level : {-1, 0, 1, 64, 128, 255, 256, 300}) std::printf(" %d", panelGlow(percent, level, 128));
+      std::printf("\n");
+    }
+    {
+      int differs = 0;
+      for (int percent = -1; percent <= 101; percent++) {
+        int old = percent <= 0 ? 0 : (percent * 128 / 100 > 2 ? percent * 128 / 100 : 2);
+        if (panelGlow(percent, VEIL_OPEN, 128) != old) differs++;
+      }
+      std::printf("glow-as-before %d\n", differs);
+    }
     for (uint32_t spent : {0u, 14000u, 14001u, UINT32_MAX}) std::printf("on %u %d %d\n", spent, mayDialOn(spent, false), mayDialOn(spent, true));
     for (int bits = 0; bits < 4; bits++) std::printf("setup %d%d unchecked=%d pause=%u\n", bits >> 1 & 1, bits & 1, triesUnchecked(bits >> 1 & 1, bits & 1), setupPause(bits >> 1 & 1, bits & 1));
     static const uint32_t quiets[] = {0, 6001, 15000, 15001};

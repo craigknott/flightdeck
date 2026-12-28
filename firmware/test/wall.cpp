@@ -14,7 +14,8 @@ static uint32_t clockNow = 0;
 static bool near = true, joined = false, paired = false;
 static Line line = {false, false, "", ""};
 static uint16_t lamps[H][W];
-static int credits = 0, opens = 0;
+static int credits = 0, opens = 0, veiled = VEIL_OPEN, lit = -1;
+static std::string seen;
 constexpr uint32_t DIAL_LONGEST = 12500, SEEK_LONGEST = 51500;
 enum Host { REFUSES, ANSWERS, SILENT };
 static Host host = REFUSES;
@@ -132,13 +133,29 @@ int netFind(String*, void (*)()) {
   return 0;
 }
 
+static void note(char kind, uint32_t value) {
+  char text[40];
+  std::snprintf(text, sizeof text, "%s%c%u@%u", seen.empty() ? "" : " ", kind, value, clockNow);
+  seen += text;
+}
+
 bool panelStart() { return true; }
-void panelLight(int) {}
+void panelLight(int percent) { lit = percent; }
+void panelVeil(int level) {
+  if (level == veiled) return;
+  veiled = level;
+  note('v', level);
+}
 void panelShow(Canvas& c, Dress* dress) {
-  if (dress && c.changed) dress->open(c);
+  if (!c.changed) return;
+  if (dress) dress->open(c);
   for (int row = 0; row < H; row++)
     if (c.changed >> row & 1) std::memcpy(lamps[row], dress ? dress->row(row) : c.px[row], sizeof lamps[row]);
   c.changed = 0;
+  uint32_t sum = 2166136261u;
+  const uint8_t* bytes = reinterpret_cast<const uint8_t*>(lamps);
+  for (size_t at = 0; at < sizeof lamps; at++) sum = (sum ^ bytes[at]) * 16777619u;
+  note('s', sum);
 }
 
 void portalStart(bool) {}
@@ -220,6 +237,9 @@ int main(int count, char** words) {
       case 'N': near = bytes[0]; break;
       case 'H': hold(bytes); break;
       case 'G': pressed = SHORT_PRESS; break;
+      case 'L':
+        if (mode != SETUP) enterSetup(ASKED);
+        break;
       case 'R': host = static_cast<Host>(bytes[0]); break;
       case 'B':
         if (line.open) line.coming += bytes;
@@ -235,14 +255,15 @@ int main(int count, char** words) {
     const Card& card = feed.card;
     std::printf(
         "{\"source\":\"%s\",\"drawn\":%s,\"busy\":%s,\"unread\":%zu,\"opens\":%d,\"epoch\":%u,\"linked\":%s,\"proven\":%s,\"credits\":%d,\"asked\":\"%s\","
-        "\"films\":\"%s\",\"fetched\":%d,\"frame\":%d,\"card\":{\"kind\":%d,\"until\":%u,\"colors\":[%d,%d,%d,%d],\"hour12\":%s,\"seconds\":%s,\"look\":%d,"
+        "\"films\":\"%s\",\"fetched\":%d,\"frame\":%d,\"veil\":%d,\"light\":%d,\"seen\":\"%s\",\"card\":{\"kind\":%d,\"until\":%u,\"colors\":[%d,%d,%d,%d],\"hour12\":%s,\"seconds\":%s,\"look\":%d,"
         "\"degrees\":[%d,%d,%d,%d],\"feels\":%s,\"range\":%s,\"left\":\"%s\",\"right\":\"%s\"}}\n",
         fromServer ? "server" : "wall", showsCard() ? "true" : "false", stuck ? "true" : "false", line.coming.size(), opens,
         player.epoch(clockNow), line.open ? "true" : "false",
-        feed.proven ? "true" : "false", credits, line.asked.c_str(), shelfList(), fetched, dress.film ? dress.frame : -1, card.kind, card.until, card.text, card.accent,
+        feed.proven ? "true" : "false", credits, line.asked.c_str(), shelfList(), fetched, dress.film ? dress.frame : -1, veiled, lit, seen.c_str(), card.kind, card.until, card.text, card.accent,
         card.second, card.soft, card.hour12 ? "true" : "false", card.seconds ? "true" : "false", card.look,
         card.degrees, card.feelsLike, card.high, card.low, card.feels ? "true" : "false",
         card.range ? "true" : "false", card.left, card.right);
+    seen.clear();
     std::fflush(out);
     std::fflush(stdout);
   }

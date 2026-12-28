@@ -55,8 +55,45 @@ inline Boot bootState(Lookup lookup, uint32_t state, Boot record) {
 inline bool mayStore(bool keyed, Boot boot, bool shelves) { return keyed && boot == SETTLED && shelves; }
 
 inline const char* capsFor(bool keyed, Boot boot, bool shelves) {
-  if (mayStore(keyed, boot, shelves)) return "rle,state,btn,hmac,card,film";
-  return keyed || boot == SETTLED ? "rle,state,btn,hmac,card" : "rle,state,card";
+  if (mayStore(keyed, boot, shelves)) return "rle,state,btn,hmac,card,film,fade";
+  return keyed || boot == SETTLED ? "rle,state,btn,hmac,card,fade" : "rle,state,card,fade";
+}
+
+constexpr int VEIL_OPEN = 256;
+constexpr uint32_t VEIL_HALF_MOST = 500, VEIL_DARK_MOST = 2000, VEIL_EVERY = 16;
+
+struct Veil {
+  enum Stage { CLEAR, OUT, DARK, IN };
+  Stage stage = CLEAR;
+  uint32_t since = 0, half = 0;
+
+  bool hides() const { return stage == OUT || stage == DARK; }
+  void start(uint32_t now, uint8_t hundredths) {
+    uint32_t ms = hundredths * 5u;
+    half = ms > VEIL_HALF_MOST ? VEIL_HALF_MOST : ms;
+    stage = OUT;
+    since = now;
+  }
+  bool step(uint32_t now, bool whole) {
+    if (stage == OUT && now - since >= half) { stage = DARK; since = now; }
+    if (stage == DARK && (whole || now - since >= VEIL_DARK_MOST)) { stage = IN; since = now; return whole; }
+    if (stage == IN && now - since >= half) stage = CLEAR;
+    return false;
+  }
+  int level(uint32_t now) const {
+    if (stage == CLEAR) return VEIL_OPEN;
+    if (stage == DARK) return 0;
+    uint32_t spent = now - since;
+    if (spent >= half) return stage == OUT ? 0 : VEIL_OPEN;
+    int part = (spent - spent % VEIL_EVERY) * VEIL_OPEN / half;
+    return stage == OUT ? VEIL_OPEN - part : part;
+  }
+};
+
+inline int panelGlow(int percent, int veil, int brightest) {
+  int full = percent <= 0 ? 0 : percent * brightest / 100;
+  if (percent > 0 && full < 2) full = 2;
+  return full * (veil < 0 ? 0 : veil > VEIL_OPEN ? VEIL_OPEN : veil) / VEIL_OPEN;
 }
 
 struct Allowance {
