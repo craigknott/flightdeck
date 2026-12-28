@@ -1,5 +1,6 @@
+import type { Turn } from '@flightdeck/engine';
 import { streamTag, streamTagBytes } from './wall-auth.ts';
-import { pictureMessage, smallestPictureMessage, tagMessage } from './wire.ts';
+import { fadeMessage, pictureMessage, smallestPictureMessage, tagMessage } from './wire.ts';
 
 export interface Pipe {
   write(data: Uint8Array): boolean;
@@ -48,6 +49,9 @@ export class PictureLink {
   private card: readonly Message[] | undefined;
   private dress: Uint8Array | undefined;
   private worn: Uint8Array | undefined;
+  private fade: { readonly turn: number; readonly seconds: number } | undefined;
+  private faded: number | undefined;
+  private pictured = false;
   private sentAt = Number.NEGATIVE_INFINITY;
   private stuckSince: number | undefined;
   private timer: NodeJS.Timeout | undefined;
@@ -63,10 +67,13 @@ export class PictureLink {
     this.packed = packed;
   }
 
-  show(picture: Uint8Array, dress?: Uint8Array): void {
+  show(picture: Uint8Array, dress?: Uint8Array, turn?: Turn): void {
     this.newest = picture;
     this.card = undefined;
     this.dress = dress;
+    if (turn?.fade !== undefined && turn.turn !== this.faded)
+      this.fade = { turn: turn.turn, seconds: turn.fade };
+    else if (this.fade?.turn !== turn?.turn) this.fade = undefined;
     this.flush();
   }
 
@@ -138,6 +145,7 @@ export class PictureLink {
       this.sent = undefined;
       this.sentAt = performance.now();
       this.cards += 1;
+      this.pictured = false;
       this.change();
       for (const part of card) this.write(part);
       return;
@@ -146,11 +154,16 @@ export class PictureLink {
     const message = this.packed
       ? smallestPictureMessage(this.sent, newest)
       : pictureMessage(this.sent, newest);
+    const { fade } = this;
+    this.fade = undefined;
+    if (fade) this.faded = fade.turn;
     if (!message) return;
     this.sent = Uint8Array.from(newest);
     this.sentAt = performance.now();
     this.pictures += 1;
     this.change();
+    if (fade && this.pictured) this.write(fadeMessage(fade.seconds));
+    this.pictured = true;
     this.write(message);
   }
 

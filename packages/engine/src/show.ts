@@ -60,6 +60,12 @@ export interface Audience {
   readonly pictures: boolean;
   readonly cards: boolean;
   readonly films?: { readonly worn: boolean } | undefined;
+  readonly fades?: boolean | undefined;
+}
+
+export interface Turn {
+  readonly turn: number;
+  readonly fade?: number | undefined;
 }
 
 export interface WallCard {
@@ -71,12 +77,14 @@ export interface WallCard {
 export interface PlainPage {
   readonly picture: Uint8Array;
   readonly wears: Wears;
+  readonly turn?: Turn | undefined;
 }
 
 export interface Shown {
   readonly picture?: Bitmap | undefined;
   readonly page?: PlainPage | undefined;
   readonly card?: WallCard | undefined;
+  readonly turn?: Turn | undefined;
 }
 
 export interface Backdrop {
@@ -133,6 +141,9 @@ export class Show {
   private content: Bitmap | undefined;
   private handedOver = false;
   private leaving: { from: Bitmap; at: number; spec: TransitionSpec; plugin: string } | undefined;
+  private turns: number;
+  private fading: number | undefined;
+  private fadesThere = false;
   private refreshedAt = 0;
   private staleAt = Number.POSITIVE_INFINITY;
   private clock = 0;
@@ -158,6 +169,7 @@ export class Show {
   constructor(context: ShowContext, now: number) {
     this.context = context;
     this.started = now;
+    this.turns = Math.floor(now);
   }
 
   update(context: ShowContext): void {
@@ -224,6 +236,7 @@ export class Show {
     this.clock = now;
     this.choice = state.theme;
     this.on = state.on;
+    this.fadesThere = audience.fades === true;
     this.waiting = this.waiting.filter((waiting) => waiting.expires > now && (state.on || waiting.urgent));
     if (!state.on && !this.current?.urgent) this.clear();
     if (this.handedOver && !audience.pictures) this.content = this.leaving = undefined;
@@ -243,13 +256,15 @@ export class Show {
       this.handedOver = card !== undefined;
       if (card && !audience.pictures) {
         this.recover(current.screen);
-        this.content = this.leaving = undefined;
+        this.content = this.leaving = this.fading = undefined;
         return { card };
       }
       const content = this.draw(current, theme.active, now);
       if (content) {
         const mixed = this.mix(content, now);
+        const turn: Turn = { turn: this.turns, fade: this.fading };
         this.content = content;
+        this.fading = undefined;
         const strength = dim ? 0 : this.context.display.themeStrength;
         const isFinished = audience.pictures || (!card && (audience.cards || !worn));
         return this.painting(spec && theme.active, () => {
@@ -258,7 +273,7 @@ export class Show {
             spec
               ? this.undress(mixed, spec, theme.active, strength, filmed)
               : toRgb565(this.dress(mixed, spec, theme.active, now));
-          return { picture, page: worn && !card ? { picture: plain(), wears } : undefined, card };
+          return { picture, page: worn && !card ? { picture: plain(), wears, turn } : undefined, card, turn };
         });
       }
       this.current = undefined;
@@ -313,6 +328,7 @@ export class Show {
     this.paused = undefined;
     this.content = undefined;
     this.leaving = undefined;
+    this.fading = undefined;
   }
 
   private advance(now: number): void {
@@ -408,7 +424,15 @@ export class Show {
   ): void {
     const { current, content } = this;
     const same = current?.kind === 'idle' && next.kind === 'idle';
-    if (content && !same) this.leaving = { from: copyOf(content), at: now, ...this.transition(now) };
+    if (!same) {
+      this.turns += 1;
+      this.fading = undefined;
+    }
+    if (content && !same) {
+      const transition = this.transition(now);
+      this.leaving = this.fadesThere ? undefined : { from: copyOf(content), at: now, ...transition };
+      if (this.fadesThere && transition.spec.seconds > 0) this.fading = transition.spec.seconds;
+    }
     const { kind, screen, entry, urgent, live, item, seconds } = next;
     const began = same ? current.began : now;
     this.current = { kind, screen, entry, urgent, live, item, seconds, began, until: now + seconds * 1000 };

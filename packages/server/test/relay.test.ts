@@ -90,6 +90,10 @@ const editionOf = (picture: Uint8Array) => {
   return number;
 };
 
+const pageOf = (picture: Uint8Array) =>
+  [40, 50, 60].map((column) => (dot(picture, column, 30) === 0xffdf ? '1' : '0')).join('') +
+  (dot(picture, 4, 4) === 0 ? ' dark' : ' lit');
+
 class ModelWall {
   readonly id: string;
   readonly caps: readonly WallCap[];
@@ -105,9 +109,25 @@ class ModelWall {
   private lastWorn = '';
   shown = { kind: '', dress: '' };
   readonly cards: { readonly colour: number; readonly dress: string }[] = [];
+  readonly heard: string[] = [];
+  blended = false;
+  private last = '';
+  private fading: string | undefined;
 
   constructor(id: string, caps: readonly WallCap[], signed: boolean, looks: Map<string, Look>) {
     [this.id, this.caps, this.signed, this.looks] = [id, caps, signed, looks];
+  }
+
+  private fade(kind: string): void {
+    const { fading } = this;
+    this.fading = undefined;
+    if (fading !== undefined && kind !== 'F') this.faults.push(`A fade came before "${kind}".`);
+    if (fading !== undefined && kind === 'F' && fading === pageOf(this.wall.picture))
+      this.faults.push('A fade came without another page.');
+    if (kind !== 'V') return;
+    if (!this.caps.includes('fade')) this.faults.push('A fade came to a wall that did not ask for it.');
+    if (this.last !== 'F') this.faults.push(`A fade came after "${this.last}".`);
+    this.fading = pageOf(this.wall.picture);
   }
 
   connect(hub: WallHub, count: number): void {
@@ -115,6 +135,8 @@ class ModelWall {
     this.wall.onHeard = (message) => this.hear(message);
     this.wanted = undefined;
     this.next = '';
+    this.last = '';
+    this.fading = undefined;
     const keys = sessionKeys(Buffer.alloc(32, 7), this.id, '0'.repeat(32), String(count).padStart(16, '0'));
     if (this.signed) this.wall.expect(keys.session);
     this.link = hub.connect(
@@ -141,16 +163,20 @@ class ModelWall {
   private hear({ kind, body }: Heard): void {
     if (kind === 'N') this.wanted = body.toString('hex', 0, 4);
     if (kind === 'D') this.next = body.toString('hex');
+    const before = this.last;
+    if (kind !== 'D') this.fade(kind);
+    if (kind === 'F' || kind === 'P' || kind === 'V') this.last = kind;
     if (kind !== 'F' && kind !== 'P') return;
+    this.heard.push(kind === 'F' && before === 'V' ? 'VF' : kind);
     this.shown = { kind, dress: this.next };
     if (!/^0*$/.test(this.next)) this.lastWorn = this.next.slice(0, 8);
     const look = this.looks.get(this.next.slice(0, 8));
-    if (kind === 'F' && look && dot(this.wall.picture, 4, 4) !== colours[look])
+    if (kind === 'F' && look && !this.blended && dot(this.wall.picture, 4, 4) !== colours[look])
       this.faults.push(`A page in another look came with the theme "${look}".`);
     if (kind === 'P') this.cards.push({ colour: body.readUInt16LE(6) & 0xffdf, dress: this.next });
     if (kind === 'P' && look && this.cards.at(-1)?.colour !== colours[look])
       this.faults.push(`A card in another look came with the theme "${look}".`);
-    if (kind === 'P' || dot(this.wall.picture, 4, 4) === 0) return;
+    if (kind === 'P' || this.blended || dot(this.wall.picture, 4, 4) === 0) return;
     const number = editionOf(this.wall.picture);
     if (number < this.edition) this.faults.push(`Page ${number} came after page ${this.edition}.`);
     this.edition = number;
@@ -169,7 +195,7 @@ class ModelWall {
   }
 }
 
-function setUp(seed: number) {
+function setUp(seed: number, fading = false) {
   edition.number = 0;
   let state = seed * 7919 + 1;
   const random = (below: number) => {
@@ -189,7 +215,13 @@ function setUp(seed: number) {
   };
   const relay = new Relay(drawer, hub);
   const looks = new Map<string, Look>();
-  const display = { theme: 'demo/red', transition: 'none', brightness: 70, on: true, seconds: 5 };
+  const display = {
+    theme: 'demo/red',
+    transition: fading ? 'auto' : 'none',
+    brightness: 70,
+    on: true,
+    seconds: 5,
+  };
   const configuration = () =>
     configurationOf({
       plugins: { demo: { on: true } },
@@ -210,18 +242,20 @@ function setUp(seed: number) {
       toHub.push(() => relay.takeFilm(film));
     });
     engine.on('page', (page) => toHub.push(() => relay.takePage(page)));
-    engine.on('frame', (frame) => toHub.push(() => relay.takeFrame(frame)));
+    engine.on('frame', (frame, turn) => toHub.push(() => relay.takeFrame(frame, turn)));
     engine.setAudience(drawer.audience);
     engine.configure(configuration());
     return engine;
   };
   const live = { engine: launch(), viewers: 0, joins: 0 };
+  const more: readonly WallCap[] = fading ? ['fade'] : [];
   const walls = [
-    new ModelWall('0a0a0a', [], false, looks),
-    new ModelWall('0b0b0b', ['state', 'card'], false, looks),
-    new ModelWall('0c0c0c', ['state', 'hmac', 'card', 'film'], true, looks),
+    new ModelWall('0a0a0a', more, false, looks),
+    new ModelWall('0b0b0b', ['state', 'card', ...more], false, looks),
+    new ModelWall('0c0c0c', ['state', 'hmac', 'card', 'film', ...more], true, looks),
     new ModelWall('0d0d0d', ['state', 'hmac', 'card', 'film'], true, looks),
   ];
+  for (const wall of walls) wall.blended = fading;
   for (const { id, signed } of walls) access.approveWall(id, id, null, signed);
 
   const hear = (most: number) => {
@@ -492,5 +526,86 @@ describe('what everybody sees', () => {
     expect(new Set(seen.slice(0, 2)).size).toBe(2);
     expect(seen).toEqual([seen[0], seen[1], seen[0], seen[1], seen[0]]);
     expect(film.shelves).toHaveLength(2);
+  });
+});
+
+describe('the fade between two pages', () => {
+  it.each(Array.from({ length: 30 }, (_, seed) => seed))(
+    'comes only to walls that asked, once, before the picture of another page (seed %i)',
+    (seed) => {
+      const { walls, done, step, settle } = setUp(seed, true);
+      for (let round = 0; round < 20; round += 1) {
+        for (let count = 1 + ((round * 5) % 23); count > 0; count -= 1) step();
+        settle();
+        done.push('|');
+        for (const { id, faults } of walls) expect(faults, `${id}: ${done.join(' ')}`).toEqual([]);
+      }
+    },
+  );
+
+  function faded() {
+    const model = setUp(1, true);
+    const [plain, cards, film, old] = model.walls;
+    if (!plain || !cards || !film || !old) throw new Error('The model has no walls.');
+    for (const wall of [plain, cards, film]) model.join(wall);
+    model.settle();
+    const turns = (count: number) => {
+      for (const wall of model.walls) wall.heard.length = 0;
+      for (let turn = 0; turn < count; turn += 1) {
+        vi.advanceTimersByTime(5000 - 16 * 80);
+        model.settle();
+      }
+      return model.walls.map(({ heard }) => heard.join(' '));
+    };
+    return { ...model, plain, cards, film, old, turns };
+  }
+
+  it('costs one picture for a change of page when every wall fades by itself', () => {
+    const { live, plain, cards, film, turns } = faded();
+    expect(live.engine.state().showing.screen).toBe('demo/one');
+    const [toPlain, toCards, toFilm] = turns(4);
+    expect(toPlain).toBe('VF VF VF VF');
+    expect(toCards).toBe('P F VF VF');
+    expect(toFilm).toBe('P F VF VF');
+    expect([plain, cards, film].flatMap(({ faults }) => faults)).toEqual([]);
+  });
+
+  it('is done by the server while somebody watches the dashboard, and by the walls again after', () => {
+    const { relay, plain, turns } = faded();
+    relay.setViewers(1);
+    const [watched] = turns(2);
+    expect(watched).not.toContain('V');
+    expect(watched?.split(' ').length).toBeGreaterThan(6);
+    relay.setViewers(0);
+    turns(1);
+    expect(turns(2)[0]).toBe('VF VF');
+    expect(plain.faults).toEqual([]);
+  });
+
+  it('does not reach a wall that cannot fade and joined after the engine chose', () => {
+    const { live, plain, old, join, draw, hear, turns } = faded();
+    turns(2);
+    expect(live.engine.state().showing.screen).toBe('demo/bare');
+    vi.advanceTimersByTime(5000);
+    draw();
+    join(old);
+    hear(Number.POSITIVE_INFINITY);
+    vi.advanceTimersByTime(200);
+    expect(plain.heard.at(-1)).toBe('VF');
+    expect(old.heard.length).toBeGreaterThan(1);
+    expect(old.faults).toEqual([]);
+  });
+
+  it('is done by the server while one wall cannot fade by itself', () => {
+    const { hub, plain, old, join, turns } = faded();
+    join(old);
+    turns(1);
+    const [mixed] = turns(2);
+    expect(mixed).not.toContain('V');
+    expect(mixed?.split(' ').length).toBeGreaterThan(6);
+    old.leave(hub);
+    turns(1);
+    expect(turns(2)[0]).toBe('VF VF');
+    expect([plain, old].flatMap(({ faults }) => faults)).toEqual([]);
   });
 });

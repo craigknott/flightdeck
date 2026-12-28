@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { PictureLink } from '../src/link.ts';
+import { PictureLink, taggedPipe } from '../src/link.ts';
 import { FakeWall, plainPicture, rowsIn, withRow } from './support/wall.ts';
 
 const note = (kind: string, value: number) => Buffer.from([kind.charCodeAt(0), 1, 0, value]);
@@ -183,5 +183,139 @@ describe('the link to a wall', () => {
     vi.advanceTimersByTime(500);
     expect(wall.heard.at(-1)?.kind).toBe('F');
     expect(wall.picture).toEqual(Buffer.from(plainPicture(3)));
+  });
+});
+
+describe('the fade that a wall does itself', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ now: Date.parse('2026-12-25T18:00:00Z') });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const kinds = (wall: FakeWall) => wall.heard.map(({ kind }) => kind).join('');
+  const dress = (value: number) => Buffer.from(['D'.charCodeAt(0), 5, 0, value, 0, 0, 0, 0]);
+  const started = () => {
+    const wall = new FakeWall();
+    const link = new PictureLink(wall, { gap: 75 });
+    link.show(plainPicture(1), undefined, { turn: 1 });
+    vi.advanceTimersByTime(100);
+    return { wall, link };
+  };
+
+  it('is asked for directly before the picture of a new page, with its length', () => {
+    const { wall, link } = started();
+    link.show(plainPicture(2), undefined, { turn: 2, fade: 0.45 });
+    expect(kinds(wall)).toBe('FVF');
+    expect(wall.of('V')).toEqual([Buffer.from([45])]);
+    expect(wall.picture).toEqual(Buffer.from(plainPicture(2)));
+  });
+
+  it('is not asked for with the first picture of a connection', () => {
+    const wall = new FakeWall();
+    const link = new PictureLink(wall);
+    link.show(plainPicture(1), undefined, { turn: 1, fade: 0.45 });
+    vi.advanceTimersByTime(100);
+    link.show(withRow(plainPicture(1), 3, 9), undefined, { turn: 1 });
+    expect(kinds(wall)).toBe('FF');
+  });
+
+  it('comes after the change of theme and before the picture', () => {
+    const { wall, link } = started();
+    link.show(plainPicture(2), dress(7), { turn: 2, fade: 0.45 });
+    expect(kinds(wall)).toBe('FDVF');
+  });
+
+  it('is not asked for after a card, which the wall cuts away from', () => {
+    const { wall, link } = started();
+    link.play([() => note('P', 9)]);
+    vi.advanceTimersByTime(100);
+    link.show(plainPicture(2), undefined, { turn: 2, fade: 0.45 });
+    vi.advanceTimersByTime(100);
+    link.show(withRow(plainPicture(2), 3, 9), undefined, { turn: 2, fade: 0.45 });
+    expect(kinds(wall)).toBe('FPFF');
+  });
+
+  it('is not asked for when a card went out before the picture', () => {
+    const { wall, link } = started();
+    wall.slow = true;
+    link.show(plainPicture(2), undefined, { turn: 2 });
+    link.show(plainPicture(3), undefined, { turn: 3, fade: 0.45 });
+    link.play([() => note('P', 9)]);
+    wall.slow = false;
+    link.drained();
+    vi.advanceTimersByTime(100);
+    link.show(plainPicture(4), undefined, { turn: 3 });
+    vi.advanceTimersByTime(100);
+    expect(kinds(wall)).toBe('FFPF');
+  });
+
+  it('is asked for once when the same change of page comes as a page and as a finished picture', () => {
+    const { wall, link } = started();
+    link.show(plainPicture(2), dress(7), { turn: 2, fade: 0.45 });
+    vi.advanceTimersByTime(100);
+    link.show(plainPicture(3), dress(0), { turn: 2, fade: 0.45 });
+    vi.advanceTimersByTime(100);
+    link.show(plainPicture(4), dress(7), { turn: 2 });
+    expect(kinds(wall)).toBe('FDVFDFDF');
+  });
+
+  it('stays with its page when a newer picture of that page replaces the one that waits', () => {
+    const { wall, link } = started();
+    link.show(plainPicture(9), undefined, { turn: 1 });
+    link.show(plainPicture(2), undefined, { turn: 2, fade: 0.45 });
+    link.show(withRow(plainPicture(2), 3, 9), undefined, { turn: 2 });
+    expect(kinds(wall)).toBe('FF');
+    vi.advanceTimersByTime(75);
+    expect(kinds(wall)).toBe('FFVF');
+    expect(wall.picture).toEqual(Buffer.from(withRow(plainPicture(2), 3, 9)));
+  });
+
+  it('is dropped when the picture of a later page replaces the one that waits', () => {
+    const { wall, link } = started();
+    wall.slow = true;
+    link.show(plainPicture(9), undefined, { turn: 1 });
+    link.show(plainPicture(2), undefined, { turn: 2, fade: 0.45 });
+    link.show(plainPicture(3), undefined, { turn: 3 });
+    wall.slow = false;
+    link.drained();
+    vi.advanceTimersByTime(100);
+    expect(kinds(wall)).toBe('FFF');
+    expect(wall.picture).toEqual(Buffer.from(plainPicture(3)));
+  });
+
+  it('is dropped when a picture without a page replaces the one that waits', () => {
+    const { wall, link } = started();
+    link.show(plainPicture(9), undefined, { turn: 1 });
+    link.show(plainPicture(2), undefined, { turn: 2, fade: 0.45 });
+    link.show(plainPicture(3));
+    vi.advanceTimersByTime(100);
+    expect(kinds(wall)).toBe('FFF');
+  });
+
+  it('is used up by a picture that is the same as the one on the wall', () => {
+    const { wall, link } = started();
+    link.show(plainPicture(1), undefined, { turn: 2, fade: 0.45 });
+    vi.advanceTimersByTime(100);
+    link.show(plainPicture(3), undefined, { turn: 2 });
+    vi.advanceTimersByTime(100);
+    link.show(plainPicture(4), undefined, { turn: 2, fade: 0.45 });
+    expect(kinds(wall)).toBe('FFF');
+  });
+
+  it('is tagged like every other message on a signed stream', () => {
+    const session = new Uint8Array(32).fill(7);
+    const wall = new FakeWall();
+    const link = new PictureLink(taggedPipe(wall, session, 1), { gap: 75 });
+    link.tell('proof', note('A', 1));
+    wall.expect(session);
+    wall.check?.take({ kind: 'A', body: Buffer.from([1]) });
+    link.show(plainPicture(1), dress(7), { turn: 1 });
+    vi.advanceTimersByTime(100);
+    link.show(plainPicture(2), dress(8), { turn: 2, fade: 0.3 });
+    expect(wall.raw.map(({ kind }) => kind).join('')).toBe('ADMFMDMVMFM');
+    expect(wall.check).toMatchObject({ wrong: 0, tagged: 5 });
+    expect(wall.of('V')).toEqual([Buffer.from([30])]);
   });
 });

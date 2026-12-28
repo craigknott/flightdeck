@@ -106,6 +106,13 @@ gives it a new item, and not in between. 39 of the 70 pages that ship with Fligh
 then needs about a quarter of the time that drawing it 12 times a second took. A page with a theme around it still costs a
 picture for every viewer that cannot keep the theme, because the theme moves.
 
+The change from one page to the next is a fade through black. The engine draws it, 12 pictures a second, for a wall that
+cannot fade itself and for the dashboard. When every wall that is connected sent `fade` and nobody watches the dashboard,
+the engine sends the next page as it is, marked with the length of the fade, and each wall gets `V` directly before that
+picture. A change of page then costs one picture. The engine chooses once for every change of page; whoever joins or
+leaves after that does not change it. The first picture of a connection, a picture after a card, and a picture that is
+the same as the one before come without `V`, and one change of page gives a connection at most one.
+
 ## The wall protocol
 
 The wall opens one plain HTTP/1.0 request, `GET /wall?id=<6 hex>&v=<version>&rssi=&heap=&starts=`, and the server
@@ -131,9 +138,10 @@ wall gave up on it and opened the stream it now uses.
 | `N` | The [stored theme](#stored-themes) that the wall should fetch: SHA-256 and size | Walls that sent `film` in a signed request |
 | `D` | Which stored theme the next page wears | The same walls |
 | `G` | A piece of a theme: the first four bytes of its SHA-256, where the piece starts (four bytes, low byte first), then up to 2048 bytes. With none of those, the server does not have that theme any more, or the start is at or past its end. When that theme comes back, a new `N` for it follows this answer, never the other way round | Walls that asked for it on [one connection](#one-connection) |
+| `V` | Fade to the picture that follows: the whole length in hundredths of a second, 1 to 100 | Walls that sent `fade` |
 | `M` | A tag of 16 bytes for the message before it | Walls that signed their request, after every message that follows `A` |
 
-What the wall can do it says in `&caps=rle,state,btn,hmac,card,film`. A wall that sends no `caps` and no signature gets exactly the
+What the wall can do it says in `&caps=rle,state,btn,hmac,card,film,fade`. A wall that sends no `caps` and no signature gets exactly the
 stream of 0.1.7, byte for byte; a request that is signed always gets `A` and the tags. The server sends `R` only when it is smaller than `F` for that picture. Until a picture
 with every row has arrived on the connection, as `F` or as `R`, the wall refuses an `R` with kept dots, with some rows,
 or with no rows. The same holds after a `P`, because the wall has drawn over the picture.

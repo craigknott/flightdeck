@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   cardMessage,
+  fadeMessage,
   lightMessage,
   offerMessage,
   pictureBytes,
@@ -18,6 +19,12 @@ describe('messages to the wall', () => {
     const [part] = listen(pictureMessage(first, second) ?? Buffer.alloc(0));
     expect(rowsIn(part?.body ?? Buffer.alloc(8))).toEqual([0, 5, 63]);
     expect(part?.body).toHaveLength(8 + 3 * 256);
+  });
+
+  it('says how long a wall fades, in hundredths of a second and at most one second', () => {
+    expect(fadeMessage(0.45)).toEqual(Buffer.from([0x56, 1, 0, 45]));
+    expect(fadeMessage(0.001)).toEqual(Buffer.from([0x56, 1, 0, 1]));
+    expect(fadeMessage(3)).toEqual(Buffer.from([0x56, 1, 0, 100]));
   });
 
   it('sends nothing when the picture is the same', () => {
