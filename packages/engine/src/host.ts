@@ -60,6 +60,7 @@ export class PluginHost extends EventEmitter<HostEvents> {
   private trouble = '';
   private stopped = false;
   private generation = 0;
+  private lives = 0;
   private sleepStopper = new AbortController();
   private readonly terminating = new Set<Promise<unknown>>();
 
@@ -160,7 +161,15 @@ export class PluginHost extends EventEmitter<HostEvents> {
     const early = [...this.held]
       .filter(([, hold]) => hold.early)
       .map(([id, { reason }]) => [id, reason] as const);
-    const setup: WorkerSetup = { folders, store, media, memory, held: Object.fromEntries(early) };
+    this.lives += 1;
+    const setup: WorkerSetup = {
+      folders,
+      store,
+      media,
+      memory,
+      held: Object.fromEntries(early),
+      life: this.lives,
+    };
     const worker = new Worker(new URL('./worker.ts', import.meta.url), {
       workerData: setup,
       resourceLimits: { maxOldGenerationSizeMb: memoryMb },

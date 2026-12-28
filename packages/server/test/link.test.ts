@@ -221,6 +221,27 @@ describe('the fade that a wall does itself', () => {
     expect(kinds(wall)).toBe('FF');
   });
 
+  it('is not asked for once a picture of that page went out without it', () => {
+    const { wall, link } = started();
+    link.show(plainPicture(2), undefined, { turn: 2 });
+    vi.advanceTimersByTime(100);
+    link.show(withRow(plainPicture(2), 3, 9), undefined, { turn: 2, fade: 0.45 });
+    vi.advanceTimersByTime(100);
+    expect(kinds(wall)).toBe('FFF');
+    link.show(plainPicture(3), undefined, { turn: 3, fade: 0.45 });
+    vi.advanceTimersByTime(100);
+    expect(kinds(wall)).toBe('FFFVF');
+  });
+
+  it('is not asked for when the wall already shows what the page looks like', () => {
+    const { wall, link } = started();
+    link.show(plainPicture(1), undefined, { turn: 2 });
+    vi.advanceTimersByTime(100);
+    link.show(plainPicture(2), undefined, { turn: 2, fade: 0.45 });
+    vi.advanceTimersByTime(100);
+    expect(kinds(wall)).toBe('FF');
+  });
+
   it('comes after the change of theme and before the picture', () => {
     const { wall, link } = started();
     link.show(plainPicture(2), dress(7), { turn: 2, fade: 0.45 });

@@ -108,6 +108,7 @@ export interface ShowContext {
 }
 
 const mostAttempts = 5;
+const turnsInLife = 2 ** 32;
 const dimmestBackground = 15;
 const shortestRest = 1500;
 const alertSeconds = 12;
@@ -140,10 +141,9 @@ export class Show {
   private readonly explained = new Set<string>();
   private content: Bitmap | undefined;
   private handedOver = false;
-  private leaving: { from: Bitmap; at: number; spec: TransitionSpec; plugin: string } | undefined;
+  private leaving:
+    { from: Bitmap; at: number; spec: TransitionSpec; plugin: string; isNew: boolean } | undefined;
   private turns: number;
-  private fading: number | undefined;
-  private fadesThere = false;
   private refreshedAt = 0;
   private staleAt = Number.POSITIVE_INFINITY;
   private clock = 0;
@@ -166,10 +166,10 @@ export class Show {
       }
     | undefined;
 
-  constructor(context: ShowContext, now: number) {
+  constructor(context: ShowContext, now: number, life = 0) {
     this.context = context;
     this.started = now;
-    this.turns = Math.floor(now);
+    this.turns = life * turnsInLife;
   }
 
   update(context: ShowContext): void {
@@ -236,7 +236,6 @@ export class Show {
     this.clock = now;
     this.choice = state.theme;
     this.on = state.on;
-    this.fadesThere = audience.fades === true;
     this.waiting = this.waiting.filter((waiting) => waiting.expires > now && (state.on || waiting.urgent));
     if (!state.on && !this.current?.urgent) this.clear();
     if (this.handedOver && !audience.pictures) this.content = this.leaving = undefined;
@@ -256,15 +255,15 @@ export class Show {
       this.handedOver = card !== undefined;
       if (card && !audience.pictures) {
         this.recover(current.screen);
-        this.content = this.leaving = this.fading = undefined;
+        this.content = this.leaving = undefined;
         return { card };
       }
       const content = this.draw(current, theme.active, now);
       if (content) {
+        const fade = this.handedFade(audience);
         const mixed = this.mix(content, now);
-        const turn: Turn = { turn: this.turns, fade: this.fading };
+        const turn: Turn = { turn: this.turns, fade };
         this.content = content;
-        this.fading = undefined;
         const strength = dim ? 0 : this.context.display.themeStrength;
         const isFinished = audience.pictures || (!card && (audience.cards || !worn));
         return this.painting(spec && theme.active, () => {
@@ -328,7 +327,15 @@ export class Show {
     this.paused = undefined;
     this.content = undefined;
     this.leaving = undefined;
-    this.fading = undefined;
+  }
+
+  private handedFade(audience: Audience): number | undefined {
+    const { leaving } = this;
+    if (!leaving?.isNew) return undefined;
+    leaving.isNew = false;
+    if (audience.fades !== true) return undefined;
+    this.leaving = undefined;
+    return leaving.spec.seconds > 0 ? leaving.spec.seconds : undefined;
   }
 
   private advance(now: number): void {
@@ -424,15 +431,9 @@ export class Show {
   ): void {
     const { current, content } = this;
     const same = current?.kind === 'idle' && next.kind === 'idle';
-    if (!same) {
-      this.turns += 1;
-      this.fading = undefined;
-    }
-    if (content && !same) {
-      const transition = this.transition(now);
-      this.leaving = this.fadesThere ? undefined : { from: copyOf(content), at: now, ...transition };
-      if (this.fadesThere && transition.spec.seconds > 0) this.fading = transition.spec.seconds;
-    }
+    if (!same) this.turns += 1;
+    if (content && !same)
+      this.leaving = { from: copyOf(content), at: now, ...this.transition(now), isNew: true };
     const { kind, screen, entry, urgent, live, item, seconds } = next;
     const began = same ? current.began : now;
     this.current = { kind, screen, entry, urgent, live, item, seconds, began, until: now + seconds * 1000 };

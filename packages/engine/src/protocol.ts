@@ -27,6 +27,7 @@ export interface WorkerSetup {
   readonly store: string;
   readonly media: string;
   readonly memory: SharedArrayBuffer;
+  readonly life: number;
 }
 
 export type ToWorker =

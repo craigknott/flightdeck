@@ -204,7 +204,8 @@ function setUp(seed: number, fading = false) {
   };
   const access = new Access({ file: '/data/access.json', codeFile: '/data/code.txt', disk: new CrashDisk() });
   const hub = new WallHub({ access, timezone: () => 'America/Chicago' });
-  const toHub: (() => void)[] = [];
+  const toHub: { readonly kind: string; readonly run: () => void }[] = [];
+  const lives = { count: 0 };
   const toEngine: Audience[] = [];
   const drawer = {
     audience: { pictures: true, cards: false } as Audience,
@@ -230,19 +231,22 @@ function setUp(seed: number, fading = false) {
     });
   const launch = () => {
     toHub.length = toEngine.length = 0;
+    lives.count += 1;
     const engine = new Engine({
       library: { plugins: [{ plugin, folder: '', builtIn: true }], broken: [] },
       store: openStore(':memory:'),
       media: { read: async () => undefined },
+      life: lives.count,
     });
-    engine.on('audience', (audience) => toHub.push(() => relay.takeAudience(audience)));
-    engine.on('card', (card) => toHub.push(() => relay.takeCard(card)));
+    const later = (kind: string, run: () => void) => toHub.push({ kind, run });
+    engine.on('audience', (audience) => later('audience', () => relay.takeAudience(audience)));
+    engine.on('card', (card) => later('card', () => relay.takeCard(card)));
     engine.on('film', (film) => {
       if (film) looks.set(film.id, display.theme.slice(5) as Look);
-      toHub.push(() => relay.takeFilm(film));
+      later('film', () => relay.takeFilm(film));
     });
-    engine.on('page', (page) => toHub.push(() => relay.takePage(page)));
-    engine.on('frame', (frame, turn) => toHub.push(() => relay.takeFrame(frame, turn)));
+    engine.on('page', (page) => later('page', () => relay.takePage(page)));
+    engine.on('frame', (frame, turn) => later('frame', () => relay.takeFrame(frame, turn)));
     engine.setAudience(drawer.audience);
     engine.configure(configuration());
     return engine;
@@ -259,7 +263,18 @@ function setUp(seed: number, fading = false) {
   for (const { id, signed } of walls) access.approveWall(id, id, null, signed);
 
   const hear = (most: number) => {
-    for (const event of toHub.splice(0, most)) event();
+    for (const { run } of toHub.splice(0, most)) run();
+  };
+  const waiting = () => toHub.map(({ kind }) => kind);
+  const restart = () => {
+    void live.engine.stop();
+    live.engine = launch();
+  };
+  const another = (id: string, caps: readonly WallCap[]) => {
+    const wall = new ModelWall(id, caps, true, looks);
+    wall.blended = fading;
+    access.approveWall(id, id, null, true);
+    return wall;
   };
   const obey = (most: number) => {
     for (const audience of toEngine.splice(0, most)) live.engine.setAudience(audience);
@@ -300,9 +315,7 @@ function setUp(seed: number, fading = false) {
       relay.setViewers(live.viewers);
     },
     restart: () => {
-      if (random(3) > 0) return;
-      void live.engine.stop();
-      live.engine = launch();
+      if (random(3) === 0) restart();
     },
     join: () => {
       live.joins += 1;
@@ -342,7 +355,25 @@ function setUp(seed: number, fading = false) {
     live.joins += 1;
     wall.connect(hub, live.joins);
   };
-  return { live, display, relay, hub, walls, done, step, settle, hear, obey, draw, theme, join, toEngine };
+  return {
+    live,
+    display,
+    relay,
+    hub,
+    walls,
+    done,
+    step,
+    settle,
+    hear,
+    obey,
+    draw,
+    theme,
+    join,
+    toEngine,
+    waiting,
+    restart,
+    another,
+  };
 }
 
 beforeEach(() => {
@@ -594,6 +625,58 @@ describe('the fade between two pages', () => {
     expect(plain.heard.at(-1)).toBe('VF');
     expect(old.heard.length).toBeGreaterThan(1);
     expect(old.faults).toEqual([]);
+  });
+
+  it('does not come for a page that the wall already shows, also after it took and lost the theme', () => {
+    const { hub, film, another, join, draw, hear, waiting, turns } = faded();
+    const second = another('0e0e0e', ['state', 'hmac', 'card', 'film', 'fade']);
+    join(second);
+    turns(3);
+    expect(film.shelves).toHaveLength(1);
+    expect(second.heard.at(-1)).toBe('VF');
+    second.heard.length = 0;
+    vi.advanceTimersByTime(5000);
+    draw();
+    expect(waiting()).toEqual(['page', 'frame']);
+    hear(1);
+    second.shelves = [...film.shelves];
+    second.report(hub);
+    vi.advanceTimersByTime(100);
+    expect(second.heard).toEqual(['F']);
+    second.shelves = [];
+    second.report(hub);
+    hear(1);
+    vi.advanceTimersByTime(100);
+    expect(second.heard).toEqual(['F', 'F']);
+    expect([film, second].flatMap(({ faults }) => faults)).toEqual([]);
+  });
+
+  it('does not come for the first page of an engine that started again', () => {
+    const { live, plain, restart, draw, hear, turns } = faded();
+    turns(1);
+    plain.heard.length = 0;
+    plain.wall.slow = true;
+    vi.advanceTimersByTime(5000);
+    draw();
+    hear(Number.POSITIVE_INFINITY);
+    vi.advanceTimersByTime(100);
+    expect(plain.heard).toEqual(['VF']);
+    vi.advanceTimersByTime(5000);
+    draw();
+    hear(Number.POSITIVE_INFINITY);
+    vi.advanceTimersByTime(100);
+    expect(plain.heard).toEqual(['VF']);
+    const before = live.engine.state().showing.screen;
+    vi.setSystemTime(begun + 3);
+    restart();
+    draw();
+    hear(Number.POSITIVE_INFINITY);
+    expect(live.engine.state().showing.screen).not.toBe(before);
+    plain.wall.slow = false;
+    plain.link?.drained();
+    vi.advanceTimersByTime(100);
+    expect(plain.heard).toEqual(['VF', 'F']);
+    expect(plain.faults).toEqual([]);
   });
 
   it('is done by the server while one wall cannot fade by itself', () => {

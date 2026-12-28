@@ -826,6 +826,67 @@ describe('the fade that walls do themselves', () => {
     expect(new Set(heard.map(({ text }) => text)).size).toBeGreaterThan(2);
   });
 
+  it.each([
+    ['skips', (engine: Engine) => engine.skip()],
+    [
+      'is asked for a page',
+      (engine: Engine) => {
+        const other = engine.state().showing.screen === 'one/word' ? 'two/word' : 'one/word';
+        engine.showNow(other, { seconds: 5 });
+      },
+    ],
+  ])('goes by the audience of the moment when somebody %s', (_name, change) => {
+    const { engine, heard, run } = pages();
+    engine.setAudience(fading);
+    run(0, 2);
+    heard.length = 0;
+    engine.setAudience(blending);
+    change(engine);
+    run(2, 4);
+    expect(heard.length).toBeGreaterThan(3);
+    expect(heard.every(({ turn }) => turn?.fade === undefined)).toBe(true);
+    run(4, 4.9);
+    heard.length = 0;
+    engine.setAudience(fading);
+    change(engine);
+    run(4.9, 5.9);
+    expect(heard.map(({ turn }) => turn?.fade)).toEqual([0.45]);
+  });
+
+  it('numbers the pages of an engine that started again apart from those before', () => {
+    const turnsOf = (life: number) => {
+      const clock = { now: start };
+      const plugins = [words('one', ['a']), words('two', ['b'])];
+      const engine = new Engine({
+        library: { plugins: plugins.map((plugin) => ({ plugin, folder: '', builtIn: true })), broken: [] },
+        store: openStore(':memory:'),
+        media: { read: async () => undefined },
+        now: () => clock.now,
+        life,
+      });
+      engines.push(engine);
+      const turns: number[] = [];
+      engine.on('frame', (_frame, turn) => turns.push(turn?.turn ?? -1));
+      engine.configure(
+        configurationOf({
+          plugins: on('one', 'two'),
+          playlist: [entry('one/word', { seconds: 5 }), entry('two/word', { seconds: 5 })],
+          display: { theme: 'none', transition: 'none' },
+        }),
+      );
+      for (let at = 0; at < 60; at += 1) {
+        clock.now = start + at * second;
+        engine.tick();
+      }
+      return turns;
+    };
+    const [first, again, later] = [turnsOf(1), turnsOf(2), turnsOf(3)];
+    expect(first.length).toBeGreaterThan(10);
+    expect(new Set(first).size).toBe(first.length);
+    expect(first.filter((turn) => again.includes(turn) || later.includes(turn))).toEqual([]);
+    expect(again.filter((turn) => later.includes(turn))).toEqual([]);
+  });
+
   it('is not asked for after a page that the walls drew themselves, or when such a page ends early', () => {
     const made = makePlugin('face', (wall) => {
       const word = wordScreen(() => [{ id: 'now', data: 'server' }]);

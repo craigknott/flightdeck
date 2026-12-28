@@ -137,6 +137,7 @@ export interface EngineOptions {
   readonly request?: Requester;
   readonly now?: () => number;
   readonly watch?: Watch;
+  readonly life?: number;
 }
 
 export interface PreviewRequest {
@@ -215,6 +216,7 @@ export class Engine extends EventEmitter<EngineEvents> {
   private pruner: NodeJS.Timeout | undefined;
   private running = false;
   private complaint = { message: '', at: 0 };
+  private readonly life: number;
 
   constructor({
     library,
@@ -223,6 +225,7 @@ export class Engine extends EventEmitter<EngineEvents> {
     request = createRequester(),
     now = Date.now,
     watch = quietWatch,
+    life = 0,
   }: EngineOptions) {
     super();
     this.library = library;
@@ -231,6 +234,7 @@ export class Engine extends EventEmitter<EngineEvents> {
     this.request = request;
     this.clock = now;
     this.watch = watch;
+    this.life = life;
   }
 
   configure(configuration: Configuration): void {
@@ -272,7 +276,7 @@ export class Engine extends EventEmitter<EngineEvents> {
       log: (plugin, level, message) => this.note(plugin, level, message),
     };
     if (this.show) this.show.update(context);
-    else this.show = new Show(context, this.clock());
+    else this.show = new Show(context, this.clock(), this.life);
     this.rulesAt = 0;
     this.changed();
   }

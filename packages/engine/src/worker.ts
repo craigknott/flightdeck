@@ -13,7 +13,7 @@ if (!port) throw new Error('worker.ts runs only as a worker thread.');
 
 const beatMs = 200;
 const mediaName = /^[\w-]{1,80}\.[a-z0-9]{1,8}$/;
-const { folders, held, store: storePath, media, memory } = workerData as WorkerSetup;
+const { folders, held, store: storePath, media, memory, life } = workerData as WorkerSetup;
 const watch = new SharedWatch(memory);
 const post = (message: FromWorker) => port.postMessage(message);
 const current: { engine?: Engine } = {};
@@ -41,6 +41,7 @@ const engine = new Engine({
   library,
   store,
   watch,
+  life,
   media: {
     read: async (id) => {
       if (!mediaName.test(id)) return undefined;

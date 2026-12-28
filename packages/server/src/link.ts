@@ -50,7 +50,8 @@ export class PictureLink {
   private dress: Uint8Array | undefined;
   private worn: Uint8Array | undefined;
   private fade: { readonly turn: number; readonly seconds: number } | undefined;
-  private faded: number | undefined;
+  private turn: number | undefined;
+  private reached: number | undefined;
   private pictured = false;
   private sentAt = Number.NEGATIVE_INFINITY;
   private stuckSince: number | undefined;
@@ -71,9 +72,10 @@ export class PictureLink {
     this.newest = picture;
     this.card = undefined;
     this.dress = dress;
-    if (turn?.fade !== undefined && turn.turn !== this.faded)
+    if (turn?.fade !== undefined && turn.turn !== this.reached)
       this.fade = { turn: turn.turn, seconds: turn.fade };
     else if (this.fade?.turn !== turn?.turn) this.fade = undefined;
+    this.turn = turn?.turn;
     this.flush();
   }
 
@@ -156,7 +158,7 @@ export class PictureLink {
       : pictureMessage(this.sent, newest);
     const { fade } = this;
     this.fade = undefined;
-    if (fade) this.faded = fade.turn;
+    this.reached = this.turn ?? this.reached;
     if (!message) return;
     this.sent = Uint8Array.from(newest);
     this.sentAt = performance.now();
