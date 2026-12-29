@@ -10,6 +10,9 @@ export interface RouterOptions {
   readonly flushMs?: number;
   readonly lingerMs?: number;
   readonly maxConnections?: number;
+  readonly maxUndecided?: number;
+  readonly maxFrontDoor?: number;
+  readonly maxPerHome?: number;
   readonly upstreamHost?: string;
 }
 
@@ -18,10 +21,33 @@ const DEFAULT_MAX_HEAD_BYTES = 4096;
 const DEFAULT_FLUSH_MS = 30_000;
 const DEFAULT_LINGER_MS = 2000;
 const DEFAULT_MAX_CONNECTIONS = 4096;
+const DEFAULT_MAX_UNDECIDED = 1024;
+const DEFAULT_MAX_FRONT_DOOR = 1024;
+const DEFAULT_MAX_PER_HOME = 256;
 const CLIENT_KEEP_ALIVE_MS = 60_000;
 const MAX_LINGER_BYTES = 16_384;
 const LONGEST_TIMER_MS = 2_147_483_647;
 const DEFAULT_UPSTREAM_HOST = '127.0.0.1';
+
+interface ShareState {
+  undecided: number;
+  frontDoor: number;
+  readonly perHome: Map<string, number>;
+  readonly maxUndecided: number;
+  readonly maxFrontDoor: number;
+  readonly maxPerHome: number;
+}
+
+type ShareBucket =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'undecided' }
+  | { readonly kind: 'frontDoor' }
+  | { readonly kind: 'home'; readonly name: string };
+
+type TargetShare =
+  | { readonly kind: 'frontDoor' }
+  | { readonly kind: 'home'; readonly name: string }
+  | { readonly kind: 'untargeted' };
 
 const WALL_PATHS = new Set([
   '/wall',
@@ -137,7 +163,9 @@ function parseHead(headBytes: Buffer): ParsedHead {
 }
 
 type Resolution =
-  { readonly kind: 'forward'; readonly port: number } | { readonly kind: 'reply'; readonly payload: Buffer };
+  | { readonly kind: 'forward'; readonly port: number; readonly share: TargetShare }
+  | { readonly kind: 'reply'; readonly payload: Buffer; readonly share: TargetShare }
+  | { readonly kind: 'refuse' };
 
 function resolveTarget(
   host: string,
@@ -146,33 +174,41 @@ function resolveTarget(
   frontDoorName: string,
   frontDoorPort: number,
   lookup: Lookup,
+  shares: ShareState,
 ): Resolution {
   if (frontDoorName.length > 0 && host === frontDoorName) {
-    return { kind: 'forward', port: frontDoorPort };
+    if (shares.frontDoor >= shares.maxFrontDoor) {
+      return { kind: 'refuse' };
+    }
+    return { kind: 'forward', port: frontDoorPort, share: { kind: 'frontDoor' } };
   }
   if (domainSuffix.length <= 1 || !host.endsWith(domainSuffix)) {
-    return { kind: 'reply', payload: REPLY_404 };
+    return { kind: 'reply', payload: REPLY_404, share: { kind: 'untargeted' } };
   }
   const label = host.slice(0, host.length - domainSuffix.length);
   if (!LABEL_PATTERN.test(label)) {
-    return { kind: 'reply', payload: REPLY_404 };
+    return { kind: 'reply', payload: REPLY_404, share: { kind: 'untargeted' } };
+  }
+  if ((shares.perHome.get(label) ?? 0) >= shares.maxPerHome) {
+    return { kind: 'refuse' };
   }
   let route;
   try {
     route = lookup(label);
   } catch {
-    return { kind: 'reply', payload: REPLY_503 };
+    return { kind: 'reply', payload: REPLY_503, share: { kind: 'untargeted' } };
   }
   switch (route.state) {
     case 'unknown':
-      return { kind: 'reply', payload: REPLY_404 };
+      return { kind: 'reply', payload: REPLY_404, share: { kind: 'untargeted' } };
     case 'starting':
     case 'stopped':
-      return { kind: 'reply', payload: REPLY_503 };
+      return { kind: 'reply', payload: REPLY_503, share: { kind: 'home', name: label } };
     case 'running':
       return {
         kind: 'forward',
         port: WALL_PATHS.has(path) ? route.ports.wall : route.ports.dashboard,
+        share: { kind: 'home', name: label },
       };
   }
 }
@@ -188,7 +224,39 @@ function handleConnection(
   flushMs: number,
   lingerMs: number,
   upstreamHost: string,
+  shares: ShareState,
 ): void {
+  shares.undecided += 1;
+  let bucket: ShareBucket = { kind: 'undecided' };
+  const releaseBucket = () => {
+    if (bucket.kind === 'none') return;
+    if (bucket.kind === 'undecided') {
+      shares.undecided -= 1;
+    } else if (bucket.kind === 'frontDoor') {
+      shares.frontDoor -= 1;
+    } else {
+      const next = (shares.perHome.get(bucket.name) ?? 1) - 1;
+      if (next <= 0) {
+        shares.perHome.delete(bucket.name);
+      } else {
+        shares.perHome.set(bucket.name, next);
+      }
+    }
+    bucket = { kind: 'none' };
+  };
+  const moveBucket = (share: TargetShare) => {
+    if (share.kind === 'untargeted') return;
+    releaseBucket();
+    if (share.kind === 'frontDoor') {
+      shares.frontDoor += 1;
+      bucket = { kind: 'frontDoor' };
+    } else {
+      shares.perHome.set(share.name, (shares.perHome.get(share.name) ?? 0) + 1);
+      bucket = { kind: 'home', name: share.name };
+    }
+  };
+  client.once('close', releaseBucket);
+
   client.setNoDelay(true);
   client.setKeepAlive(true, CLIENT_KEEP_ALIVE_MS);
 
@@ -392,7 +460,17 @@ function handleConnection(
       frontDoorName,
       frontDoorPort,
       lookup,
+      shares,
     );
+    if (resolution.kind === 'refuse') {
+      phase = 'done';
+      clearTimers();
+      chunks.length = 0;
+      releaseBucket();
+      client.destroy();
+      return;
+    }
+    moveBucket(resolution.share);
     if (resolution.kind === 'reply') {
       phase = 'done';
       endClient(resolution.payload);
@@ -506,6 +584,10 @@ function handleConnection(
   client.on('data', onHeadData);
 }
 
+function isValidShareLimit(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 1;
+}
+
 export function createRouter(options: RouterOptions): net.Server {
   const normalizedDomain = normalizeConfiguredName(options.domain);
   const domainSuffix = normalizedDomain.length > 0 ? `.${normalizedDomain}` : '';
@@ -522,12 +604,35 @@ export function createRouter(options: RouterOptions): net.Server {
     throw new Error('Invalid router linger timeout.');
   }
   const maxConnections = options.maxConnections ?? DEFAULT_MAX_CONNECTIONS;
-  if (!Number.isInteger(maxConnections) || maxConnections <= 0) {
+  const maxUndecided = options.maxUndecided ?? DEFAULT_MAX_UNDECIDED;
+  const maxFrontDoor = options.maxFrontDoor ?? DEFAULT_MAX_FRONT_DOOR;
+  const maxPerHome = options.maxPerHome ?? DEFAULT_MAX_PER_HOME;
+  if (
+    !isValidShareLimit(maxConnections) ||
+    !isValidShareLimit(maxUndecided) ||
+    !isValidShareLimit(maxFrontDoor) ||
+    !isValidShareLimit(maxPerHome) ||
+    maxUndecided > maxConnections - maxFrontDoor - maxPerHome
+  ) {
     throw new Error('Invalid router connection limit.');
   }
   const upstreamHost = options.upstreamHost ?? DEFAULT_UPSTREAM_HOST;
+  const shares: ShareState = {
+    undecided: 0,
+    frontDoor: 0,
+    perHome: new Map<string, number>(),
+    maxUndecided,
+    maxFrontDoor,
+    maxPerHome,
+  };
 
   const server = net.createServer({ allowHalfOpen: true }, (client) => {
+    if (client.destroyed) return;
+    if (shares.undecided >= shares.maxUndecided) {
+      client.on('error', () => {});
+      client.destroy();
+      return;
+    }
     handleConnection(
       client,
       domainSuffix,
@@ -539,6 +644,7 @@ export function createRouter(options: RouterOptions): net.Server {
       flushMs,
       lingerMs,
       upstreamHost,
+      shares,
     );
   });
   server.maxConnections = maxConnections;
