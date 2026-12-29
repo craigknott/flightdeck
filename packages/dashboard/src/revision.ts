@@ -1,4 +1,44 @@
-import { isSecretRef } from './types.ts';
+import { isSecretRef, type WallsOrder } from './types.ts';
+
+export interface WallsOrderState {
+  readonly current: WallsOrder | null;
+  readonly seenBoots: readonly string[];
+}
+
+export function emptyWallsOrderState(): WallsOrderState {
+  return { current: null, seenBoots: [] };
+}
+
+export function takeWallsList(
+  current: WallsOrder | null,
+  seenBoots: readonly string[],
+  incoming: WallsOrder,
+): {
+  readonly taken: boolean;
+  readonly current: WallsOrder | null;
+  readonly seenBoots: readonly string[];
+} {
+  if (!incoming.boot || !Number.isInteger(incoming.n) || incoming.n <= 0) {
+    return { taken: false, current, seenBoots };
+  }
+  if (seenBoots.includes(incoming.boot)) {
+    return { taken: false, current, seenBoots };
+  }
+  if (current === null) {
+    return { taken: true, current: incoming, seenBoots };
+  }
+  if (incoming.boot === current.boot) {
+    if (incoming.n <= current.n) {
+      return { taken: false, current, seenBoots };
+    }
+    return { taken: true, current: incoming, seenBoots };
+  }
+  return {
+    taken: true,
+    current: incoming,
+    seenBoots: [...seenBoots, current.boot],
+  };
+}
 
 export function isActiveSession(
   authenticated: boolean,

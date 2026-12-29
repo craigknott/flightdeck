@@ -21,6 +21,7 @@ import type {
   TokenInfo,
   WaitingWalls,
   WallInfo,
+  WallsOrder,
 } from './types.ts';
 
 export class ApiError extends Error {
@@ -241,12 +242,22 @@ export const runPluginAction = (
     body: input,
   });
 
-export const getWalls = (): Promise<{
+export interface WallsResponse {
   readonly walls: readonly WallInfo[];
   readonly firmware: FirmwareStatus;
   readonly pairByNumber: boolean;
   readonly waiting: WaitingWalls;
-}> => request('/api/walls');
+  readonly wallsOrder: WallsOrder;
+}
+
+export interface WallMutationResponse {
+  readonly ok: true;
+  readonly walls: readonly WallInfo[];
+  readonly waiting: WaitingWalls;
+  readonly wallsOrder: WallsOrder;
+}
+
+export const getWalls = (): Promise<WallsResponse> => request('/api/walls');
 
 export const pairWall = (number: string, name: string, again = false): Promise<PairWallResponse> =>
   request('/api/walls/pair', {
@@ -258,7 +269,7 @@ export const approveWall = (
   id: string,
   name: string,
   address?: string | null,
-): Promise<{ readonly ok: true; readonly walls: readonly WallInfo[] }> =>
+): Promise<WallMutationResponse> =>
   request(`/api/walls/${encodeURIComponent(id)}/approve`, {
     method: 'POST',
     body: address === undefined ? { name } : { name, address },
@@ -267,15 +278,13 @@ export const approveWall = (
 export const updateWall = (
   id: string,
   change: Partial<Pick<WallInfo, 'name' | 'update' | 'location'>>,
-): Promise<{ readonly ok: true; readonly walls: readonly WallInfo[] }> =>
+): Promise<WallMutationResponse> =>
   request(`/api/walls/${encodeURIComponent(id)}`, { method: 'PATCH', body: change });
 
-export const dismissWall = (
-  id: string,
-): Promise<{ readonly ok: true; readonly walls: readonly WallInfo[] }> =>
+export const dismissWall = (id: string): Promise<WallMutationResponse> =>
   request(`/api/walls/${encodeURIComponent(id)}/dismiss`, { method: 'POST' });
 
-export const removeWall = (id: string): Promise<{ readonly ok: true; readonly walls: readonly WallInfo[] }> =>
+export const removeWall = (id: string): Promise<WallMutationResponse> =>
   request(`/api/walls/${encodeURIComponent(id)}`, { method: 'DELETE' });
 
 export const listMedia = (): Promise<{ readonly media: readonly MediaInfo[] }> => request('/api/media');
@@ -296,6 +305,21 @@ function readWaitingWalls(value: unknown): WaitingWalls | undefined {
   const obj = value as Record<string, unknown>;
   if (typeof obj['total'] !== 'number' || typeof obj['numbered'] !== 'number') return undefined;
   return { total: obj['total'], numbered: obj['numbered'] };
+}
+
+function readWallsOrder(value: unknown): WallsOrder | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const obj = value as Record<string, unknown>;
+  if (
+    typeof obj['boot'] !== 'string' ||
+    obj['boot'].length === 0 ||
+    typeof obj['n'] !== 'number' ||
+    !Number.isInteger(obj['n']) ||
+    obj['n'] <= 0
+  ) {
+    return undefined;
+  }
+  return { boot: obj['boot'], n: obj['n'] };
 }
 
 export class LiveSocket {
@@ -351,6 +375,7 @@ export class LiveSocket {
           walls: Array.isArray(msg['walls']) ? (msg['walls'] as WallInfo[]) : undefined,
           pairByNumber: typeof msg['pairByNumber'] === 'boolean' ? msg['pairByNumber'] : undefined,
           waiting: readWaitingWalls(msg['waiting']),
+          wallsOrder: readWallsOrder(msg['wallsOrder']),
           panel:
             typeof msg['panel'] === 'object' && msg['panel'] !== null
               ? (msg['panel'] as PanelSize)
@@ -360,10 +385,14 @@ export class LiveSocket {
           version: typeof msg['version'] === 'number' ? msg['version'] : undefined,
         });
       } else if (msg['type'] === 'walls' && Array.isArray(msg['walls'])) {
-        this.handlers.onWalls?.(msg['walls'] as WallInfo[], {
-          pairByNumber: typeof msg['pairByNumber'] === 'boolean' ? msg['pairByNumber'] : undefined,
-          waiting: readWaitingWalls(msg['waiting']),
-        });
+        const wallsOrder = readWallsOrder(msg['wallsOrder']);
+        if (wallsOrder) {
+          this.handlers.onWalls?.(msg['walls'] as WallInfo[], {
+            wallsOrder,
+            pairByNumber: typeof msg['pairByNumber'] === 'boolean' ? msg['pairByNumber'] : undefined,
+            waiting: readWaitingWalls(msg['waiting']),
+          });
+        }
       } else if (
         msg['type'] === 'display' &&
         typeof msg['epoch'] === 'string' &&

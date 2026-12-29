@@ -69,6 +69,18 @@ export interface WaitingWalls {
   readonly numbered: number;
 }
 
+export interface WallsOrder {
+  readonly boot: string;
+  readonly n: number;
+}
+
+export interface WallsUpdate {
+  readonly walls: readonly WallInfo[];
+  readonly wallsOrder: WallsOrder;
+  readonly waiting?: WaitingWalls | undefined;
+  readonly pairByNumber?: boolean | undefined;
+}
+
 export interface WallInfo {
   readonly id: string;
   readonly name: string | null;
@@ -103,7 +115,14 @@ export interface WallInfo {
 }
 
 export type PairWallResponse =
-  | { readonly ok: true; readonly state: 'sent'; readonly id: string; readonly walls: readonly WallInfo[] }
+  | {
+      readonly ok: true;
+      readonly state: 'sent';
+      readonly id: string;
+      readonly walls: readonly WallInfo[];
+      readonly waiting: WaitingWalls;
+      readonly wallsOrder: WallsOrder;
+    }
   | { readonly ok: false; readonly state: 'confirm'; readonly id: string; readonly name: string };
 
 export interface LogEntry {
@@ -259,6 +278,7 @@ export interface StateResponse extends EngineState {
   readonly walls: readonly WallInfo[];
   readonly pairByNumber: boolean;
   readonly waiting: WaitingWalls;
+  readonly wallsOrder: WallsOrder;
 }
 
 export type Condition =
@@ -365,6 +385,7 @@ export interface LiveHandlers {
       readonly walls?: readonly WallInfo[];
       readonly pairByNumber?: boolean;
       readonly waiting?: WaitingWalls;
+      readonly wallsOrder?: WallsOrder;
       readonly panel?: PanelSize;
       readonly revision?: string;
       readonly epoch?: string;
@@ -373,7 +394,8 @@ export interface LiveHandlers {
   ) => void;
   readonly onWalls?: (
     walls: readonly WallInfo[],
-    extra?: {
+    extra: {
+      readonly wallsOrder: WallsOrder;
       readonly pairByNumber?: boolean;
       readonly waiting?: WaitingWalls;
     },

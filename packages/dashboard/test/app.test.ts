@@ -1,10 +1,13 @@
 import { createElement } from 'react';
+import type { flushSync as FlushSync } from 'react-dom';
 import type { createRoot, Root } from 'react-dom/client';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { App } from '../src/App.tsx';
-import type { ApiError } from '../src/api.ts';
+import type { ApiError, WallMutationResponse, WallsResponse } from '../src/api.ts';
+import { takeWallsList } from '../src/revision.ts';
 import type {
   AuthStatus,
+  Coordinates,
   EngineState,
   FirmwareStatus,
   LiveHandlers,
@@ -16,6 +19,8 @@ import type {
   StateResponse,
   WaitingWalls,
   WallInfo,
+  WallsOrder,
+  WallsUpdate,
 } from '../src/types.ts';
 import type { LiveViewProps } from '../src/views/LiveView.tsx';
 import type { PlaylistViewProps } from '../src/views/PlaylistView.tsx';
@@ -47,23 +52,22 @@ const state = vi.hoisted(() => ({
     }>
   >(),
   getPlugins: vi.fn<() => Promise<{ readonly revision?: string; readonly plugins: readonly PluginInfo[] }>>(),
-  getWalls: vi.fn<
-    () => Promise<{
-      readonly walls: readonly WallInfo[];
-      readonly firmware: FirmwareStatus;
-      readonly pairByNumber: boolean;
-      readonly waiting: WaitingWalls;
-    }>
-  >(),
+  getWalls: vi.fn<() => Promise<WallsResponse>>(),
   pairWall: vi.fn<(number: string, name: string, again?: boolean) => Promise<PairWallResponse>>(),
-  approveWall:
-    vi.fn<
-      (
-        id: string,
-        name: string,
-        address?: string | null,
-      ) => Promise<{ readonly ok: true; readonly walls: readonly WallInfo[] }>
-    >(),
+  approveWall: vi.fn<(id: string, name: string, address?: string | null) => Promise<WallMutationResponse>>(),
+  updateWall: vi.fn<
+    (
+      id: string,
+      change: {
+        readonly name?: string;
+        readonly update?: string | null;
+        readonly location?: Coordinates | null;
+      },
+    ) => Promise<WallMutationResponse>
+  >(),
+  dismissWall: vi.fn<(id: string) => Promise<WallMutationResponse>>(),
+  removeWall: vi.fn<(id: string) => Promise<WallMutationResponse>>(),
+  signOut: vi.fn<() => Promise<{ readonly ok: true }>>(),
   listMedia: vi.fn<() => Promise<{ readonly media: readonly MediaInfo[] }>>(),
 }));
 
@@ -116,14 +120,21 @@ vi.mock('../src/api.ts', () => {
     getWalls: () => state.getWalls(),
     pairWall: (number: string, name: string, again?: boolean) => state.pairWall(number, name, again),
     approveWall: (id: string, name: string, address?: string | null) => state.approveWall(id, name, address),
-    dismissWall: vi.fn(),
-    removeWall: vi.fn(),
-    updateWall: vi.fn(),
+    dismissWall: (id: string) => state.dismissWall(id),
+    removeWall: (id: string) => state.removeWall(id),
+    updateWall: (
+      id: string,
+      change: {
+        readonly name?: string;
+        readonly update?: string | null;
+        readonly location?: Coordinates | null;
+      },
+    ) => state.updateWall(id, change),
     listMedia: () => state.listMedia(),
     patchSettings: vi.fn(),
     setupAccount: vi.fn(),
     signIn: vi.fn(),
-    signOut: vi.fn(async () => ({ ok: true as const })),
+    signOut: () => state.signOut(),
     uploadMedia: vi.fn(),
   };
 });
@@ -413,6 +424,22 @@ function makeWall(id: string, name: string): WallInfo {
 }
 
 const noWaiting: WaitingWalls = { total: 0, numbered: 0 };
+let mockOrderSeq = 0;
+
+function nextOrder(boot = 'boot-1'): WallsOrder {
+  mockOrderSeq += 1;
+  return { boot, n: mockOrderSeq };
+}
+
+function createRng(seed: number): () => number {
+  let x = seed >>> 0 || 1;
+  return () => {
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    return x >>> 0;
+  };
+}
 
 function makeSettings(): Settings {
   return {
@@ -502,6 +529,7 @@ let nextImmediateId = 1;
 const scheduled = new Map<number, () => void>();
 let fakeDocument: FakeDocument;
 let createRootFn: typeof createRoot;
+let flushSyncFn: typeof FlushSync;
 let appComponent: typeof App;
 let apiErrorCtor: typeof ApiError;
 
@@ -534,6 +562,74 @@ async function flushAll(): Promise<void> {
 function installGlobal(key: (typeof patchedGlobalKeys)[number], value: unknown): void {
   Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
 }
+
+describe('takeWallsList', () => {
+  const cases: readonly {
+    readonly name: string;
+    readonly current: WallsOrder | null;
+    readonly seenBoots: readonly string[];
+    readonly incoming: WallsOrder;
+    readonly expected: {
+      readonly taken: boolean;
+      readonly current: WallsOrder | null;
+      readonly seenBoots: readonly string[];
+    };
+  }[] = [
+    {
+      name: 'none yet',
+      current: null,
+      seenBoots: [],
+      incoming: { boot: 'boot-a', n: 1 },
+      expected: { taken: true, current: { boot: 'boot-a', n: 1 }, seenBoots: [] },
+    },
+    {
+      name: 'same boot larger',
+      current: { boot: 'boot-a', n: 3 },
+      seenBoots: [],
+      incoming: { boot: 'boot-a', n: 5 },
+      expected: { taken: true, current: { boot: 'boot-a', n: 5 }, seenBoots: [] },
+    },
+    {
+      name: 'same boot equal',
+      current: { boot: 'boot-a', n: 5 },
+      seenBoots: [],
+      incoming: { boot: 'boot-a', n: 5 },
+      expected: { taken: false, current: { boot: 'boot-a', n: 5 }, seenBoots: [] },
+    },
+    {
+      name: 'same boot smaller',
+      current: { boot: 'boot-a', n: 5 },
+      seenBoots: [],
+      incoming: { boot: 'boot-a', n: 4 },
+      expected: { taken: false, current: { boot: 'boot-a', n: 5 }, seenBoots: [] },
+    },
+    {
+      name: 'new boot',
+      current: { boot: 'boot-a', n: 5 },
+      seenBoots: [],
+      incoming: { boot: 'boot-b', n: 1 },
+      expected: { taken: true, current: { boot: 'boot-b', n: 1 }, seenBoots: ['boot-a'] },
+    },
+    {
+      name: 'old boot again',
+      current: { boot: 'boot-b', n: 1 },
+      seenBoots: ['boot-a'],
+      incoming: { boot: 'boot-a', n: 99 },
+      expected: { taken: false, current: { boot: 'boot-b', n: 1 }, seenBoots: ['boot-a'] },
+    },
+    {
+      name: 'third boot',
+      current: { boot: 'boot-b', n: 4 },
+      seenBoots: ['boot-a'],
+      incoming: { boot: 'boot-c', n: 1 },
+      expected: { taken: true, current: { boot: 'boot-c', n: 1 }, seenBoots: ['boot-a', 'boot-b'] },
+    },
+  ];
+
+  it.each(cases)('decides $name correctly', ({ current, seenBoots, incoming, expected }) => {
+    expect(takeWallsList(current, seenBoots, incoming)).toEqual(expected);
+  });
+});
 
 describe('App session isolation and full-load failure guards', () => {
   let root: Root | null = null;
@@ -568,9 +664,11 @@ describe('App session isolation and full-load failure guards', () => {
     };
 
     const apiModule = await import('../src/api.ts');
+    const reactDom = await import('react-dom');
     const reactDomClient = await import('react-dom/client');
     const appModule = await import('../src/App.tsx');
     apiErrorCtor = apiModule.ApiError;
+    flushSyncFn = reactDom.flushSync;
     createRootFn = reactDomClient.createRoot;
     appComponent = appModule.App;
   });
@@ -592,9 +690,15 @@ describe('App session isolation and full-load failure guards', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockOrderSeq = 0;
     state.getWalls.mockReset();
     state.pairWall.mockReset();
     state.approveWall.mockReset();
+    state.updateWall.mockReset();
+    state.dismissWall.mockReset();
+    state.removeWall.mockReset();
+    state.signOut.mockReset();
+    state.signOut.mockImplementation(async () => ({ ok: true as const }));
     state.sockets.length = 0;
     state.liveProps = null;
     state.playlistProps = null;
@@ -613,6 +717,7 @@ describe('App session isolation and full-load failure guards', () => {
       walls: [],
       pairByNumber: false,
       waiting: noWaiting,
+      wallsOrder: nextOrder(),
     }));
     state.getLogs.mockImplementation(async () => ({ logs: [] }));
     state.getSettings.mockImplementation(async () => ({
@@ -628,6 +733,7 @@ describe('App session isolation and full-load failure guards', () => {
       firmware,
       pairByNumber: false,
       waiting: noWaiting,
+      wallsOrder: nextOrder(),
     }));
     state.listMedia.mockImplementation(async () => ({ media: [] }));
 
@@ -669,6 +775,7 @@ describe('App session isolation and full-load failure guards', () => {
       firmware,
       pairByNumber: false,
       waiting: noWaiting,
+      wallsOrder: nextOrder(),
     }));
     state.getAuthStatus.mockResolvedValueOnce({
       setupRequired: false,
@@ -758,7 +865,10 @@ describe('App session isolation and full-load failure guards', () => {
     expect(state.getWalls.mock.calls.length).toBeGreaterThan(wallsCallsBeforeE3);
     expect(state.wallsProps?.walls.map((wall) => wall.name)).toEqual(['E3 Wall']);
 
-    e2OnWallsChanged([makeWall('w2', 'Stale E2 Wall')]);
+    e2OnWallsChanged({
+      walls: [makeWall('w2', 'Stale E2 Wall')],
+      wallsOrder: nextOrder(),
+    });
     e2OnError('Stale E2 error');
     await flushAll();
 
@@ -789,12 +899,7 @@ describe('App session isolation and full-load failure guards', () => {
     const reloadButton = findButtonByText(container, 'Reload latest');
 
     let rejectFirstWalls!: (reason: unknown) => void;
-    const firstWallsPromise = new Promise<{
-      readonly walls: readonly WallInfo[];
-      readonly firmware: FirmwareStatus;
-      readonly pairByNumber: boolean;
-      readonly waiting: WaitingWalls;
-    }>((_resolve, reject) => {
+    const firstWallsPromise = new Promise<WallsResponse>((_resolve, reject) => {
       rejectFirstWalls = reject;
     });
 
@@ -804,6 +909,7 @@ describe('App session isolation and full-load failure guards', () => {
       firmware,
       pairByNumber: false,
       waiting: noWaiting,
+      wallsOrder: nextOrder(),
     }));
 
     reloadButton.click();
@@ -856,18 +962,8 @@ describe('App session isolation and full-load failure guards', () => {
 
     await triggerConflict('Conflict A');
 
-    let resolveOrderAFirst!: (res: {
-      readonly walls: readonly WallInfo[];
-      readonly firmware: FirmwareStatus;
-      readonly pairByNumber: boolean;
-      readonly waiting: WaitingWalls;
-    }) => void;
-    const orderAFirst = new Promise<{
-      readonly walls: readonly WallInfo[];
-      readonly firmware: FirmwareStatus;
-      readonly pairByNumber: boolean;
-      readonly waiting: WaitingWalls;
-    }>((resolve) => {
+    let resolveOrderAFirst!: (res: WallsResponse) => void;
+    const orderAFirst = new Promise<WallsResponse>((resolve) => {
       resolveOrderAFirst = resolve;
     });
 
@@ -886,6 +982,7 @@ describe('App session isolation and full-load failure guards', () => {
       firmware,
       pairByNumber: false,
       waiting: noWaiting,
+      wallsOrder: nextOrder(),
     });
     await flushAll();
 
@@ -895,12 +992,7 @@ describe('App session isolation and full-load failure guards', () => {
     await triggerConflict('Conflict B');
 
     let rejectOrderBFirst!: (reason: unknown) => void;
-    const orderBFirst = new Promise<{
-      readonly walls: readonly WallInfo[];
-      readonly firmware: FirmwareStatus;
-      readonly pairByNumber: boolean;
-      readonly waiting: WaitingWalls;
-    }>((_resolve, reject) => {
+    const orderBFirst = new Promise<WallsResponse>((_resolve, reject) => {
       rejectOrderBFirst = reject;
     });
 
@@ -925,18 +1017,8 @@ describe('App session isolation and full-load failure guards', () => {
 
     await triggerConflict('Conflict C');
 
-    let resolveHeldReload!: (res: {
-      readonly walls: readonly WallInfo[];
-      readonly firmware: FirmwareStatus;
-      readonly pairByNumber: boolean;
-      readonly waiting: WaitingWalls;
-    }) => void;
-    const heldReload = new Promise<{
-      readonly walls: readonly WallInfo[];
-      readonly firmware: FirmwareStatus;
-      readonly pairByNumber: boolean;
-      readonly waiting: WaitingWalls;
-    }>((resolve) => {
+    let resolveHeldReload!: (res: WallsResponse) => void;
+    const heldReload = new Promise<WallsResponse>((resolve) => {
       resolveHeldReload = resolve;
     });
 
@@ -946,6 +1028,7 @@ describe('App session isolation and full-load failure guards', () => {
       firmware,
       pairByNumber: false,
       waiting: noWaiting,
+      wallsOrder: nextOrder(),
     }));
 
     findButtonByText(container, 'Reload latest').click();
@@ -961,6 +1044,7 @@ describe('App session isolation and full-load failure guards', () => {
       firmware,
       pairByNumber: false,
       waiting: noWaiting,
+      wallsOrder: nextOrder(),
     });
     await flushAll();
 
@@ -1010,18 +1094,8 @@ describe('App session isolation and full-load failure guards', () => {
     await flushAll();
     expect(findAlerts(container)).toHaveLength(1);
 
-    let resolveAttempt0Walls!: (res: {
-      readonly walls: readonly WallInfo[];
-      readonly firmware: FirmwareStatus;
-      readonly pairByNumber: boolean;
-      readonly waiting: WaitingWalls;
-    }) => void;
-    const attempt0Walls = new Promise<{
-      readonly walls: readonly WallInfo[];
-      readonly firmware: FirmwareStatus;
-      readonly pairByNumber: boolean;
-      readonly waiting: WaitingWalls;
-    }>((resolve) => {
+    let resolveAttempt0Walls!: (res: WallsResponse) => void;
+    const attempt0Walls = new Promise<WallsResponse>((resolve) => {
       resolveAttempt0Walls = resolve;
     });
 
@@ -1031,6 +1105,7 @@ describe('App session isolation and full-load failure guards', () => {
       firmware,
       pairByNumber: false,
       waiting: noWaiting,
+      wallsOrder: nextOrder(),
     }));
 
     findButtonByText(container, 'Reload latest').click();
@@ -1052,6 +1127,7 @@ describe('App session isolation and full-load failure guards', () => {
       firmware,
       pairByNumber: false,
       waiting: noWaiting,
+      wallsOrder: nextOrder(),
     });
     await flushAll();
 
@@ -1081,6 +1157,7 @@ describe('App session isolation and full-load failure guards', () => {
         firmware,
         pairByNumber: false,
         waiting: noWaiting,
+        wallsOrder: nextOrder(),
       };
     };
 
@@ -1099,18 +1176,8 @@ describe('App session isolation and full-load failure guards', () => {
       'Could not reload latest settings while updates were in flight. Try again.',
     );
 
-    let resolveCancelledReload!: (res: {
-      readonly walls: readonly WallInfo[];
-      readonly firmware: FirmwareStatus;
-      readonly pairByNumber: boolean;
-      readonly waiting: WaitingWalls;
-    }) => void;
-    const cancelledReloadWalls = new Promise<{
-      readonly walls: readonly WallInfo[];
-      readonly firmware: FirmwareStatus;
-      readonly pairByNumber: boolean;
-      readonly waiting: WaitingWalls;
-    }>((resolve) => {
+    let resolveCancelledReload!: (res: WallsResponse) => void;
+    const cancelledReloadWalls = new Promise<WallsResponse>((resolve) => {
       resolveCancelledReload = resolve;
     });
 
@@ -1120,6 +1187,7 @@ describe('App session isolation and full-load failure guards', () => {
       firmware,
       pairByNumber: false,
       waiting: noWaiting,
+      wallsOrder: nextOrder(),
     }));
 
     const reloadBtnC = findButtonByText(container, 'Reload latest');
@@ -1149,6 +1217,7 @@ describe('App session isolation and full-load failure guards', () => {
       firmware,
       pairByNumber: false,
       waiting: noWaiting,
+      wallsOrder: nextOrder(),
     });
     await flushAll();
 
@@ -1196,18 +1265,8 @@ describe('App session isolation and full-load failure guards', () => {
     await flushAll();
     expect(findAlerts(container)).toHaveLength(1);
 
-    let resolveE1Reload!: (res: {
-      readonly walls: readonly WallInfo[];
-      readonly firmware: FirmwareStatus;
-      readonly pairByNumber: boolean;
-      readonly waiting: WaitingWalls;
-    }) => void;
-    const e1ReloadWalls = new Promise<{
-      readonly walls: readonly WallInfo[];
-      readonly firmware: FirmwareStatus;
-      readonly pairByNumber: boolean;
-      readonly waiting: WaitingWalls;
-    }>((resolve) => {
+    let resolveE1Reload!: (res: WallsResponse) => void;
+    const e1ReloadWalls = new Promise<WallsResponse>((resolve) => {
       resolveE1Reload = resolve;
     });
 
@@ -1251,6 +1310,7 @@ describe('App session isolation and full-load failure guards', () => {
       firmware,
       pairByNumber: false,
       waiting: noWaiting,
+      wallsOrder: nextOrder(),
     });
     await flushAll();
 
@@ -1262,18 +1322,8 @@ describe('App session isolation and full-load failure guards', () => {
     await flushAll();
     expect(findAlerts(container)).toHaveLength(1);
 
-    let resolveUnmountReload!: (res: {
-      readonly walls: readonly WallInfo[];
-      readonly firmware: FirmwareStatus;
-      readonly pairByNumber: boolean;
-      readonly waiting: WaitingWalls;
-    }) => void;
-    const unmountReloadWalls = new Promise<{
-      readonly walls: readonly WallInfo[];
-      readonly firmware: FirmwareStatus;
-      readonly pairByNumber: boolean;
-      readonly waiting: WaitingWalls;
-    }>((resolve) => {
+    let resolveUnmountReload!: (res: WallsResponse) => void;
+    const unmountReloadWalls = new Promise<WallsResponse>((resolve) => {
       resolveUnmountReload = resolve;
     });
 
@@ -1302,6 +1352,7 @@ describe('App session isolation and full-load failure guards', () => {
       firmware,
       pairByNumber: false,
       waiting: noWaiting,
+      wallsOrder: nextOrder(),
     });
     await flushAll();
 
@@ -1321,12 +1372,14 @@ describe('App session isolation and full-load failure guards', () => {
       walls: [],
       pairByNumber: true,
       waiting: { total: 1, numbered: 1 },
+      wallsOrder: { boot: 'boot-pair', n: 1 },
     }));
     state.getWalls.mockImplementation(async () => ({
       walls: [],
       firmware,
       pairByNumber: true,
       waiting: { total: 1, numbered: 1 },
+      wallsOrder: { boot: 'boot-pair', n: 2 },
     }));
     state.getAuthStatus.mockResolvedValueOnce({
       setupRequired: false,
@@ -1348,6 +1401,7 @@ describe('App session isolation and full-load failure guards', () => {
 
     findButtonByText(container, 'Walls').click();
     await flushAll();
+    const getWallsCallsBeforePair = state.getWalls.mock.calls.length;
 
     const inputs = findElements(container, (el) => el.tagName === 'INPUT');
     const numberInput = inputs[0];
@@ -1378,6 +1432,7 @@ describe('App session isolation and full-load failure guards', () => {
       pairing: null,
     };
     socket.handlers.onWalls?.([pairedWall], {
+      wallsOrder: { boot: 'boot-pair', n: 5 },
       pairByNumber: true,
       waiting: noWaiting,
     });
@@ -1386,35 +1441,6 @@ describe('App session isolation and full-load failure guards', () => {
     expect(findElements(container, (el) => el.getAttribute('data-wall-pairing') === 'paired')).toHaveLength(
       1,
     );
-
-    let postPairRefresh: Promise<{
-      readonly walls: readonly WallInfo[];
-      readonly firmware: FirmwareStatus;
-      readonly pairByNumber: boolean;
-      readonly waiting: WaitingWalls;
-    }> | null = null;
-    let resolvePostPairRefresh: (res: {
-      readonly walls: readonly WallInfo[];
-      readonly firmware: FirmwareStatus;
-      readonly pairByNumber: boolean;
-      readonly waiting: WaitingWalls;
-    }) => void = () => undefined;
-    postPairRefresh = new Promise((resolve) => {
-      resolvePostPairRefresh = resolve;
-    });
-    state.getWalls.mockImplementation(() => {
-      const pending = postPairRefresh;
-      if (pending) {
-        postPairRefresh = null;
-        return pending;
-      }
-      return Promise.resolve({
-        walls: [pairedWall],
-        firmware,
-        pairByNumber: true,
-        waiting: noWaiting,
-      });
-    });
 
     const staleWaitingWall: WallInfo = {
       ...pairedWall,
@@ -1427,21 +1453,8 @@ describe('App session isolation and full-load failure guards', () => {
       state: 'sent',
       id: 'ab12cd',
       walls: [staleWaitingWall],
-    });
-    await flushAll();
-
-    expect(findElements(container, (el) => el.getAttribute('data-wall-pairing') === 'paired')).toHaveLength(
-      1,
-    );
-    expect(findElements(container, (el) => el.getAttribute('data-wall-pairing') === 'waiting')).toHaveLength(
-      0,
-    );
-
-    resolvePostPairRefresh({
-      walls: [pairedWall],
-      firmware,
-      pairByNumber: true,
       waiting: noWaiting,
+      wallsOrder: { boot: 'boot-pair', n: 4 },
     });
     await flushAll();
 
@@ -1451,6 +1464,7 @@ describe('App session isolation and full-load failure guards', () => {
     expect(findElements(container, (el) => el.getAttribute('data-wall-pairing') === 'waiting')).toHaveLength(
       0,
     );
+    expect(state.getWalls).toHaveBeenCalledTimes(getWallsCallsBeforePair);
   });
 
   it('uses neutral confirmation wording without saying paired when an unsigned entry is paired again', async () => {
@@ -1472,12 +1486,14 @@ describe('App session isolation and full-load failure guards', () => {
       walls: [waitingWall],
       pairByNumber: true,
       waiting: { total: 1, numbered: 1 },
+      wallsOrder: nextOrder(),
     }));
     state.getWalls.mockImplementation(async () => ({
       walls: [waitingWall],
       firmware,
       pairByNumber: true,
       waiting: { total: 1, numbered: 1 },
+      wallsOrder: nextOrder(),
     }));
     state.getAuthStatus.mockResolvedValueOnce({
       setupRequired: false,
@@ -1535,12 +1551,14 @@ describe('App session isolation and full-load failure guards', () => {
       walls: [],
       pairByNumber: true,
       waiting: { total: 1, numbered: 1 },
+      wallsOrder: nextOrder(),
     }));
     state.getWalls.mockImplementation(async () => ({
       walls: [],
       firmware,
       pairByNumber: true,
       waiting: { total: 1, numbered: 1 },
+      wallsOrder: nextOrder(),
     }));
     state.getAuthStatus.mockResolvedValueOnce({
       setupRequired: false,
@@ -1553,12 +1571,16 @@ describe('App session isolation and full-load failure guards', () => {
       state: 'sent',
       id: 'ab12cd',
       walls: [{ ...makeWall('ab12cd', 'Office Wall'), connected: false, secured: false, pairing: 'waiting' }],
+      waiting: noWaiting,
+      wallsOrder: nextOrder(),
     });
     state.pairWall.mockResolvedValueOnce({
       ok: true,
       state: 'sent',
       id: 'ab12cd',
       walls: [{ ...makeWall('ab12cd', 'Office Wall'), connected: false, secured: false, pairing: 'waiting' }],
+      waiting: noWaiting,
+      wallsOrder: nextOrder(),
     });
 
     root.render(createElement(appComponent));
@@ -1609,7 +1631,132 @@ describe('App session isolation and full-load failure guards', () => {
     expect(state.pairWall).toHaveBeenLastCalledWith(maxPadded, 'Office Wall', false);
   });
 
-  it('refreshes walls once after a mutation answer is dropped by an intervening refresh', async () => {
+  it('shows the list with the largest order handed over so far across 50 seeded shuffles of 200 lists with a restart and duplicates', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const firmware: FirmwareStatus = { available: null, error: null };
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [],
+      pairByNumber: true,
+      waiting: noWaiting,
+      wallsOrder: { boot: 'boot-pre', n: 1 },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [],
+      firmware,
+      pairByNumber: true,
+      waiting: noWaiting,
+      wallsOrder: { boot: 'boot-pre', n: 1 },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-seed-0',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(container, 'Walls').click();
+    await flushAll();
+
+    for (let seed = 1; seed <= 50; seed += 1) {
+      const rng = createRng(seed * 7919);
+      const bootOne = `boot-${seed}-a`;
+      const bootTwo = `boot-${seed}-b`;
+
+      state.getAuthStatus.mockResolvedValueOnce({
+        setupRequired: false,
+        authenticated: true,
+        role: 'owner',
+        sessionId: `sess-seed-${seed}`,
+      });
+      state.sockets.at(-1)?.handlers.onRevoked?.();
+      await flushAll();
+
+      const history: WallsUpdate[] = [];
+      let n = 0;
+      for (let i = 0; i < 200; i += 1) {
+        if (i === 100) n = 0;
+        n += 1 + (rng() % 3);
+        const boot = i < 100 ? bootOne : bootTwo;
+        history.push({
+          walls: [makeWall(`w-${i}`, `Wall-${seed}-${i}`)],
+          wallsOrder: { boot, n },
+          waiting: { total: i % 5, numbered: i % 3 },
+          pairByNumber: true,
+        });
+      }
+
+      const preItems = history.slice(0, 100);
+      for (let d = 0; d < 20; d += 1) {
+        preItems.push(history[rng() % 100]!);
+      }
+      for (let i = preItems.length - 1; i > 0; i -= 1) {
+        const j = rng() % (i + 1);
+        const tmp = preItems[i]!;
+        preItems[i] = preItems[j]!;
+        preItems[j] = tmp;
+      }
+
+      const splitAt = 1 + (rng() % 50);
+      const beforeRestart = preItems.slice(0, splitAt);
+      const afterRestart = [...preItems.slice(splitAt), ...history.slice(100)];
+      for (let d = 0; d < 30; d += 1) {
+        afterRestart.push(history[rng() % 200]!);
+      }
+      for (let i = afterRestart.length - 1; i > 0; i -= 1) {
+        const j = rng() % (i + 1);
+        const tmp = afterRestart[i]!;
+        afterRestart[i] = afterRestart[j]!;
+        afterRestart[j] = tmp;
+      }
+
+      const deliveries = [...beforeRestart, ...afterRestart];
+      const handOver = state.wallsProps?.onWallsChanged;
+      const socket = state.sockets.at(-1);
+      if (!handOver || !socket) throw new Error('Expected WallsView callback and active socket');
+
+      let bestBootOne: WallsUpdate | null = null;
+      let bestBootTwo: WallsUpdate | null = null;
+
+      for (let step = 0; step < deliveries.length; step += 1) {
+        const item = deliveries[step]!;
+        if (item.wallsOrder.boot === bootOne) {
+          if (bestBootOne === null || item.wallsOrder.n > bestBootOne.wallsOrder.n) {
+            bestBootOne = item;
+          }
+        } else if (bestBootTwo === null || item.wallsOrder.n > bestBootTwo.wallsOrder.n) {
+          bestBootTwo = item;
+        }
+
+        flushSyncFn(() => {
+          if (step % 4 === 1) {
+            socket.handlers.onWalls?.(item.walls, {
+              wallsOrder: item.wallsOrder,
+              waiting: item.waiting,
+              pairByNumber: item.pairByNumber,
+            });
+          } else {
+            handOver(item);
+          }
+        });
+
+        const expected = bestBootTwo ?? bestBootOne;
+        if (!expected) throw new Error('Expected at least one handed-over wall list');
+        expect(state.wallsProps?.walls).toEqual(expected.walls);
+        expect(state.wallsProps?.waiting).toEqual(expected.waiting);
+        expect(container.textContent).toContain(expected.walls[0]!.name!);
+      }
+      await flushAll();
+    }
+  });
+
+  it('keeps a wall mutation list with a larger number when a refresh with a smaller number arrives afterwards', async () => {
     if (!root || !container) throw new Error('Test root not initialized');
     state.realWallsView = true;
     const firmware: FirmwareStatus = { available: null, error: null };
@@ -1620,44 +1767,125 @@ describe('App session isolation and full-load failure guards', () => {
       pairing: 'waiting',
     };
 
-    let serverWalls: readonly WallInfo[] = [];
-    let serverWaiting: WaitingWalls = { total: 1, numbered: 1 };
-    let nextGetWalls:
-      | (() => Promise<{
-          readonly walls: readonly WallInfo[];
-          readonly firmware: FirmwareStatus;
-          readonly pairByNumber: boolean;
-          readonly waiting: WaitingWalls;
-        }>)
-      | null = null;
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [],
+      pairByNumber: true,
+      waiting: { total: 1, numbered: 1 },
+      wallsOrder: { boot: 'boot-m', n: 1 },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [],
+      firmware,
+      pairByNumber: true,
+      waiting: { total: 1, numbered: 1 },
+      wallsOrder: { boot: 'boot-m', n: 2 },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-refresh-after',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(container, 'Walls').click();
+    await flushAll();
+    expect(state.getWalls).toHaveBeenCalledTimes(2);
+
+    let resolveRefresh!: (res: WallsResponse) => void;
+    state.getWalls.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRefresh = resolve;
+        }),
+    );
+
+    findButtonByText(container, 'Refresh').click();
+    await flushMicrotasks();
+    expect(state.getWalls).toHaveBeenCalledTimes(3);
+
+    state.pairWall.mockResolvedValueOnce({
+      ok: true,
+      state: 'sent',
+      id: 'ab12cd',
+      walls: [waitingEntry],
+      waiting: noWaiting,
+      wallsOrder: { boot: 'boot-m', n: 4 },
+    });
+
+    const inputs = findElements(container, (el) => el.tagName === 'INPUT');
+    const numberInput = inputs[0];
+    const nameInput = inputs[1];
+    if (!numberInput || !nameInput) throw new Error('Expected pairing inputs');
+    const setInput = (el: FakeElement, next: string) => {
+      Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    };
+    setInput(numberInput, '483 291');
+    setInput(nameInput, 'Office Wall');
+    await flushAll();
+
+    const form = findElements(container, (el) => el.tagName === 'FORM')[0];
+    if (!form) throw new Error('Expected pair form');
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushAll();
+
+    expect(findElements(container, (el) => el.getAttribute('data-wall-id') === 'ab12cd')).toHaveLength(1);
+    expect(container.textContent).toContain('No walls waiting to pair.');
+
+    resolveRefresh({
+      walls: [],
+      firmware,
+      pairByNumber: true,
+      waiting: { total: 1, numbered: 1 },
+      wallsOrder: { boot: 'boot-m', n: 3 },
+    });
+    await flushAll();
+
+    expect(findElements(container, (el) => el.getAttribute('data-wall-id') === 'ab12cd')).toHaveLength(1);
+    expect(container.textContent).toContain('Office Wall');
+    expect(container.textContent).toContain('No walls waiting to pair.');
+    expect(state.getWalls).toHaveBeenCalledTimes(3);
+  });
+
+  it('shows a wall mutation list with a larger number when a refresh with a smaller number arrived first', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    state.realWallsView = true;
+    const firmware: FirmwareStatus = { available: null, error: null };
+    const waitingEntry: WallInfo = {
+      ...makeWall('ab12cd', 'Office Wall'),
+      connected: false,
+      secured: false,
+      pairing: 'waiting',
+    };
 
     state.getState.mockImplementation(async () => ({
       ...makeEngineState(),
       revision: 'r0',
       panel: { width: 128, height: 64 },
       firmware,
-      walls: serverWalls,
+      walls: [],
       pairByNumber: true,
-      waiting: serverWaiting,
+      waiting: { total: 1, numbered: 1 },
+      wallsOrder: { boot: 'boot-r', n: 1 },
     }));
-    state.getWalls.mockImplementation(() => {
-      if (nextGetWalls) {
-        const handler = nextGetWalls;
-        nextGetWalls = null;
-        return handler();
-      }
-      return Promise.resolve({
-        walls: serverWalls,
-        firmware,
-        pairByNumber: true,
-        waiting: serverWaiting,
-      });
-    });
+    state.getWalls.mockImplementation(async () => ({
+      walls: [],
+      firmware,
+      pairByNumber: true,
+      waiting: { total: 1, numbered: 1 },
+      wallsOrder: { boot: 'boot-r', n: 2 },
+    }));
     state.getAuthStatus.mockResolvedValueOnce({
       setupRequired: false,
       authenticated: true,
       role: 'owner',
-      sessionId: 'sess-refresh-between',
+      sessionId: 'sess-refresh-first',
     });
 
     let resolvePair!: (res: PairWallResponse) => void;
@@ -1695,65 +1923,35 @@ describe('App session isolation and full-load failure guards', () => {
     await flushAll();
     expect(state.pairWall).toHaveBeenCalledTimes(1);
 
-    let resolveMidRefresh!: (res: {
-      readonly walls: readonly WallInfo[];
-      readonly firmware: FirmwareStatus;
-      readonly pairByNumber: boolean;
-      readonly waiting: WaitingWalls;
-    }) => void;
-    nextGetWalls = () =>
-      new Promise((resolve) => {
-        resolveMidRefresh = resolve;
-      });
-
-    findButtonByText(container, 'Refresh').click();
-    await flushMicrotasks();
-    expect(state.getWalls).toHaveBeenCalledTimes(3);
-
-    resolveMidRefresh({
+    state.getWalls.mockResolvedValueOnce({
       walls: [],
       firmware,
       pairByNumber: true,
       waiting: { total: 1, numbered: 1 },
+      wallsOrder: { boot: 'boot-r', n: 3 },
     });
-    await flushAll();
 
-    serverWalls = [waitingEntry];
-    serverWaiting = noWaiting;
-    let resolvePostRefresh: (res: {
-      readonly walls: readonly WallInfo[];
-      readonly firmware: FirmwareStatus;
-      readonly pairByNumber: boolean;
-      readonly waiting: WaitingWalls;
-    }) => void = () => undefined;
-    nextGetWalls = () =>
-      new Promise((resolve) => {
-        resolvePostRefresh = resolve;
-      });
+    findButtonByText(container, 'Refresh').click();
+    await flushAll();
+    expect(state.getWalls).toHaveBeenCalledTimes(3);
 
     resolvePair({
       ok: true,
       state: 'sent',
       id: 'ab12cd',
       walls: [waitingEntry],
-    });
-    await flushAll();
-
-    resolvePostRefresh({
-      walls: serverWalls,
-      firmware,
-      pairByNumber: true,
-      waiting: serverWaiting,
+      waiting: noWaiting,
+      wallsOrder: { boot: 'boot-r', n: 4 },
     });
     await flushAll();
 
     expect(findElements(container, (el) => el.getAttribute('data-wall-id') === 'ab12cd')).toHaveLength(1);
     expect(container.textContent).toContain('Office Wall');
     expect(container.textContent).toContain('No walls waiting to pair.');
-    expect(state.getWalls).toHaveBeenCalledTimes(4);
+    expect(state.getWalls).toHaveBeenCalledTimes(3);
   });
 
-  it('reconciles two overlapping wall mutations with one refresh per answer', async () => {
+  it('shows the wall list with the larger number when two approvals arrive out of order', async () => {
     if (!root || !container) throw new Error('Test root not initialized');
     state.realWallsView = true;
     const firmware: FirmwareStatus = { available: null, error: null };
@@ -1786,39 +1984,23 @@ describe('App session isolation and full-load failure guards', () => {
       number: null,
     };
 
-    let serverWalls: readonly WallInfo[] = [pendingFirst, pendingSecond];
-    const refreshResolvers: Array<
-      (res: {
-        readonly walls: readonly WallInfo[];
-        readonly firmware: FirmwareStatus;
-        readonly pairByNumber: boolean;
-        readonly waiting: WaitingWalls;
-      }) => void
-    > = [];
-    let holdRefreshes = false;
-
     state.getState.mockImplementation(async () => ({
       ...makeEngineState(),
       revision: 'r0',
       panel: { width: 128, height: 64 },
       firmware,
-      walls: serverWalls,
+      walls: [pendingFirst, pendingSecond],
       pairByNumber: false,
       waiting: noWaiting,
+      wallsOrder: { boot: 'boot-a', n: 1 },
     }));
-    state.getWalls.mockImplementation(() => {
-      if (holdRefreshes) {
-        return new Promise((resolve) => {
-          refreshResolvers.push(resolve);
-        });
-      }
-      return Promise.resolve({
-        walls: serverWalls,
-        firmware,
-        pairByNumber: false,
-        waiting: noWaiting,
-      });
-    });
+    state.getWalls.mockImplementation(async () => ({
+      walls: [pendingFirst, pendingSecond],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { boot: 'boot-a', n: 2 },
+    }));
     state.getAuthStatus.mockResolvedValueOnce({
       setupRequired: false,
       authenticated: true,
@@ -1826,8 +2008,8 @@ describe('App session isolation and full-load failure guards', () => {
       sessionId: 'sess-overlap',
     });
 
-    let resolveFirstApprove!: (res: { readonly ok: true; readonly walls: readonly WallInfo[] }) => void;
-    let resolveSecondApprove!: (res: { readonly ok: true; readonly walls: readonly WallInfo[] }) => void;
+    let resolveFirstApprove!: (res: WallMutationResponse) => void;
+    let resolveSecondApprove!: (res: WallMutationResponse) => void;
     state.approveWall.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
@@ -1871,34 +2053,19 @@ describe('App session isolation and full-load failure guards', () => {
     await flushAll();
     expect(state.approveWall).toHaveBeenCalledTimes(2);
 
-    holdRefreshes = true;
-    serverWalls = [pendingFirst, approvedSecond];
     resolveSecondApprove({
       ok: true,
-      walls: serverWalls,
-    });
-    await flushAll();
-
-    refreshResolvers.shift()?.({
-      walls: serverWalls,
-      firmware,
-      pairByNumber: false,
+      walls: [approvedFirst, approvedSecond],
       waiting: noWaiting,
+      wallsOrder: { boot: 'boot-a', n: 4 },
     });
     await flushAll();
 
-    serverWalls = [approvedFirst, approvedSecond];
     resolveFirstApprove({
       ok: true,
-      walls: serverWalls,
-    });
-    await flushAll();
-
-    refreshResolvers.shift()?.({
-      walls: serverWalls,
-      firmware,
-      pairByNumber: false,
+      walls: [approvedFirst, pendingSecond],
       waiting: noWaiting,
+      wallsOrder: { boot: 'boot-a', n: 3 },
     });
     await flushAll();
 
@@ -1911,10 +2078,258 @@ describe('App session isolation and full-load failure guards', () => {
     ).toHaveLength(0);
     expect(container.textContent).toContain('First Wall');
     expect(container.textContent).toContain('Second Wall');
-    expect(state.getWalls).toHaveBeenCalledTimes(4);
+    expect(state.getWalls).toHaveBeenCalledTimes(2);
   });
 
-  it('keeps the error of a later wall mutation when the refresh after an earlier one fails', async () => {
+  it('updates the waiting wall count on the page directly from a pairing answer', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    state.realWallsView = true;
+    const firmware: FirmwareStatus = { available: null, error: null };
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [],
+      pairByNumber: true,
+      waiting: { total: 3, numbered: 2 },
+      wallsOrder: { boot: 'boot-w', n: 1 },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [],
+      firmware,
+      pairByNumber: true,
+      waiting: { total: 3, numbered: 2 },
+      wallsOrder: { boot: 'boot-w', n: 2 },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-waiting-answer',
+    });
+    state.pairWall.mockResolvedValueOnce({
+      ok: true,
+      state: 'sent',
+      id: 'ab12cd',
+      walls: [{ ...makeWall('ab12cd', 'Office Wall'), connected: false, secured: false, pairing: 'waiting' }],
+      waiting: { total: 2, numbered: 1 },
+      wallsOrder: { boot: 'boot-w', n: 3 },
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+
+    findButtonByText(container, 'Walls').click();
+    await flushAll();
+    expect(container.textContent).toContain('3 walls waiting to pair.');
+    const getWallsBeforePair = state.getWalls.mock.calls.length;
+
+    const inputs = findElements(container, (el) => el.tagName === 'INPUT');
+    const setInput = (el: FakeElement, next: string) => {
+      Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    };
+    setInput(inputs[0]!, '483 291');
+    setInput(inputs[1]!, 'Office Wall');
+    await flushAll();
+
+    const form = findElements(container, (el) => el.tagName === 'FORM')[0]!;
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushAll();
+
+    expect(container.textContent).toContain('2 walls waiting to pair.');
+    expect(container.textContent).toContain('1 wall is waiting for a number and will get one soon.');
+    expect(state.getWalls).toHaveBeenCalledTimes(getWallsBeforePair);
+  });
+
+  it('makes no GET /api/walls request after any of the seven wall mutations', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    state.realWallsView = true;
+    const firmware: FirmwareStatus = {
+      available: { version: '0.6.1', sha256: 'abc123', size: 200_000 },
+      error: null,
+    };
+
+    const pendingApprove: WallInfo = {
+      ...makeWall('aa11bb', 'FlightWall'),
+      name: null,
+      approved: false,
+      secured: false,
+      bound: false,
+      number: '111 222',
+    };
+    const pendingDismiss: WallInfo = {
+      ...makeWall('cc22dd', 'FlightWall'),
+      name: null,
+      approved: false,
+      secured: false,
+      bound: false,
+      number: '333 444',
+    };
+    const approvedWall: WallInfo = {
+      ...makeWall('aa11bb', 'Hall Wall'),
+      version: '0.6.0',
+    };
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [],
+      pairByNumber: true,
+      waiting: { total: 1, numbered: 1 },
+      wallsOrder: { boot: 'boot-7', n: 1 },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [],
+      firmware,
+      pairByNumber: true,
+      waiting: { total: 1, numbered: 1 },
+      wallsOrder: { boot: 'boot-7', n: 2 },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-seven',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(container, 'Walls').click();
+    await flushAll();
+    const callsAtStart = state.getWalls.mock.calls.length;
+
+    const setInput = (el: FakeElement, next: string) => {
+      Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    };
+
+    state.pairWall.mockResolvedValueOnce({
+      ok: true,
+      state: 'sent',
+      id: 'ab12cd',
+      walls: [{ ...makeWall('ab12cd', 'Paired Wall'), connected: false, secured: false, pairing: 'waiting' }],
+      waiting: noWaiting,
+      wallsOrder: { boot: 'boot-7', n: 3 },
+    });
+    const pairInputs = findElements(container, (el) => el.tagName === 'INPUT');
+    setInput(pairInputs[0]!, '483 291');
+    setInput(pairInputs[1]!, 'Paired Wall');
+    await flushAll();
+    findElements(container, (el) => el.tagName === 'FORM')[0]!.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await flushAll();
+    expect(state.pairWall).toHaveBeenCalledTimes(1);
+    expect(state.getWalls).toHaveBeenCalledTimes(callsAtStart);
+
+    state.sockets[0]?.handlers.onWalls?.([pendingApprove, pendingDismiss], {
+      wallsOrder: { boot: 'boot-7', n: 4 },
+      pairByNumber: false,
+      waiting: noWaiting,
+    });
+    await flushAll();
+
+    state.approveWall.mockResolvedValueOnce({
+      ok: true,
+      walls: [approvedWall, pendingDismiss],
+      waiting: noWaiting,
+      wallsOrder: { boot: 'boot-7', n: 5 },
+    });
+    const approveRow = findElements(container, (el) => el.getAttribute('data-wall-id') === 'aa11bb')[0]!;
+    findButtonByText(approveRow, 'Approve').click();
+    await flushAll();
+    expect(state.approveWall).toHaveBeenCalledTimes(1);
+    expect(state.getWalls).toHaveBeenCalledTimes(callsAtStart);
+
+    state.dismissWall.mockResolvedValueOnce({
+      ok: true,
+      walls: [approvedWall],
+      waiting: noWaiting,
+      wallsOrder: { boot: 'boot-7', n: 6 },
+    });
+    const dismissRow = findElements(container, (el) => el.getAttribute('data-wall-id') === 'cc22dd')[0]!;
+    findButtonByText(dismissRow, 'Dismiss').click();
+    await flushAll();
+    expect(state.dismissWall).toHaveBeenCalledTimes(1);
+    expect(state.getWalls).toHaveBeenCalledTimes(callsAtStart);
+
+    const renamedWall: WallInfo = { ...approvedWall, name: 'Renamed Hall' };
+    state.updateWall.mockResolvedValueOnce({
+      ok: true,
+      walls: [renamedWall],
+      waiting: noWaiting,
+      wallsOrder: { boot: 'boot-7', n: 7 },
+    });
+    const approvedRow = findElements(container, (el) => el.getAttribute('data-wall-id') === 'aa11bb')[0]!;
+    const renameInput = findElements(approvedRow, (el) => el.tagName === 'INPUT')[0]!;
+    setInput(renameInput, 'Renamed Hall');
+    await flushAll();
+    findButtonByText(approvedRow, 'Rename').click();
+    await flushAll();
+    expect(state.updateWall).toHaveBeenNthCalledWith(1, 'aa11bb', { name: 'Renamed Hall' });
+    expect(state.getWalls).toHaveBeenCalledTimes(callsAtStart);
+
+    const placedWall: WallInfo = {
+      ...renamedWall,
+      location: { latitude: 30.27, longitude: -97.74 },
+    };
+    state.updateWall.mockResolvedValueOnce({
+      ok: true,
+      walls: [placedWall],
+      waiting: noWaiting,
+      wallsOrder: { boot: 'boot-7', n: 8 },
+    });
+    findButtonByText(container, 'Set location').click();
+    await flushAll();
+    const locPicker = findElements(container, (el) => el.getAttribute('class') === 'location-picker')[0]!;
+    const locInputs = findElements(locPicker, (el) => el.tagName === 'INPUT');
+    setInput(locInputs[0]!, '30.27');
+    await flushAll();
+    const locInputsAfterLat = findElements(locPicker, (el) => el.tagName === 'INPUT');
+    setInput(locInputsAfterLat[1]!, '-97.74');
+    await flushAll();
+    const locForm = findElements(
+      container,
+      (el) => el.tagName === 'FORM' && (el.getAttribute('class') ?? '').includes('wall-location-form'),
+    )[0]!;
+    locForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushAll();
+    expect(state.updateWall).toHaveBeenNthCalledWith(2, 'aa11bb', {
+      location: { latitude: 30.27, longitude: -97.74 },
+    });
+    expect(state.getWalls).toHaveBeenCalledTimes(callsAtStart);
+
+    const offeredWall: WallInfo = { ...placedWall, update: '0.6.1' };
+    state.updateWall.mockResolvedValueOnce({
+      ok: true,
+      walls: [offeredWall],
+      waiting: noWaiting,
+      wallsOrder: { boot: 'boot-7', n: 9 },
+    });
+    findButtonByText(container, 'Update to 0.6.1').click();
+    await flushAll();
+    expect(state.updateWall).toHaveBeenNthCalledWith(3, 'aa11bb', { update: '0.6.1' });
+    expect(state.getWalls).toHaveBeenCalledTimes(callsAtStart);
+
+    state.removeWall.mockResolvedValueOnce({
+      ok: true,
+      walls: [],
+      waiting: noWaiting,
+      wallsOrder: { boot: 'boot-7', n: 10 },
+    });
+    findButtonByText(container, 'Remove').click();
+    await flushAll();
+    expect(state.removeWall).toHaveBeenCalledWith('aa11bb');
+    expect(container.textContent).toContain('No approved walls yet.');
+    expect(state.getWalls).toHaveBeenCalledTimes(callsAtStart);
+  });
+
+  it('keeps Approval refused. on the page when a second approval fails after a first approval succeeds', async () => {
     if (!root || !container) throw new Error('Test root not initialized');
     const page = container;
     state.realWallsView = true;
@@ -1929,34 +2344,25 @@ describe('App session isolation and full-load failure guards', () => {
     });
     const pendingFirst = pending('aa11bb', '111 222');
     const pendingSecond = pending('cc22dd', '333 444');
-    const pendingThird = pending('ee33ff', '555 666');
     const approvedFirst: WallInfo = { ...pendingFirst, name: 'First Wall', approved: true, number: null };
-    const approvedThird: WallInfo = { ...pendingThird, name: 'Third Wall', approved: true, number: null };
 
-    const refreshRejecters: ((cause: Error) => void)[] = [];
-    let holdRefreshes = false;
     state.getState.mockImplementation(async () => ({
       ...makeEngineState(),
       revision: 'r0',
       panel: { width: 128, height: 64 },
       firmware,
-      walls: [pendingFirst, pendingSecond, pendingThird],
+      walls: [pendingFirst, pendingSecond],
       pairByNumber: false,
       waiting: noWaiting,
+      wallsOrder: { boot: 'boot-err', n: 1 },
     }));
-    state.getWalls.mockImplementation(() => {
-      if (holdRefreshes) {
-        return new Promise((_resolve, reject) => {
-          refreshRejecters.push(reject);
-        });
-      }
-      return Promise.resolve({
-        walls: [pendingFirst, pendingSecond, pendingThird],
-        firmware,
-        pairByNumber: false,
-        waiting: noWaiting,
-      });
-    });
+    state.getWalls.mockImplementation(async () => ({
+      walls: [pendingFirst, pendingSecond],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { boot: 'boot-err', n: 2 },
+    }));
     state.getAuthStatus.mockResolvedValueOnce({
       setupRequired: false,
       authenticated: true,
@@ -1964,19 +2370,22 @@ describe('App session isolation and full-load failure guards', () => {
       sessionId: 'sess-kept-error',
     });
     state.approveWall.mockImplementationOnce(() =>
-      Promise.resolve({ ok: true, walls: [approvedFirst, pendingSecond, pendingThird] }),
+      Promise.resolve({
+        ok: true,
+        walls: [approvedFirst, pendingSecond],
+        waiting: noWaiting,
+        wallsOrder: { boot: 'boot-err', n: 3 },
+      }),
     );
     state.approveWall.mockImplementationOnce(() =>
       Promise.reject(new apiErrorCtor(403, 'Approval refused.')),
-    );
-    state.approveWall.mockImplementationOnce(() =>
-      Promise.resolve({ ok: true, walls: [approvedFirst, pendingSecond, approvedThird] }),
     );
 
     root.render(createElement(appComponent));
     await flushAll();
     findButtonByText(container, 'Walls').click();
     await flushAll();
+    const getWallsBeforeApprovals = state.getWalls.mock.calls.length;
 
     const setInput = (el: FakeElement, next: string) => {
       Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
@@ -1996,27 +2405,142 @@ describe('App session isolation and full-load failure guards', () => {
         .map((alert) => alert.textContent)
         .join('|');
 
-    holdRefreshes = true;
     await approve('aa11bb', 'First Wall');
-    expect(refreshRejecters).toHaveLength(1);
     expect(container.textContent).toContain('First Wall');
 
     await approve('cc22dd', 'Second Wall');
     expect(state.approveWall).toHaveBeenCalledTimes(2);
-    expect(refreshRejecters).toHaveLength(1);
     expect(bannerText()).toContain('Approval refused.');
+    expect(state.getWalls).toHaveBeenCalledTimes(getWallsBeforeApprovals);
+  });
 
-    refreshRejecters.shift()?.(new Error('offline'));
-    await flushAll();
-    expect(bannerText()).toContain('Approval refused.');
-    expect(bannerText()).not.toContain('Could not refresh walls.');
+  it('forgets a huge wall order on sign-out so the next session shows its first list', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const firmware: FirmwareStatus = { available: null, error: null };
 
-    await approve('ee33ff', 'Third Wall');
-    expect(state.approveWall).toHaveBeenCalledTimes(3);
-    expect(refreshRejecters).toHaveLength(1);
-    refreshRejecters.shift()?.(new Error('offline'));
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [makeWall('w-old', 'Huge Session Wall')],
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { boot: 'boot-same', n: 999_998 },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [makeWall('w-old', 'Huge Session Wall')],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { boot: 'boot-same', n: 1_000_000 },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-huge-1',
+    });
+
+    root.render(createElement(appComponent));
     await flushAll();
-    expect(container.textContent).toContain('Third Wall');
-    expect(bannerText()).toContain('Could not refresh walls.');
+
+    findButtonByText(container, 'Walls').click();
+    await flushAll();
+    expect(state.wallsProps?.walls.map((wall) => wall.name)).toEqual(['Huge Session Wall']);
+
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: false,
+      role: null,
+      sessionId: null,
+    });
+    findButtonByText(container, 'Sign out').click();
+    await flushAll();
+    expect(container.textContent).toContain('Sign in to Flightdeck');
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [makeWall('w-new', 'Fresh Session Wall')],
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { boot: 'boot-same', n: 1 },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [makeWall('w-new', 'Fresh Session Wall')],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { boot: 'boot-same', n: 1 },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-fresh-2',
+    });
+    state.unauthorizedHandler?.();
+    await flushAll();
+
+    expect(state.wallsProps?.walls.map((wall) => wall.name)).toEqual(['Fresh Session Wall']);
+  });
+
+  it('ignores WebSocket walls and initial state messages whose order is not newer than the page', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const firmware: FirmwareStatus = { available: null, error: null };
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [makeWall('w1', 'Current Wall')],
+      pairByNumber: true,
+      waiting: { total: 1, numbered: 1 },
+      wallsOrder: { boot: 'boot-ws', n: 10 },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [makeWall('w1', 'Current Wall')],
+      firmware,
+      pairByNumber: true,
+      waiting: { total: 1, numbered: 1 },
+      wallsOrder: { boot: 'boot-ws', n: 10 },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-ws-order',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(container, 'Walls').click();
+    await flushAll();
+
+    const socket = state.sockets[0];
+    if (!socket) throw new Error('Expected active socket');
+    expect(state.wallsProps?.walls.map((wall) => wall.name)).toEqual(['Current Wall']);
+    expect(state.wallsProps?.waiting).toEqual({ total: 1, numbered: 1 });
+
+    socket.handlers.onWalls?.([makeWall('w1', 'Older WS Wall')], {
+      wallsOrder: { boot: 'boot-ws', n: 9 },
+      pairByNumber: true,
+      waiting: { total: 4, numbered: 4 },
+    });
+    socket.handlers.onState?.(makeEngineState(), {
+      walls: [makeWall('w1', 'Older WS State Wall')],
+      wallsOrder: { boot: 'boot-ws', n: 8 },
+      pairByNumber: false,
+      waiting: { total: 5, numbered: 5 },
+    });
+    await flushAll();
+
+    expect(state.wallsProps?.walls.map((wall) => wall.name)).toEqual(['Current Wall']);
+    expect(state.wallsProps?.waiting).toEqual({ total: 1, numbered: 1 });
+    expect(state.wallsProps?.pairByNumber).toBe(true);
   });
 });

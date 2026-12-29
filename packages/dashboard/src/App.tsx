@@ -30,14 +30,16 @@ import {
   dashboardNeedsSync,
   type DashboardSnapshotState,
   emptyDashboardState,
+  emptyWallsOrderState,
   finishGuardedRead,
   isActiveSession,
   isGuardedReadSuperseded,
   recordGuardedWrite,
   resetDashboardState,
   shouldClearAuthSession,
-  type StaleGuardToken,
   type SyncRunner,
+  takeWallsList,
+  type WallsOrderState,
 } from './revision.ts';
 import type {
   AuthStatus,
@@ -55,6 +57,7 @@ import type {
   SettingsSubTab,
   WaitingWalls,
   WallInfo,
+  WallsUpdate,
 } from './types.ts';
 import { AutomationsView } from './views/AutomationsView.tsx';
 import { LiveView } from './views/LiveView.tsx';
@@ -115,9 +118,8 @@ export function App() {
   const syncRunnerRef = useRef<SyncRunner | null>(null);
   const authCheckRunnerRef = useRef<AuthCheckRunner | null>(null);
   const fullLoadSeqRef = useRef(0);
-  const wallsGuardRef = useRef(createStaleGuard());
+  const wallsOrderRef = useRef<WallsOrderState>(emptyWallsOrderState());
   const firmwareGuardRef = useRef(createStaleGuard());
-  const reportedErrorsRef = useRef(0);
   const mediaGuardRef = useRef(createStaleGuard());
   const isAuthenticated = auth?.authenticated === true && !signingOut && !signingOutRef.current;
   authRef.current = isAuthenticated;
@@ -156,7 +158,6 @@ export function App() {
   );
 
   const reportError = useCallback((message: string, status?: number) => {
-    reportedErrorsRef.current += 1;
     setBanner({ message, conflict: status === 409 });
   }, []);
 
@@ -168,10 +169,17 @@ export function App() {
     [sessionToken, reportError],
   );
 
-  const beginWallsRead = useCallback((): StaleGuardToken => {
-    const read = beginGuardedRead(wallsGuardRef.current);
-    wallsGuardRef.current = read.state;
-    return read.token;
+  const applyWallsList = useCallback((next: WallsUpdate) => {
+    const decision = takeWallsList(
+      wallsOrderRef.current.current,
+      wallsOrderRef.current.seenBoots,
+      next.wallsOrder,
+    );
+    if (!decision.taken) return;
+    wallsOrderRef.current = { current: decision.current, seenBoots: decision.seenBoots };
+    setWalls(next.walls);
+    if (next.pairByNumber !== undefined) setPairByNumber(next.pairByNumber);
+    if (next.waiting !== undefined) setWaitingWalls(next.waiting);
   }, []);
 
   const handleMediaChanged = useCallback(
@@ -195,7 +203,7 @@ export function App() {
     socketRef.current = null;
     syncRunnerRef.current?.cancel();
     fullLoadSeqRef.current += 1;
-    wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
+    wallsOrderRef.current = emptyWallsOrderState();
     firmwareGuardRef.current = recordGuardedWrite(firmwareGuardRef.current);
     mediaGuardRef.current = recordGuardedWrite(mediaGuardRef.current);
     setEngineState(null);
@@ -256,8 +264,6 @@ export function App() {
         authRef.current &&
         startedAuthSession === authSessionRef.current &&
         myLoadSeq === fullLoadSeqRef.current;
-      const wallsRead = beginGuardedRead(wallsGuardRef.current);
-      wallsGuardRef.current = wallsRead.state;
       const firmwareRead = beginGuardedRead(firmwareGuardRef.current);
       firmwareGuardRef.current = firmwareRead.state;
       const mediaRead = beginGuardedRead(mediaGuardRef.current);
@@ -317,13 +323,8 @@ export function App() {
         prev !== null && dashboardRef.current.statusSeq > startedStatusSeq ? prev : stateRes,
       );
       setLogs(logsRes.logs);
-      const wallsApplied = finishGuardedRead(wallsGuardRef.current, wallsRead.token);
-      wallsGuardRef.current = wallsApplied.state;
-      if (wallsApplied.accepted) {
-        setWalls(wallsRes.walls);
-        setPairByNumber(wallsRes.pairByNumber);
-        setWaitingWalls(wallsRes.waiting);
-      }
+      applyWallsList(stateRes);
+      applyWallsList(wallsRes);
       const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
       firmwareGuardRef.current = firmwareApplied.state;
       if (firmwareApplied.accepted) setFirmware(wallsRes.firmware);
@@ -334,7 +335,7 @@ export function App() {
       setBanner(null);
       return { accepted: true, mismatchedPlugins: applied.mismatchedPlugins, cancelled: false };
     },
-    [updateDashboard],
+    [updateDashboard, applyWallsList],
   );
 
   if (syncRunnerRef.current === null) {
@@ -423,60 +424,33 @@ export function App() {
     setPrefillToken(null);
   }, []);
 
-  const refreshWalls = useCallback(
-    async (afterMutation = false) => {
-      const startedAuthSession = authSessionRef.current;
-      const reportedErrorsAtStart = reportedErrorsRef.current;
-      const wallsRead = beginGuardedRead(wallsGuardRef.current);
-      wallsGuardRef.current = wallsRead.state;
-      const firmwareRead = beginGuardedRead(firmwareGuardRef.current);
-      firmwareGuardRef.current = firmwareRead.state;
-      try {
-        const res = await getWalls();
-        if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
-        const wallsApplied = finishGuardedRead(wallsGuardRef.current, wallsRead.token);
-        wallsGuardRef.current = wallsApplied.state;
-        if (wallsApplied.accepted) {
-          setWalls(res.walls);
-          setPairByNumber(res.pairByNumber);
-          setWaitingWalls(res.waiting);
-        }
-        const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
-        firmwareGuardRef.current = firmwareApplied.state;
-        if (firmwareApplied.accepted) setFirmware(res.firmware);
-      } catch (cause) {
-        if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
-        if (
-          isGuardedReadSuperseded(wallsGuardRef.current, wallsRead.token) &&
-          isGuardedReadSuperseded(firmwareGuardRef.current, firmwareRead.token)
-        ) {
-          return;
-        }
-        if (afterMutation && reportedErrorsRef.current !== reportedErrorsAtStart) return;
-        if (cause instanceof ApiError) reportError(cause.message, cause.status);
-        else reportError('Could not refresh walls.');
-      }
-    },
-    [reportError],
-  );
-
-  const handleWallsChanged = useCallback(
-    (nextWalls: readonly WallInfo[], token?: StaleGuardToken) => {
-      if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
-      if (token === undefined) {
-        wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
-        setWalls(nextWalls);
+  const refreshWalls = useCallback(async () => {
+    const startedAuthSession = authSessionRef.current;
+    const firmwareRead = beginGuardedRead(firmwareGuardRef.current);
+    firmwareGuardRef.current = firmwareRead.state;
+    try {
+      const res = await getWalls();
+      if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
+      applyWallsList(res);
+      const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
+      firmwareGuardRef.current = firmwareApplied.state;
+      if (firmwareApplied.accepted) setFirmware(res.firmware);
+    } catch (cause) {
+      if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
+      if (isGuardedReadSuperseded(firmwareGuardRef.current, firmwareRead.token)) {
         return;
       }
-      const applied = finishGuardedRead(wallsGuardRef.current, token);
-      wallsGuardRef.current = applied.state;
-      if (applied.accepted) {
-        wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
-        setWalls(nextWalls);
-      }
-      void refreshWalls(true);
+      if (cause instanceof ApiError) reportError(cause.message, cause.status);
+      else reportError('Could not refresh walls.');
+    }
+  }, [applyWallsList, reportError]);
+
+  const handleWallsChanged = useCallback(
+    (next: WallsUpdate) => {
+      if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
+      applyWallsList(next);
     },
-    [sessionToken, refreshWalls],
+    [sessionToken, applyWallsList],
   );
 
   const checkAuth = useCallback(async () => {
@@ -512,12 +486,14 @@ export function App() {
     const live = new LiveSocket({
       onState: (nextState, extra) => {
         setEngineState(nextState);
-        if (extra.walls) {
-          wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
-          setWalls(extra.walls);
+        if (extra.walls && extra.wallsOrder) {
+          applyWallsList({
+            walls: extra.walls,
+            wallsOrder: extra.wallsOrder,
+            pairByNumber: extra.pairByNumber,
+            waiting: extra.waiting,
+          });
         }
-        if (extra.pairByNumber !== undefined) setPairByNumber(extra.pairByNumber);
-        if (extra.waiting !== undefined) setWaitingWalls(extra.waiting);
         mutateDashboard((prev) =>
           applyServerStateSnapshot(prev, {
             epoch: extra.epoch,
@@ -527,10 +503,12 @@ export function App() {
         );
       },
       onWalls: (nextWalls, extra) => {
-        wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
-        setWalls(nextWalls);
-        if (extra?.pairByNumber !== undefined) setPairByNumber(extra.pairByNumber);
-        if (extra?.waiting !== undefined) setWaitingWalls(extra.waiting);
+        applyWallsList({
+          walls: nextWalls,
+          wallsOrder: extra.wallsOrder,
+          pairByNumber: extra.pairByNumber,
+          waiting: extra.waiting,
+        });
       },
       onDisplay: (update) => {
         mutateDashboard((prev) => {
@@ -557,7 +535,7 @@ export function App() {
       live.close();
       if (socketRef.current === live) socketRef.current = null;
     };
-  }, [isAuthenticated, sessionToken, wsEpoch, mutateDashboard]);
+  }, [isAuthenticated, sessionToken, wsEpoch, mutateDashboard, applyWallsList]);
 
   useEffect(() => {
     if (
@@ -900,7 +878,6 @@ export function App() {
                 pairByNumber={pairByNumber}
                 waiting={waitingWalls}
                 sharedPlace={settings.place}
-                onBeginWallsRead={beginWallsRead}
                 onWallsChanged={handleWallsChanged}
                 onRefresh={() => void refreshWalls()}
                 onOpenSharedPlace={() => {
