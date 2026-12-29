@@ -588,16 +588,20 @@ describe('oidc client', () => {
 
   it('verifies a token against a new JWKS URI on the first try while an old-URI refresh is held open across discovery expiry, in both response orders', async () => {
     for (const order of ['old-first', 'new-first'] as const) {
-      let clock = 1_700_000_000_000;
+      const baseClock = 1_700_000_000_000;
+      let clock = baseClock;
       const idp = await startStandInIdp({ now: () => clock });
       try {
-        const client = createOidcClient({
-          issuer: idp.issuer,
-          clientId: idp.clientId,
-          clientSecret: idp.clientSecret,
-          now: () => clock,
-          allowLoopbackHttp: true,
-        });
+        const makeClient = () =>
+          createOidcClient({
+            issuer: idp.issuer,
+            clientId: idp.clientId,
+            clientSecret: idp.clientSecret,
+            now: () => clock,
+            allowLoopbackHttp: true,
+          });
+        const unchangedClient = makeClient();
+        const client = makeClient();
 
         const mintForNow = async (
           nonce: string,
@@ -619,19 +623,37 @@ describe('oidc client', () => {
           );
         };
 
-        await client.verifyIdToken(await mintForNow('n-initial'), 'n-initial');
-        expect(idp.jwksRequests).toEqual(['/jwks']);
+        const warmToken = await mintForNow('n-initial');
+        await unchangedClient.verifyIdToken(warmToken, 'n-initial');
+        await client.verifyIdToken(warmToken, 'n-initial');
+        expect(idp.jwksRequests).toEqual(['/jwks', '/jwks']);
+
+        clock = baseClock + 3_590_000;
+        await idp.rotateKey({ kid: 'key-old-rotated', keepPrevious: true });
+        const staleToken = await mintForNow('n-stale');
+
+        const heldUnchangedPromise = idp.holdNextJwks();
+        const unchangedVerify = unchangedClient.verifyIdToken(staleToken, 'n-stale');
+        const heldUnchanged = await heldUnchangedPromise;
+        expect(heldUnchanged.requestUrl).toBe('/jwks');
+
+        clock = baseClock + 3_600_000;
+        const sameUriDiscovery = await unchangedClient.discover();
+        expect(sameUriDiscovery.jwksUri).toBe(`${idp.issuer}/jwks`);
+        const secondSameUri = unchangedClient.verifyIdToken(await mintForNow('n-same-uri'), 'n-same-uri');
+        heldUnchanged.release();
+        expect((await unchangedVerify).subject).toBe('person-1');
+        expect((await secondSameUri).subject).toBe('person-1');
+
+        clock = baseClock + 3_590_000;
+        idp.jwksRequests.length = 0;
 
         const heldOldPromise = idp.holdNextJwks();
-        const staleToken = await mintForNow('n-stale', {
-          kid: 'missing-kid',
-          useUnpublishedKey: true,
-        });
         const staleAssertion = expect(client.verifyIdToken(staleToken, 'n-stale')).rejects.toThrow(OidcError);
         const heldOld = await heldOldPromise;
         expect(heldOld.requestUrl).toBe('/jwks');
 
-        clock += 3_600_000;
+        clock = baseClock + 3_600_000;
         idp.setMisbehavior({ discoveryJwksUri: `${idp.issuer}/jwks?v=2` });
         await idp.rotateKey({ kid: 'key-v2', keepPrevious: false });
 
@@ -654,19 +676,19 @@ describe('oidc client', () => {
           heldNew.release();
           expect((await verify1).subject).toBe('person-1');
           expect((await verify2).subject).toBe('person-1');
-          expect(idp.jwksRequests).toEqual(['/jwks', '/jwks', '/jwks?v=2']);
+          expect(idp.jwksRequests).toEqual(['/jwks', '/jwks?v=2']);
 
           expect((await client.verifyIdToken(newToken3, 'n-new-3')).subject).toBe('person-1');
-          expect(idp.jwksRequests).toEqual(['/jwks', '/jwks', '/jwks?v=2']);
+          expect(idp.jwksRequests).toEqual(['/jwks', '/jwks?v=2']);
         } else {
           expect((await client.verifyIdToken(newToken1, 'n-new-1')).subject).toBe('person-1');
-          expect(idp.jwksRequests).toEqual(['/jwks', '/jwks', '/jwks?v=2']);
+          expect(idp.jwksRequests).toEqual(['/jwks', '/jwks?v=2']);
 
           heldOld.release();
           await staleAssertion;
 
           expect((await client.verifyIdToken(newToken2, 'n-new-2')).subject).toBe('person-1');
-          expect(idp.jwksRequests).toEqual(['/jwks', '/jwks', '/jwks?v=2']);
+          expect(idp.jwksRequests).toEqual(['/jwks', '/jwks?v=2']);
         }
       } finally {
         await idp.close();

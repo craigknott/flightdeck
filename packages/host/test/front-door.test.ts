@@ -1378,67 +1378,112 @@ describe('front door', () => {
     const homeOne = fixtureHomes.first;
     const homeTwo = fixtureHomes.second;
     const homeThree = fixtureHomes.primary;
-    const directory = new MemoryDirectory({ homeNames: [homeOne, homeTwo, homeThree] });
-    directory.invite('one@example.com', clock);
-    directory.invite('two@example.com', clock);
-    directory.invite('three@example.com', clock);
+
+    for (const reverseArrivalOrder of [false, true]) {
+      const directory = new MemoryDirectory({ homeNames: [homeOne, homeTwo, homeThree] });
+      directory.invite('one@example.com', clock);
+      directory.invite('two@example.com', clock);
+      directory.invite('three@example.com', clock);
+      const { seal } = makeTestSealer();
+
+      let tokenCallIndex = 0;
+      let markSecondTokenEntered!: () => void;
+      const secondTokenEntered = new Promise<void>((resolve) => {
+        markSecondTokenEntered = resolve;
+      });
+
+      const orderedFetch: typeof fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (reverseArrivalOrder && url.endsWith('/token')) {
+          tokenCallIndex += 1;
+          if (tokenCallIndex === 1) {
+            await secondTokenEntered;
+          } else if (tokenCallIndex === 2) {
+            markSecondTokenEntered();
+          }
+        }
+        return await fetch(input, init);
+      };
+
+      const door = createFrontDoor({
+        origin,
+        domain,
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        directory,
+        seal,
+        maxExchanges: 2,
+        now: () => clock,
+        fetch: orderedFetch,
+        allowLoopbackHttp: true,
+      });
+
+      idp.enqueueAccount({ sub: 'sub-1', email: 'one@example.com', emailVerified: true });
+      idp.enqueueAccount({ sub: 'sub-2', email: 'two@example.com', emailVerified: true });
+      idp.enqueueAccount({ sub: 'sub-3', email: 'three@example.com', emailVerified: true });
+
+      const browser1 = new BrowserSession();
+      const browser2 = new BrowserSession();
+      const browser3 = new BrowserSession();
+
+      const start1 = await browser1.get(door, `/sign-in?home=${homeOne}&bind=${sampleBind}`);
+      const start2 = await browser2.get(door, `/sign-in?home=${homeTwo}&bind=${secondBind}`);
+      const start3 = await browser3.get(door, `/sign-in?home=${homeThree}&bind=${sampleBind}`);
+
+      const cb1 = callbackPathFromUrl(await authorizeAtIdp(start1.headers.get('location') ?? ''));
+      const cb2 = callbackPathFromUrl(await authorizeAtIdp(start2.headers.get('location') ?? ''));
+      const cb3 = callbackPathFromUrl(await authorizeAtIdp(start3.headers.get('location') ?? ''));
+      const code1 = new URL(cb1, origin).searchParams.get('code') ?? '';
+      const code2 = new URL(cb2, origin).searchParams.get('code') ?? '';
+
+      const tokenCountBefore = idp.counts.token;
+      const held1Promise = idp.holdNextToken();
+      const held2Promise = idp.holdNextToken();
+
+      const pending1 = browser1.get(door, cb1);
+      const pending2 = browser2.get(door, cb2);
+
+      await idp.waitForTokenRequest(tokenCountBefore + 2);
+      const [heldFirst, heldSecond] = await Promise.all([held1Promise, held2Promise]);
+      expect(new Set([heldFirst.code, heldSecond.code])).toEqual(new Set([code1, code2]));
+      if (reverseArrivalOrder) {
+        expect(heldFirst.code).toBe(code2);
+      }
+
+      const cookie3Before = browser3.cookieValue;
+      const busy3 = await browser3.get(door, cb3);
+      expect(busy3.status).toBe(503);
+      expectSecurityHeaders(busy3.headers);
+      expect(busy3.headers.get('retry-after')).toMatch(/^[1-9]\d*$/);
+      expect(busy3.headers.get('set-cookie')).toBeNull();
+      expect(browser3.cookieValue).toBe(cookie3Before);
+      expect(idp.counts.token).toBe(tokenCountBefore + 2);
+
+      const invalidWhileFull = await door.handle(
+        new Request(`${origin}/callback?state=${'z'.repeat(43)}&code=junk`, {
+          method: 'GET',
+          headers: { cookie: `__Host-fd-door=${cookie3Before ?? ''}` },
+        }),
+      );
+      expect(invalidWhileFull.status).toBe(400);
+      expect(idp.counts.token).toBe(tokenCountBefore + 2);
+
+      heldFirst.release();
+      const firstCompleted = await (heldFirst.code === code1 ? pending1 : pending2);
+      expect(firstCompleted.status).toBe(302);
+
+      const finish3 = await browser3.get(door, cb3);
+      expect(finish3.status).toBe(302);
+      expect(idp.counts.token).toBe(tokenCountBefore + 3);
+
+      heldSecond.release();
+      const secondCompleted = await (heldFirst.code === code1 ? pending2 : pending1);
+      expect(secondCompleted.status).toBe(302);
+    }
+
+    const directory = new MemoryDirectory();
     const { seal } = makeTestSealer();
-    const door = createFrontDoor({
-      origin,
-      domain,
-      issuer: idp.issuer,
-      clientId: idp.clientId,
-      clientSecret: idp.clientSecret,
-      directory,
-      seal,
-      maxExchanges: 2,
-      now: () => clock,
-      allowLoopbackHttp: true,
-    });
-
-    idp.enqueueAccount({ sub: 'sub-1', email: 'one@example.com', emailVerified: true });
-    idp.enqueueAccount({ sub: 'sub-2', email: 'two@example.com', emailVerified: true });
-    idp.enqueueAccount({ sub: 'sub-3', email: 'three@example.com', emailVerified: true });
-
-    const browser1 = new BrowserSession();
-    const browser2 = new BrowserSession();
-    const browser3 = new BrowserSession();
-
-    const start1 = await browser1.get(door, `/sign-in?home=${homeOne}&bind=${sampleBind}`);
-    const start2 = await browser2.get(door, `/sign-in?home=${homeTwo}&bind=${secondBind}`);
-    const start3 = await browser3.get(door, `/sign-in?home=${homeThree}&bind=${sampleBind}`);
-
-    const cb1 = callbackPathFromUrl(await authorizeAtIdp(start1.headers.get('location') ?? ''));
-    const cb2 = callbackPathFromUrl(await authorizeAtIdp(start2.headers.get('location') ?? ''));
-    const cb3 = callbackPathFromUrl(await authorizeAtIdp(start3.headers.get('location') ?? ''));
-
-    const held1Promise = idp.holdNextToken();
-    const held2Promise = idp.holdNextToken();
-
-    const pending1 = browser1.get(door, cb1);
-    const pending2 = browser2.get(door, cb2);
-
-    const held1 = await held1Promise;
-    const held2 = await held2Promise;
-
-    const cookie3Before = browser3.cookieValue;
-    const busy3 = await browser3.get(door, cb3);
-    expect(busy3.status).toBe(503);
-    expectSecurityHeaders(busy3.headers);
-    expect(busy3.headers.get('retry-after')).toMatch(/^[1-9]\d*$/);
-    expect(busy3.headers.get('set-cookie')).toBeNull();
-    expect(browser3.cookieValue).toBe(cookie3Before);
-    expect(idp.counts.token).toBe(2);
-
-    const invalidWhileFull = await door.handle(
-      new Request(`${origin}/callback?state=${'z'.repeat(43)}&code=junk`, {
-        method: 'GET',
-        headers: { cookie: `__Host-fd-door=${cookie3Before ?? ''}` },
-      }),
-    );
-    expect(invalidWhileFull.status).toBe(400);
-    expect(idp.counts.token).toBe(2);
-
     for (const badCap of [0, -1, 1.5, Number.NaN]) {
       expect(() =>
         createFrontDoor({
@@ -1454,18 +1499,6 @@ describe('front door', () => {
         }),
       ).toThrow();
     }
-
-    held1.release();
-    const finish1 = await pending1;
-    expect(finish1.status).toBe(302);
-
-    const finish3 = await browser3.get(door, cb3);
-    expect(finish3.status).toBe(302);
-    expect(idp.counts.token).toBe(3);
-
-    held2.release();
-    const finish2 = await pending2;
-    expect(finish2.status).toBe(302);
   });
 
   it('validates the AES-256-GCM cookie seal against bit flips, wrong keys, lifetime bounds, malformed contents, and produces unique cookies', async () => {
@@ -1715,6 +1748,39 @@ describe('front door', () => {
     const youngerRes = await youngerBrowser.get(door, youngerCbPath);
     expect(youngerRes.status).toBe(302);
     expect(sealed).toHaveLength(1);
+
+    const canonicalBrowser = new BrowserSession();
+    const canonicalStart = await canonicalBrowser.get(
+      door,
+      `/sign-in?home=${plannedHome}&bind=${sampleBind}`,
+    );
+    const canonicalCookie = canonicalBrowser.cookieValue ?? '';
+    const canonicalRaw = Buffer.from(canonicalCookie, 'base64url');
+    expect(canonicalRaw.byteLength % 3).not.toBe(0);
+    const base64UrlAlphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const lastCharIndex = base64UrlAlphabet.indexOf(canonicalCookie.at(-1) ?? '');
+    expect(lastCharIndex).toBeGreaterThanOrEqual(0);
+    const nonCanonicalCookie = `${canonicalCookie.slice(0, -1)}${base64UrlAlphabet[lastCharIndex ^ 1] ?? ''}`;
+    expect(nonCanonicalCookie).not.toBe(canonicalCookie);
+    expect(Buffer.from(nonCanonicalCookie, 'base64url').equals(canonicalRaw)).toBe(true);
+
+    const canonicalCbPath = callbackPathFromUrl(
+      await authorizeAtIdp(canonicalStart.headers.get('location') ?? ''),
+    );
+    const tokenCountBeforeNonCanonical = idp.counts.token;
+    const nonCanonicalRes = await door.handle(
+      new Request(`${origin}${canonicalCbPath}`, {
+        method: 'GET',
+        headers: { cookie: `__Host-fd-door=${nonCanonicalCookie}` },
+      }),
+    );
+    expect(nonCanonicalRes.status).toBe(400);
+    expect(nonCanonicalRes.headers.get('set-cookie')).toBeNull();
+    expect(idp.counts.token).toBe(tokenCountBeforeNonCanonical);
+
+    const canonicalRes = await canonicalBrowser.get(door, canonicalCbPath);
+    expect(canonicalRes.status).toBe(302);
+    expect(sealed).toHaveLength(2);
 
     const callerOwnedKey = Buffer.alloc(32, 0x55);
     const isolatedDoor = makeKeyedDoor(callerOwnedKey);
