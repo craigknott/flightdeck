@@ -490,7 +490,8 @@ describe('tickets and TicketGate', () => {
     const dropTrigger = makeClaims({ id: ticketIdFor(2) }, now);
     expect(gate.accept(sealTicket(dropTrigger, privateKey), bind)).toEqual(dropTrigger);
     const storedAfterDrop = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
-    expect(Object.keys(storedAfterDrop)).toEqual(['version', 'tickets']);
+    expect(Object.keys(storedAfterDrop)).toEqual(['version', 'floor', 'tickets']);
+    expect(storedAfterDrop['floor']).toBe(t0);
     expect(readFileSync(file, 'utf8')).not.toContain(firstClaims.id);
 
     now = t0;
@@ -508,6 +509,101 @@ describe('tickets and TicketGate', () => {
 
     const madeAfterCatchUp = makeClaims({ id: ticketIdFor(5) }, now);
     expect(gate.accept(sealTicket(madeAfterCatchUp, privateKey), bind)).toEqual(madeAfterCatchUp);
+  });
+
+  it('refuses a used ticket after its id was dropped, the clock went back, and the gate started again', () => {
+    const folder = mkdtempSync(join(tmpdir(), 'flightdeck-tickets-floor-'));
+    onTestFinished(() => rmSync(folder, { recursive: true, force: true }));
+    const file = join(folder, 'tickets.json');
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+
+    const t0 = startedAt + 10_000;
+    let now = t0;
+    const gate = new TicketGate({ key: publicKey, home, startedAt, now: () => now, file });
+    const used = makeClaims({ id: ticketIdFor(1) }, t0);
+    const usedTicket = sealTicket(used, privateKey);
+    expect(gate.accept(usedTicket, bind)).toEqual(used);
+    const sameMoment = makeClaims({ id: ticketIdFor(2) }, t0);
+    const sameMomentTicket = sealTicket(sameMoment, privateKey);
+    const justAfter = makeClaims({ id: ticketIdFor(3) }, t0 + 1);
+    const justAfterTicket = sealTicket(justAfter, privateKey);
+
+    now = t0 + 66_000;
+    const dropTrigger = makeClaims({ id: ticketIdFor(4) }, now);
+    expect(gate.accept(sealTicket(dropTrigger, privateKey), bind)).toEqual(dropTrigger);
+    expect(readFileSync(file, 'utf8')).not.toContain(used.id);
+
+    for (const back of [t0 - 1, t0, t0 + 1, t0 + 5000, t0 - 86_400_000]) {
+      now = back;
+      const again = new TicketGate({
+        key: publicKey,
+        home,
+        startedAt: Math.min(back, startedAt),
+        now: () => now,
+        file,
+      });
+      expect(again.accept(usedTicket, bind), String(back - t0)).toBeUndefined();
+      expect(again.accept(sameMomentTicket, bind), String(back - t0)).toBeUndefined();
+    }
+
+    now = t0 + 1;
+    const last = new TicketGate({ key: publicKey, home, startedAt, now: () => now, file });
+    expect(last.accept(justAfterTicket, bind)).toEqual(justAfter);
+    expect(last.accept(justAfterTicket, bind)).toBeUndefined();
+  });
+
+  it('keeps a ticket refused that was first shown while the list of used ids was full', () => {
+    const folder = mkdtempSync(join(tmpdir(), 'flightdeck-tickets-full-'));
+    onTestFinished(() => rmSync(folder, { recursive: true, force: true }));
+    const file = join(folder, 'tickets.json');
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+
+    const t0 = startedAt + 10_000;
+    const tickets: Record<string, number> = {};
+    for (let i = 0; i < 10_000; i += 1) tickets[ticketIdFor(i)] = t0 - 60_000;
+    writeFileSync(file, `${JSON.stringify({ version: 1, floor: 0, tickets })}\n`, { mode: 0o600 });
+
+    let now = t0;
+    const gate = new TicketGate({ key: publicKey, home, startedAt, now: () => now, file });
+    const shownWhileFull = makeClaims({ id: ticketIdFor(20_000) }, t0);
+    const shownWhileFullTicket = sealTicket(shownWhileFull, privateKey);
+    expect(gate.accept(shownWhileFullTicket)).toBeUndefined();
+    expect((JSON.parse(readFileSync(file, 'utf8')) as { floor: number }).floor).toBe(t0);
+
+    now = t0 + 5001;
+    expect(gate.accept(shownWhileFullTicket, bind)).toBeUndefined();
+    const restarted = new TicketGate({ key: publicKey, home, startedAt, now: () => now, file });
+    expect(restarted.accept(shownWhileFullTicket, bind)).toBeUndefined();
+
+    const later = makeClaims({ id: ticketIdFor(20_001) }, now);
+    expect(restarted.accept(sealTicket(later, privateKey), bind)).toEqual(later);
+    const stored = JSON.parse(readFileSync(file, 'utf8')) as { tickets: Record<string, number> };
+    expect(Object.keys(stored.tickets)).toEqual([later.id]);
+  });
+
+  it('refuses to start with a list of used ids that has no lower bound or a wrong one', () => {
+    const folder = mkdtempSync(join(tmpdir(), 'flightdeck-tickets-shape-'));
+    onTestFinished(() => rmSync(folder, { recursive: true, force: true }));
+    const file = join(folder, 'tickets.json');
+    const { publicKey } = generateKeyPairSync('ed25519');
+    const texts = [
+      '{"version":1,"tickets":{}}',
+      '{"version":1,"floor":-1,"tickets":{}}',
+      '{"version":1,"floor":"0","tickets":{}}',
+      '{"version":1,"floor":null,"tickets":{}}',
+      '{"version":1,"floor":0,"tickets":{},"more":1}',
+    ];
+    for (const text of texts) {
+      writeFileSync(file, text, { mode: 0o600 });
+      expect(
+        () => new TicketGate({ key: publicKey, home, startedAt, now: () => startedAt, file }),
+        text,
+      ).toThrow(`Could not parse ${file}.`);
+    }
+    writeFileSync(file, '{"version":1,"floor":0,"tickets":{}}', { mode: 0o600 });
+    expect(
+      () => new TicketGate({ key: publicKey, home, startedAt, now: () => startedAt, file }),
+    ).not.toThrow();
   });
 
   it('accepts only canonical 16-byte base64url ticket ids and uses up nothing on malformed ids', () => {

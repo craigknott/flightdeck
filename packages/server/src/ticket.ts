@@ -130,7 +130,12 @@ export function bindOf(cookieValue: string): string {
   return createHash('sha256').update(cookieValue, 'utf8').digest('base64url');
 }
 
-function parseTicketsFile(path: string, text: string): readonly (readonly [string, number])[] {
+interface StoredTickets {
+  readonly floor: number;
+  readonly tickets: readonly (readonly [string, number])[];
+}
+
+function parseTicketsFile(path: string, text: string): StoredTickets {
   let raw: unknown;
   try {
     raw = JSON.parse(text) as unknown;
@@ -141,11 +146,20 @@ function parseTicketsFile(path: string, text: string): readonly (readonly [strin
     throw new Error(`Could not parse ${path}.`);
   }
   const keys = Object.keys(raw);
-  if (keys.length !== 2 || !Object.hasOwn(raw, 'version') || !Object.hasOwn(raw, 'tickets')) {
+  if (
+    keys.length !== 3 ||
+    !Object.hasOwn(raw, 'version') ||
+    !Object.hasOwn(raw, 'floor') ||
+    !Object.hasOwn(raw, 'tickets')
+  ) {
     throw new Error(`Could not parse ${path}.`);
   }
   const record = raw as Record<string, unknown>;
   if (record['version'] !== 1) {
+    throw new Error(`Could not parse ${path}.`);
+  }
+  const floor = record['floor'];
+  if (typeof floor !== 'number' || !Number.isFinite(floor) || floor < 0) {
     throw new Error(`Could not parse ${path}.`);
   }
   const tickets = record['tickets'];
@@ -163,7 +177,7 @@ function parseTicketsFile(path: string, text: string): readonly (readonly [strin
     }
     parsed.push([id, at]);
   }
-  return parsed;
+  return { floor, tickets: parsed };
 }
 
 export class TicketGate {
@@ -175,6 +189,7 @@ export class TicketGate {
   private readonly disk: Disk;
   private readonly seen = new Map<string, number>();
   private highestNow: number;
+  private floor = 0;
 
   constructor(options: TicketGateOptions) {
     if (options.key.type !== 'public' || options.key.asymmetricKeyType !== 'ed25519') {
@@ -195,7 +210,9 @@ export class TicketGate {
         throw new Error(`Could not read ${this.file}.`, { cause });
       }
       if (text !== undefined) {
-        for (const [id, at] of parseTicketsFile(this.file, text)) {
+        const stored = parseTicketsFile(this.file, text);
+        this.floor = stored.floor;
+        for (const [id, at] of stored.tickets) {
           this.seen.set(id, at);
         }
       }
@@ -208,6 +225,17 @@ export class TicketGate {
       this.highestNow = current;
     }
     return this.highestNow;
+  }
+
+  private save(): boolean {
+    if (this.file === undefined) return true;
+    const stored = { version: 1, floor: this.floor, tickets: Object.fromEntries(this.seen) };
+    try {
+      replaceFile(this.disk, this.file, `${JSON.stringify(stored, null, 2)}\n`);
+    } catch {
+      return false;
+    }
+    return true;
   }
 
   accept(ticket: string, bind?: string): TicketClaims | undefined {
@@ -249,22 +277,22 @@ export class TicketGate {
     if (claims.at > currentNow + maxFutureSkewMs) return undefined;
     if (currentNow - claims.at > maxTicketAgeMs) return undefined;
     if (claims.at < this.startedAt) return undefined;
+    if (claims.at <= this.floor) return undefined;
     for (const [seenId, seenAt] of this.seen) {
       if (currentNow - seenAt > maxRememberedAgeMs) {
         this.seen.delete(seenId);
+        if (seenAt > this.floor) this.floor = seenAt;
       }
     }
+    if (claims.at <= this.floor) return undefined;
     if (this.seen.has(claims.id)) return undefined;
-    if (this.seen.size >= maxRememberedIds) return undefined;
-    this.seen.set(claims.id, claims.at);
-    if (this.file !== undefined) {
-      const payload = `${JSON.stringify({ version: 1, tickets: Object.fromEntries(this.seen) }, null, 2)}\n`;
-      try {
-        replaceFile(this.disk, this.file, payload);
-      } catch {
-        return undefined;
-      }
+    if (this.seen.size >= maxRememberedIds) {
+      this.floor = claims.at;
+      this.save();
+      return undefined;
     }
+    this.seen.set(claims.id, claims.at);
+    if (!this.save()) return undefined;
     if (typeof bind !== 'string' || bind.length === 0 || !constantTimeSame(claims.bind, bind)) {
       return undefined;
     }
