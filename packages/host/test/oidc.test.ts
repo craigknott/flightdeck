@@ -408,7 +408,7 @@ describe('oidc client', () => {
     );
   });
 
-  it('refuses tokens missing exp, iat, sub, aud, or iss, tokens with future nbf, HTTP redirects, and kids naming keys of incompatible types or uses', async () => {
+  it('refuses tokens missing exp, iat, sub, aud, or iss, tokens with future nbf, and kids naming keys of incompatible types or uses', async () => {
     const clock = 1_700_000_000_000;
     const nowSeconds = Math.floor(clock / 1000);
     const idp = await startStandInIdp({ now: () => clock, initialAlg: 'ES256' });
@@ -510,23 +510,292 @@ describe('oidc client', () => {
         .setProtectedHeader({ alg: 'ES256', kid: 'enc-kid', typ: 'JWT' })
         .sign(encPair.privateKey);
       await expect(typeClient.verifyIdToken(esTokenSignedWithEncKey, 'nonce-req')).rejects.toThrow(OidcError);
+    } finally {
+      await idp.close();
+    }
+  });
 
+  it('refuses HTTP redirects on discovery without requesting the redirect target', async () => {
+    const idp = await startStandInIdp();
+    try {
       idp.setMisbehavior({ discoveryRedirectTo: `${idp.issuer}/other` });
-      await expect(makeClient().discover()).rejects.toThrow(OidcError);
+      const client = createOidcClient({
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        allowLoopbackHttp: true,
+      });
+      await expect(client.discover()).rejects.toThrow(OidcError);
+      expect(idp.requestsTo('/other')).toBe(0);
+    } finally {
+      await idp.close();
+    }
+  });
 
+  it('refuses HTTP redirects on JWKS without requesting the redirect target', async () => {
+    const clock = 1_700_000_000_000;
+    const nowSeconds = Math.floor(clock / 1000);
+    const idp = await startStandInIdp({ now: () => clock });
+    try {
       idp.setMisbehavior({ jwksRedirectTo: `${idp.issuer}/other` });
-      const validToken = await idp.mintCustomToken(baseClaims());
-      await expect(makeClient().verifyIdToken(validToken, 'nonce-req')).rejects.toThrow(OidcError);
+      const validToken = await idp.mintCustomToken({
+        iss: idp.issuer,
+        aud: idp.clientId,
+        sub: 'person-1',
+        email: 'someone@example.com',
+        email_verified: true,
+        nonce: 'nonce-req',
+        iat: nowSeconds,
+        exp: nowSeconds + 300,
+      });
+      const client = createOidcClient({
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        now: () => clock,
+        allowLoopbackHttp: true,
+      });
+      await expect(client.verifyIdToken(validToken, 'nonce-req')).rejects.toThrow(OidcError);
+      expect(idp.requestsTo('/other')).toBe(0);
+    } finally {
+      await idp.close();
+    }
+  });
 
+  it('refuses HTTP redirects on token exchange without requesting the redirect target', async () => {
+    const idp = await startStandInIdp();
+    try {
       idp.setMisbehavior({ tokenRedirectTo: `${idp.issuer}/other` });
+      const client = createOidcClient({
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        allowLoopbackHttp: true,
+      });
       await expect(
-        makeClient().exchangeCode({
+        client.exchangeCode({
           code: 'code-1',
           redirectUri: 'https://app.example.com/callback',
           codeVerifier: 'v'.repeat(43),
           expectedNonce: 'nonce-req',
         }),
       ).rejects.toThrow(OidcError);
+      expect(idp.requestsTo('/other')).toBe(0);
+    } finally {
+      await idp.close();
+    }
+  });
+
+  it('verifies a token against a new JWKS URI on the first try while an old-URI refresh is held open across discovery expiry, in both response orders', async () => {
+    for (const order of ['old-first', 'new-first'] as const) {
+      let clock = 1_700_000_000_000;
+      const idp = await startStandInIdp({ now: () => clock });
+      try {
+        const client = createOidcClient({
+          issuer: idp.issuer,
+          clientId: idp.clientId,
+          clientSecret: idp.clientSecret,
+          now: () => clock,
+          allowLoopbackHttp: true,
+        });
+
+        const mintForNow = async (
+          nonce: string,
+          options?: { readonly kid?: string; readonly useUnpublishedKey?: boolean },
+        ) => {
+          const nowSeconds = Math.floor(clock / 1000);
+          return await idp.mintCustomToken(
+            {
+              iss: idp.issuer,
+              aud: idp.clientId,
+              sub: 'person-1',
+              email: 'someone@example.com',
+              email_verified: true,
+              nonce,
+              iat: nowSeconds,
+              exp: nowSeconds + 300,
+            },
+            options,
+          );
+        };
+
+        await client.verifyIdToken(await mintForNow('n-initial'), 'n-initial');
+        expect(idp.jwksRequests).toEqual(['/jwks']);
+
+        const heldOldPromise = idp.holdNextJwks();
+        const staleToken = await mintForNow('n-stale', {
+          kid: 'missing-kid',
+          useUnpublishedKey: true,
+        });
+        const staleAssertion = expect(client.verifyIdToken(staleToken, 'n-stale')).rejects.toThrow(OidcError);
+        const heldOld = await heldOldPromise;
+        expect(heldOld.requestUrl).toBe('/jwks');
+
+        clock += 3_600_000;
+        idp.setMisbehavior({ discoveryJwksUri: `${idp.issuer}/jwks?v=2` });
+        await idp.rotateKey({ kid: 'key-v2', keepPrevious: false });
+
+        const newToken1 = await mintForNow('n-new-1');
+        const newToken2 = await mintForNow('n-new-2');
+        const newToken3 = await mintForNow('n-new-3');
+
+        if (order === 'old-first') {
+          const heldNewPromise = idp.holdNextJwks();
+          const verify1 = client.verifyIdToken(newToken1, 'n-new-1');
+          const verify2 = client.verifyIdToken(newToken2, 'n-new-2');
+          void verify1.catch(() => undefined);
+          void verify2.catch(() => undefined);
+          const heldNew = await heldNewPromise;
+          expect(heldNew.requestUrl).toBe('/jwks?v=2');
+
+          heldOld.release();
+          await staleAssertion;
+
+          heldNew.release();
+          expect((await verify1).subject).toBe('person-1');
+          expect((await verify2).subject).toBe('person-1');
+          expect(idp.jwksRequests).toEqual(['/jwks', '/jwks', '/jwks?v=2']);
+
+          expect((await client.verifyIdToken(newToken3, 'n-new-3')).subject).toBe('person-1');
+          expect(idp.jwksRequests).toEqual(['/jwks', '/jwks', '/jwks?v=2']);
+        } else {
+          expect((await client.verifyIdToken(newToken1, 'n-new-1')).subject).toBe('person-1');
+          expect(idp.jwksRequests).toEqual(['/jwks', '/jwks', '/jwks?v=2']);
+
+          heldOld.release();
+          await staleAssertion;
+
+          expect((await client.verifyIdToken(newToken2, 'n-new-2')).subject).toBe('person-1');
+          expect(idp.jwksRequests).toEqual(['/jwks', '/jwks', '/jwks?v=2']);
+        }
+      } finally {
+        await idp.close();
+      }
+    }
+  });
+
+  it('succeeds for two concurrent verifications after a same-kid rotation with one refresh when the refresh finishes before the second original verification settles', async () => {
+    const clock = 1_700_000_000_000;
+    const idp = await startStandInIdp({ now: () => clock });
+    try {
+      const client = createOidcClient({
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        now: () => clock,
+        allowLoopbackHttp: true,
+      });
+
+      const mintForNow = async (nonce: string) => {
+        const nowSeconds = Math.floor(clock / 1000);
+        return await idp.mintCustomToken({
+          iss: idp.issuer,
+          aud: idp.clientId,
+          sub: 'person-1',
+          email: 'someone@example.com',
+          email_verified: true,
+          nonce,
+          iat: nowSeconds,
+          exp: nowSeconds + 300,
+        });
+      };
+
+      await client.verifyIdToken(await mintForNow('n-warm'), 'n-warm');
+      expect(idp.counts.jwks).toBe(1);
+
+      await idp.rotateKey({ kid: 'key-1', keepPrevious: false });
+      const tokenA = await mintForNow('n-a');
+      const tokenB = await mintForNow('n-b');
+
+      const realSubtleVerify = crypto.subtle.verify.bind(crypto.subtle);
+      let verifyCalls = 0;
+      let markSecondStarted!: () => void;
+      const secondOriginalStarted = new Promise<void>((resolve) => {
+        markSecondStarted = resolve;
+      });
+      let releaseSecondOriginal!: () => void;
+      const secondOriginalGate = new Promise<void>((resolve) => {
+        releaseSecondOriginal = resolve;
+      });
+
+      const spy = vi.spyOn(crypto.subtle, 'verify').mockImplementation(async (...args) => {
+        verifyCalls += 1;
+        if (verifyCalls === 2) {
+          const result = await realSubtleVerify(...args);
+          markSecondStarted();
+          await secondOriginalGate;
+          return result;
+        }
+        return await realSubtleVerify(...args);
+      });
+
+      try {
+        const first = client.verifyIdToken(tokenA, 'n-a');
+        const second = client.verifyIdToken(tokenB, 'n-b');
+
+        await secondOriginalStarted;
+        expect((await first).subject).toBe('person-1');
+        expect(idp.counts.jwks).toBe(2);
+
+        releaseSecondOriginal();
+        expect((await second).subject).toBe('person-1');
+        expect(idp.counts.jwks).toBe(2);
+      } finally {
+        releaseSecondOriginal();
+        spy.mockRestore();
+      }
+    } finally {
+      await idp.close();
+    }
+  });
+
+  it('rate-limits failed expired-cache JWKS refreshes and refuses verification until recovery at the retry time', async () => {
+    let clock = 1_700_000_000_000;
+    const idp = await startStandInIdp({ now: () => clock });
+    try {
+      const client = createOidcClient({
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        now: () => clock,
+        allowLoopbackHttp: true,
+      });
+
+      const mintForNow = async (nonce: string) => {
+        const nowSeconds = Math.floor(clock / 1000);
+        return await idp.mintCustomToken({
+          iss: idp.issuer,
+          aud: idp.clientId,
+          sub: 'person-1',
+          email: 'someone@example.com',
+          email_verified: true,
+          nonce,
+          iat: nowSeconds,
+          exp: nowSeconds + 300,
+        });
+      };
+
+      await client.verifyIdToken(await mintForNow('n-init'), 'n-init');
+      expect(idp.counts.jwks).toBe(1);
+
+      clock += 3_600_000;
+      idp.setMisbehavior({ jwksStatus: 503 });
+
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const token = await mintForNow(`n-503-${attempt}`);
+        await expect(client.verifyIdToken(token, `n-503-${attempt}`)).rejects.toThrow(OidcError);
+      }
+      expect(idp.counts.jwks).toBe(2);
+
+      idp.clearMisbehavior();
+      clock += 59_999;
+      await expect(client.verifyIdToken(await mintForNow('n-early'), 'n-early')).rejects.toThrow(OidcError);
+      expect(idp.counts.jwks).toBe(2);
+
+      clock += 1;
+      const recovered = await client.verifyIdToken(await mintForNow('n-recovered'), 'n-recovered');
+      expect(recovered.subject).toBe('person-1');
+      expect(idp.counts.jwks).toBe(3);
     } finally {
       await idp.close();
     }

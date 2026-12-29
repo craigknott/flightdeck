@@ -1270,7 +1270,7 @@ describe('front door', () => {
       expect(repeat.status).toBe(302);
     }
 
-    for (let index = 0; index < 5_500; index += 1) {
+    for (let index = 0; index < 9_998; index += 1) {
       await door.handle(new Request(`${origin}/sign-in`));
     }
 

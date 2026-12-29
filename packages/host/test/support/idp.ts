@@ -70,6 +70,11 @@ export interface RecordedAuthorizeRequest {
   readonly codeChallengeMethod: string | undefined;
 }
 
+export interface HeldJwksResponse {
+  readonly requestUrl: string;
+  release(): void;
+}
+
 interface SigningKeyEntry {
   readonly kid: string;
   readonly alg: 'ES256' | 'RS256';
@@ -105,7 +110,10 @@ export interface StandInIdp {
   };
   readonly authorizeRequests: RecordedAuthorizeRequest[];
   readonly tokenRequests: RecordedTokenRequest[];
+  readonly jwksRequests: string[];
   readonly issuedTokens: string[];
+  requestsTo(pathname: string): number;
+  holdNextJwks(): Promise<HeldJwksResponse>;
   waitForTokenRequest(expectedCount: number): Promise<void>;
   setAccount(account: IdpAccount): void;
   enqueueAccount(account: IdpAccount): void;
@@ -244,7 +252,11 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
   };
   const authorizeRequests: RecordedAuthorizeRequest[] = [];
   const tokenRequests: RecordedTokenRequest[] = [];
+  const jwksRequests: string[] = [];
   const issuedTokens: string[] = [];
+  const pathCounts = new Map<string, number>();
+  const jwksHoldWaiters: Array<(held: HeldJwksResponse) => void> = [];
+  const activeJwksReleases = new Set<() => void>();
   const tokenWaiters: Array<{ readonly count: number; readonly resolve: () => void }> = [];
   const sockets = new Set<Socket>();
 
@@ -331,6 +343,7 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
   const server = createServer((req, res) => {
     void (async () => {
       const url = new URL(req.url ?? '/', issuer || 'http://127.0.0.1');
+      pathCounts.set(url.pathname, (pathCounts.get(url.pathname) ?? 0) + 1);
 
       if (req.method === 'GET' && url.pathname === '/.well-known/openid-configuration') {
         counts.discovery += 1;
@@ -365,6 +378,45 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
 
       if (req.method === 'GET' && url.pathname === '/jwks') {
         counts.jwks += 1;
+        const requestUrl = `${url.pathname}${url.search}`;
+        jwksRequests.push(requestUrl);
+        const holdWaiter = jwksHoldWaiters.shift();
+        if (holdWaiter !== undefined) {
+          const snapshotRedirect = misbehavior.jwksRedirectTo;
+          const snapshotStatus = misbehavior.jwksStatus;
+          const snapshotPayload = {
+            keys: [...publishedKeys.map((entry) => entry.publicJwk), ...(misbehavior.jwksExtraKeys ?? [])],
+          };
+          const snapshotOptions = {
+            targetBytes: misbehavior.jwksTargetBytes,
+            chunked: misbehavior.jwksChunked,
+          };
+          await new Promise<void>((resolveRelease) => {
+            let released = false;
+            const release = () => {
+              if (released) return;
+              released = true;
+              activeJwksReleases.delete(release);
+              resolveRelease();
+            };
+            activeJwksReleases.add(release);
+            holdWaiter({ requestUrl, release });
+          });
+          if (res.destroyed) {
+            return;
+          }
+          if (snapshotRedirect !== undefined) {
+            res.writeHead(302, { location: snapshotRedirect });
+            res.end();
+            return;
+          }
+          if (snapshotStatus !== undefined && snapshotStatus !== 200) {
+            sendJson(res, snapshotStatus, { error: 'jwks_failed' });
+            return;
+          }
+          sendJson(res, 200, snapshotPayload, snapshotOptions);
+          return;
+        }
         if (misbehavior.jwksRedirectTo !== undefined) {
           res.writeHead(302, { location: misbehavior.jwksRedirectTo });
           res.end();
@@ -555,7 +607,16 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
     counts,
     authorizeRequests,
     tokenRequests,
+    jwksRequests,
     issuedTokens,
+    requestsTo(pathname) {
+      return pathCounts.get(pathname) ?? 0;
+    },
+    holdNextJwks() {
+      return new Promise((resolve) => {
+        jwksHoldWaiters.push(resolve);
+      });
+    },
     waitForTokenRequest(expectedCount) {
       if (counts.token >= expectedCount) {
         return Promise.resolve();
@@ -604,6 +665,9 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
       return await new SignJWT(claims).setProtectedHeader(header).sign(entry.privateKey);
     },
     async close() {
+      for (const release of [...activeJwksReleases]) {
+        release();
+      }
       for (const socket of sockets) {
         socket.destroy();
       }

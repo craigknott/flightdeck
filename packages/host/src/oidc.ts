@@ -192,9 +192,20 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
 
   let cachedDiscovery: { readonly value: OidcDiscovery; readonly fetchedAt: number } | undefined;
   let pendingDiscovery: Promise<OidcDiscovery> | undefined;
+  let activeJwksUri: string | undefined;
+  let jwksUriEpoch = 0;
   let cachedJwks: { readonly uri: string; readonly set: LocalJwkSet; readonly fetchedAt: number } | undefined;
-  let pendingJwks: Promise<LocalJwkSet> | undefined;
-  let lastJwksRefreshAt: number | undefined;
+  const pendingJwks = new Map<string, Promise<LocalJwkSet>>();
+  const lastJwksRefreshAt = new Map<string, number>();
+  const failedJwksFetchAt = new Map<string, number>();
+
+  const pruneCooldowns = (entries: Map<string, number>, currentTime: number): void => {
+    for (const [uri, recordedAt] of entries) {
+      if (currentTime - recordedAt >= jwksRefreshCooldownMs) {
+        entries.delete(uri);
+      }
+    }
+  };
 
   const fetchJson = async (url: string, init: RequestInit): Promise<unknown> => {
     const controller = new AbortController();
@@ -290,9 +301,16 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
       tokenEndpoint: tokenUrl,
       jwksUri: jwksUrl,
     };
+    if (activeJwksUri !== jwksUrl) {
+      if (activeJwksUri !== undefined) {
+        pendingJwks.delete(activeJwksUri);
+        lastJwksRefreshAt.delete(activeJwksUri);
+      }
+      activeJwksUri = jwksUrl;
+      jwksUriEpoch += 1;
+    }
     if (cachedJwks && cachedJwks.uri !== jwksUrl) {
       cachedJwks = undefined;
-      lastJwksRefreshAt = undefined;
     }
     cachedDiscovery = { value: discovery, fetchedAt: now() };
     return discovery;
@@ -314,26 +332,42 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
   };
 
   const loadJwks = async (jwksUri: string): Promise<LocalJwkSet> => {
-    if (!pendingJwks) {
-      const current = (async () => {
-        const raw = await fetchJson(jwksUri, {
-          method: 'GET',
-          headers: { accept: 'application/json, application/jwk-set+json' },
-        });
-        const localSet = buildLocalJwkSet(raw);
-        if (!localSet) {
-          throw new OidcError('OIDC JWKS invalid');
-        }
-        cachedJwks = { uri: jwksUri, set: localSet, fetchedAt: now() };
-        return localSet;
-      })().finally(() => {
-        if (pendingJwks === current) {
-          pendingJwks = undefined;
-        }
-      });
-      pendingJwks = current;
+    const existing = pendingJwks.get(jwksUri);
+    if (existing) {
+      return existing;
     }
-    return pendingJwks;
+    const checkTime = now();
+    const lastFailedAt = failedJwksFetchAt.get(jwksUri);
+    if (lastFailedAt !== undefined && checkTime - lastFailedAt < jwksRefreshCooldownMs) {
+      throw new OidcError('OIDC JWKS refresh cooldown active');
+    }
+    const startEpoch = jwksUriEpoch;
+    const current = (async () => {
+      const raw = await fetchJson(jwksUri, {
+        method: 'GET',
+        headers: { accept: 'application/json, application/jwk-set+json' },
+      });
+      const localSet = buildLocalJwkSet(raw);
+      if (!localSet) {
+        const failedAt = now();
+        pruneCooldowns(failedJwksFetchAt, failedAt);
+        failedJwksFetchAt.set(jwksUri, failedAt);
+        throw new OidcError('OIDC JWKS invalid');
+      }
+      failedJwksFetchAt.delete(jwksUri);
+      if (jwksUriEpoch === startEpoch && activeJwksUri === jwksUri) {
+        cachedJwks = { uri: jwksUri, set: localSet, fetchedAt: now() };
+      }
+      return localSet;
+    })().finally(() => {
+      if (pendingJwks.get(jwksUri) === current) {
+        pendingJwks.delete(jwksUri);
+      }
+    });
+    if (activeJwksUri === jwksUri) {
+      pendingJwks.set(jwksUri, current);
+    }
+    return current;
   };
 
   const tryVerifyJwt = async (
@@ -375,11 +409,12 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
       throw new OidcError('Unsupported ID token header');
     }
     const discovery = await discover();
+    const targetJwksUri = discovery.jwksUri;
     let fetchedInThisCall = false;
     let activeSet: LocalJwkSet;
-    if (!cachedJwks || cachedJwks.uri !== discovery.jwksUri || now() - cachedJwks.fetchedAt >= jwksTtlMs) {
+    if (!cachedJwks || cachedJwks.uri !== targetJwksUri || now() - cachedJwks.fetchedAt >= jwksTtlMs) {
       fetchedInThisCall = true;
-      activeSet = await loadJwks(discovery.jwksUri);
+      activeSet = await loadJwks(targetJwksUri);
     } else {
       activeSet = cachedJwks.set;
     }
@@ -389,29 +424,56 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
     if (outcome.status === 'no_key' || outcome.status === 'bad_signature') {
       if (fetchedInThisCall) {
         if (header.kid !== undefined) {
-          lastJwksRefreshAt = now();
+          const recordedAt = now();
+          pruneCooldowns(lastJwksRefreshAt, recordedAt);
+          lastJwksRefreshAt.set(targetJwksUri, recordedAt);
         }
         throw new OidcError('ID token verification failed');
       }
-      const checkTime = now();
       if (header.kid !== undefined) {
-        if (pendingJwks) {
-          const refreshedSet = await pendingJwks;
-          currentTimeMs = now();
-          outcome = await tryVerifyJwt(idToken, refreshedSet, currentTimeMs);
-        } else if (
-          lastJwksRefreshAt === undefined ||
-          checkTime - lastJwksRefreshAt >= jwksRefreshCooldownMs
+        let triedSet = activeSet;
+        if (
+          cachedJwks &&
+          cachedJwks.uri === targetJwksUri &&
+          cachedJwks.set !== triedSet &&
+          now() - cachedJwks.fetchedAt < jwksTtlMs
         ) {
-          lastJwksRefreshAt = checkTime;
-          const refreshedSet = await loadJwks(discovery.jwksUri);
+          triedSet = cachedJwks.set;
           currentTimeMs = now();
-          outcome = await tryVerifyJwt(idToken, refreshedSet, currentTimeMs);
+          outcome = await tryVerifyJwt(idToken, triedSet, currentTimeMs);
+        }
+        if (outcome.status === 'no_key' || outcome.status === 'bad_signature') {
+          const pendingForUri = pendingJwks.get(targetJwksUri);
+          const checkTime = now();
+          const lastRefreshAt = lastJwksRefreshAt.get(targetJwksUri);
+          const lastFailedAt = failedJwksFetchAt.get(targetJwksUri);
+          if (pendingForUri) {
+            const refreshedSet = await pendingForUri;
+            currentTimeMs = now();
+            outcome = await tryVerifyJwt(idToken, refreshedSet, currentTimeMs);
+          } else if (
+            (lastRefreshAt === undefined || checkTime - lastRefreshAt >= jwksRefreshCooldownMs) &&
+            (lastFailedAt === undefined || checkTime - lastFailedAt >= jwksRefreshCooldownMs)
+          ) {
+            pruneCooldowns(lastJwksRefreshAt, checkTime);
+            lastJwksRefreshAt.set(targetJwksUri, checkTime);
+            const refreshedSet = await loadJwks(targetJwksUri);
+            currentTimeMs = now();
+            outcome = await tryVerifyJwt(idToken, refreshedSet, currentTimeMs);
+          } else if (
+            cachedJwks &&
+            cachedJwks.uri === targetJwksUri &&
+            cachedJwks.set !== triedSet &&
+            now() - cachedJwks.fetchedAt < jwksTtlMs
+          ) {
+            currentTimeMs = now();
+            outcome = await tryVerifyJwt(idToken, cachedJwks.set, currentTimeMs);
+          }
         }
       }
     }
 
-    if (outcome.status !== 'ok') {
+    if (outcome.status !== 'ok' || activeJwksUri !== targetJwksUri) {
       throw new OidcError('ID token verification failed');
     }
 
