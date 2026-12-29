@@ -357,7 +357,6 @@ export function WallsView({
                   inputMode="numeric"
                   autoComplete="off"
                   placeholder="483 291"
-                  maxLength={maxPairNumberLength + 1}
                   disabled={pairBusy}
                   value={pairNumber}
                   onChange={(event) => {

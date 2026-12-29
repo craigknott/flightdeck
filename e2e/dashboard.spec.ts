@@ -1548,7 +1548,20 @@ test('pair by number: refuses a 257-character pasted input instead of truncating
     const numberField = page.getByLabel('Pairing number');
     await numberField.focus();
     await page.keyboard.insertText(tooLong);
+    await expect(numberField).toHaveValue(tooLong);
     await page.getByLabel('Wall name').fill('Office Wall');
+    await page.getByRole('button', { name: 'Pair wall' }).click();
+
+    await expect(page.getByRole('alert')).toHaveText('Enter the six-digit number shown on the wall.');
+    expect(pairRequests).toBe(0);
+
+    const tooLongInUnits = `${' '.repeat(250)}${number}\u{1D7D5}`;
+    expect(tooLongInUnits).toHaveLength(258);
+    expect(Array.from(tooLongInUnits)).toHaveLength(257);
+    await numberField.fill('');
+    await numberField.focus();
+    await page.keyboard.insertText(tooLongInUnits);
+    await expect(numberField).toHaveValue(tooLongInUnits);
     await page.getByRole('button', { name: 'Pair wall' }).click();
 
     await expect(page.getByRole('alert')).toHaveText('Enter the six-digit number shown on the wall.');

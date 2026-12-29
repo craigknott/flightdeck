@@ -1571,7 +1571,7 @@ describe('App session isolation and full-load failure guards', () => {
     const numberInput = inputs[0];
     const nameInput = inputs[1];
     if (!numberInput || !nameInput) throw new Error('Expected pairing inputs');
-    expect(numberInput.getAttribute('maxlength') ?? numberInput.getAttribute('maxLength')).toBe('257');
+    expect(numberInput.getAttribute('maxlength') ?? numberInput.getAttribute('maxLength')).toBeNull();
 
     const setInput = (el: FakeElement, next: string) => {
       Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
@@ -1581,12 +1581,16 @@ describe('App session isolation and full-load failure guards', () => {
     if (!form) throw new Error('Expected pair form');
 
     setInput(nameInput, 'Office Wall');
-    setInput(numberInput, `${' '.repeat(251)}483291`);
-    await flushAll();
-    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    await flushAll();
-    expect(state.pairWall).not.toHaveBeenCalled();
-    expect(findAlerts(container)[0]?.textContent).toContain('Enter the six-digit number shown on the wall.');
+    for (const tooLong of [`${' '.repeat(251)}483291`, `${' '.repeat(250)}483291\u{1D7D5}`]) {
+      setInput(numberInput, tooLong);
+      await flushAll();
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await flushAll();
+      expect(state.pairWall).not.toHaveBeenCalled();
+      expect(findAlerts(container)[0]?.textContent).toContain(
+        'Enter the six-digit number shown on the wall.',
+      );
+    }
 
     const padded = `${' '.repeat(28)}483 291`;
     setInput(numberInput, padded);
@@ -1908,5 +1912,111 @@ describe('App session isolation and full-load failure guards', () => {
     expect(container.textContent).toContain('First Wall');
     expect(container.textContent).toContain('Second Wall');
     expect(state.getWalls).toHaveBeenCalledTimes(4);
+  });
+
+  it('keeps the error of a later wall mutation when the refresh after an earlier one fails', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const page = container;
+    state.realWallsView = true;
+    const firmware: FirmwareStatus = { available: null, error: null };
+    const pending = (id: string, number: string): WallInfo => ({
+      ...makeWall(id, 'FlightWall'),
+      name: null,
+      approved: false,
+      secured: false,
+      bound: false,
+      number,
+    });
+    const pendingFirst = pending('aa11bb', '111 222');
+    const pendingSecond = pending('cc22dd', '333 444');
+    const pendingThird = pending('ee33ff', '555 666');
+    const approvedFirst: WallInfo = { ...pendingFirst, name: 'First Wall', approved: true, number: null };
+    const approvedThird: WallInfo = { ...pendingThird, name: 'Third Wall', approved: true, number: null };
+
+    const refreshRejecters: ((cause: Error) => void)[] = [];
+    let holdRefreshes = false;
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [pendingFirst, pendingSecond, pendingThird],
+      pairByNumber: false,
+      waiting: noWaiting,
+    }));
+    state.getWalls.mockImplementation(() => {
+      if (holdRefreshes) {
+        return new Promise((_resolve, reject) => {
+          refreshRejecters.push(reject);
+        });
+      }
+      return Promise.resolve({
+        walls: [pendingFirst, pendingSecond, pendingThird],
+        firmware,
+        pairByNumber: false,
+        waiting: noWaiting,
+      });
+    });
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-kept-error',
+    });
+    state.approveWall.mockImplementationOnce(() =>
+      Promise.resolve({ ok: true, walls: [approvedFirst, pendingSecond, pendingThird] }),
+    );
+    state.approveWall.mockImplementationOnce(() =>
+      Promise.reject(new apiErrorCtor(403, 'Approval refused.')),
+    );
+    state.approveWall.mockImplementationOnce(() =>
+      Promise.resolve({ ok: true, walls: [approvedFirst, pendingSecond, approvedThird] }),
+    );
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(container, 'Walls').click();
+    await flushAll();
+
+    const setInput = (el: FakeElement, next: string) => {
+      Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    };
+    const approve = async (id: string, name: string) => {
+      const row = findElements(page, (el) => el.getAttribute('data-wall-id') === id)[0];
+      const input = row ? findElements(row, (el) => el.tagName === 'INPUT')[0] : undefined;
+      if (!row || !input) throw new Error(`Expected a pending row for ${id}`);
+      setInput(input, name);
+      await flushAll();
+      findButtonByText(row, 'Approve').click();
+      await flushAll();
+    };
+    const bannerText = () =>
+      findAlerts(page)
+        .map((alert) => alert.textContent)
+        .join('|');
+
+    holdRefreshes = true;
+    await approve('aa11bb', 'First Wall');
+    expect(refreshRejecters).toHaveLength(1);
+    expect(container.textContent).toContain('First Wall');
+
+    await approve('cc22dd', 'Second Wall');
+    expect(state.approveWall).toHaveBeenCalledTimes(2);
+    expect(refreshRejecters).toHaveLength(1);
+    expect(bannerText()).toContain('Approval refused.');
+
+    refreshRejecters.shift()?.(new Error('offline'));
+    await flushAll();
+    expect(bannerText()).toContain('Approval refused.');
+    expect(bannerText()).not.toContain('Could not refresh walls.');
+
+    await approve('ee33ff', 'Third Wall');
+    expect(state.approveWall).toHaveBeenCalledTimes(3);
+    expect(refreshRejecters).toHaveLength(1);
+    refreshRejecters.shift()?.(new Error('offline'));
+    await flushAll();
+    expect(container.textContent).toContain('Third Wall');
+    expect(bannerText()).toContain('Could not refresh walls.');
   });
 });

@@ -117,6 +117,7 @@ export function App() {
   const fullLoadSeqRef = useRef(0);
   const wallsGuardRef = useRef(createStaleGuard());
   const firmwareGuardRef = useRef(createStaleGuard());
+  const reportedErrorsRef = useRef(0);
   const mediaGuardRef = useRef(createStaleGuard());
   const isAuthenticated = auth?.authenticated === true && !signingOut && !signingOutRef.current;
   authRef.current = isAuthenticated;
@@ -155,6 +156,7 @@ export function App() {
   );
 
   const reportError = useCallback((message: string, status?: number) => {
+    reportedErrorsRef.current += 1;
     setBanner({ message, conflict: status === 409 });
   }, []);
 
@@ -421,37 +423,42 @@ export function App() {
     setPrefillToken(null);
   }, []);
 
-  const refreshWalls = useCallback(async () => {
-    const startedAuthSession = authSessionRef.current;
-    const wallsRead = beginGuardedRead(wallsGuardRef.current);
-    wallsGuardRef.current = wallsRead.state;
-    const firmwareRead = beginGuardedRead(firmwareGuardRef.current);
-    firmwareGuardRef.current = firmwareRead.state;
-    try {
-      const res = await getWalls();
-      if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
-      const wallsApplied = finishGuardedRead(wallsGuardRef.current, wallsRead.token);
-      wallsGuardRef.current = wallsApplied.state;
-      if (wallsApplied.accepted) {
-        setWalls(res.walls);
-        setPairByNumber(res.pairByNumber);
-        setWaitingWalls(res.waiting);
+  const refreshWalls = useCallback(
+    async (afterMutation = false) => {
+      const startedAuthSession = authSessionRef.current;
+      const reportedErrorsAtStart = reportedErrorsRef.current;
+      const wallsRead = beginGuardedRead(wallsGuardRef.current);
+      wallsGuardRef.current = wallsRead.state;
+      const firmwareRead = beginGuardedRead(firmwareGuardRef.current);
+      firmwareGuardRef.current = firmwareRead.state;
+      try {
+        const res = await getWalls();
+        if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
+        const wallsApplied = finishGuardedRead(wallsGuardRef.current, wallsRead.token);
+        wallsGuardRef.current = wallsApplied.state;
+        if (wallsApplied.accepted) {
+          setWalls(res.walls);
+          setPairByNumber(res.pairByNumber);
+          setWaitingWalls(res.waiting);
+        }
+        const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
+        firmwareGuardRef.current = firmwareApplied.state;
+        if (firmwareApplied.accepted) setFirmware(res.firmware);
+      } catch (cause) {
+        if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
+        if (
+          isGuardedReadSuperseded(wallsGuardRef.current, wallsRead.token) &&
+          isGuardedReadSuperseded(firmwareGuardRef.current, firmwareRead.token)
+        ) {
+          return;
+        }
+        if (afterMutation && reportedErrorsRef.current !== reportedErrorsAtStart) return;
+        if (cause instanceof ApiError) reportError(cause.message, cause.status);
+        else reportError('Could not refresh walls.');
       }
-      const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
-      firmwareGuardRef.current = firmwareApplied.state;
-      if (firmwareApplied.accepted) setFirmware(res.firmware);
-    } catch (cause) {
-      if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
-      if (
-        isGuardedReadSuperseded(wallsGuardRef.current, wallsRead.token) &&
-        isGuardedReadSuperseded(firmwareGuardRef.current, firmwareRead.token)
-      ) {
-        return;
-      }
-      if (cause instanceof ApiError) reportError(cause.message, cause.status);
-      else reportError('Could not refresh walls.');
-    }
-  }, [reportError]);
+    },
+    [reportError],
+  );
 
   const handleWallsChanged = useCallback(
     (nextWalls: readonly WallInfo[], token?: StaleGuardToken) => {
@@ -467,7 +474,7 @@ export function App() {
         wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
         setWalls(nextWalls);
       }
-      void refreshWalls();
+      void refreshWalls(true);
     },
     [sessionToken, refreshWalls],
   );
