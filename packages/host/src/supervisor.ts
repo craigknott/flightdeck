@@ -36,6 +36,7 @@ export interface SupervisorOptions {
 
 export interface CloseSupervisorOptions {
   readonly timeoutMs?: number;
+  readonly childStopTimeoutMs?: number;
 }
 
 export interface Supervisor {
@@ -425,10 +426,15 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     }
   }
 
-  async function waitRunStopped(run: ActiveRun, probeBudgetMs = defaultCloseTimeoutMs): Promise<void> {
+  async function waitRunStopped(
+    run: ActiveRun,
+    probeBudgetMs = defaultCloseTimeoutMs,
+    childStopBudgetMs?: number,
+    homeName = 'unknown',
+  ): Promise<void> {
     const probeDrainErrors: Error[] = [];
     const readStopError = (): Error | undefined => run.stopError;
-    const childWait = (async () => {
+    const rawChildWait = (async () => {
       const initialErr = readStopError();
       if (initialErr !== undefined) {
         throw initialErr;
@@ -448,6 +454,32 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
         throw finalErr;
       }
     })();
+
+    const childWait =
+      childStopBudgetMs === undefined
+        ? rawChildWait
+        : (async () => {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const deadline = new Promise<never>((_resolveDeadline, rejectDeadline) => {
+              timer = setTimeout(() => {
+                timer = undefined;
+                if (run.ended) return;
+                const timeoutErr = new Error(
+                  `Child stop for home "${homeName}" timed out after ${childStopBudgetMs}ms.`,
+                );
+                run.stopError ??= timeoutErr;
+                rejectDeadline(run.stopError);
+              }, childStopBudgetMs);
+            });
+            try {
+              rawChildWait.catch(() => undefined);
+              await Promise.race([rawChildWait, deadline]);
+            } finally {
+              if (timer !== undefined) {
+                clearTimeout(timer);
+              }
+            }
+          })();
 
     const [childOutcome] = await Promise.allSettled([
       childWait,
@@ -855,6 +887,13 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     if (!Number.isFinite(budgetMs) || budgetMs < 0 || budgetMs > longestTimerMs) {
       throw new Error('Invalid supervisor close timeout.');
     }
+    const childStopBudgetMs = closeOptions?.childStopTimeoutMs ?? closeOptions?.timeoutMs;
+    if (
+      childStopBudgetMs !== undefined &&
+      (!Number.isFinite(childStopBudgetMs) || childStopBudgetMs < 0 || childStopBudgetMs > longestTimerMs)
+    ) {
+      throw new Error('Invalid supervisor close timeout.');
+    }
     closed = true;
     settleWaiters(undefined, false);
     for (const activeProbe of [...allActiveProbes]) {
@@ -870,7 +909,7 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       const active = home.active;
       if (active) {
         stopRun(active, true);
-        waits.push(waitRunStopped(active, budgetMs));
+        waits.push(waitRunStopped(active, budgetMs, childStopBudgetMs, home.name));
       }
     }
     const probeDrainErrors: Error[] = [];

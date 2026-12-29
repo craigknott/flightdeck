@@ -140,8 +140,10 @@ function listenNetServer(
   closeTimeoutMs: number,
   signal?: AbortSignal,
   onAbortCleanupFailure?: (cause: unknown) => void,
+  onLateBindCleanupFailure?: (cause: unknown) => void,
 ): Promise<number> {
   return bindAbortableServer({
+    listenerName: 'router',
     server,
     port,
     host,
@@ -150,6 +152,7 @@ function listenNetServer(
     makeAbortError,
     closeBoundServer: (budgetMs) => closeRouter(server, { timeoutMs: budgetMs }),
     onAbortCleanupFailure,
+    onLateBindCleanupFailure,
   });
 }
 
@@ -264,6 +267,12 @@ export async function startHost(options: HostOptions): Promise<Host> {
   let frontDoorServerClosedCleanly = false;
   const routerSockets = new Set<Socket>();
   const startupCleanupFailures: unknown[] = [];
+  let canReportStartupCleanupFailures = true;
+  const recordLateBindCleanupFailure = (lateCause: unknown): void => {
+    if (canReportStartupCleanupFailures) {
+      startupCleanupFailures.push(lateCause);
+    }
+  };
   const stickyCloseFailures: Error[] = [];
   let closing = false;
   let completedCleanClose: Promise<void> | undefined;
@@ -397,7 +406,16 @@ export async function startHost(options: HostOptions): Promise<Host> {
       };
 
       const results = await Promise.allSettled([
-        runStep(() => supervisor?.close({ timeoutMs: remainingCloseMs() })),
+        runStep(() => {
+          const probeBudget = remainingCloseMs();
+          return supervisor?.close({
+            timeoutMs: probeBudget,
+            childStopTimeoutMs: Math.min(
+              longestTimerMs,
+              childStopGraceMs + childPostKillTimeoutMs + probeBudget,
+            ),
+          });
+        }),
         runFrontDoorStop(),
         runFrontDoorServerClose(),
       ]);
@@ -419,6 +437,10 @@ export async function startHost(options: HostOptions): Promise<Host> {
             pushFailure(err);
           }
         }
+      }
+
+      for (const item of startupCleanupFailures) {
+        pushFailure(item);
       }
 
       if (failures.length > 0) {
@@ -493,6 +515,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
         onAbortCleanupFailure: (closeCause) => {
           startupCleanupFailures.push(closeCause);
         },
+        onLateBindCleanupFailure: recordLateBindCleanupFailure,
       });
       throwIfAborted();
     } else {
@@ -504,6 +527,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
           onAbortCleanupFailure: (closeCause) => {
             startupCleanupFailures.push(closeCause);
           },
+          onLateBindCleanupFailure: recordLateBindCleanupFailure,
         });
         if (options.signal?.aborted) {
           try {
@@ -579,6 +603,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
         closeTimeoutMs,
         options.signal,
         recordRouterAbortFailure,
+        recordLateBindCleanupFailure,
       );
       throwIfAborted();
     } else {
@@ -591,6 +616,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
           closeTimeoutMs,
           options.signal,
           recordRouterAbortFailure,
+          recordLateBindCleanupFailure,
         );
         if (options.signal?.aborted) {
           try {
@@ -622,6 +648,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
       }
     }
 
+    canReportStartupCleanupFailures = false;
     return {
       port: boundPort,
       frontDoorPort: frontDoorServer.port,
@@ -632,6 +659,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
     try {
       await close();
     } catch (closeCause) {
+      canReportStartupCleanupFailures = false;
       if (isAbortError(cause)) {
         if (closeCause !== null && typeof closeCause === 'object') {
           errorsWithCleanupFailure.add(closeCause);
@@ -651,6 +679,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
       const combined = new AggregateError([cause, ...cleanupErrors], startMessage, { cause });
       errorsWithCleanupFailure.add(combined);
       throw combined;
+    } finally {
+      canReportStartupCleanupFailures = false;
     }
     throw cause;
   }

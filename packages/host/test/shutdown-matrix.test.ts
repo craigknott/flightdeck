@@ -304,6 +304,124 @@ async function setupAcknowledgedBindGate(
   };
 }
 
+async function setupLateBindAfterAbortDeadlineGate(
+  ctx: MatrixRowContext,
+  listener: 'frontDoor' | 'router',
+): Promise<MatrixRowSetupResult> {
+  const eventsFile = join(ctx.root, `late-bind-events-${listener}.txt`);
+  let releaseBindSocket: Socket | undefined;
+  let markDeadlineExpired!: () => void;
+  const deadlineExpiredPromise = new Promise<void>((resolveExpired) => {
+    markDeadlineExpired = resolveExpired;
+  });
+  const gate = createServer((sock) => {
+    releaseBindSocket = sock;
+    sock.on('error', () => undefined);
+    let buf = '';
+    sock.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8');
+      if (buf.includes('pending\n') && !existsSync(ctx.readyFlagFile)) {
+        writeFileSync(ctx.readyFlagFile, '1');
+      }
+      if (buf.includes('deadline-expired\n')) {
+        markDeadlineExpired();
+      }
+    });
+  });
+  await new Promise<void>((resolveListen) => gate.listen(0, '127.0.0.1', resolveListen));
+  onTestFinished(() => {
+    releaseBindSocket?.destroy();
+    return new Promise<void>((resolveClose) => {
+      gate.close(() => resolveClose());
+    });
+  });
+  const gatePort = (gate.address() as AddressInfo).port;
+
+  return {
+    preloadLines: [
+      "import { appendFileSync } from 'node:fs';",
+      "import { connect, Server as NetServer } from 'node:net';",
+      `const listenerKind = ${JSON.stringify(listener)};`,
+      `const routerPort = ${ctx.listenPort};`,
+      `const gatePort = ${gatePort};`,
+      `const eventsFile = ${JSON.stringify(eventsFile)};`,
+      'const record = (ev) => appendFileSync(eventsFile, `${ev}\\n`);',
+      'let gateConn;',
+      'let abortNotified = false;',
+      'let deadlineNotified = false;',
+      'const origAbort = AbortController.prototype.abort;',
+      'AbortController.prototype.abort = function (...args) {',
+      '  const res = origAbort.apply(this, args);',
+      '  if (gateConn && !abortNotified) {',
+      '    abortNotified = true;',
+      "    record('abort-started');",
+      '  }',
+      '  return res;',
+      '};',
+      'const origStderrWrite = process.stderr.write.bind(process.stderr);',
+      'let heldDiagArgs;',
+      'process.stderr.write = function (...args) {',
+      '  const chunk = typeof args[0] === "string" ? args[0] : "";',
+      '  if (!deadlineNotified && chunk.includes("Failed to stop Flightdeck host cleanly.")) {',
+      '    deadlineNotified = true;',
+      "    record('deadline-expired');",
+      '    heldDiagArgs = args;',
+      "    gateConn?.write('deadline-expired\\n');",
+      '    return true;',
+      '  }',
+      '  return origStderrWrite(...args);',
+      '};',
+      'const origListen = NetServer.prototype.listen;',
+      'const origClose = NetServer.prototype.close;',
+      'let gatedServer;',
+      'let intercepted = false;',
+      'NetServer.prototype.listen = function (...args) {',
+      "  const match = listenerKind === 'frontDoor' ? args[0] === 0 : args[0] === routerPort;",
+      '  if (!intercepted && match) {',
+      '    intercepted = true;',
+      '    gatedServer = this;',
+      "    gatedServer.prependOnceListener('listening', () => record('listening-fired'));",
+      "    record('listen-intercepted');",
+      "    gateConn = connect(gatePort, '127.0.0.1', () => gateConn.write('pending\\n'));",
+      "    gateConn.on('error', () => undefined);",
+      "    gateConn.once('data', () => {",
+      "      record('bind-released');",
+      '      origListen.apply(gatedServer, args);',
+      '    });',
+      '    return gatedServer;',
+      '  }',
+      '  return origListen.apply(this, args);',
+      '};',
+      'NetServer.prototype.close = function (...args) {',
+      '  if (this === gatedServer) {',
+      "    record('close-called');",
+      '    if (heldDiagArgs) {',
+      '      const pendingArgs = heldDiagArgs;',
+      '      heldDiagArgs = undefined;',
+      '      origStderrWrite(...pendingArgs);',
+      '    }',
+      '    return this;',
+      '  }',
+      '  return origClose.apply(this, args);',
+      '};',
+    ],
+    afterSignal: async () => {
+      await deadlineExpiredPromise;
+      releaseBindSocket?.end('release\n');
+    },
+    afterExit: async () => {
+      expect(readFileSync(eventsFile, 'utf8').trim().split('\n')).toEqual([
+        'listen-intercepted',
+        'abort-started',
+        'deadline-expired',
+        'bind-released',
+        'listening-fired',
+        'close-called',
+      ]);
+    },
+  };
+}
+
 const shutdownMatrixRows: readonly MatrixRow[] = [
   {
     id: 'finding-1-full-stdout',
@@ -390,6 +508,30 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
     minElapsedMs: 1_500,
     maxElapsedMs: 14_000,
     setup: (ctx) => setupAcknowledgedBindGate(ctx, { listener: 'router', closeFault: 'withheld' }),
+  },
+  {
+    id: 'r5-finding-2-late-front-door-after-deadline',
+    seedHome: false,
+    expectHomeHealthyBeforeTrigger: false,
+    waitEvent: 'ready-flag',
+    signal: 'SIGTERM',
+    expectedStatus: 1,
+    expectedStderr: 'Failed to stop Flightdeck host cleanly.\n',
+    minElapsedMs: 1_500,
+    maxElapsedMs: 14_000,
+    setup: (ctx) => setupLateBindAfterAbortDeadlineGate(ctx, 'frontDoor'),
+  },
+  {
+    id: 'r5-finding-2-late-router-after-deadline',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: false,
+    waitEvent: 'ready-flag',
+    signal: 'SIGTERM',
+    expectedStatus: 1,
+    expectedStderr: 'Failed to stop Flightdeck host cleanly.\n',
+    minElapsedMs: 1_500,
+    maxElapsedMs: 14_000,
+    setup: (ctx) => setupLateBindAfterAbortDeadlineGate(ctx, 'router'),
   },
   {
     id: 'finding-3-child-stdin-destroy',

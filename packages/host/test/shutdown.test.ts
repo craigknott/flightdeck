@@ -291,6 +291,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         "      dataDir: join(rootDir, 'eaddrinuse-data'),",
         "      domain: 'example.test',",
         '      listen: occupiedPort,',
+        '      closeTimeoutMs: 50,',
         '      ports: { first: portFirst, count: 2 },',
         '      oidc: {',
         "        issuer: 'https://accounts.example.test',",
@@ -334,7 +335,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         '    return origListen.apply(this, args);',
         '  };',
         '  try {',
-        '    await serveFrontDoor(door, occupiedPort, { signal: controller.signal });',
+        '    await serveFrontDoor(door, occupiedPort, { signal: controller.signal, closeTimeoutMs: 50 });',
         '  } catch (cause) {',
         '    process.stdout.write(`${cause instanceof Error ? cause.name : String(cause)}\\n`);',
         '  }',
@@ -364,6 +365,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         "      dataDir: join(rootDir, 'late-listening-data'),",
         "      domain: 'example.test',",
         '      listen: latePort,',
+        '      closeTimeoutMs: 50,',
         '      ports: { first: portFirst, count: 2 },',
         '      oidc: {',
         "        issuer: 'https://accounts.example.test',",
@@ -391,7 +393,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     const eaddrinuse = await runNodeScript(scriptPath, ['router-eaddrinuse', root, String(range.first)]);
     expect(eaddrinuse.code).toBe(0);
     expect(eaddrinuse.stderr).toBe('');
-    expect(eaddrinuse.stdout).toBe('AbortError\nlate:error\n');
+    expect(eaddrinuse.stdout).toBe('AggregateError\nlate:error\n');
 
     const frontDoorLateError = await runNodeScript(scriptPath, [
       'front-door-eaddrinuse',
@@ -400,7 +402,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     ]);
     expect(frontDoorLateError.code).toBe(0);
     expect(frontDoorLateError.stderr).toBe('');
-    expect(frontDoorLateError.stdout).toBe('AbortError\nlate:error\n');
+    expect(frontDoorLateError.stdout).toBe('Error\nlate:error\n');
 
     const lateListening = await runNodeScript(scriptPath, [
       'router-late-listening',
@@ -409,7 +411,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     ]);
     expect(lateListening.code).toBe(0);
     expect(lateListening.stderr).toBe('');
-    expect(lateListening.stdout).toBe('AbortError\nlate:listening\n');
+    expect(lateListening.stdout).toBe('AggregateError\nlate:listening\n');
     await expectPortRefused(range.first + 3);
   });
 
@@ -5897,5 +5899,302 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     await expectPortRefused(listenPort);
     await expectPortRefused(wallPort);
     await expectPortRefused(dashPort);
+  });
+
+  it('reports pending-bind abort timeout and late-bind close failures across before-deadline and after-deadline completion for both listeners and bounds custom launcher stop in supervisor.close', async () => {
+    const uncaught: unknown[] = [];
+    const unhandled: unknown[] = [];
+    const onUncaught = (err: unknown) => {
+      uncaught.push(err);
+    };
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('uncaughtException', onUncaught);
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('uncaughtException', onUncaught);
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const root = makeTempDir();
+    const origListen = Reflect.get(NetServer.prototype, 'listen') as (
+      this: NetServer,
+      ...args: unknown[]
+    ) => NetServer;
+    const origClose: (this: NetServer, cb?: (err?: Error) => void) => NetServer = Reflect.get(
+      NetServer.prototype,
+      'close',
+    );
+
+    for (const listenerKind of ['frontDoor', 'router'] as const) {
+      for (const side of ['before-deadline', 'after-deadline'] as const) {
+        for (const closeMode of ['works', 'throws', 'callback-error', 'never-reports'] as const) {
+          const label = `${listenerKind}/${side}/${closeMode}`;
+          const range = await reserveFreePortRange(4);
+          const doorPort = range.first;
+          const routerPort = range.first + 1;
+          const homeRange = { first: range.first + 2, count: 2 };
+          const targetPort = listenerKind === 'frontDoor' ? doorPort : routerPort;
+          const controller = new AbortController();
+          const touchedServers: NetServer[] = [];
+          let releaseHeldBind: (() => void) | undefined;
+          let markCloseCalled!: () => void;
+          const closeCalledPromise = new Promise<void>((resolveCloseCalled) => {
+            markCloseCalled = resolveCloseCalled;
+          });
+
+          const listenSpy = vi.spyOn(NetServer.prototype, 'listen').mockImplementation(function (
+            this: NetServer,
+            ...args: unknown[]
+          ) {
+            touchedServers.push(this);
+            if (args[0] === targetPort) {
+              const targetServer = touchedServers.at(-1)!;
+              targetServer.close = (cb?: (err?: Error) => void) => {
+                markCloseCalled();
+                if (closeMode === 'works') {
+                  return origClose.call(targetServer, cb);
+                }
+                if (closeMode === 'throws') {
+                  throw new Error(`${label}-close-throw`);
+                }
+                if (closeMode === 'callback-error') {
+                  queueMicrotask(() => cb?.(new Error(`${label}-close-cb-err`)));
+                  return targetServer;
+                }
+                return targetServer;
+              };
+              if (side === 'before-deadline') {
+                controller.signal.addEventListener(
+                  'abort',
+                  () => {
+                    setImmediate(() => {
+                      origListen.apply(targetServer, args);
+                    });
+                  },
+                  { once: true },
+                );
+                queueMicrotask(() => {
+                  controller.abort();
+                });
+              } else {
+                releaseHeldBind = () => {
+                  origListen.apply(targetServer, args);
+                };
+                queueMicrotask(() => {
+                  controller.abort();
+                });
+              }
+              return targetServer;
+            }
+            return origListen.apply(this, args);
+          });
+          onTestFinished(async () => {
+            listenSpy.mockRestore();
+            for (const srv of touchedServers) {
+              if (srv.listening) {
+                await new Promise<void>((resolveClose) => origClose.call(srv, () => resolveClose()));
+              }
+            }
+          });
+
+          const closeTimeoutMs = side === 'before-deadline' ? 250 : 65;
+          let caught: unknown;
+          try {
+            await startHost({
+              dataDir: join(root, `f2-${listenerKind}-${side}-${closeMode}`),
+              domain: 'example.test',
+              frontDoorPort: doorPort,
+              listen: routerPort,
+              ports: homeRange,
+              closeTimeoutMs,
+              signal: controller.signal,
+              oidc: {
+                issuer: 'https://accounts.example.test',
+                clientId: 'client-1',
+                clientSecret: 'secret-1',
+              },
+            });
+            expect.unreachable(`Expected startHost (${label}) to reject`);
+          } catch (cause) {
+            caught = cause;
+          }
+
+          listenSpy.mockRestore();
+
+          if (side === 'before-deadline' && closeMode === 'works') {
+            expect(caught, label).toBeInstanceOf(Error);
+            expect((caught as Error).name, label).toBe('AbortError');
+            expect(hasHostCleanupFailed(caught), label).toBe(false);
+            await expectPortRefused(targetPort);
+          } else if (side === 'before-deadline') {
+            expect(hasHostCleanupFailed(caught), label).toBe(true);
+            expect(caught, label).toBeInstanceOf(AggregateError);
+          } else {
+            expect(hasHostCleanupFailed(caught), label).toBe(true);
+            expect(caught, label).toBeInstanceOf(AggregateError);
+            const flatMessages = ((caught as AggregateError).errors as Error[]).map((err) => err.message);
+            const expectedName = listenerKind === 'frontDoor' ? 'front door' : 'router';
+            expect(
+              flatMessages.some(
+                (msg) => msg.toLowerCase().includes(expectedName) && msg.toLowerCase().includes('pending'),
+              ),
+              `${label}: ${flatMessages.join(' | ')}`,
+            ).toBe(true);
+
+            releaseHeldBind?.();
+            await closeCalledPromise;
+            if (closeMode === 'works') {
+              await vi.waitFor(() => expectPortRefused(targetPort), { timeout: 5_000 });
+            }
+          }
+
+          for (const srv of touchedServers) {
+            if (srv.listening) {
+              await new Promise<void>((resolveClose) => origClose.call(srv, () => resolveClose()));
+            }
+          }
+          await expectPortRefused(doorPort);
+          await expectPortRefused(routerPort);
+        }
+      }
+    }
+
+    const reportWhileCleaningRange = await reserveFreePortRange(4);
+    const rwcDoorPort = reportWhileCleaningRange.first;
+    const rwcRouterPort = reportWhileCleaningRange.first + 1;
+    const rwcDataDir = join(root, 'f2-late-report-during-cleanup');
+    mkdirSync(rwcDataDir, { recursive: true, mode: 0o700 });
+    const rwcDir = openDirectory(join(rwcDataDir, 'directory.sqlite'), { draw: () => 'k7m2q9xw4d' });
+    try {
+      rwcDir.invite('owner@example.test', 1_000);
+      rwcDir.admit(
+        {
+          issuer: 'https://accounts.example.test',
+          subject: 'sub-rwc',
+          email: 'owner@example.test',
+        },
+        1_000,
+      );
+    } finally {
+      rwcDir.close();
+    }
+
+    let releaseRwcRouterBind: (() => void) | undefined;
+    let releaseRwcSupervisorClose!: () => void;
+    const rwcSupervisorGate = new Promise<void>((resolveGate) => {
+      releaseRwcSupervisorClose = resolveGate;
+    });
+    const rwcTouched: NetServer[] = [];
+    seamHooks.onSupervisor = (sup) => ({
+      ...sup,
+      async close(opts) {
+        if (releaseRwcRouterBind !== undefined) {
+          const release = releaseRwcRouterBind;
+          releaseRwcRouterBind = undefined;
+          release();
+        }
+        await rwcSupervisorGate;
+        return sup.close(opts);
+      },
+    });
+    const rwcController = new AbortController();
+    const rwcListenSpy = vi.spyOn(NetServer.prototype, 'listen').mockImplementation(function (
+      this: NetServer,
+      ...args: unknown[]
+    ) {
+      rwcTouched.push(this);
+      if (args[0] === rwcRouterPort) {
+        const targetServer = rwcTouched.at(-1)!;
+        targetServer.close = () => {
+          queueMicrotask(() => releaseRwcSupervisorClose());
+          throw new Error('late-router-close-boom-while-reporting');
+        };
+        releaseRwcRouterBind = () => {
+          origListen.apply(targetServer, args);
+        };
+        queueMicrotask(() => {
+          rwcController.abort();
+        });
+        return targetServer;
+      }
+      return origListen.apply(this, args);
+    });
+    onTestFinished(async () => {
+      rwcListenSpy.mockRestore();
+      delete seamHooks.onSupervisor;
+      releaseRwcSupervisorClose();
+      for (const srv of rwcTouched) {
+        if (srv.listening) {
+          await new Promise<void>((resolveClose) => origClose.call(srv, () => resolveClose()));
+        }
+      }
+    });
+
+    let rwcCaught: unknown;
+    try {
+      await startHost({
+        dataDir: rwcDataDir,
+        domain: 'example.test',
+        frontDoorPort: rwcDoorPort,
+        listen: rwcRouterPort,
+        ports: { first: reportWhileCleaningRange.first + 2, count: 2 },
+        closeTimeoutMs: 60,
+        signal: rwcController.signal,
+        oidc: {
+          issuer: 'https://accounts.example.test',
+          clientId: 'client-1',
+          clientSecret: 'secret-1',
+        },
+      });
+    } catch (cause) {
+      rwcCaught = cause;
+    }
+    rwcListenSpy.mockRestore();
+    delete seamHooks.onSupervisor;
+    for (const srv of rwcTouched) {
+      if (srv.listening) {
+        await new Promise<void>((resolveClose) => origClose.call(srv, () => resolveClose()));
+      }
+    }
+
+    expect(hasHostCleanupFailed(rwcCaught)).toBe(true);
+    expect(rwcCaught).toBeInstanceOf(AggregateError);
+    const rwcMessages = ((rwcCaught as AggregateError).errors as Error[]).map((err) => err.message);
+    expect(rwcMessages.some((msg) => msg.toLowerCase().includes('router') && msg.includes('pending'))).toBe(
+      true,
+    );
+    expect(rwcMessages).toContain('late-router-close-boom-while-reporting');
+
+    let resolveCustomExited!: () => void;
+    const customSup = createSupervisor({
+      root: join(root, 'custom-hung-sup'),
+      domain: 'example.test',
+      frontDoor: 'https://app.example.test',
+      ticketKey: 'ed25519-public-key',
+      ports: { first: 29_400, count: 2 },
+      probe: async () => true,
+      launcher: () => ({
+        ready: Promise.resolve(),
+        exited: new Promise<void>((resolve) => {
+          resolveCustomExited = resolve;
+        }),
+        stop: () => new Promise<void>(() => undefined),
+      }),
+    });
+    customSup.start('alpha');
+    const firstCustomStart = Date.now();
+    await expect(customSup.close({ timeoutMs: 40 })).rejects.toThrow(/timed out/i);
+    expect(Date.now() - firstCustomStart).toBeLessThan(1_000);
+    const secondCustomStart = Date.now();
+    await expect(customSup.close({ timeoutMs: 40 })).rejects.toThrow(/timed out/i);
+    expect(Date.now() - secondCustomStart).toBeLessThan(1_000);
+    resolveCustomExited();
+    await Promise.resolve();
+    await expect(customSup.close({ timeoutMs: 40 })).resolves.toBeUndefined();
+
+    expect(uncaught).toEqual([]);
+    expect(unhandled).toEqual([]);
   });
 });

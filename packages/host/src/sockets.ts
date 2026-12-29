@@ -307,6 +307,7 @@ export async function closeServerWithDeadline(config: BoundedServerCloseConfig):
 }
 
 export interface BindAbortableServerConfig {
+  readonly listenerName?: string;
   readonly server: NetServer;
   readonly port: number;
   readonly host: string;
@@ -315,6 +316,7 @@ export interface BindAbortableServerConfig {
   readonly makeAbortError: () => Error;
   readonly closeBoundServer: (timeoutMs: number) => Promise<void>;
   readonly onAbortCleanupFailure?: (cause: unknown) => void;
+  readonly onLateBindCleanupFailure?: (cause: unknown) => void;
 }
 
 export function bindAbortableServer(config: BindAbortableServerConfig): Promise<number> {
@@ -373,7 +375,12 @@ export function bindAbortableServer(config: BindAbortableServerConfig): Promise<
         abortWaitTimer = undefined;
         if (settled || closingOnAbort) return;
         settled = true;
-        rejectBind(makeAbortError());
+        const label = config.listenerName ?? 'server';
+        const pendingError = new Error(
+          `The ${label} listener bind was still pending after ${closeTimeoutMs}ms.`,
+        );
+        config.onAbortCleanupFailure?.(pendingError);
+        rejectBind(config.onAbortCleanupFailure !== undefined ? makeAbortError() : pendingError);
       }, closeTimeoutMs);
     };
 
@@ -396,7 +403,13 @@ export function bindAbortableServer(config: BindAbortableServerConfig): Promise<
         return;
       }
       if (settled) {
-        void closeBoundServer(closeTimeoutMs).catch(() => undefined);
+        void closeBoundServer(closeTimeoutMs).catch((lateCloseCause: unknown) => {
+          try {
+            config.onLateBindCleanupFailure?.(lateCloseCause);
+          } catch {
+            void 0;
+          }
+        });
         return;
       }
       if (abortDeadlineAt !== undefined || signal?.aborted) {

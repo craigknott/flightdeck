@@ -851,6 +851,7 @@ export interface ServeFrontDoorOptions {
   readonly signal?: AbortSignal;
   readonly closeTimeoutMs?: number;
   readonly onAbortCleanupFailure?: (cause: unknown) => void;
+  readonly onLateBindCleanupFailure?: (cause: unknown) => void;
 }
 
 export async function serveFrontDoor(
@@ -919,6 +920,7 @@ export async function serveFrontDoor(
   };
 
   const boundPort = await bindAbortableServer({
+    listenerName: 'front door',
     server,
     port,
     host: '127.0.0.1',
@@ -927,6 +929,7 @@ export async function serveFrontDoor(
     makeAbortError,
     closeBoundServer: (budgetMs) => close({ timeoutMs: budgetMs }),
     onAbortCleanupFailure: options?.onAbortCleanupFailure,
+    onLateBindCleanupFailure: options?.onLateBindCleanupFailure,
   });
 
   return { server, port: boundPort, close };
