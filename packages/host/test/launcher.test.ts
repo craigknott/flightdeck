@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { homeCommand, nodeLauncher } from '../src/index.ts';
 import type { Launch } from '../src/types.ts';
 
@@ -217,5 +217,180 @@ describe('homeCommand and nodeLauncher', () => {
     const missingRun = launchMissing({ ...sampleLaunch, dataDir: join(tempDir, 'home-c') });
     await expect(missingRun.exited).resolves.toBeUndefined();
     await expect(missingRun.stop()).resolves.toBeUndefined();
+  });
+
+  it('resolves ready only on the exact stdout line, including split chunks and multi-line writes', async () => {
+    const gateFile = join(tempDir, 'allow-second-chunk');
+    const splitScript = join(tempDir, 'split-ready.mjs');
+    writeFileSync(
+      splitScript,
+      [
+        "import { existsSync } from 'node:fs';",
+        "process.stdout.write('xFlightdeck is running.\\n');",
+        "process.stdout.write('Flightdeck is running. \\n');",
+        "process.stdout.write(' Flightdeck is running.\\n');",
+        "process.stdout.write('Flightdeck is running.extra\\n');",
+        "process.stderr.write('Flightdeck is running.\\n');",
+        "process.stdout.write('chunk-one-done\\nFlightdeck is ');",
+        'const poll = setInterval(() => {',
+        `  if (existsSync(${JSON.stringify(gateFile)})) {`,
+        '    clearInterval(poll);',
+        "    process.stdout.write('running.\\nafter-ready\\n');",
+        '  }',
+        '}, 5);',
+      ].join('\n'),
+    );
+
+    const seenLines: string[] = [];
+    let phaseOneLogged!: () => void;
+    const phaseOneDone = new Promise<void>((resolve) => {
+      phaseOneLogged = resolve;
+    });
+
+    const launchSplit = nodeLauncher({
+      cli: splitScript,
+      command: (_launch, cli) => ({ file: process.execPath, args: [cli] }),
+      log: (_home, line) => {
+        seenLines.push(line);
+        if (seenLines.includes('Flightdeck is running.') && seenLines.includes('chunk-one-done')) {
+          phaseOneLogged();
+        }
+      },
+    });
+
+    const splitRun = launchSplit({ ...sampleLaunch, dataDir: join(tempDir, 'home-split') });
+    onTestFinished(() => splitRun.stop());
+
+    let splitReady = false;
+    void splitRun.ready.then(() => {
+      splitReady = true;
+    });
+
+    await phaseOneDone;
+    await new Promise<void>((resolveMacro) => setImmediate(resolveMacro));
+    expect(splitReady).toBe(false);
+
+    writeFileSync(gateFile, 'go');
+    await splitRun.ready;
+    expect(splitReady).toBe(true);
+    await splitRun.exited;
+    expect(seenLines).toContain('after-ready');
+
+    const multiLineScript = join(tempDir, 'multi-line-ready.mjs');
+    writeFileSync(
+      multiLineScript,
+      ["process.stdout.write('before-ready\\r\\nFlightdeck is running.\\r\\nafter-ready\\n');"].join('\n'),
+    );
+
+    const launchMulti = nodeLauncher({
+      cli: multiLineScript,
+      command: (_launch, cli) => ({ file: process.execPath, args: [cli] }),
+    });
+    const multiRun = launchMulti({ ...sampleLaunch, dataDir: join(tempDir, 'home-multi') });
+    onTestFinished(() => multiRun.stop());
+
+    await expect(multiRun.ready).resolves.toBeUndefined();
+    await expect(multiRun.exited).resolves.toBeUndefined();
+  });
+
+  it('keeps ready unresolved when the child exits or stops first without leaving rejections or timers', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const exitFirstScript = join(tempDir, 'exit-before-ready.mjs');
+    writeFileSync(
+      exitFirstScript,
+      ["process.stdout.write('booting\\nFlightdeck is running.');", 'process.exit(1);'].join('\n'),
+    );
+
+    const launchExitFirst = nodeLauncher({
+      cli: exitFirstScript,
+      command: (_launch, cli) => ({ file: process.execPath, args: [cli] }),
+    });
+    const exitFirstRun = launchExitFirst({ ...sampleLaunch, dataDir: join(tempDir, 'home-exit-first') });
+    onTestFinished(() => exitFirstRun.stop());
+
+    let exitFirstSettled = false;
+    exitFirstRun.ready.then(
+      () => {
+        exitFirstSettled = true;
+      },
+      () => {
+        exitFirstSettled = true;
+      },
+    );
+
+    await exitFirstRun.exited;
+    await new Promise<void>((resolveMacro) => setImmediate(resolveMacro));
+    expect(exitFirstSettled).toBe(false);
+    expect(unhandled).toEqual([]);
+
+    const stopFirstScript = join(tempDir, 'stop-before-ready.mjs');
+    writeFileSync(
+      stopFirstScript,
+      [
+        "process.on('SIGTERM', () => process.exit(0));",
+        "process.stdout.write('waiting-for-stop\\n');",
+        'setInterval(() => undefined, 1000);',
+      ].join('\n'),
+    );
+
+    let childWaiting!: () => void;
+    const waitingPromise = new Promise<void>((resolve) => {
+      childWaiting = resolve;
+    });
+
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+    onTestFinished(() => {
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
+    });
+
+    const launchStopFirst = nodeLauncher({
+      cli: stopFirstScript,
+      command: (_launch, cli) => ({ file: process.execPath, args: [cli] }),
+      graceMs: 60_000,
+      log: (_home, line) => {
+        if (line === 'waiting-for-stop') childWaiting();
+      },
+    });
+    const stopFirstRun = launchStopFirst({ ...sampleLaunch, dataDir: join(tempDir, 'home-stop-first') });
+    onTestFinished(() => stopFirstRun.stop());
+
+    let stopFirstSettled = false;
+    stopFirstRun.ready.then(
+      () => {
+        stopFirstSettled = true;
+      },
+      () => {
+        stopFirstSettled = true;
+      },
+    );
+
+    await waitingPromise;
+    setTimeoutSpy.mockClear();
+    clearTimeoutSpy.mockClear();
+
+    await stopFirstRun.stop();
+    await stopFirstRun.exited;
+    await new Promise<void>((resolveMacro) => setImmediate(resolveMacro));
+
+    const createdTimers = setTimeoutSpy.mock.results
+      .filter((entry) => entry.type === 'return')
+      .map((entry) => entry.value);
+    const clearedTimers = new Set(clearTimeoutSpy.mock.calls.map((call) => call[0]));
+    for (const timer of createdTimers) {
+      expect(clearedTimers.has(timer)).toBe(true);
+    }
+
+    expect(stopFirstSettled).toBe(false);
+    expect(unhandled).toEqual([]);
   });
 });

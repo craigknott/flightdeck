@@ -4,6 +4,7 @@ import type { Launch, Launched, Launcher } from './types.ts';
 
 const allowedEnvKeys = ['PATH', 'TZ', 'LANG', 'LC_ALL'] as const;
 const defaultGraceMs = 10_000;
+const readyLine = 'Flightdeck is running.';
 
 export interface NodeLauncherOptions {
   readonly cli: string;
@@ -43,31 +44,43 @@ function childEnvironment(): NodeJS.ProcessEnv {
   return env;
 }
 
-function pipeLines(stream: NodeJS.ReadableStream | null, onLine: (line: string) => void): void {
+function pipeLines(
+  stream: NodeJS.ReadableStream | null,
+  onLine: (line: string, terminated: boolean) => void,
+  active?: () => boolean,
+): void {
   if (!stream) return;
   const decoder = new StringDecoder('utf8');
   let rest = '';
-  const emit = (raw: string) => {
+  const emit = (raw: string, terminated: boolean) => {
     const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
     try {
-      onLine(line);
+      onLine(line, terminated);
     } catch {
       void 0;
     }
   };
   stream.on('data', (chunk: Buffer | string) => {
+    if (active && !active()) {
+      rest = '';
+      return;
+    }
     rest += typeof chunk === 'string' ? chunk : decoder.write(chunk);
     let newline = rest.indexOf('\n');
     while (newline >= 0) {
-      emit(rest.slice(0, newline));
+      emit(rest.slice(0, newline), true);
       rest = rest.slice(newline + 1);
       newline = rest.indexOf('\n');
     }
   });
   stream.on('end', () => {
+    if (active && !active()) {
+      rest = '';
+      return;
+    }
     rest += decoder.end();
     if (rest.length > 0) {
-      emit(rest);
+      emit(rest, false);
       rest = '';
     }
   });
@@ -86,31 +99,56 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
       child = spawn(file, args, {
         detached: false,
         shell: false,
-        stdio: log ? ['ignore', 'pipe', 'pipe'] : ['ignore', 'ignore', 'ignore'],
+        stdio: ['ignore', 'pipe', log ? 'pipe' : 'ignore'],
         env: childEnvironment(),
       });
     } catch {
       const done = Promise.resolve();
-      return { exited: done, stop: () => done };
-    }
-
-    if (log) {
-      const onLine = (line: string) => log(launch.name, line);
-      pipeLines(child.stdout, onLine);
-      pipeLines(child.stderr, onLine);
+      const never = new Promise<void>(() => undefined);
+      return { ready: never, exited: done, stop: () => done };
     }
 
     let ended = false;
     let stopping = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let resolveReady: (() => void) | undefined;
+    const ready = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
     let resolveExited!: () => void;
     const exited = new Promise<void>((resolve) => {
       resolveExited = resolve;
     });
 
+    const markReady = () => {
+      if (ended || !resolveReady) return;
+      const settle = resolveReady;
+      resolveReady = undefined;
+      settle();
+    };
+
+    pipeLines(
+      child.stdout,
+      (line, terminated) => {
+        if (terminated && line === readyLine) {
+          markReady();
+        }
+        if (log) {
+          log(launch.name, line);
+        }
+      },
+      log ? undefined : () => resolveReady !== undefined,
+    );
+    if (log) {
+      pipeLines(child.stderr, (line) => {
+        log(launch.name, line);
+      });
+    }
+
     const finish = () => {
       if (ended) return;
       ended = true;
+      resolveReady = undefined;
       if (killTimer !== undefined) {
         clearTimeout(killTimer);
         killTimer = undefined;
@@ -126,6 +164,7 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
     child.on('close', finish);
 
     return {
+      ready,
       exited,
       stop(): Promise<void> {
         if (!ended && !stopping) {

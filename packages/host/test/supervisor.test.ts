@@ -624,6 +624,190 @@ describe('createSupervisor', () => {
     expect(unhandled).toEqual([]);
   });
 
+  it('stays starting when an independent healthy HTTP service holds the wall port and the child never reports ready', async () => {
+    const range = await reserveFreePortRange(4);
+    let strangerRequests = 0;
+
+    const strangerWall = createServer((socket) => {
+      let reqText = '';
+      socket.on('data', (chunk) => {
+        reqText += chunk.toString('latin1');
+        if (reqText.includes('\r\n\r\n')) {
+          strangerRequests += 1;
+          socket.end('HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok');
+        }
+      });
+    });
+    await new Promise<void>((resolveListen) => strangerWall.listen(range.first, '127.0.0.1', resolveListen));
+    onTestFinished(
+      () =>
+        new Promise<void>((resolveClose) => {
+          strangerWall.close(() => resolveClose());
+        }),
+    );
+
+    const clock = new FakeClock();
+    const fake = createFakeLauncher({ autoReady: false, autoExitOnStop: true });
+    const supervisor = createSupervisor({
+      root: rootDir,
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: fake.launcher,
+      ports: range,
+      timers: clock.timers,
+      now: clock.now,
+    });
+    onTestFinished(() => supervisor.close());
+
+    supervisor.start('alpha');
+    expect(fake.processes).toHaveLength(1);
+    expect(fake.processes[0]!.launch.ports).toEqual({
+      wall: range.first,
+      dashboard: range.first + 1,
+    });
+
+    await clock.advance(200);
+    await new Promise<void>((resolveWait) => setTimeout(resolveWait, 40));
+    await clock.advance(2_000);
+    await new Promise<void>((resolveWait) => setTimeout(resolveWait, 40));
+
+    expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
+    expect(strangerRequests).toBe(0);
+
+    fake.processes[0]!.exit();
+    await flushMicrotasks();
+    expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
+
+    await clock.advance(999);
+    expect(fake.processes).toHaveLength(1);
+
+    await clock.advance(1);
+    expect(fake.processes).toHaveLength(2);
+    expect(fake.processes[1]!.launch.ports).toEqual({
+      wall: range.first + 2,
+      dashboard: range.first + 3,
+    });
+    expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
+
+    await supervisor.close();
+  });
+
+  it('reports running only after ready resolves and a subsequent health check passes', async () => {
+    const clock = new FakeClock();
+    const fake = createFakeLauncher({ autoReady: false, autoExitOnStop: true });
+    let healthy = true;
+    let probeCalls = 0;
+
+    const supervisor = createSupervisor({
+      root: rootDir,
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: fake.launcher,
+      ports: { first: 32_000, count: 4 },
+      probe: async () => {
+        probeCalls += 1;
+        return healthy;
+      },
+      timers: clock.timers,
+      now: clock.now,
+    });
+    onTestFinished(() => supervisor.close());
+
+    supervisor.start('alpha');
+    await clock.advance(1_000);
+    expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
+    expect(probeCalls).toBe(0);
+
+    healthy = false;
+    fake.processes[0]!.markReady();
+    await flushMicrotasks();
+    expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
+
+    await clock.advance(200);
+    expect(probeCalls).toBe(1);
+    expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
+
+    await clock.advance(200);
+    expect(probeCalls).toBe(2);
+    expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
+
+    healthy = true;
+    await clock.advance(200);
+    expect(probeCalls).toBe(3);
+    expect(supervisor.route('alpha')).toEqual({
+      state: 'running',
+      ports: { wall: 32_000, dashboard: 32_001 },
+    });
+
+    await supervisor.close();
+  });
+
+  it('leaves ready unresolved, leaks no timers, and emits no unhandled rejection when a child exits before ready', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const clock = new FakeClock();
+    const fake = createFakeLauncher({ autoReady: false, autoExitOnStop: true });
+    const readySettled: boolean[] = [];
+
+    const supervisor = createSupervisor({
+      root: rootDir,
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: (launch) => {
+        const index = readySettled.length;
+        readySettled.push(false);
+        const launched = fake.launcher(launch);
+        launched.ready.then(
+          () => {
+            readySettled[index] = true;
+          },
+          () => {
+            readySettled[index] = true;
+          },
+        );
+        return launched;
+      },
+      ports: { first: 33_000, count: 4 },
+      probe: async () => true,
+      timers: clock.timers,
+      now: clock.now,
+    });
+    onTestFinished(() => supervisor.close());
+
+    supervisor.start('alpha');
+    await clock.advance(400);
+    expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
+
+    fake.processes[0]!.exit();
+    await flushMicrotasks();
+    await new Promise<void>((resolveMacro) => setImmediate(resolveMacro));
+    expect(readySettled[0]).toBe(false);
+    expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
+    expect(clock.pendingCount()).toBe(1);
+
+    await supervisor.stop('alpha');
+    expect(supervisor.route('alpha')).toEqual({ state: 'stopped' });
+    expect(clock.pendingCount()).toBe(0);
+
+    supervisor.start('alpha');
+    expect(fake.processes).toHaveLength(2);
+    await supervisor.close();
+    await new Promise<void>((resolveMacro) => setImmediate(resolveMacro));
+    expect(readySettled[1]).toBe(false);
+    expect(clock.pendingCount()).toBe(0);
+    expect(unhandled).toEqual([]);
+  });
+
   it('starts the real Flightdeck server, probes /healthz with the home Host header, and frees ports on close', async () => {
     const range = await reserveFreePortRange(2);
     const launcher = nodeLauncher({

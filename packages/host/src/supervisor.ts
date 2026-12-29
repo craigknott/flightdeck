@@ -44,6 +44,7 @@ interface ActiveRun {
   readonly done: Promise<void>;
   readonly probeTimer: TimerSlot;
   readonly probeDeadlineTimer: TimerSlot;
+  childReady: boolean;
   probeCancelled: boolean;
   stopRequested: boolean;
   ended: boolean;
@@ -270,6 +271,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
     if (
       closed ||
       run.ended ||
+      !run.childReady ||
       run.probeCancelled ||
       home.active !== run ||
       home.desired !== 'running' ||
@@ -281,6 +283,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
       if (
         closed ||
         run.ended ||
+        !run.childReady ||
         run.probeCancelled ||
         home.active !== run ||
         home.desired !== 'running' ||
@@ -296,6 +299,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
         if (
           closed ||
           run.ended ||
+          !run.childReady ||
           run.probeCancelled ||
           home.active !== run ||
           home.desired !== 'running' ||
@@ -362,6 +366,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
       done,
       probeTimer: { active: false, id: undefined },
       probeDeadlineTimer: { active: false, id: undefined },
+      childReady: false,
       probeCancelled: false,
       stopRequested: false,
       ended: false,
@@ -370,7 +375,6 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
 
     home.active = run;
     home.ready = false;
-    scheduleNextProbe(home, run);
 
     const onExit = () => {
       if (run.ended) return;
@@ -420,6 +424,23 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
     };
 
     launched.exited.then(onExit, onExit);
+    launched.ready.then(
+      () => {
+        if (
+          closed ||
+          run.ended ||
+          run.probeCancelled ||
+          home.active !== run ||
+          home.desired !== 'running' ||
+          home.ready
+        ) {
+          return;
+        }
+        run.childReady = true;
+        scheduleNextProbe(home, run);
+      },
+      () => undefined,
+    );
   }
 
   function start(name: string): void {
@@ -496,7 +517,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
     const home = homes.get(name);
     if (!home) return { state: 'unknown' };
     if (home.desired !== 'running') return { state: 'stopped' };
-    if (home.ready && home.active && !home.active.ended) {
+    if (home.ready && home.active && !home.active.ended && home.active.childReady) {
       return { state: 'running', ports: home.active.ports };
     }
     return { state: 'starting' };

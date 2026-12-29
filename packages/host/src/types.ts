@@ -59,6 +59,7 @@ export interface Launch {
 }
 
 export interface Launched {
+  readonly ready: Promise<void>;
   readonly exited: Promise<void>;
   stop(): Promise<void>;
 }

@@ -71,6 +71,8 @@ export interface FakeProcess {
   readonly launch: Launch;
   stopCalls: number;
   alive: boolean;
+  ready: boolean;
+  markReady(): void;
   exit(): void;
 }
 
@@ -80,15 +82,19 @@ export interface FakeLauncherHandle {
   readonly activeByHome: (name: string) => number;
   readonly maxConcurrentByHome: (name: string) => number;
   autoExitOnStop: boolean;
+  autoReady: boolean;
 }
 
-export function createFakeLauncher(options: { autoExitOnStop?: boolean } = {}): FakeLauncherHandle {
+export function createFakeLauncher(
+  options: { autoExitOnStop?: boolean; autoReady?: boolean } = {},
+): FakeLauncherHandle {
   const processes: FakeProcess[] = [];
   const liveCounts = new Map<string, number>();
   const peakCounts = new Map<string, number>();
   const handle: FakeLauncherHandle = {
     processes,
     autoExitOnStop: options.autoExitOnStop ?? false,
+    autoReady: options.autoReady ?? true,
     activeByHome: (name) => liveCounts.get(name) ?? 0,
     maxConcurrentByHome: (name) => peakCounts.get(name) ?? 0,
     launcher: (launch: Launch): Launched => {
@@ -96,6 +102,10 @@ export function createFakeLauncher(options: { autoExitOnStop?: boolean } = {}): 
       liveCounts.set(launch.name, currentLive);
       peakCounts.set(launch.name, Math.max(peakCounts.get(launch.name) ?? 0, currentLive));
 
+      let resolveReady: (() => void) | undefined;
+      const ready = new Promise<void>((resolve) => {
+        resolveReady = resolve;
+      });
       let resolveExited!: () => void;
       const exited = new Promise<void>((resolve) => {
         resolveExited = resolve;
@@ -105,17 +115,30 @@ export function createFakeLauncher(options: { autoExitOnStop?: boolean } = {}): 
         launch,
         stopCalls: 0,
         alive: true,
+        ready: false,
+        markReady() {
+          if (!proc.alive || proc.ready) return;
+          proc.ready = true;
+          const settle = resolveReady;
+          resolveReady = undefined;
+          settle?.();
+        },
         exit() {
           if (!proc.alive) return;
           proc.alive = false;
+          resolveReady = undefined;
           const remaining = Math.max(0, (liveCounts.get(launch.name) ?? 1) - 1);
           liveCounts.set(launch.name, remaining);
           resolveExited();
         },
       };
+      if (handle.autoReady) {
+        proc.markReady();
+      }
       processes.push(proc);
 
       return {
+        ready,
         exited,
         stop(): Promise<void> {
           proc.stopCalls += 1;
