@@ -178,7 +178,8 @@ interface MatrixRow {
   }) => readonly string[];
   readonly waitEvent: 'running-and-home' | 'router-home-ready' | 'ready-flag' | 'self-exit';
   readonly signal: NodeJS.Signals | null;
-  readonly fullPipe?: 'stdout' | 'stderr-unread' | 'stderr-drained' | 'stderr-drain-after-signal';
+  readonly fullPipe?:
+    'stdout' | 'stderr-unread' | 'stderr-drained' | 'stderr-drain-after-signal' | 'stderr-manual-drain';
   readonly closedReader?: 'stdout' | 'stderr';
   readonly occupyRouterPort?: boolean;
   readonly expectedStatus: number;
@@ -541,6 +542,36 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
         const hostPid = Number(readFileSync(join(ctx.root, 'host.pid'), 'utf8'));
         process.kill(hostPid, 'SIGINT');
       },
+    }),
+  },
+  {
+    id: 'r5-finding-4-early-refusal-leaked-interval',
+    seedHome: false,
+    expectHomeHealthyBeforeTrigger: false,
+    expectFrontDoorBound: false,
+    cliArgs: ({ dataDir, listenPort, portFirst }) => [
+      'start',
+      '--data',
+      dataDir,
+      '--domain',
+      'example.test',
+      '--listen',
+      String(listenPort),
+      '--port-first',
+      String(portFirst),
+      '--port-count',
+      '2',
+      '--oidc-issuer',
+      'https://accounts.example.test',
+    ],
+    waitEvent: 'self-exit',
+    signal: null,
+    expectedStatus: 1,
+    expectedStderr: 'flightdeck-host start requires --oidc-client-id <text>.\n',
+    minElapsedMs: stopWatchdogMs() - 1_500,
+    maxElapsedMs: stopWatchdogMs() + 10_000,
+    setup: () => ({
+      preloadLines: ['const leaked = setInterval(() => {}, 60_000);', 'void leaked;'],
     }),
   },
   {
@@ -1185,6 +1216,117 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
       ],
     }),
   },
+  {
+    id: 'r5-finding-7a-sync-host-close-on-fatal',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: true,
+    waitEvent: 'running-and-home',
+    signal: null,
+    expectedStatus: 1,
+    expectedStderr: 'Flightdeck host stopped after an unexpected error: fatal-before-sync-host-close\n',
+    minElapsedMs: 0,
+    maxElapsedMs: 10_000,
+    setup: (ctx) => ({
+      preloadLines: [
+        "import { registerHooks } from 'node:module';",
+        'registerHooks({',
+        '  load(url, context, nextLoad) {',
+        '    const loaded = nextLoad(url, context);',
+        "    if (url.endsWith('/packages/host/src/host.ts') && loaded.source) {",
+        "      const text = typeof loaded.source === 'string' ? loaded.source : Buffer.from(loaded.source).toString('utf8');",
+        '      return {',
+        '        ...loaded,',
+        '        source: text.replace(',
+        "          'export async function startHost(options: HostOptions): Promise<Host> {',",
+        '          \'export async function startHost(options: HostOptions): Promise<Host> { const __h = await __origStartHost(options); return { ...__h, close: () => { throw new Error("sync-host-close-boom"); } }; }\\nasync function __origStartHost(options: HostOptions): Promise<Host> {\',',
+        '        ),',
+        '      };',
+        '    }',
+        '    return loaded;',
+        '  },',
+        '});',
+        "process.on('SIGUSR2', () => {",
+        '  setImmediate(() => {',
+        "    throw new Error('fatal-before-sync-host-close');",
+        '  });',
+        '});',
+      ],
+      beforeWait: async () => {
+        const hostPid = Number(readFileSync(join(ctx.root, 'host.pid'), 'utf8'));
+        process.kill(hostPid, 'SIGUSR2');
+      },
+    }),
+  },
+  {
+    id: 'r5-finding-7b-close-fail-plus-flush-throw',
+    seedHome: false,
+    expectHomeHealthyBeforeTrigger: false,
+    waitEvent: 'running-and-home',
+    signal: 'SIGTERM',
+    fullPipe: 'stderr-manual-drain',
+    expectedStatus: 1,
+    expectedStderr: 'Failed to stop Flightdeck host cleanly.\n',
+    minElapsedMs: 0,
+    maxElapsedMs: 10_000,
+    setup: (ctx) => {
+      const threwDuringFlushFile = join(ctx.root, 'threw-during-flush.flag');
+      return {
+        preloadLines: [
+          "import { writeFileSync } from 'node:fs';",
+          "import { Server as NetServer } from 'node:net';",
+          `const routerPort = ${ctx.listenPort};`,
+          `const threwFile = ${JSON.stringify(threwDuringFlushFile)};`,
+          'const origListen = NetServer.prototype.listen;',
+          'const origClose = NetServer.prototype.close;',
+          'let routerServer;',
+          'NetServer.prototype.listen = function (...args) {',
+          '  if (args[0] === routerPort) {',
+          '    routerServer = this;',
+          '  }',
+          '  return origListen.apply(this, args);',
+          '};',
+          'NetServer.prototype.close = function (cb) {',
+          '  if (this === routerServer) {',
+          '    origClose.call(this);',
+          "    throw new Error('router-close-boom-7b');",
+          '  }',
+          '  return origClose.call(this, cb);',
+          '};',
+          'const origStderrWrite = process.stderr.write.bind(process.stderr);',
+          'let scheduled = false;',
+          'process.stderr.write = function (...args) {',
+          '  const res = origStderrWrite(...args);',
+          '  if (!scheduled) {',
+          '    scheduled = true;',
+          '    setTimeout(() => {',
+          "      writeFileSync(threwFile, '1');",
+          "      throw new Error('timer-throw-during-flush-7b');",
+          '    }, 10);',
+          '  }',
+          '  return res;',
+          '};',
+        ],
+        afterSignal: async () => {
+          await vi.waitFor(() => expect(existsSync(threwDuringFlushFile)).toBe(true), { timeout: 5_000 });
+        },
+      };
+    },
+  },
+  {
+    id: 'r5-finding-7c-eaddrinuse-plus-leaked-handle',
+    seedHome: false,
+    expectHomeHealthyBeforeTrigger: false,
+    waitEvent: 'self-exit',
+    signal: null,
+    occupyRouterPort: true,
+    expectedStatus: 1,
+    expectedStderr: (listenPort) => `listen EADDRINUSE: address already in use 127.0.0.1:${listenPort}\n`,
+    minElapsedMs: stopWatchdogMs() - 1_500,
+    maxElapsedMs: stopWatchdogMs() + 10_000,
+    setup: () => ({
+      preloadLines: ['const leaked = setInterval(() => {}, 60_000);', 'void leaked;'],
+    }),
+  },
 ];
 
 async function runMatrixRow(row: MatrixRow): Promise<void> {
@@ -1283,7 +1425,8 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
         : 'pipe',
     row.fullPipe === 'stderr-unread' ||
     row.fullPipe === 'stderr-drained' ||
-    row.fullPipe === 'stderr-drain-after-signal'
+    row.fullPipe === 'stderr-drain-after-signal' ||
+    row.fullPipe === 'stderr-manual-drain'
       ? fullPipe!.writeFd
       : row.closedReader === 'stderr'
         ? closedPipeWriteFd!
@@ -1431,7 +1574,10 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
     if (setupResult?.afterSignal !== undefined) {
       await setupResult.afterSignal({ homePids: trackedHomePids });
     }
-    if (row.fullPipe === 'stderr-drain-after-signal' && fullPipe !== undefined) {
+    if (
+      (row.fullPipe === 'stderr-drain-after-signal' || row.fullPipe === 'stderr-manual-drain') &&
+      fullPipe !== undefined
+    ) {
       const activePipe = fullPipe;
       stderr = activePipe.drainPostFiller();
       drainInterval = setInterval(() => {
@@ -1448,7 +1594,8 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
   if (
     row.fullPipe === 'stderr-unread' ||
     row.fullPipe === 'stderr-drained' ||
-    row.fullPipe === 'stderr-drain-after-signal'
+    row.fullPipe === 'stderr-drain-after-signal' ||
+    row.fullPipe === 'stderr-manual-drain'
   ) {
     stderr = fullPipe!.drainPostFiller();
   }
@@ -1470,12 +1617,18 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
 
   const expectedErrText =
     typeof row.expectedStderr === 'function' ? row.expectedStderr(listenPort) : row.expectedStderr;
+  const expectedDiagnosticCount = expectedErrText === '' ? 0 : 1;
+  const actualDiagnosticLines = stderr === '' ? [] : stderr.replace(/\n$/, '').split('\n');
 
   expect(exitOutcome).toEqual({ code: row.expectedStatus, signal: null });
   if (row.closedReader === 'stderr') {
     expect(stdout).toBe('');
   }
   expect(stderr).not.toMatch(/^ {4}at /m);
+  if (stderr !== '') {
+    expect(stderr.endsWith('\n')).toBe(true);
+  }
+  expect(actualDiagnosticLines.length).toBe(expectedDiagnosticCount);
   expect(stderr).toBe(expectedErrText);
 
   await vi.waitFor(

@@ -496,16 +496,29 @@ async function runMainOutcome(
   let resolveStopSignal: (() => void) | undefined;
   let closePromise: Promise<void> | undefined;
 
+  const callHostClose = (activeHost: Host): Promise<void> => {
+    try {
+      return Promise.resolve(activeHost.close());
+    } catch (cause) {
+      return Promise.reject(cause instanceof Error ? cause : new Error(String(cause), { cause }));
+    }
+  };
+
   const triggerStop = () => {
     if (stopping) return;
     stopping = true;
     hooks?.onStopBegin();
     if (host !== undefined) {
-      closePromise = host.close();
+      closePromise = callHostClose(host);
       closePromise.catch(() => undefined);
       resolveStopSignal?.();
     } else {
-      abortController.abort();
+      try {
+        abortController.abort();
+      } catch (cause) {
+        closePromise = Promise.reject(cause instanceof Error ? cause : new Error(String(cause), { cause }));
+        closePromise.catch(() => undefined);
+      }
     }
   };
   hooks?.registerStop(triggerStop);
@@ -529,33 +542,31 @@ async function runMainOutcome(
       });
     } catch (cause) {
       hooks?.onStopBegin();
-      if (hooks?.isFatalActive()) {
-        return { code: 1, forceExit: true };
-      }
       if (stopping && isAbortError(cause)) {
+        if (hooks?.isFatalActive()) {
+          return { code: 1, forceExit: true };
+        }
         return { code: 0, forceExit: false };
       }
       if (stopping) {
         writeErr(cleanStopFailureLine);
-        return { code: 1, forceExit: hasHostCleanupFailed(cause) };
+        return { code: 1, forceExit: Boolean(hooks?.isFatalActive()) || hasHostCleanupFailed(cause) };
       }
       const line = `${cause instanceof Error ? cause.message : String(cause)}\n`;
       writeErr(line);
-      return { code: 1, forceExit: hasHostCleanupFailed(cause) };
+      return { code: 1, forceExit: Boolean(hooks?.isFatalActive()) || hasHostCleanupFailed(cause) };
     }
 
     if (stopping) {
       hooks?.onStopBegin();
       try {
-        await host.close();
+        await (closePromise ?? callHostClose(host));
         if (hooks?.isFatalActive()) {
           return { code: 1, forceExit: true };
         }
         return { code: 0, forceExit: false };
       } catch {
-        if (!hooks?.isFatalActive()) {
-          writeErr(cleanStopFailureLine);
-        }
+        writeErr(cleanStopFailureLine);
         return { code: 1, forceExit: true };
       }
     }
@@ -576,15 +587,13 @@ async function runMainOutcome(
 
     hooks?.onStopBegin();
     try {
-      await (closePromise ?? host.close());
+      await (closePromise ?? callHostClose(host));
       if (hooks?.isFatalActive()) {
         return { code: 1, forceExit: true };
       }
       return { code: 0, forceExit: false };
     } catch {
-      if (!hooks?.isFatalActive()) {
-        writeErr(cleanStopFailureLine);
-      }
+      writeErr(cleanStopFailureLine);
       return { code: 1, forceExit: true };
     }
   } finally {
@@ -838,13 +847,22 @@ export function createExit(deps?: ExitDeps): ExitController {
   let activeOptions: StopWatchdogOptions | undefined;
   let isStartCommand = false;
   let fatalActive = false;
+  let fatalDuringFlush = false;
+  let inFinalFlush = false;
+  let postExitIdle = false;
+  let diagnosticClaimed = false;
   let signalReceived = false;
   let stopBegun = false;
   let mainDone = false;
   let stopTrigger: (() => void) | undefined;
   let stopInvoked = false;
   let watchdogTimer: ExitTimerHandle | undefined;
-  let mainSettled: Promise<void> = Promise.resolve();
+
+  const claimDiagnostic = (): boolean => {
+    if (diagnosticClaimed) return false;
+    diagnosticClaimed = true;
+    return true;
+  };
 
   const invokeStopTrigger = () => {
     if (stopInvoked || stopTrigger === undefined) return;
@@ -860,7 +878,7 @@ export function createExit(deps?: ExitDeps): ExitController {
     if (watchdogTimer !== undefined) return;
     const limitMs = stopWatchdogMs(activeOptions);
     const timer = setTimer(() => {
-      if (!stderrTracker.isDead()) {
+      if (claimDiagnostic() && !stderrTracker.isDead()) {
         try {
           stderr.write(`Flightdeck host did not stop within ${limitMs} ms.\n`);
         } catch {
@@ -900,18 +918,25 @@ export function createExit(deps?: ExitDeps): ExitController {
   const onFatal = (cause: unknown) => {
     if (fatalActive) return;
     fatalActive = true;
+    if (inFinalFlush) {
+      fatalDuringFlush = true;
+    }
     proc.exitCode = 1;
     beginStop();
-    stderrTracker.write(formatUnexpectedErrorLine(cause));
+    const line = formatUnexpectedErrorLine(cause);
+    if (claimDiagnostic()) {
+      stderrTracker.write(line);
+    }
     invokeStopTrigger();
-    void (async () => {
-      await mainSettled;
-      await flushTrackedStreams([stdoutTracker, stderrTracker], flushTimeoutMs, setTimer, clearTimer);
-      if (isStartCommand) {
-        killUnreaped();
-      }
-      proc.exit(1);
-    })();
+    if (postExitIdle) {
+      void (async () => {
+        await flushTrackedStreams([stdoutTracker, stderrTracker], flushTimeoutMs, setTimer, clearTimer);
+        if (isStartCommand) {
+          killUnreaped();
+        }
+        proc.exit(1);
+      })();
+    }
   };
 
   proc.on('uncaughtException', onFatal);
@@ -922,7 +947,9 @@ export function createExit(deps?: ExitDeps): ExitController {
       stdoutTracker.write(text);
     },
     writeDiagnostic: (text) => {
-      stderrTracker.write(text);
+      if (claimDiagnostic()) {
+        stderrTracker.write(text);
+      }
     },
     isFatalActive: () => fatalActive,
     setWatchdogOptions: (options) => {
@@ -940,33 +967,40 @@ export function createExit(deps?: ExitDeps): ExitController {
       }
     },
     run: async (execute) => {
-      const mainPromise = execute();
-      mainSettled = mainPromise.then(
-        () => undefined,
-        () => undefined,
-      );
-      const { code, forceExit } = await mainPromise;
+      const { code, forceExit } = await execute();
       mainDone = true;
       if (watchdogTimer !== undefined) {
         watchdogTimer.unref?.();
       } else {
         ensureWatchdog();
       }
-      if (!fatalActive) {
-        proc.exitCode = code;
-      }
-      const flushed = await flushTrackedStreams(
+      proc.exitCode = fatalActive ? 1 : code;
+      inFinalFlush = true;
+      let flushed = await flushTrackedStreams(
         [stdoutTracker, stderrTracker],
         flushTimeoutMs,
         setTimer,
         clearTimer,
       );
-      if (!fatalActive && (forceExit || !flushed)) {
-        if (isStartCommand && code !== 0) {
+      inFinalFlush = false;
+      if (flushed && fatalDuringFlush) {
+        flushed = await flushTrackedStreams(
+          [stdoutTracker, stderrTracker],
+          flushTimeoutMs,
+          setTimer,
+          clearTimer,
+        );
+      }
+      const finalStatus = fatalActive ? 1 : code;
+      proc.exitCode = finalStatus;
+      if (forceExit || !flushed || fatalActive) {
+        if (isStartCommand && finalStatus !== 0) {
           killUnreaped();
         }
-        proc.exit(code);
+        proc.exit(finalStatus);
+        return;
       }
+      postExitIdle = true;
     },
   };
 }

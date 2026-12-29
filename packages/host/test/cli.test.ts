@@ -1759,4 +1759,124 @@ describe('the host command line', () => {
       exitCode: 1,
     });
   });
+
+  it('rule E3 and synchronous stop guard stand-ins: emits at most one stderr diagnostic across command, fatal, and watchdog sources while preserving failure status and catching synchronous stop throws', async () => {
+    class FakeExitStream extends EventEmitter implements ExitStreamLike {
+      writableLength = 0;
+      holdFlush = false;
+      readonly written: string[] = [];
+      write(chunk: string, cb?: (error?: Error | null) => void): boolean {
+        this.written.push(chunk);
+        if (this.holdFlush) {
+          this.writableLength += Math.max(1, chunk.length);
+          return false;
+        }
+        cb?.(null);
+        return true;
+      }
+    }
+
+    const makeHarness = () => {
+      const procEmitter = new EventEmitter();
+      const exitedCodes: number[] = [];
+      const fakeProc: ExitProcessLike = {
+        exitCode: undefined,
+        on: (ev, listener) => procEmitter.on(ev, listener),
+        exit: (code) => {
+          exitedCodes.push(code);
+        },
+      };
+      const stdout = new FakeExitStream();
+      const stderr = new FakeExitStream();
+      const timers: Array<{ readonly ms: number; readonly run: () => void; unrefCount: number }> = [];
+      const exit = createExit({
+        proc: fakeProc,
+        stdout,
+        stderr,
+        setTimer: (runTimer, ms) => {
+          const entry = { ms, run: runTimer, unrefCount: 0 };
+          timers.push(entry);
+          return {
+            unref: () => {
+              entry.unrefCount += 1;
+            },
+          };
+        },
+        clearTimer: () => undefined,
+        flushTimeoutMs: 2_000,
+        killUnreaped: () => undefined,
+      });
+      return { procEmitter, fakeProc, stdout, stderr, timers, exitedCodes, exit };
+    };
+
+    const cmdThenFatal = makeHarness();
+    cmdThenFatal.stderr.holdFlush = true;
+    const run1 = cmdThenFatal.exit.run(async () => {
+      cmdThenFatal.exit.writeDiagnostic('Failed to stop Flightdeck host cleanly.\n');
+      return { code: 1, forceExit: true };
+    });
+    await Promise.resolve();
+    cmdThenFatal.procEmitter.emit('uncaughtException', new Error('late-timer-boom'));
+    const flush1 = cmdThenFatal.timers.find((t) => t.ms === 2_000);
+    flush1?.run();
+    await run1;
+    expect(cmdThenFatal.stderr.written).toEqual(['Failed to stop Flightdeck host cleanly.\n']);
+    expect(cmdThenFatal.fakeProc.exitCode).toBe(1);
+
+    const fatalThenWatchdogAndSyncThrow = makeHarness();
+    fatalThenWatchdogAndSyncThrow.exit.markStartCommand();
+    let resolveMain2!: (value: { readonly code: number; readonly forceExit: boolean }) => void;
+    const run2 = fatalThenWatchdogAndSyncThrow.exit.run(
+      () =>
+        new Promise((resolve) => {
+          resolveMain2 = resolve;
+        }),
+    );
+    fatalThenWatchdogAndSyncThrow.exit.registerStop(() => {
+      throw new Error('sync-stop-callback-boom');
+    });
+    expect(() =>
+      fatalThenWatchdogAndSyncThrow.procEmitter.emit('uncaughtException', new Error('first-fatal-boom')),
+    ).not.toThrow();
+    fatalThenWatchdogAndSyncThrow.exit.writeDiagnostic('Failed to stop Flightdeck host cleanly.\n');
+    const wd2 = fatalThenWatchdogAndSyncThrow.timers.find((t) => t.ms === stopWatchdogMs());
+    expect(wd2).toBeDefined();
+    wd2!.run();
+    expect(fatalThenWatchdogAndSyncThrow.stderr.written).toEqual([
+      'Flightdeck host stopped after an unexpected error: first-fatal-boom\n',
+    ]);
+    expect(fatalThenWatchdogAndSyncThrow.exitedCodes).toEqual([1]);
+    resolveMain2({ code: 1, forceExit: true });
+    await run2;
+
+    const cmdThenWatchdog = makeHarness();
+    await cmdThenWatchdog.exit.run(async () => {
+      cmdThenWatchdog.exit.writeDiagnostic('listen EADDRINUSE: address already in use 127.0.0.1:9999\n');
+      return { code: 1, forceExit: false };
+    });
+    const wd3 = cmdThenWatchdog.timers.find((t) => t.ms === stopWatchdogMs());
+    expect(wd3).toBeDefined();
+    wd3!.run();
+    expect(cmdThenWatchdog.stderr.written).toEqual([
+      'listen EADDRINUSE: address already in use 127.0.0.1:9999\n',
+    ]);
+    expect(cmdThenWatchdog.exitedCodes).toEqual([1]);
+
+    const cleanStopThenFatalDuringFlush = makeHarness();
+    cleanStopThenFatalDuringFlush.stdout.holdFlush = true;
+    cleanStopThenFatalDuringFlush.exit.writeOut('Flightdeck host is running.\n');
+    const run4 = cleanStopThenFatalDuringFlush.exit.run(async () => ({ code: 0, forceExit: false }));
+    await Promise.resolve();
+    expect(cleanStopThenFatalDuringFlush.fakeProc.exitCode).toBe(0);
+    cleanStopThenFatalDuringFlush.procEmitter.emit('uncaughtException', new Error('flush-fatal-boom'));
+    expect(cleanStopThenFatalDuringFlush.fakeProc.exitCode).toBe(1);
+    const flush4 = cleanStopThenFatalDuringFlush.timers.find((t) => t.ms === 2_000);
+    flush4?.run();
+    await run4;
+    await Promise.resolve();
+    expect(cleanStopThenFatalDuringFlush.stderr.written).toEqual([
+      'Flightdeck host stopped after an unexpected error: flush-fatal-boom\n',
+    ]);
+    expect(cleanStopThenFatalDuringFlush.exitedCodes.at(-1)).toBe(1);
+  });
 });
