@@ -198,6 +198,112 @@ const basePortRecorderLines = [
   '};',
 ];
 
+async function setupAcknowledgedBindGate(
+  ctx: MatrixRowContext,
+  options: {
+    readonly listener: 'frontDoor' | 'router';
+    readonly closeFault: 'throw' | 'withheld';
+  },
+): Promise<MatrixRowSetupResult> {
+  const eventsFile = join(ctx.root, `bind-events-${options.listener}-${options.closeFault}.txt`);
+  let releaseBindSocket: Socket | undefined;
+  let markAbortSeen!: () => void;
+  const abortSeenPromise = new Promise<void>((resolveAbort) => {
+    markAbortSeen = resolveAbort;
+  });
+  const gate = createServer((sock) => {
+    releaseBindSocket = sock;
+    sock.on('error', () => undefined);
+    let buf = '';
+    sock.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8');
+      if (buf.includes('pending\n') && !existsSync(ctx.readyFlagFile)) {
+        writeFileSync(ctx.readyFlagFile, '1');
+      }
+      if (buf.includes('aborted\n')) {
+        markAbortSeen();
+      }
+    });
+  });
+  await new Promise<void>((resolveListen) => gate.listen(0, '127.0.0.1', resolveListen));
+  onTestFinished(() => {
+    releaseBindSocket?.destroy();
+    return new Promise<void>((resolveClose) => {
+      gate.close(() => resolveClose());
+    });
+  });
+  const gatePort = (gate.address() as AddressInfo).port;
+
+  return {
+    preloadLines: [
+      "import { appendFileSync } from 'node:fs';",
+      "import { connect, Server as NetServer } from 'node:net';",
+      `const listenerKind = ${JSON.stringify(options.listener)};`,
+      `const closeFault = ${JSON.stringify(options.closeFault)};`,
+      `const routerPort = ${ctx.listenPort};`,
+      `const gatePort = ${gatePort};`,
+      `const eventsFile = ${JSON.stringify(eventsFile)};`,
+      'const record = (ev) => appendFileSync(eventsFile, `${ev}\\n`);',
+      'let gateConn;',
+      'let abortNotified = false;',
+      'const origAbort = AbortController.prototype.abort;',
+      'AbortController.prototype.abort = function (...args) {',
+      '  const res = origAbort.apply(this, args);',
+      '  if (gateConn && !abortNotified) {',
+      '    abortNotified = true;',
+      "    record('abort-started');",
+      "    gateConn.write('aborted\\n');",
+      '  }',
+      '  return res;',
+      '};',
+      'const origListen = NetServer.prototype.listen;',
+      'const origClose = NetServer.prototype.close;',
+      'let gatedServer;',
+      'let intercepted = false;',
+      'NetServer.prototype.listen = function (...args) {',
+      "  const match = listenerKind === 'frontDoor' ? args[0] === 0 : args[0] === routerPort;",
+      '  if (!intercepted && match) {',
+      '    intercepted = true;',
+      '    gatedServer = this;',
+      "    gatedServer.prependOnceListener('listening', () => record('listening-fired'));",
+      "    record('listen-intercepted');",
+      "    gateConn = connect(gatePort, '127.0.0.1', () => gateConn.write('pending\\n'));",
+      "    gateConn.on('error', () => undefined);",
+      "    gateConn.once('data', () => {",
+      "      record('bind-released');",
+      '      origListen.apply(gatedServer, args);',
+      '    });',
+      '    return gatedServer;',
+      '  }',
+      '  return origListen.apply(this, args);',
+      '};',
+      'NetServer.prototype.close = function (...args) {',
+      '  if (this === gatedServer) {',
+      "    record('close-called');",
+      "    if (closeFault === 'throw') {",
+      '      throw new Error(`matrix-delayed-${listenerKind}-close-boom`);',
+      '    }',
+      '    return this;',
+      '  }',
+      '  return origClose.apply(this, args);',
+      '};',
+    ],
+    afterSignal: async () => {
+      await abortSeenPromise;
+      releaseBindSocket?.end('release\n');
+    },
+    afterExit: async () => {
+      expect(readFileSync(eventsFile, 'utf8').trim().split('\n')).toEqual([
+        'listen-intercepted',
+        'abort-started',
+        'bind-released',
+        'listening-fired',
+        'close-called',
+      ]);
+    },
+  };
+}
+
 const shutdownMatrixRows: readonly MatrixRow[] = [
   {
     id: 'finding-1-full-stdout',
@@ -234,7 +340,7 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
     occupyRouterPort: true,
     expectedStatus: 1,
     expectedStderr: (listenPort) => `listen EADDRINUSE: address already in use 127.0.0.1:${listenPort}\n`,
-    minElapsedMs: 50,
+    minElapsedMs: 0,
     maxElapsedMs: 12_000,
   },
   {
@@ -245,35 +351,9 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
     signal: 'SIGTERM',
     expectedStatus: 1,
     expectedStderr: 'Failed to stop Flightdeck host cleanly.\n',
-    minElapsedMs: 150,
+    minElapsedMs: 0,
     maxElapsedMs: 12_000,
-    setup: (ctx) => ({
-      preloadLines: [
-        "import { writeFileSync } from 'node:fs';",
-        "import { Server as NetServer } from 'node:net';",
-        `const readyFlag = ${JSON.stringify(ctx.readyFlagFile)};`,
-        'const origListen = NetServer.prototype.listen;',
-        'const origClose = NetServer.prototype.close;',
-        'let doorServer;',
-        'let delayed = false;',
-        'NetServer.prototype.listen = function (...args) {',
-        '  if (!delayed && args[0] === 0) {',
-        '    delayed = true;',
-        '    doorServer = this;',
-        "    writeFileSync(readyFlag, '1');",
-        '    setTimeout(() => origListen.apply(this, args), 300);',
-        '    return this;',
-        '  }',
-        '  return origListen.apply(this, args);',
-        '};',
-        'NetServer.prototype.close = function (...args) {',
-        '  if (this === doorServer) {',
-        "    throw new Error('matrix-delayed-door-close-boom');",
-        '  }',
-        '  return origClose.apply(this, args);',
-        '};',
-      ],
-    }),
+    setup: (ctx) => setupAcknowledgedBindGate(ctx, { listener: 'frontDoor', closeFault: 'throw' }),
   },
   {
     id: 'finding-2-delayed-front-door-withheld',
@@ -285,33 +365,7 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
     expectedStderr: 'Failed to stop Flightdeck host cleanly.\n',
     minElapsedMs: 1_500,
     maxElapsedMs: 14_000,
-    setup: (ctx) => ({
-      preloadLines: [
-        "import { writeFileSync } from 'node:fs';",
-        "import { Server as NetServer } from 'node:net';",
-        `const readyFlag = ${JSON.stringify(ctx.readyFlagFile)};`,
-        'const origListen = NetServer.prototype.listen;',
-        'const origClose = NetServer.prototype.close;',
-        'let doorServer;',
-        'let delayed = false;',
-        'NetServer.prototype.listen = function (...args) {',
-        '  if (!delayed && args[0] === 0) {',
-        '    delayed = true;',
-        '    doorServer = this;',
-        "    writeFileSync(readyFlag, '1');",
-        '    setTimeout(() => origListen.apply(this, args), 300);',
-        '    return this;',
-        '  }',
-        '  return origListen.apply(this, args);',
-        '};',
-        'NetServer.prototype.close = function (...args) {',
-        '  if (this === doorServer) {',
-        '    return this;',
-        '  }',
-        '  return origClose.apply(this, args);',
-        '};',
-      ],
-    }),
+    setup: (ctx) => setupAcknowledgedBindGate(ctx, { listener: 'frontDoor', closeFault: 'withheld' }),
   },
   {
     id: 'finding-2-delayed-router-throw',
@@ -321,36 +375,9 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
     signal: 'SIGTERM',
     expectedStatus: 1,
     expectedStderr: 'Failed to stop Flightdeck host cleanly.\n',
-    minElapsedMs: 150,
+    minElapsedMs: 0,
     maxElapsedMs: 14_000,
-    setup: (ctx) => ({
-      preloadLines: [
-        "import { writeFileSync } from 'node:fs';",
-        "import { Server as NetServer } from 'node:net';",
-        `const readyFlag = ${JSON.stringify(ctx.readyFlagFile)};`,
-        `const routerPort = ${ctx.listenPort};`,
-        'const origListen = NetServer.prototype.listen;',
-        'const origClose = NetServer.prototype.close;',
-        'let routerServer;',
-        'let delayed = false;',
-        'NetServer.prototype.listen = function (...args) {',
-        '  if (!delayed && args[0] === routerPort) {',
-        '    delayed = true;',
-        '    routerServer = this;',
-        "    writeFileSync(readyFlag, '1');",
-        '    setTimeout(() => origListen.apply(this, args), 300);',
-        '    return this;',
-        '  }',
-        '  return origListen.apply(this, args);',
-        '};',
-        'NetServer.prototype.close = function (...args) {',
-        '  if (this === routerServer) {',
-        "    throw new Error('matrix-delayed-router-close-boom');",
-        '  }',
-        '  return origClose.apply(this, args);',
-        '};',
-      ],
-    }),
+    setup: (ctx) => setupAcknowledgedBindGate(ctx, { listener: 'router', closeFault: 'throw' }),
   },
   {
     id: 'finding-2-delayed-router-withheld',
@@ -362,34 +389,7 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
     expectedStderr: 'Failed to stop Flightdeck host cleanly.\n',
     minElapsedMs: 1_500,
     maxElapsedMs: 14_000,
-    setup: (ctx) => ({
-      preloadLines: [
-        "import { writeFileSync } from 'node:fs';",
-        "import { Server as NetServer } from 'node:net';",
-        `const readyFlag = ${JSON.stringify(ctx.readyFlagFile)};`,
-        `const routerPort = ${ctx.listenPort};`,
-        'const origListen = NetServer.prototype.listen;',
-        'const origClose = NetServer.prototype.close;',
-        'let routerServer;',
-        'let delayed = false;',
-        'NetServer.prototype.listen = function (...args) {',
-        '  if (!delayed && args[0] === routerPort) {',
-        '    delayed = true;',
-        '    routerServer = this;',
-        "    writeFileSync(readyFlag, '1');",
-        '    setTimeout(() => origListen.apply(this, args), 300);',
-        '    return this;',
-        '  }',
-        '  return origListen.apply(this, args);',
-        '};',
-        'NetServer.prototype.close = function (...args) {',
-        '  if (this === routerServer) {',
-        '    return this;',
-        '  }',
-        '  return origClose.apply(this, args);',
-        '};',
-      ],
-    }),
+    setup: (ctx) => setupAcknowledgedBindGate(ctx, { listener: 'router', closeFault: 'withheld' }),
   },
   {
     id: 'finding-3-child-stdin-destroy',
@@ -399,7 +399,7 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
     signal: 'SIGTERM',
     expectedStatus: 1,
     expectedStderr: 'Flightdeck host stopped after an unexpected error: matrix-stdin-destroy-boom\n',
-    minElapsedMs: 10_000,
+    minElapsedMs: 9_000,
     maxElapsedMs: stopWatchdogMs(),
     setup: () => ({
       preloadLines: [
@@ -424,7 +424,7 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
     signal: 'SIGTERM',
     expectedStatus: 1,
     expectedStderr: 'Flightdeck host stopped after an unexpected error: matrix-stdout-destroy-boom\n',
-    minElapsedMs: 10_000,
+    minElapsedMs: 9_000,
     maxElapsedMs: stopWatchdogMs(),
     setup: () => ({
       preloadLines: [

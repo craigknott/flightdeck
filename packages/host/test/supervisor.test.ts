@@ -511,13 +511,13 @@ describe('createSupervisor', () => {
     supervisor.start('alpha');
 
     await clock.advance(200);
-    await viWaitUntil(() => seenRequests.length >= 1);
+    await viWaitUntil(() => seenRequests.length >= 1 && clock.hasTimerWithin(200));
     expect(seenRequests[0]).toBe('GET /healthz HTTP/1.0\r\nHost: alpha.example.com\r\n\r\n');
     expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
 
     reply = 'HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nokay';
     await clock.advance(200);
-    await viWaitUntil(() => seenRequests.length >= 2);
+    await viWaitUntil(() => seenRequests.length >= 2 && clock.hasTimerWithin(200));
     expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
 
     reply = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok';

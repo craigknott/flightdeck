@@ -4062,6 +4062,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
           const targetPort = listenerKind === 'frontDoor' ? doorPort : routerPort;
           const controller = new AbortController();
           const touchedServers: NetServer[] = [];
+          const bindEvents: string[] = [];
           let capturedDir: ReturnType<typeof openDirectory> | undefined;
 
           seamHooks.onDirectory = (dir) => {
@@ -4076,7 +4077,11 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
             touchedServers.push(this);
             if (args[0] === targetPort) {
               const targetServer = touchedServers.at(-1)!;
+              targetServer.prependOnceListener('listening', () => {
+                bindEvents.push('listening-fired');
+              });
               targetServer.close = () => {
+                bindEvents.push('close-called');
                 if (closeFault === 'throw') {
                   throw new Error(`${listenerKind}-${trigger}-close-boom`);
                 }
@@ -4088,12 +4093,21 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
                 });
                 return origListen.apply(targetServer, args);
               }
-              setTimeout(() => {
+              bindEvents.push('listen-intercepted');
+              controller.signal.addEventListener(
+                'abort',
+                () => {
+                  bindEvents.push('abort-started');
+                  setImmediate(() => {
+                    bindEvents.push('bind-released');
+                    origListen.apply(targetServer, args);
+                  });
+                },
+                { once: true },
+              );
+              queueMicrotask(() => {
                 controller.abort();
-              }, 10);
-              setTimeout(() => {
-                origListen.apply(targetServer, args);
-              }, 50);
+              });
               return targetServer;
             }
             return origListen.apply(this, args);
@@ -4145,6 +4159,15 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
           expect(outcome, `${listenerKind}/${trigger}/${closeFault}`).toBe('rejected');
           expect(caught, `${listenerKind}/${trigger}/${closeFault}`).toBeInstanceOf(AggregateError);
           expect(hasHostCleanupFailed(caught), `${listenerKind}/${trigger}/${closeFault}`).toBe(true);
+          if (trigger === 'delayed-bind') {
+            expect(bindEvents, `${listenerKind}/${trigger}/${closeFault}`).toEqual([
+              'listen-intercepted',
+              'abort-started',
+              'bind-released',
+              'listening-fired',
+              'close-called',
+            ]);
+          }
           expect(() => capturedDir?.homes(), `${listenerKind}/${trigger}/${closeFault}`).toThrow();
 
           const otherPort = listenerKind === 'frontDoor' ? routerPort : doorPort;
@@ -4174,38 +4197,68 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         const pendingPromise = new Promise<void>((resolvePending) => {
           markPending = resolvePending;
         });
+        let releaseBindSocket: Socket | undefined;
+        let markAbortSeen!: () => void;
+        const abortSeenPromise = new Promise<void>((resolveAbortSeen) => {
+          markAbortSeen = resolveAbortSeen;
+        });
         const gate = createServer((sock) => {
+          releaseBindSocket = sock;
           sock.on('error', () => undefined);
-          sock.once('data', () => markPending());
+          let buf = '';
+          sock.on('data', (chunk: Buffer) => {
+            buf += chunk.toString('utf8');
+            if (buf.includes('pending\n')) {
+              markPending();
+            }
+            if (buf.includes('aborted\n')) {
+              markAbortSeen();
+            }
+          });
         });
         await new Promise<void>((resolveGate) => gate.listen(0, '127.0.0.1', resolveGate));
-        onTestFinished(
-          () =>
-            new Promise<void>((resolveGateClose) => {
-              gate.close(() => resolveGateClose());
-            }),
-        );
+        onTestFinished(() => {
+          releaseBindSocket?.destroy();
+          return new Promise<void>((resolveGateClose) => {
+            gate.close(() => resolveGateClose());
+          });
+        });
         const gatePort = (gate.address() as AddressInfo).port;
         const frontDoorPortFile = join(root, `fd-port-${listenerKind}-${closeFault}.txt`);
+        const eventsFile = join(root, `events-${listenerKind}-${closeFault}.txt`);
         const preloadPath = join(root, `delayed-bind-${listenerKind}-${closeFault}.mjs`);
 
         writeFileSync(
           preloadPath,
           [
-            "import { writeFileSync } from 'node:fs';",
+            "import { appendFileSync, writeFileSync } from 'node:fs';",
             "import { connect, Server as NetServer } from 'node:net';",
             `const listenerKind = ${JSON.stringify(listenerKind)};`,
             `const closeFault = ${JSON.stringify(closeFault)};`,
             `const routerPort = ${listenPort};`,
             `const gatePort = ${gatePort};`,
             `const portFile = ${JSON.stringify(frontDoorPortFile)};`,
+            `const eventsFile = ${JSON.stringify(eventsFile)};`,
+            'const record = (ev) => appendFileSync(eventsFile, `${ev}\\n`);',
+            'let gateConn;',
+            'const origAbort = AbortController.prototype.abort;',
+            'let abortNotified = false;',
+            'AbortController.prototype.abort = function (...args) {',
+            '  const res = origAbort.apply(this, args);',
+            '  if (gateConn && !abortNotified) {',
+            '    abortNotified = true;',
+            "    record('abort-started');",
+            "    gateConn.write('aborted\\n');",
+            '  }',
+            '  return res;',
+            '};',
             'const origListen = NetServer.prototype.listen;',
             'let intercepted = false;',
             'NetServer.prototype.listen = function (...args) {',
             "  const isFrontDoor = args[0] === 0 && listenerKind === 'frontDoor';",
             "  const isRouter = args[0] === routerPort && listenerKind === 'router';",
             '  if (args[0] === 0) {',
-            "    this.once('listening', () => {",
+            "    this.prependOnceListener('listening', () => {",
             '      const addr = this.address();',
             "      if (addr && typeof addr === 'object') {",
             '        writeFileSync(portFile, String(addr.port));',
@@ -4215,17 +4268,21 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
             '  if (!intercepted && (isFrontDoor || isRouter)) {',
             '    intercepted = true;',
             '    const srv = this;',
+            "    srv.prependOnceListener('listening', () => record('listening-fired'));",
             '    srv.close = () => {',
+            "      record('close-called');",
             "      if (closeFault === 'throw') {",
             "        throw new Error('delayed-bind-close-boom');",
             '      }',
             '      return srv;',
             '    };',
-            "    const notify = connect(gatePort, '127.0.0.1', () => notify.end('1'));",
-            "    notify.on('error', () => undefined);",
-            '    setTimeout(() => {',
+            "    record('listen-intercepted');",
+            "    gateConn = connect(gatePort, '127.0.0.1', () => gateConn.write('pending\\n'));",
+            "    gateConn.on('error', () => undefined);",
+            "    gateConn.once('data', () => {",
+            "      record('bind-released');",
             '      origListen.apply(srv, args);',
-            '    }, 300);',
+            '    });',
             '    return srv;',
             '  }',
             '  return origListen.apply(this, args);',
@@ -4305,7 +4362,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         });
 
         await pendingPromise;
-        const exitResult = await new Promise<{
+        const exitPromise = new Promise<{
           readonly code: number | null;
           readonly signal: NodeJS.Signals | null;
         }>((resolveClose, rejectClose) => {
@@ -4314,17 +4371,30 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
               rejectClose(
                 new Error(`Delayed-bind CLI (${listenerKind}/${closeFault}) hung:\n${stdout}\n${stderr}`),
               ),
-            12_000,
+            15_000,
           );
           child.once('close', (code, signal) => {
             clearTimeout(timer);
             resolveClose({ code, signal });
           });
-          child.kill('SIGTERM');
         });
+        child.kill('SIGTERM');
+        await abortSeenPromise;
+        releaseBindSocket?.end('release\n');
+        const exitResult = await exitPromise;
 
         expect(exitResult, `${listenerKind}/${closeFault}`).toEqual({ code: 1, signal: null });
         expect(stderr, `${listenerKind}/${closeFault}`).toBe('Failed to stop Flightdeck host cleanly.\n');
+        expect(
+          readFileSync(eventsFile, 'utf8').trim().split('\n'),
+          `${listenerKind}/${closeFault} events`,
+        ).toEqual([
+          'listen-intercepted',
+          'abort-started',
+          'bind-released',
+          'listening-fired',
+          'close-called',
+        ]);
         expect(findHomePids(homeDataDir), `${listenerKind}/${closeFault}`).toEqual([]);
         await expectPortRefused(listenPort);
         if (existsSync(frontDoorPortFile)) {
