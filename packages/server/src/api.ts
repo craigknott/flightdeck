@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { extname, join, sep } from 'node:path';
@@ -423,6 +424,21 @@ function writeUpgradeError(socket: Duplex, status: number, text: string): void {
 
 export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): ApiHandle {
   const app = new Hono<{ Bindings: HttpBindings }>();
+  const boot = randomBytes(8).toString('hex');
+  let wallsSeq = 0;
+  const nextWallsOrder = () => {
+    wallsSeq += 1;
+    return { boot, n: wallsSeq };
+  };
+  const orderedWalls = (caller?: Caller) => {
+    const raw = deck.hub.list();
+    const wallsOrder = nextWallsOrder();
+    return {
+      walls: caller ? wallsFor(caller, raw) : raw,
+      waiting: deck.hub.waiting,
+      wallsOrder,
+    };
+  };
   const shutdownController = new AbortController();
   const readRequestJson = (
     c: Context<{ Bindings: HttpBindings }>,
@@ -649,14 +665,16 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
 
   app.get('/api/state', (c) => {
     const caller = requireCaller(c, 'read');
+    const { walls, waiting, wallsOrder } = orderedWalls(caller);
     return c.json({
       ...deck.state(),
       revision: deck.vault.revision,
       panel: deck.vault.settings.panel,
       firmware: deck.firmware.status(),
-      walls: wallsFor(caller, deck.hub.list()),
+      walls,
       pairByNumber: deck.hub.pairsByNumber,
-      waiting: deck.hub.waiting,
+      waiting,
+      wallsOrder,
     });
   });
 
@@ -917,11 +935,13 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
 
   app.get('/api/walls', (c) => {
     const caller = requireCaller(c, 'read');
+    const { walls, waiting, wallsOrder } = orderedWalls(caller);
     return c.json({
-      walls: wallsFor(caller, deck.hub.list()),
+      walls,
       firmware: deck.firmware.status(),
       pairByNumber: deck.hub.pairsByNumber,
-      waiting: deck.hub.waiting,
+      waiting,
+      wallsOrder,
     });
   });
 
@@ -937,7 +957,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
       (pairing) => (pairing.state === 'unknown' ? 'fail' : pairing.state === 'sent' ? 'pass' : 'keep'),
     );
     if (result.state === 'sent') {
-      return c.json({ ok: true, state: 'sent', id: result.id, walls: deck.hub.list() });
+      return c.json({ ok: true, state: 'sent', id: result.id, ...orderedWalls() });
     }
     if (result.state === 'confirm') {
       return c.json({ ok: false, state: 'confirm', id: result.id, name: result.name });
@@ -962,7 +982,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
     const id = wallId.parse(c.req.param('id'));
     const body = approveWallBody.parse(await readRequestJson(c));
     deck.approveWall(id, body.name, body.address);
-    return c.json({ ok: true, walls: deck.hub.list() });
+    return c.json({ ok: true, ...orderedWalls() });
   });
 
   app.patch('/api/walls/:id', async (c) => {
@@ -970,21 +990,21 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
     const id = wallId.parse(c.req.param('id'));
     const body = updateWallBody.parse(await readRequestJson(c));
     await deck.updateWall(id, body);
-    return c.json({ ok: true, walls: deck.hub.list() });
+    return c.json({ ok: true, ...orderedWalls() });
   });
 
   app.post('/api/walls/:id/dismiss', (c) => {
     requireCaller(c, 'owner');
     const id = wallId.parse(c.req.param('id'));
     deck.dismissWall(id);
-    return c.json({ ok: true, walls: deck.hub.list() });
+    return c.json({ ok: true, ...orderedWalls() });
   });
 
   app.delete('/api/walls/:id', async (c) => {
     requireCaller(c, 'owner');
     const id = wallId.parse(c.req.param('id'));
     await deck.removeWall(id);
-    return c.json({ ok: true, walls: deck.hub.list() });
+    return c.json({ ok: true, ...orderedWalls() });
   });
 
   app.get('/api/media', (c) => {
@@ -1129,10 +1149,11 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
     }
   };
   const onWalls = (walls: readonly WallInfo[]) => {
+    const wallsOrder = nextWallsOrder();
     const pairByNumber = deck.hub.pairsByNumber;
     const waiting = deck.hub.waiting;
     for (const [ws, { caller }] of clients) {
-      sendJson(ws, { type: 'walls', walls: wallsFor(caller, walls), pairByNumber, waiting });
+      sendJson(ws, { type: 'walls', walls: wallsFor(caller, walls), pairByNumber, waiting, wallsOrder });
     }
   };
   const onLog = (entry: unknown) => {
@@ -1289,12 +1310,14 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
         clients.delete(ws);
         ws.terminate();
       });
+      const { walls, waiting, wallsOrder } = orderedWalls(caller);
       sendJson(ws, {
         type: 'state',
         state: deck.state(),
-        walls: wallsFor(caller, deck.hub.list()),
+        walls,
         pairByNumber: deck.hub.pairsByNumber,
-        waiting: deck.hub.waiting,
+        waiting,
+        wallsOrder,
         panel: deck.vault.settings.panel,
         revision: deck.vault.revision,
         epoch: deck.vault.epoch,
