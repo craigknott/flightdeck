@@ -8,7 +8,7 @@ import { definePlugin, z } from '@flightdeck/sdk';
 import sharp from 'sharp';
 import { afterEach, describe, expect, it, onTestFinished } from 'vitest';
 import { PluginHost } from '../src/host.ts';
-import { createRequester, installDatagramGuard, reachOf } from '../src/network.ts';
+import { createRequester, installDatagramGuard, isHomeName, reachOf } from '../src/network.ts';
 import { hostPlugin } from '../src/testing.ts';
 import { settingsOf, temporaryFolder } from './helpers.ts';
 import { write } from './plugin-files.ts';
@@ -38,6 +38,35 @@ describe('publicOnly plugin network isolation', () => {
     ['router', ['*', 'home', 'router'], undefined],
   ])('reachOf(%s, %j, true) -> %s', (host, patterns, expected) => {
     expect(reachOf(host, patterns, true)).toBe(expected);
+  });
+
+  it('matches pre-hosted isHomeName and reachOf results without publicOnly while keeping multi-dot home names blocked in publicOnly mode', () => {
+    const preHostedTable: readonly (readonly [string, boolean])[] = [
+      ['router', true],
+      ['nas.local', true],
+      ['api.example.com', false],
+      ['router.', true],
+      ['nas.local.', true],
+      ['api.example.com.', false],
+      ['router..', false],
+      ['nas.local..', false],
+      ['api.example.com..', false],
+      ['127.0.0.1.', true],
+      ['127.0.0.1..', false],
+      ['', true],
+      ['.', true],
+      ['..', false],
+      ['...', false],
+    ];
+
+    for (const [name, expected] of preHostedTable) {
+      expect(isHomeName(name)).toBe(expected);
+      expect(reachOf(name, ['*'])).toBe(expected ? undefined : 'public');
+    }
+
+    for (const hostedBlocked of ['router..', 'nas.local..', '127.0.0.1..', '', '.', '..', '...']) {
+      expect(reachOf(hostedBlocked, ['*', 'home'], true)).toBeUndefined();
+    }
   });
 
   it('blocks private IPs, .local names, DNS-to-private names, and redirects across fetch, pictures, actions, and options in publicOnly mode, while allowing them without publicOnly', async () => {

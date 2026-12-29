@@ -39,14 +39,16 @@ export function isPrivateAddress(address: string): boolean {
 
 const homeEndings = ['.local', '.lan', '.home', '.internal', '.localhost', '.home.arpa'];
 
-export function isHomeName(host: string): boolean {
-  const name = bare(host).toLowerCase().replace(/\.+$/, '');
+export function isHomeName(host: string, publicOnly = false): boolean {
+  const name = bare(host)
+    .toLowerCase()
+    .replace(publicOnly ? /\.+$/ : /\.$/, '');
   if (isIP(name) !== 0) return isPrivateAddress(name);
   return !name.includes('.') || homeEndings.some((ending) => name.endsWith(ending));
 }
 
 export function reachOf(host: string, patterns: readonly string[], publicOnly = false): Reach | undefined {
-  const home = isHomeName(host);
+  const home = isHomeName(host, publicOnly);
   if (publicOnly && home) return undefined;
   const named = patterns.includes(host);
   const listed =

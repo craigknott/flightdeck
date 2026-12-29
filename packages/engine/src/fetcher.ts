@@ -139,7 +139,7 @@ export function createFetcher(context: FetcherContext): Fetcher {
     }
     const reach = reachOf(url.hostname, hosts, publicOnly);
     if (reach !== undefined) return reach;
-    if (publicOnly && isHomeName(url.hostname)) {
+    if (publicOnly && isHomeName(url.hostname, true)) {
       throw new Error(
         `The plugin "${plugin}" may not reach ${url.hostname}: a hosted home reaches public addresses only.`,
       );
