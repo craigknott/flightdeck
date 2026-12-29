@@ -5695,6 +5695,51 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     await expectPortRefused(port);
   });
 
+  it('rejects concurrent and repeated closeRouter calls when close callback succeeds without error while the listener is still open', async () => {
+    const router = createRouter({
+      domain: 'example.test',
+      frontDoor: { name: 'app.example.test', port: 1 },
+      lookup: () => ({ state: 'unknown' }),
+    });
+    await new Promise<void>((resolveListen) => router.listen(0, '127.0.0.1', resolveListen));
+    const port = (router.address() as AddressInfo).port;
+    const realClose = router.close.bind(router);
+    onTestFinished(async () => {
+      if (router.listening) {
+        await new Promise<void>((resolveRealClose) => realClose(() => resolveRealClose()));
+      }
+    });
+
+    let closeCalls = 0;
+    router.close = (cb?: (err?: Error) => void) => {
+      closeCalls += 1;
+      queueMicrotask(() => cb?.());
+      return router;
+    };
+
+    const [firstResult, secondResult] = await Promise.allSettled([
+      closeRouter(router, { timeoutMs: 500 }),
+      closeRouter(router, { timeoutMs: 500 }),
+    ]);
+
+    expect(closeCalls).toBe(1);
+    expect(router.listening).toBe(true);
+    const probe = tcpConnect({ port, host: '127.0.0.1' });
+    probe.on('error', () => undefined);
+    await new Promise<void>((resolveConn, rejectConn) => {
+      probe.once('connect', () => resolveConn());
+      probe.once('error', rejectConn);
+    });
+    probe.destroy();
+
+    expect(firstResult.status).toBe('rejected');
+    expect(secondResult.status).toBe('rejected');
+    await expect(closeRouter(router, { timeoutMs: 500 })).rejects.toThrow(/listening|active/i);
+
+    await new Promise<void>((resolveRealClose) => realClose(() => resolveRealClose()));
+    await expectPortRefused(port);
+  });
+
   it('falls back to process.kill when ChildProcess.kill throws or returns false on a SIGSTOPped child and reaps unreaped children as a last resort before non-zero CLI start exit', async () => {
     const root = makeTempDir();
     const launcherScript = join(root, 'sigstop-child.mjs');

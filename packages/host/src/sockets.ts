@@ -204,7 +204,9 @@ function startOrReuseServerClose(server: NetServer): ServerCloseState {
         !server.listening;
       if (err !== undefined && !isBenignNotRunning) {
         state.error = toCloseError(err);
-      } else if (state.error === undefined && !server.listening) {
+      } else if (server.listening) {
+        state.error = new Error('Server close callback completed while listener was still active.');
+      } else if (state.error === undefined) {
         serverCloseStates.delete(server);
       }
       resolveClose();
@@ -296,6 +298,10 @@ export async function closeServerWithDeadline(config: BoundedServerCloseConfig):
     if (deadlineTimer !== undefined) {
       clearTimeout(deadlineTimer);
     }
+  }
+
+  if (config.server.listening && failures.length === 0) {
+    addFailure(new Error('Server remained listening after close completed.'));
   }
 
   if (failures.length === 1) {

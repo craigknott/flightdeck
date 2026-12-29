@@ -1832,6 +1832,35 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
       },
     }),
   },
+  {
+    id: 'r6-finding-9-close-callback-without-error-while-listening-full-stdout',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: true,
+    waitEvent: 'router-home-ready',
+    signal: 'SIGTERM',
+    fullPipe: 'stdout',
+    expectedStatus: 1,
+    expectedStderr: 'Failed to stop Flightdeck host cleanly.\n',
+    minElapsedMs: 1_500,
+    maxElapsedMs: 12_000,
+    setup: (ctx) => ({
+      preloadLines: [
+        "import { Server as NetServer } from 'node:net';",
+        `const targetRouterPort = ${ctx.listenPort};`,
+        'const origNetClose = NetServer.prototype.close;',
+        'NetServer.prototype.close = function (cb) {',
+        '  const addr = this.address();',
+        "  if (addr && typeof addr === 'object' && addr.port === targetRouterPort) {",
+        '    queueMicrotask(() => {',
+        "      if (typeof cb === 'function') cb();",
+        '    });',
+        '    return this;',
+        '  }',
+        '  return origNetClose.call(this, cb);',
+        '};',
+      ],
+    }),
+  },
 ];
 
 async function runMatrixRow(row: MatrixRow): Promise<void> {
