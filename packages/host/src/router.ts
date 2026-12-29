@@ -21,7 +21,6 @@ const DEFAULT_MAX_HEAD_BYTES = 4096;
 const DEFAULT_FLUSH_MS = 30_000;
 const DEFAULT_LINGER_MS = 2000;
 const DEFAULT_MAX_CONNECTIONS = 4096;
-const DEFAULT_MAX_UNDECIDED = 1024;
 const DEFAULT_MAX_FRONT_DOOR = 1024;
 const DEFAULT_MAX_PER_HOME = 256;
 const CLIENT_KEEP_ALIVE_MS = 60_000;
@@ -604,7 +603,7 @@ export function createRouter(options: RouterOptions): net.Server {
     throw new Error('Invalid router linger timeout.');
   }
   const maxConnections = options.maxConnections ?? DEFAULT_MAX_CONNECTIONS;
-  const maxUndecided = options.maxUndecided ?? DEFAULT_MAX_UNDECIDED;
+  const maxUndecided = options.maxUndecided ?? maxConnections;
   const maxFrontDoor = options.maxFrontDoor ?? DEFAULT_MAX_FRONT_DOOR;
   const maxPerHome = options.maxPerHome ?? DEFAULT_MAX_PER_HOME;
   if (
@@ -612,7 +611,9 @@ export function createRouter(options: RouterOptions): net.Server {
     !isValidShareLimit(maxUndecided) ||
     !isValidShareLimit(maxFrontDoor) ||
     !isValidShareLimit(maxPerHome) ||
-    maxUndecided > maxConnections - maxFrontDoor - maxPerHome
+    (options.maxUndecided === undefined
+      ? maxFrontDoor >= maxConnections - maxPerHome
+      : maxUndecided > maxConnections - maxFrontDoor - maxPerHome)
   ) {
     throw new Error('Invalid router connection limit.');
   }

@@ -2770,6 +2770,53 @@ describe('host TCP router', () => {
     established.destroy();
   });
 
+  it('sets no limit of its own on connections that have not named their target unless one is given', async () => {
+    const homeA = await startStandIn((socket) => {
+      let greeted = false;
+      socket.on('data', (chunk) => {
+        if (!greeted && chunk.toString('latin1').includes('\r\n\r\n')) {
+          greeted = true;
+          socket.write('HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nready');
+        }
+      });
+    });
+
+    const { server: routerServer, port } = await startTestRouter({
+      maxConnections: 6,
+      maxFrontDoor: 1,
+      maxPerHome: 1,
+      lookup: (name) =>
+        name === 'homea'
+          ? { state: 'running', ports: { wall: homeA.port, dashboard: homeA.port } }
+          : { state: 'unknown' },
+    });
+
+    const waiting: net.Socket[] = [];
+    for (let at = 0; at < 5; at += 1) {
+      const accepted = new Promise<net.Socket>((resolve) => {
+        routerServer.once('connection', resolve);
+      });
+      const client = trackClient(net.connect(port, '127.0.0.1'));
+      client.setNoDelay(true);
+      client.on('error', () => {});
+      await new Promise<void>((resolve) => client.once('connect', resolve));
+      const routerSide = await accepted;
+      const gotPartial = new Promise<void>((resolve) => routerSide.once('data', () => resolve()));
+      client.write('GET /wall HTTP/1.0\r\nHost: homea.example.com\r\n');
+      await gotPartial;
+      waiting.push(client);
+    }
+    expect(await getServerConnectionCount(routerServer)).toBe(5);
+
+    const served = await openHeldHttpStream(
+      port,
+      'GET /wall HTTP/1.0\r\nHost: homea.example.com\r\n\r\n',
+      'ready',
+    );
+    served.destroy();
+    for (const client of waiting) client.destroy();
+  });
+
   it('returns every share count to zero across all connection ending paths', async () => {
     const tempServer = net.createServer();
     const closedPort = await listenServer(tempServer);
@@ -3075,8 +3122,12 @@ describe('host TCP router', () => {
       );
     }
 
-    expect(() => createRouter({ ...base, maxConnections: 2303 })).toThrow('Invalid router connection limit.');
-    expect(createRouter({ ...base, maxConnections: 2304 }).maxConnections).toBe(2304);
+    expect(() => createRouter({ ...base, maxConnections: 1280 })).toThrow('Invalid router connection limit.');
+    expect(createRouter({ ...base, maxConnections: 1281 }).maxConnections).toBe(1281);
+    expect(() => createRouter({ ...base, maxUndecided: 2816, maxConnections: 4095 })).toThrow(
+      'Invalid router connection limit.',
+    );
+    expect(createRouter({ ...base, maxUndecided: 2816 }).maxConnections).toBe(4096);
 
     expect(() =>
       createRouter({
