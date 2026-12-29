@@ -1,3 +1,5 @@
+import type { TicketClaims } from '@flightdeck/server';
+
 export interface Person {
   readonly issuer: string;
   readonly subject: string;
@@ -66,15 +68,6 @@ export interface Launched {
 
 export type Launcher = (launch: Launch) => Launched;
 
-export interface TicketClaims {
-  readonly v: 1;
-  readonly home: string;
-  readonly iss: string;
-  readonly sub: string;
-  readonly email: string;
-  readonly bind: string;
-  readonly id: string;
-  readonly at: number;
-}
+export type { TicketClaims };
 
 export type Sealer = (claims: TicketClaims) => string;

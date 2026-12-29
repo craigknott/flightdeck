@@ -32,8 +32,15 @@ export interface Supervisor {
   start(name: string): void;
   stop(name: string): Promise<void>;
   remove(name: string): Promise<void>;
+  waitReady(name: string, timeoutMs?: number): Promise<boolean>;
   readonly route: Lookup;
   close(): Promise<void>;
+}
+
+interface ReadyWaiter {
+  readonly name: string;
+  readonly timer: TimerSlot;
+  readonly finish: (ok: boolean) => void;
 }
 
 interface TimerSlot {
@@ -164,8 +171,19 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
   const maxPairs = Math.floor(count / 2);
   const usedPorts = new Set<number>();
   const homes = new Map<string, HomeRecord>();
+  const readyWaiters = new Set<ReadyWaiter>();
   let cursor = 0;
   let closed = false;
+
+  function settleWaiters(name: string | undefined, ok: boolean): void {
+    for (const waiter of [...readyWaiters]) {
+      if (name === undefined || waiter.name === name) {
+        readyWaiters.delete(waiter);
+        clearTimer(waiter.timer);
+        waiter.finish(ok);
+      }
+    }
+  }
 
   function writeLog(home: string, line: string): void {
     if (!rawLog) return;
@@ -336,6 +354,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
           home.ready = true;
           run.runningAt = now();
           writeLog(home.name, `running on wall ${run.ports.wall}, dashboard ${run.ports.dashboard}`);
+          settleWaiters(home.name, true);
           return;
         }
         scheduleNextProbe(home, run);
@@ -522,6 +541,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
   }
 
   function stop(name: string): Promise<void> {
+    settleWaiters(name, false);
     const home = homes.get(name);
     if (!home) return Promise.resolve();
     if (home.desired !== 'removed') {
@@ -537,6 +557,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
   }
 
   function remove(name: string): Promise<void> {
+    settleWaiters(name, false);
     const home = homes.get(name);
     if (!home) return Promise.resolve();
     home.desired = 'removed';
@@ -552,6 +573,33 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
     return active.done;
   }
 
+  function waitReady(name: string, timeoutMs = startupTimeoutMs): Promise<boolean> {
+    if (closed) return Promise.resolve(false);
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > longestTimerMs) {
+      return Promise.resolve(false);
+    }
+    try {
+      start(name);
+    } catch {
+      return Promise.resolve(false);
+    }
+    if (route(name).state === 'running') {
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>((resolveWait) => {
+      const waiter: ReadyWaiter = {
+        name,
+        timer: { active: false, id: undefined },
+        finish: resolveWait,
+      };
+      readyWaiters.add(waiter);
+      scheduleTimer(waiter.timer, timeoutMs, () => {
+        if (!readyWaiters.delete(waiter)) return;
+        resolveWait(false);
+      });
+    });
+  }
+
   const route: Lookup = (name: string): Route => {
     const home = homes.get(name);
     if (!home) return { state: 'unknown' };
@@ -564,6 +612,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
 
   async function close(): Promise<void> {
     closed = true;
+    settleWaiters(undefined, false);
     const waits: Promise<void>[] = [];
     for (const home of homes.values()) {
       if (home.desired !== 'removed') {
@@ -579,5 +628,5 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
     await Promise.all(waits);
   }
 
-  return { start, stop, remove, route, close };
+  return { start, stop, remove, waitReady, route, close };
 }

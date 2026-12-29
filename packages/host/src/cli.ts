@@ -1,10 +1,23 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  type Stats,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { openDirectory } from './directory.ts';
+import { type Host, type HostOptions, startHost, validateHostDomain } from './host.ts';
+import { isAllowedOidcUrl } from './oidc.ts';
 
 export interface CliIo {
   readonly out: (text: string) => void;
@@ -15,15 +28,48 @@ export interface CliIo {
 const usage = `Usage: flightdeck-host <command> [options]
 
 Commands:
+  start              Run the hosted Flightdeck front door, router, and homes
   invite <e-mail>    Allow an e-mail address to create a home
   uninvite <e-mail>  Remove an unused invitation
   invitations        List pending invitations
   homes              List homes, their dates, and their members
 
 Options:
-  --data <dir>       Data folder (default: ~/.flightdeck-host, env: FLIGHTDECK_HOST_DATA)
-  -h, --help         Show this help
+  --data <dir>                      Data folder (default: ~/.flightdeck-host, env: FLIGHTDECK_HOST_DATA)
+  --domain <name>                   Base domain (homes: <home>.<domain>, front door: app.<domain>)
+  --listen <port>                   Router TCP port
+  --listen-host <address>           Router bind address (default: 127.0.0.1)
+  --port-first <n>                  First port for supervised homes
+  --port-count <n>                  Number of ports for supervised homes
+  --oidc-issuer <https url>         OpenID Connect issuer URL
+  --oidc-client-id <text>           OpenID Connect client ID
+  --oidc-client-secret-file <path>  File owned by this user (mode 0600) with client secret
+                                    (or set FLIGHTDECK_HOST_OIDC_CLIENT_SECRET)
+  -h, --help                        Show this help
 `;
+
+const integerPattern = /^\d+$/;
+
+interface ParsedCliValues {
+  data?: string;
+  domain?: string;
+  listen?: string;
+  'listen-host'?: string;
+  'port-first'?: string;
+  'port-count'?: string;
+  'oidc-issuer'?: string;
+  'oidc-client-id'?: string;
+  'oidc-client-secret-file'?: string;
+  help?: boolean;
+}
+
+function hasControlChars(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
 
 function resolveDataDir(flag: string | undefined, env: Record<string, string | undefined>): string {
   if (flag !== undefined) {
@@ -38,8 +84,200 @@ function resolveDataDir(flag: string | undefined, env: Record<string, string | u
   return resolve(join(home, '.flightdeck-host'));
 }
 
-export function run(argv: readonly string[], io: CliIo): number {
-  let values: { data?: string; help?: boolean };
+function parseStrictInt(raw: string, flag: string, min: number, max: number): number {
+  if (!integerPattern.test(raw)) {
+    throw new Error(`Invalid ${flag}: expected an integer between ${min} and ${max}.`);
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    throw new Error(`Invalid ${flag}: expected an integer between ${min} and ${max}.`);
+  }
+  return parsed;
+}
+
+function readSecretFile(rawPath: string): string {
+  if (rawPath.trim().length === 0) {
+    throw new Error('The OIDC client secret file path cannot be empty.');
+  }
+  const user = process.getuid?.();
+  if (user === undefined) {
+    throw new Error('Reading a secret file needs a system that knows the owner of a file.');
+  }
+  const filePath = resolve(rawPath);
+  let before: Stats;
+  try {
+    before = lstatSync(filePath);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(`The OIDC client secret file ${basename(filePath)} does not exist.`, { cause });
+    }
+    throw new Error(`Could not inspect the OIDC client secret file ${basename(filePath)}.`, { cause });
+  }
+  if (!before.isFile() || before.uid !== user || before.nlink !== 1) {
+    throw new Error(
+      `The OIDC client secret file ${basename(filePath)} must be a plain file of this user under one name.`,
+    );
+  }
+  if ((before.mode & 0o777) !== 0o600) {
+    throw new Error(`The OIDC client secret file ${basename(filePath)} must have mode 0600.`);
+  }
+  const noFollow = 'O_NOFOLLOW' in constants ? constants.O_NOFOLLOW : 0;
+  let fd: number;
+  try {
+    fd = openSync(filePath, constants.O_RDONLY | noFollow);
+  } catch (cause) {
+    throw new Error(`Could not open the OIDC client secret file ${basename(filePath)}.`, { cause });
+  }
+  try {
+    const after = fstatSync(fd);
+    if (
+      !after.isFile() ||
+      after.uid !== user ||
+      after.nlink !== 1 ||
+      after.dev !== before.dev ||
+      after.ino !== before.ino ||
+      (after.mode & 0o777) !== 0o600
+    ) {
+      throw new Error(
+        `The OIDC client secret file ${basename(filePath)} must be a plain file of this user with mode 0600.`,
+      );
+    }
+    const content = readFileSync(fd, 'utf8').replace(/\r?\n$/, '');
+    if (content.trim().length === 0) {
+      throw new Error('The OIDC client secret file is empty.');
+    }
+    return content;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function hasStartOnlyFlags(values: ParsedCliValues): boolean {
+  return (
+    values.domain !== undefined ||
+    values.listen !== undefined ||
+    values['listen-host'] !== undefined ||
+    values['port-first'] !== undefined ||
+    values['port-count'] !== undefined ||
+    values['oidc-issuer'] !== undefined ||
+    values['oidc-client-id'] !== undefined ||
+    values['oidc-client-secret-file'] !== undefined
+  );
+}
+
+function parseStartOptions(
+  values: ParsedCliValues,
+  positionals: readonly string[],
+  env: Record<string, string | undefined>,
+): HostOptions {
+  if (positionals.length !== 1) {
+    throw new Error('Usage: flightdeck-host start [options]');
+  }
+
+  const domain = values.domain;
+  if (domain === undefined || domain.length === 0) {
+    throw new Error('flightdeck-host start requires --domain <name>.');
+  }
+  validateHostDomain(domain);
+
+  const rawListen = values.listen;
+  if (rawListen === undefined || rawListen.length === 0) {
+    throw new Error('flightdeck-host start requires --listen <port>.');
+  }
+  const listen = parseStrictInt(rawListen, '--listen', 0, 65535);
+
+  const listenHost = values['listen-host'] ?? '127.0.0.1';
+  if (listenHost.trim().length === 0 || listenHost.trim() !== listenHost || hasControlChars(listenHost)) {
+    throw new Error('Invalid --listen-host address.');
+  }
+
+  const rawFirst = values['port-first'];
+  if (rawFirst === undefined || rawFirst.length === 0) {
+    throw new Error('flightdeck-host start requires --port-first <n>.');
+  }
+  const portFirst = parseStrictInt(rawFirst, '--port-first', 1, 65535);
+
+  const rawCount = values['port-count'];
+  if (rawCount === undefined || rawCount.length === 0) {
+    throw new Error('flightdeck-host start requires --port-count <n>.');
+  }
+  const portCount = parseStrictInt(rawCount, '--port-count', 2, 65535);
+  if (portFirst + portCount - 1 > 65535) {
+    throw new Error('Invalid home port range: --port-first plus --port-count exceeds 65535.');
+  }
+  if (listen > 0 && listen >= portFirst && listen < portFirst + portCount) {
+    throw new Error('The --listen port must not fall inside the home port range.');
+  }
+
+  const issuer = values['oidc-issuer'];
+  if (issuer === undefined || issuer.length === 0) {
+    throw new Error('flightdeck-host start requires --oidc-issuer <https url>.');
+  }
+  if (!isAllowedOidcUrl(issuer, false, { allowQuery: false })) {
+    throw new Error('Invalid --oidc-issuer: expected an https:// URL without query or credentials.');
+  }
+
+  const clientId = values['oidc-client-id'];
+  if (clientId === undefined || clientId.trim().length === 0 || hasControlChars(clientId)) {
+    throw new Error('flightdeck-host start requires --oidc-client-id <text>.');
+  }
+
+  const secretFile = values['oidc-client-secret-file'];
+  const envSecret = env['FLIGHTDECK_HOST_OIDC_CLIENT_SECRET'];
+  const hasEnvSecret = envSecret !== undefined && envSecret.length > 0;
+
+  if (secretFile !== undefined && hasEnvSecret) {
+    throw new Error(
+      'Give the OIDC client secret either in FLIGHTDECK_HOST_OIDC_CLIENT_SECRET or with --oidc-client-secret-file, not both.',
+    );
+  }
+
+  let clientSecret: string;
+  if (secretFile !== undefined) {
+    clientSecret = readSecretFile(secretFile);
+  } else if (envSecret !== undefined) {
+    if (envSecret.trim().length === 0) {
+      throw new Error('FLIGHTDECK_HOST_OIDC_CLIENT_SECRET cannot be empty.');
+    }
+    clientSecret = envSecret;
+  } else {
+    throw new Error(
+      'flightdeck-host start requires FLIGHTDECK_HOST_OIDC_CLIENT_SECRET or --oidc-client-secret-file <path>.',
+    );
+  }
+
+  const dataDir = resolveDataDir(values.data, env);
+
+  return {
+    dataDir,
+    domain,
+    listen,
+    listenHost,
+    ports: { first: portFirst, count: portCount },
+    oidc: {
+      issuer,
+      clientId,
+      clientSecret,
+    },
+  };
+}
+
+type PreparedCommand =
+  | { readonly kind: 'done'; readonly code: number }
+  | { readonly kind: 'start'; readonly options: HostOptions };
+
+function prepareOrRunSync(argv: readonly string[], io: CliIo): PreparedCommand {
+  for (const arg of argv) {
+    if (arg === '--') break;
+    if (arg === '--oidc-client-secret' || arg.startsWith('--oidc-client-secret=')) {
+      io.out(
+        'Do not pass the OIDC client secret on the command line. Use FLIGHTDECK_HOST_OIDC_CLIENT_SECRET or --oidc-client-secret-file <path>.\n',
+      );
+      return { kind: 'done', code: 1 };
+    }
+  }
+
+  let values: ParsedCliValues;
   let positionals: string[];
   try {
     ({ values, positionals } = parseArgs({
@@ -47,43 +285,61 @@ export function run(argv: readonly string[], io: CliIo): number {
       allowPositionals: true,
       options: {
         data: { type: 'string' },
+        domain: { type: 'string' },
+        listen: { type: 'string' },
+        'listen-host': { type: 'string' },
+        'port-first': { type: 'string' },
+        'port-count': { type: 'string' },
+        'oidc-issuer': { type: 'string' },
+        'oidc-client-id': { type: 'string' },
+        'oidc-client-secret-file': { type: 'string' },
         help: { type: 'boolean', short: 'h' },
       },
     }));
   } catch (cause) {
     io.out(`${cause instanceof Error ? cause.message : String(cause)}\n`);
-    return 1;
+    return { kind: 'done', code: 1 };
   }
 
   if (values.help) {
     io.out(usage);
-    return 0;
+    return { kind: 'done', code: 0 };
   }
 
   const command = positionals[0];
   if (command === undefined) {
     io.out(usage);
-    return 1;
+    return { kind: 'done', code: 1 };
   }
 
   if (command === 'start') {
-    io.out('The start command is not built yet.\n');
-    return 1;
+    try {
+      const startOptions = parseStartOptions(values, positionals, io.env);
+      return { kind: 'start', options: startOptions };
+    } catch (cause) {
+      io.out(`${cause instanceof Error ? cause.message : String(cause)}\n`);
+      return { kind: 'done', code: 1 };
+    }
   }
 
   if (command !== 'invite' && command !== 'uninvite' && command !== 'invitations' && command !== 'homes') {
     io.out(`Unknown command "${command}". Run with --help for usage.\n`);
-    return 1;
+    return { kind: 'done', code: 1 };
+  }
+
+  if (hasStartOnlyFlags(values)) {
+    io.out(`Start options cannot be used with "${command}".\n`);
+    return { kind: 'done', code: 1 };
   }
 
   if (command === 'invite' || command === 'uninvite') {
     if (positionals.length !== 2) {
       io.out(`Usage: flightdeck-host ${command} <e-mail>\n`);
-      return 1;
+      return { kind: 'done', code: 1 };
     }
   } else if (positionals.length !== 1) {
     io.out(`Usage: flightdeck-host ${command}\n`);
-    return 1;
+    return { kind: 'done', code: 1 };
   }
 
   let dataDir: string;
@@ -92,7 +348,7 @@ export function run(argv: readonly string[], io: CliIo): number {
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   } catch (cause) {
     io.out(`${cause instanceof Error ? cause.message : String(cause)}\n`);
-    return 1;
+    return { kind: 'done', code: 1 };
   }
 
   let directory: ReturnType<typeof openDirectory>;
@@ -100,7 +356,7 @@ export function run(argv: readonly string[], io: CliIo): number {
     directory = openDirectory(join(dataDir, 'directory.sqlite'));
   } catch (cause) {
     io.out(`${cause instanceof Error ? cause.message : String(cause)}\n`);
-    return 1;
+    return { kind: 'done', code: 1 };
   }
 
   try {
@@ -109,7 +365,7 @@ export function run(argv: readonly string[], io: CliIo): number {
       const email = raw.trim().toLowerCase();
       const added = directory.invite(raw, io.now());
       io.out(added ? `Invited ${email}.\n` : `${email} is already invited.\n`);
-      return 0;
+      return { kind: 'done', code: 0 };
     }
 
     if (command === 'uninvite') {
@@ -117,7 +373,7 @@ export function run(argv: readonly string[], io: CliIo): number {
       const email = raw.trim().toLowerCase();
       const removed = directory.uninvite(raw);
       io.out(removed ? `Removed invitation for ${email}.\n` : `No invitation for ${email}.\n`);
-      return 0;
+      return { kind: 'done', code: 0 };
     }
 
     if (command === 'invitations') {
@@ -129,7 +385,7 @@ export function run(argv: readonly string[], io: CliIo): number {
           io.out(`${email}\n`);
         }
       }
-      return 0;
+      return { kind: 'done', code: 0 };
     }
 
     const list = directory.homes();
@@ -142,13 +398,74 @@ export function run(argv: readonly string[], io: CliIo): number {
         io.out(`${home.name}\t${date}\t${members.join(', ')}\n`);
       }
     }
-    return 0;
+    return { kind: 'done', code: 0 };
   } catch (cause) {
     io.out(`${cause instanceof Error ? cause.message : String(cause)}\n`);
-    return 1;
+    return { kind: 'done', code: 1 };
   } finally {
     directory.close();
   }
+}
+
+export function run(argv: readonly string[], io: CliIo): number {
+  const prepared = prepareOrRunSync(argv, io);
+  if (prepared.kind === 'done') {
+    return prepared.code;
+  }
+  io.out('Run flightdeck-host start as a process or call startHost().\n');
+  return 1;
+}
+
+export async function runMain(argv: readonly string[], io: CliIo): Promise<number> {
+  const prepared = prepareOrRunSync(argv, io);
+  if (prepared.kind === 'done') {
+    return prepared.code;
+  }
+
+  let announced = false;
+  const bufferedLines: string[] = [];
+  const logHome = (home: string, line: string) => {
+    const formatted = `[${home}] ${line}\n`;
+    if (!announced) {
+      bufferedLines.push(formatted);
+    } else {
+      io.out(formatted);
+    }
+  };
+
+  let host: Host;
+  try {
+    host = await startHost({
+      ...prepared.options,
+      log: logHome,
+    });
+  } catch (cause) {
+    io.out(`${cause instanceof Error ? cause.message : String(cause)}\n`);
+    return 1;
+  }
+
+  announced = true;
+  io.out('Flightdeck host is running.\n');
+  for (const line of bufferedLines.splice(0)) {
+    io.out(line);
+  }
+
+  await new Promise<void>((resolveStop) => {
+    let stopping = false;
+    const onSignal = () => {
+      if (stopping) return;
+      stopping = true;
+      process.off('SIGTERM', onSignal);
+      process.off('SIGINT', onSignal);
+      void host.close().finally(() => {
+        resolveStop();
+      });
+    };
+    process.on('SIGTERM', onSignal);
+    process.on('SIGINT', onSignal);
+  });
+
+  return 0;
 }
 
 function isEntryPoint(): boolean {
@@ -160,11 +477,21 @@ function isEntryPoint(): boolean {
 }
 
 if (isEntryPoint()) {
-  process.exitCode = run(process.argv.slice(2), {
+  const io: CliIo = {
     out: (text) => {
       process.stdout.write(text);
     },
     env: process.env,
     now: () => Date.now(),
-  });
+  };
+  void runMain(process.argv.slice(2), io).then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (cause: unknown) => {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      process.stdout.write(`${message}\n`);
+      process.exitCode = 1;
+    },
+  );
 }

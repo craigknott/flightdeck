@@ -2685,4 +2685,131 @@ describe('front door', () => {
     expect(claims2.sub).toBe('sub-2');
     expect(claims2.bind).toBe(secondBind);
   });
+
+  it('waits for ready after admit before sealing a ticket, and answers 503 keeping the home when ready times out or returns false', async () => {
+    const firstHome = fixtureHomes.first;
+    const secondHome = fixtureHomes.second;
+    const thirdHome = fixtureHomes.primary;
+    const directory = new MemoryDirectory({ homeNames: [firstHome, secondHome, thirdHome] });
+    directory.invite('one@example.test', clock);
+    directory.invite('two@example.test', clock);
+    directory.invite('three@example.test', clock);
+    const { seal, sealed, decode } = makeTestSealer();
+
+    const readyCalls: string[] = [];
+    let releaseFirst: ((ok: boolean) => void) | undefined;
+    let notifyHangEntered: (() => void) | undefined;
+    let mode: 'hold' | 'false' | 'hang' = 'hold';
+
+    const door = createFrontDoor({
+      origin,
+      domain,
+      issuer: idp.issuer,
+      clientId: idp.clientId,
+      clientSecret: idp.clientSecret,
+      directory,
+      seal,
+      readyTimeoutMs: 5_000,
+      ready: (home) => {
+        readyCalls.push(home);
+        if (mode === 'false') return Promise.resolve(false);
+        if (mode === 'hang') {
+          notifyHangEntered?.();
+          return new Promise<boolean>(() => undefined);
+        }
+        return new Promise<boolean>((resolve) => {
+          releaseFirst = resolve;
+        });
+      },
+      now: () => clock,
+      allowLoopbackHttp: true,
+    });
+
+    for (const badTimeout of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648]) {
+      expect(() =>
+        createFrontDoor({
+          origin,
+          domain,
+          issuer: idp.issuer,
+          clientId: idp.clientId,
+          clientSecret: idp.clientSecret,
+          directory,
+          seal,
+          readyTimeoutMs: badTimeout,
+          allowLoopbackHttp: true,
+        }),
+      ).toThrow();
+    }
+
+    idp.setAccount({ sub: 'sub-ready-1', email: 'one@example.test', emailVerified: true });
+    const browser1 = new BrowserSession();
+    const start1 = await browser1.get(door, `/sign-in?home=${firstHome}&bind=${sampleBind}`);
+    const cb1 = callbackPathFromUrl(await authorizeAtIdp(start1.headers.get('location') ?? ''));
+
+    let finished1 = false;
+    const pending1 = browser1.get(door, cb1).then((res) => {
+      finished1 = true;
+      return res;
+    });
+
+    await vi.waitFor(() => expect(readyCalls).toEqual([firstHome]));
+    expect(directory.home(firstHome)?.name).toBe(firstHome);
+    expect(sealed).toHaveLength(0);
+    expect(finished1).toBe(false);
+
+    clock += 3_000;
+    releaseFirst?.(true);
+    const res1 = await pending1;
+    expect(res1.status).toBe(302);
+    expect(sealed).toHaveLength(1);
+    const claims1 = decode(new URL(res1.headers.get('location') ?? '').searchParams.get('t') ?? '');
+    expect(claims1.at).toBe(clock);
+
+    mode = 'false';
+    idp.setAccount({ sub: 'sub-ready-2', email: 'two@example.test', emailVerified: true });
+    const browser2 = new BrowserSession();
+    const start2 = await browser2.get(door, `/sign-in?home=${secondHome}&bind=${secondBind}`);
+    const cb2 = callbackPathFromUrl(await authorizeAtIdp(start2.headers.get('location') ?? ''));
+    const res2 = await browser2.get(door, cb2);
+    expect(res2.status).toBe(503);
+    expectSecurityHeaders(res2.headers);
+    expect(browser2.cookieValue).toBeUndefined();
+    expect(await res2.text()).toContain('starting');
+    expect(sealed).toHaveLength(1);
+    expect(directory.account(idp.issuer, 'sub-ready-2')?.email).toBe('two@example.test');
+    expect(directory.home(secondHome)?.name).toBe(secondHome);
+
+    mode = 'hang';
+    idp.setAccount({ sub: 'sub-ready-3', email: 'three@example.test', emailVerified: true });
+    const browser3 = new BrowserSession();
+    const start3 = await browser3.get(door, `/sign-in?home=${thirdHome}&bind=${sampleBind}`);
+    const cb3 = callbackPathFromUrl(await authorizeAtIdp(start3.headers.get('location') ?? ''));
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const hangEntered = new Promise<void>((resolve) => {
+        notifyHangEntered = resolve;
+      });
+      let settled3 = false;
+      const pending3 = browser3.get(door, cb3).then((res) => {
+        settled3 = true;
+        return res;
+      });
+      await hangEntered;
+      expect(readyCalls).toEqual([firstHome, secondHome, thirdHome]);
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(settled3).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      const res3 = await pending3;
+      expect(res3.status).toBe(503);
+      expectSecurityHeaders(res3.headers);
+      expect(browser3.cookieValue).toBeUndefined();
+      expect(await res3.text()).toContain('starting');
+      expect(sealed).toHaveLength(1);
+      expect(directory.account(idp.issuer, 'sub-ready-3')?.email).toBe('three@example.test');
+      expect(directory.home(thirdHome)?.name).toBe(thirdHome);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -1,8 +1,9 @@
+import { generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { lockFolder } from '@flightdeck/server';
+import { lockFolder, ticketKeyText } from '@flightdeck/server';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import { createSupervisor, nodeLauncher } from '../src/index.ts';
 import {
@@ -1361,35 +1362,14 @@ describe('createSupervisor', () => {
 
   it('starts the real Flightdeck server, probes /healthz with the home Host header, and frees ports on close', async () => {
     const range = await reserveFreePortRange(2);
-    const launcher = nodeLauncher({
-      cli: serverCliPath,
-      command: (launch, cli) => ({
-        file: process.execPath,
-        args: [
-          cli,
-          'start',
-          '--data',
-          launch.dataDir,
-          '--port',
-          String(launch.ports.dashboard),
-          '--host',
-          '127.0.0.1',
-          '--wall-port',
-          String(launch.ports.wall),
-          '--wall-host',
-          '127.0.0.1',
-          '--no-mdns',
-          '--allow-host',
-          new URL(launch.origin).hostname,
-        ],
-      }),
-    });
+    const launcher = nodeLauncher({ cli: serverCliPath });
 
+    const { publicKey } = generateKeyPairSync('ed25519');
     const supervisor = createSupervisor({
       root: rootDir,
       domain: 'example.com',
       frontDoor: 'https://app.example.com',
-      ticketKey: 'ed25519-public-key',
+      ticketKey: ticketKeyText(publicKey),
       launcher,
       ports: range,
     });

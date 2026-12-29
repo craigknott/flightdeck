@@ -86,3 +86,11 @@ export function busyPage(): string {
     message: 'This page tries again by itself in a few seconds.',
   });
 }
+
+export function homeStartingPage(): string {
+  return renderPage({
+    title: 'Starting your home',
+    heading: 'Your home is starting. Try again shortly.',
+    action: { href: '/sign-in', label: 'Try again' },
+  });
+}

@@ -6,6 +6,7 @@ import { isName } from './names.ts';
 import { createOidcClient, pkceChallenge, safeEqualText } from './oidc.ts';
 import {
   busyPage,
+  homeStartingPage,
   methodNotAllowedPage,
   noInvitationPage,
   notFoundPage,
@@ -22,6 +23,8 @@ export interface FrontDoorOptions {
   readonly clientSecret: string;
   readonly directory: Directory;
   readonly seal: Sealer;
+  readonly ready?: (home: string) => Promise<boolean>;
+  readonly readyTimeoutMs?: number;
   readonly cookieKey?: Uint8Array;
   readonly maxExchanges?: number;
   readonly maxRememberedStates?: number;
@@ -65,6 +68,8 @@ const maxSealedCookieLength = 1024;
 const maxCookieHeaderLength = 8192;
 const maxCodeLength = 4096;
 const defaultMaxExchanges = 16;
+const defaultReadyTimeoutMs = 20_000;
+const longestTimerMs = 2_147_483_647;
 const defaultMaxRememberedStates = 10_000;
 const busyRetryAfterSeconds = '5';
 const owsTrimPattern = /^[ \t]+|[ \t]+$/g;
@@ -195,6 +200,11 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
   const maxExchanges = options.maxExchanges ?? defaultMaxExchanges;
   if (!Number.isSafeInteger(maxExchanges) || maxExchanges < 1) {
     throw new Error('Invalid front door maxExchanges');
+  }
+
+  const readyTimeoutMs = options.readyTimeoutMs ?? defaultReadyTimeoutMs;
+  if (!Number.isFinite(readyTimeoutMs) || readyTimeoutMs <= 0 || readyTimeoutMs > longestTimerMs) {
+    throw new Error('Invalid front door readyTimeoutMs');
   }
 
   const maxRememberedStates = options.maxRememberedStates ?? defaultMaxRememberedStates;
@@ -403,6 +413,30 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
   const failAfterStateMatch = (): Response =>
     htmlResponse(400, startAgainPage(), { 'Set-Cookie': clearDoorCookieHeader });
 
+  const awaitHomeReady = async (homeName: string): Promise<boolean> => {
+    const checkReady = options.ready;
+    if (!checkReady) return true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => {
+        resolve(false);
+      }, readyTimeoutMs);
+    });
+    try {
+      const readyPromise = Promise.resolve()
+        .then(() => checkReady(homeName))
+        .then(
+          (ok) => ok === true,
+          () => false,
+        );
+      return await Promise.race([readyPromise, timeoutPromise]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  };
+
   const busyResponse = (): Response =>
     htmlResponse(503, busyPage(), {
       'Retry-After': busyRetryAfterSeconds,
@@ -498,8 +532,19 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
         return failAfterStateMatch();
       }
 
+      if (options.ready !== undefined) {
+        const isReady = await awaitHomeReady(homeName);
+        if (!isReady) {
+          return htmlResponse(503, homeStartingPage(), {
+            'Retry-After': busyRetryAfterSeconds,
+            'Set-Cookie': clearDoorCookieHeader,
+          });
+        }
+      }
+
       const homeHost = `${homeName}.${domain}`;
       if (entry.home !== undefined && entry.bind !== undefined && entry.home === homeName) {
+        const ticketAt = options.ready !== undefined ? now() : admittedAt;
         const ticket = seal({
           v: 1,
           home: homeHost,
@@ -508,7 +553,7 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
           email: admission.account.email,
           bind: entry.bind,
           id: randomToken(16),
-          at: admittedAt,
+          at: ticketAt,
         });
         return redirectResponse(
           `https://${homeHost}/auth/ticket?t=${encodeURIComponent(ticket)}`,

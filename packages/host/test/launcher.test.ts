@@ -1,7 +1,9 @@
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
+import { ticketKeyText } from '@flightdeck/server';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { homeCommand, nodeLauncher } from '../src/index.ts';
 import type { Launch } from '../src/types.ts';
@@ -217,6 +219,77 @@ describe('homeCommand and nodeLauncher', () => {
     const missingRun = launchMissing({ ...sampleLaunch, dataDir: join(tempDir, 'home-c') });
     await expect(missingRun.exited).resolves.toBeUndefined();
     await expect(missingRun.stop()).resolves.toBeUndefined();
+
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const publicText = ticketKeyText(publicKey);
+    const privateDer = privateKey.export({ format: 'der', type: 'pkcs8' });
+    const privateRaw = privateDer.subarray(privateDer.byteLength - 32);
+    const privatePem = privateKey.export({ format: 'pem', type: 'pkcs8' }).toString();
+    const oidcSecret = 'oidc-client-secret-9b7d5e3a1f';
+    const cookieKey = randomBytes(32);
+
+    const inspectOutFile = join(tempDir, 'default-cmd-child.json');
+    const inspectScript = join(tempDir, 'inspect-default-cmd.mjs');
+    writeFileSync(
+      inspectScript,
+      [
+        "import { writeFileSync } from 'node:fs';",
+        `writeFileSync(${JSON.stringify(inspectOutFile)}, JSON.stringify({ argv: process.argv, env: process.env }));`,
+        "process.stdout.write('Flightdeck is running.\\n');",
+      ].join('\n'),
+    );
+
+    const prevOidcSecret = process.env['FLIGHTDECK_HOST_OIDC_CLIENT_SECRET'];
+    const prevPrivateKey = process.env['FLIGHTDECK_TICKET_PRIVATE_KEY'];
+    const prevCookieKey = process.env['FLIGHTDECK_DOOR_COOKIE_KEY'];
+    process.env['FLIGHTDECK_HOST_OIDC_CLIENT_SECRET'] = oidcSecret;
+    process.env['FLIGHTDECK_TICKET_PRIVATE_KEY'] = privateRaw.toString('base64url');
+    process.env['FLIGHTDECK_DOOR_COOKIE_KEY'] = cookieKey.toString('base64url');
+
+    try {
+      const launchDefault = nodeLauncher({ cli: inspectScript });
+      const defaultRun = launchDefault({
+        ...sampleLaunch,
+        origin: 'https://k7m2q9xw4d.example.test',
+        frontDoor: 'https://app.example.test',
+        ticketKey: publicText,
+        dataDir: join(tempDir, 'home-default-secrets'),
+      });
+      onTestFinished(() => defaultRun.stop());
+      await defaultRun.exited;
+
+      const recorded = JSON.parse(readFileSync(inspectOutFile, 'utf8')) as {
+        argv: string[];
+        env: Record<string, string>;
+      };
+      expect(recorded.argv).toContain(`--ticket-key=${publicText}`);
+      const serialized = JSON.stringify(recorded);
+      for (const secretText of [
+        oidcSecret,
+        privatePem.trim(),
+        privateDer.toString('base64'),
+        privateDer.toString('base64url'),
+        privateDer.toString('hex'),
+        privateRaw.toString('base64'),
+        privateRaw.toString('base64url'),
+        privateRaw.toString('hex'),
+        cookieKey.toString('base64'),
+        cookieKey.toString('base64url'),
+        cookieKey.toString('hex'),
+      ]) {
+        expect(serialized).not.toContain(secretText);
+      }
+      expect('FLIGHTDECK_HOST_OIDC_CLIENT_SECRET' in recorded.env).toBe(false);
+      expect('FLIGHTDECK_TICKET_PRIVATE_KEY' in recorded.env).toBe(false);
+      expect('FLIGHTDECK_DOOR_COOKIE_KEY' in recorded.env).toBe(false);
+    } finally {
+      if (prevOidcSecret === undefined) delete process.env['FLIGHTDECK_HOST_OIDC_CLIENT_SECRET'];
+      else process.env['FLIGHTDECK_HOST_OIDC_CLIENT_SECRET'] = prevOidcSecret;
+      if (prevPrivateKey === undefined) delete process.env['FLIGHTDECK_TICKET_PRIVATE_KEY'];
+      else process.env['FLIGHTDECK_TICKET_PRIVATE_KEY'] = prevPrivateKey;
+      if (prevCookieKey === undefined) delete process.env['FLIGHTDECK_DOOR_COOKIE_KEY'];
+      else process.env['FLIGHTDECK_DOOR_COOKIE_KEY'] = prevCookieKey;
+    }
   });
 
   it('resolves ready only on the exact stdout line, including split chunks and multi-line writes', async () => {

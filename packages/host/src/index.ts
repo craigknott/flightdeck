@@ -1,4 +1,5 @@
 export { run, type CliIo } from './cli.ts';
+export { type Host, type HostOidcOptions, type HostOptions, startHost, validateHostDomain } from './host.ts';
 export { openDirectory, type DirectoryOptions } from './directory.ts';
 export { drawName, isName } from './names.ts';
 export { homeCommand, type NodeLauncherOptions, nodeLauncher } from './launcher.ts';

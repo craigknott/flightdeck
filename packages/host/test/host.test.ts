@@ -1,0 +1,894 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { connect as tcpConnect } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ticketKeyFrom } from '@flightdeck/server';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { run, startHost } from '../src/index.ts';
+import { assertPortFree, reserveFreePortRange } from './support/harness.ts';
+import { type StandInIdp, startStandInIdp } from './support/idp.ts';
+
+const domain = 'example.test';
+const frontDoorHost = `app.${domain}`;
+const frontDoorOrigin = `https://${frontDoorHost}`;
+
+interface RouterReply {
+  readonly status: number;
+  readonly headers: Record<string, string | string[] | undefined>;
+  readonly setCookies: readonly string[];
+  readonly body: string;
+}
+
+class CookieJar {
+  private readonly store = new Map<string, Map<string, string>>();
+
+  headerFor(host: string): string | undefined {
+    const bucket = this.store.get(host.toLowerCase());
+    if (!bucket || bucket.size === 0) return undefined;
+    return [...bucket.entries()].map(([name, value]) => `${name}=${value}`).join('; ');
+  }
+
+  get(host: string, cookieName: string): string | undefined {
+    return this.store.get(host.toLowerCase())?.get(cookieName);
+  }
+
+  set(host: string, cookieName: string, value: string): void {
+    const key = host.toLowerCase();
+    let bucket = this.store.get(key);
+    if (!bucket) {
+      bucket = new Map();
+      this.store.set(key, bucket);
+    }
+    bucket.set(cookieName, value);
+  }
+
+  record(host: string, setCookies: readonly string[]): void {
+    const key = host.toLowerCase();
+    let bucket = this.store.get(key);
+    if (!bucket) {
+      bucket = new Map();
+      this.store.set(key, bucket);
+    }
+    for (const line of setCookies) {
+      const parts = line.split(';').map((part) => part.trim());
+      const first = parts[0] ?? '';
+      const eq = first.indexOf('=');
+      if (eq <= 0) continue;
+      const name = first.slice(0, eq);
+      const value = first.slice(eq + 1);
+      const lowerAttrs = parts.slice(1).map((attr) => attr.toLowerCase());
+      if (name.startsWith('__Host-')) {
+        if (!lowerAttrs.includes('secure')) continue;
+        if (!lowerAttrs.includes('path=/')) continue;
+        if (lowerAttrs.some((attr) => attr.startsWith('domain='))) continue;
+      }
+      if (lowerAttrs.includes('max-age=0') || value.length === 0) {
+        bucket.delete(name);
+      } else {
+        bucket.set(name, value);
+      }
+    }
+  }
+}
+
+function routerHttp(
+  routerPort: number,
+  options: {
+    readonly host: string;
+    readonly method?: string;
+    readonly path: string;
+    readonly jar?: CookieJar;
+    readonly headers?: Readonly<Record<string, string>>;
+    readonly body?: string;
+  },
+): Promise<RouterReply> {
+  return new Promise((resolveReq, rejectReq) => {
+    const outgoing: Record<string, string> = {
+      Host: options.host,
+      Connection: 'close',
+      ...options.headers,
+    };
+    if (options.jar && outgoing['Cookie'] === undefined && outgoing['cookie'] === undefined) {
+      const cookieHeader = options.jar.headerFor(options.host);
+      if (cookieHeader !== undefined) {
+        outgoing['Cookie'] = cookieHeader;
+      }
+    }
+    if (options.body !== undefined && outgoing['Content-Length'] === undefined) {
+      outgoing['Content-Length'] = String(Buffer.byteLength(options.body, 'utf8'));
+    }
+
+    const req = httpRequest(
+      {
+        hostname: '127.0.0.1',
+        port: routerPort,
+        method: options.method ?? 'GET',
+        path: options.path,
+        headers: outgoing,
+        agent: false,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          const rawSet = res.headers['set-cookie'];
+          const setCookies = rawSet === undefined ? [] : Array.isArray(rawSet) ? rawSet : [rawSet];
+          options.jar?.record(options.host, setCookies);
+          resolveReq({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            setCookies,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      },
+    );
+    req.on('error', rejectReq);
+    if (options.body !== undefined) {
+      req.write(options.body);
+    }
+    req.end();
+  });
+}
+
+async function authorizeAtStandIn(authorizeUrl: string): Promise<URL> {
+  const response = await fetch(authorizeUrl, { redirect: 'manual' });
+  expect(response.status).toBe(302);
+  const location = response.headers.get('location');
+  if (!location) {
+    throw new Error('Expected redirect location from stand-in IdP.');
+  }
+  return new URL(location);
+}
+
+async function signInFromFrontDoor(
+  routerPort: number,
+  jar: CookieJar,
+): Promise<{ readonly home: string; readonly homeHost: string }> {
+  const startRes = await routerHttp(routerPort, {
+    host: frontDoorHost,
+    path: '/sign-in',
+    jar,
+  });
+  expect(startRes.status).toBe(302);
+  const callbackUrl = await authorizeAtStandIn(String(startRes.headers['location'] ?? ''));
+  expect(callbackUrl.origin).toBe(frontDoorOrigin);
+
+  const callbackRes = await routerHttp(routerPort, {
+    host: frontDoorHost,
+    path: `${callbackUrl.pathname}${callbackUrl.search}`,
+    jar,
+  });
+  expect(callbackRes.status).toBe(302);
+  const landingUrl = new URL(String(callbackRes.headers['location'] ?? ''));
+  expect(landingUrl.protocol).toBe('https:');
+  expect(landingUrl.pathname).toBe('/');
+  const homeHost = landingUrl.hostname;
+  const home = homeHost.slice(0, homeHost.length - `.${domain}`.length);
+
+  const homeRoot = await routerHttp(routerPort, {
+    host: homeHost,
+    path: '/',
+    jar,
+  });
+  expect(homeRoot.status).toBe(200);
+
+  await signInAtRunningHome(routerPort, homeHost, jar);
+  return { home, homeHost };
+}
+
+async function signInAtRunningHome(routerPort: number, homeHost: string, jar: CookieJar): Promise<string> {
+  const homeStart = await routerHttp(routerPort, {
+    host: homeHost,
+    path: '/auth/sign-in',
+    jar,
+  });
+  expect(homeStart.status).toBe(302);
+  expect(jar.get(homeHost, '__Host-fd-signin')).toBeTruthy();
+
+  const doorSignInUrl = new URL(String(homeStart.headers['location'] ?? ''));
+  expect(doorSignInUrl.origin).toBe(frontDoorOrigin);
+
+  const doorStart = await routerHttp(routerPort, {
+    host: frontDoorHost,
+    path: `${doorSignInUrl.pathname}${doorSignInUrl.search}`,
+    jar,
+  });
+  expect(doorStart.status).toBe(302);
+
+  const callbackUrl = await authorizeAtStandIn(String(doorStart.headers['location'] ?? ''));
+  const doorFinish = await routerHttp(routerPort, {
+    host: frontDoorHost,
+    path: `${callbackUrl.pathname}${callbackUrl.search}`,
+    jar,
+  });
+  expect(doorFinish.status).toBe(302);
+
+  const ticketUrl = new URL(String(doorFinish.headers['location'] ?? ''));
+  expect(ticketUrl.origin).toBe(`https://${homeHost}`);
+  expect(ticketUrl.pathname).toBe('/auth/ticket');
+
+  const handOver = await routerHttp(routerPort, {
+    host: homeHost,
+    path: `${ticketUrl.pathname}${ticketUrl.search}`,
+    jar,
+  });
+  expect(handOver.status).toBe(200);
+  expect(jar.get(homeHost, '__Host-fd-signin')).toBeUndefined();
+  const session = jar.get(homeHost, '__Host-fd-session');
+  if (!session) {
+    throw new Error('Expected __Host-fd-session cookie after ticket handover.');
+  }
+  return session;
+}
+
+function inviteEmail(dataDir: string, email: string): void {
+  let out = '';
+  const code = run(['invite', email, '--data', dataDir], {
+    out: (text) => {
+      out += text;
+    },
+    env: {},
+    now: () => Date.now(),
+  });
+  if (code !== 0) {
+    throw new Error(`Failed to invite ${email}: ${out}`);
+  }
+}
+
+function findHomePids(homeDataDir: string): number[] {
+  try {
+    const raw = execFileSync('pgrep', ['-f', '--', `--data=${homeDataDir}`], { encoding: 'utf8' });
+    return raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => /^\d+$/.test(line))
+      .map((line) => Number(line))
+      .filter((pid) => pid !== process.pid);
+  } catch {
+    return [];
+  }
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readProcessCommandAndEnv(pid: number): string {
+  if (process.platform === 'linux' && existsSync(`/proc/${pid}/cmdline`)) {
+    const cmdline = readFileSync(`/proc/${pid}/cmdline`).toString('utf8').replaceAll('\0', ' ');
+    const environ = readFileSync(`/proc/${pid}/environ`).toString('utf8').replaceAll('\0', ' ');
+    return `${cmdline}\n${environ}`;
+  }
+  return execFileSync('ps', ['eww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' });
+}
+
+function expectPortRefused(port: number): Promise<void> {
+  return new Promise((resolveCheck, rejectCheck) => {
+    const socket = tcpConnect({ port, host: '127.0.0.1' });
+    socket.once('connect', () => {
+      socket.destroy();
+      rejectCheck(new Error(`Expected connection to port ${port} to be refused, but it connected.`));
+    });
+    socket.once('error', () => {
+      resolveCheck();
+    });
+  });
+}
+
+function listAllFiles(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  const results: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...listAllFiles(full));
+    } else if (entry.isFile()) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+describe('startHost with real processes', { timeout: 60_000 }, () => {
+  let rootDir = '';
+  let dataDir = '';
+  let idp: StandInIdp;
+
+  beforeEach(async () => {
+    rootDir = mkdtempSync(join(tmpdir(), 'flightdeck-host-live-'));
+    dataDir = join(rootDir, 'host-data');
+    idp = await startStandInIdp({
+      clientId: 'flightdeck-host-client',
+      clientSecret: 'oidc-secret-live-marker-8c2f4a',
+    });
+  });
+
+  afterEach(async () => {
+    await idp.close();
+    rmSync(rootDir, { recursive: true, force: true });
+  });
+
+  it('signs an invited person in from nothing after starting their new home, and signs them in a second time starting from the running home', async () => {
+    const range = await reserveFreePortRange(4);
+    const host = await startHost({
+      dataDir,
+      domain,
+      ports: range,
+      oidc: {
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+      },
+      allowLoopbackHttp: true,
+    });
+    onTestFinished(() => host.close());
+
+    const missingHomeRes = await routerHttp(host.port, {
+      host: `k7m2q9xw4d.${domain}`,
+      path: '/',
+    });
+    expect(missingHomeRes.status).toBe(404);
+
+    idp.setAccount({ sub: 'sub-alice', email: 'alice@example.test', emailVerified: true });
+    inviteEmail(dataDir, 'alice@example.test');
+
+    const firstBrowser = new CookieJar();
+    const { homeHost } = await signInFromFrontDoor(host.port, firstBrowser);
+
+    const statusRes = await routerHttp(host.port, {
+      host: homeHost,
+      path: '/api/auth/status',
+      jar: firstBrowser,
+    });
+    expect(statusRes.status).toBe(200);
+    expect(JSON.parse(statusRes.body)).toMatchObject({
+      hosted: true,
+      authenticated: true,
+      role: 'owner',
+    });
+
+    const stateRes = await routerHttp(host.port, {
+      host: homeHost,
+      path: '/api/state',
+      jar: firstBrowser,
+    });
+    expect(stateRes.status).toBe(200);
+
+    const secondBrowser = new CookieJar();
+    await signInAtRunningHome(host.port, homeHost, secondBrowser);
+    const secondStateRes = await routerHttp(host.port, {
+      host: homeHost,
+      path: '/api/state',
+      jar: secondBrowser,
+    });
+    expect(secondStateRes.status).toBe(200);
+
+    await host.close();
+  });
+
+  it('gives two invited people two separate homes and refuses cross-home session cookies, bind cookies, tickets, and replayed tickets', async () => {
+    const range = await reserveFreePortRange(6);
+    const host = await startHost({
+      dataDir,
+      domain,
+      ports: range,
+      oidc: {
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+      },
+      allowLoopbackHttp: true,
+    });
+    onTestFinished(() => host.close());
+
+    inviteEmail(dataDir, 'alice@example.test');
+    inviteEmail(dataDir, 'bob@example.test');
+
+    idp.setAccount({ sub: 'sub-alice', email: 'alice@example.test', emailVerified: true });
+    const jarA = new CookieJar();
+    const { home: homeA, homeHost: hostA } = await signInFromFrontDoor(host.port, jarA);
+    const sessionA = jarA.get(hostA, '__Host-fd-session') ?? '';
+    expect(sessionA.length).toBeGreaterThan(20);
+
+    idp.setAccount({ sub: 'sub-bob', email: 'bob@example.test', emailVerified: true });
+    const jarB = new CookieJar();
+    const { home: homeB, homeHost: hostB } = await signInFromFrontDoor(host.port, jarB);
+    expect(homeB).not.toBe(homeA);
+
+    const crossSessionRead = await routerHttp(host.port, {
+      host: hostB,
+      path: '/api/state',
+      headers: { Cookie: `__Host-fd-session=${sessionA}` },
+    });
+    expect(crossSessionRead.status).toBe(401);
+
+    const mintUnusedTicket = async (
+      targetHomeHost: string,
+      account: { readonly sub: string; readonly email: string },
+    ): Promise<{ readonly bindCookie: string; readonly ticketPathAndQuery: string }> => {
+      idp.setAccount({ ...account, emailVerified: true });
+      const tempJar = new CookieJar();
+      const homeStart = await routerHttp(host.port, {
+        host: targetHomeHost,
+        path: '/auth/sign-in',
+        jar: tempJar,
+      });
+      expect(homeStart.status).toBe(302);
+      const bindCookie = tempJar.get(targetHomeHost, '__Host-fd-signin') ?? '';
+      expect(bindCookie.length).toBeGreaterThan(20);
+
+      const doorUrl = new URL(String(homeStart.headers['location'] ?? ''));
+      const doorStart = await routerHttp(host.port, {
+        host: frontDoorHost,
+        path: `${doorUrl.pathname}${doorUrl.search}`,
+        jar: tempJar,
+      });
+      expect(doorStart.status).toBe(302);
+      const cbUrl = await authorizeAtStandIn(String(doorStart.headers['location'] ?? ''));
+      const doorFinish = await routerHttp(host.port, {
+        host: frontDoorHost,
+        path: `${cbUrl.pathname}${cbUrl.search}`,
+        jar: tempJar,
+      });
+      expect(doorFinish.status).toBe(302);
+      const ticketUrl = new URL(String(doorFinish.headers['location'] ?? ''));
+      return {
+        bindCookie,
+        ticketPathAndQuery: `${ticketUrl.pathname}${ticketUrl.search}`,
+      };
+    };
+
+    const mintedA = await mintUnusedTicket(hostA, { sub: 'sub-alice', email: 'alice@example.test' });
+    const mintedB = await mintUnusedTicket(hostB, { sub: 'sub-bob', email: 'bob@example.test' });
+
+    const ticketAAtHomeBWithBindA = await routerHttp(host.port, {
+      host: hostB,
+      path: mintedA.ticketPathAndQuery,
+      headers: { Cookie: `__Host-fd-signin=${mintedA.bindCookie}` },
+    });
+    expect(ticketAAtHomeBWithBindA.status).toBe(403);
+
+    const ticketAAtHomeBWithBindB = await routerHttp(host.port, {
+      host: hostB,
+      path: mintedA.ticketPathAndQuery,
+      headers: { Cookie: `__Host-fd-signin=${mintedB.bindCookie}` },
+    });
+    expect(ticketAAtHomeBWithBindB.status).toBe(403);
+
+    const bindAAtHomeBWithTicketB = await routerHttp(host.port, {
+      host: hostB,
+      path: mintedB.ticketPathAndQuery,
+      headers: { Cookie: `__Host-fd-signin=${mintedA.bindCookie}` },
+    });
+    expect(bindAAtHomeBWithTicketB.status).toBe(403);
+
+    const freshBindB = await mintUnusedTicket(hostB, { sub: 'sub-bob', email: 'bob@example.test' });
+    const validTicketB = await routerHttp(host.port, {
+      host: hostB,
+      path: freshBindB.ticketPathAndQuery,
+      headers: { Cookie: `__Host-fd-signin=${freshBindB.bindCookie}` },
+    });
+    expect(validTicketB.status).toBe(200);
+
+    const firstUseTicketA = await routerHttp(host.port, {
+      host: hostA,
+      path: mintedA.ticketPathAndQuery,
+      headers: { Cookie: `__Host-fd-signin=${mintedA.bindCookie}` },
+    });
+    expect(firstUseTicketA.status).toBe(200);
+
+    const replaySameBind = await routerHttp(host.port, {
+      host: hostA,
+      path: mintedA.ticketPathAndQuery,
+      headers: { Cookie: `__Host-fd-signin=${mintedA.bindCookie}` },
+    });
+    expect(replaySameBind.status).toBe(403);
+
+    const freshStartA = await routerHttp(host.port, {
+      host: hostA,
+      path: '/auth/sign-in',
+    });
+    const freshJarA = new CookieJar();
+    freshJarA.record(hostA, freshStartA.setCookies);
+    const freshBindCookieA = freshJarA.get(hostA, '__Host-fd-signin') ?? '';
+    const replayFreshBind = await routerHttp(host.port, {
+      host: hostA,
+      path: mintedA.ticketPathAndQuery,
+      headers: { Cookie: `__Host-fd-signin=${freshBindCookieA}` },
+    });
+    expect(replayFreshBind.status).toBe(403);
+
+    await host.close();
+  });
+
+  it('shows the no-invitation page to an uninvited person without creating a home or starting a process', async () => {
+    const homeLogs: Array<{ home: string; line: string }> = [];
+    const range = await reserveFreePortRange(4);
+    const host = await startHost({
+      dataDir,
+      domain,
+      ports: range,
+      oidc: {
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+      },
+      allowLoopbackHttp: true,
+      log: (home, line) => homeLogs.push({ home, line }),
+    });
+    onTestFinished(() => host.close());
+
+    idp.setAccount({ sub: 'sub-stranger', email: 'stranger@example.test', emailVerified: true });
+    const jar = new CookieJar();
+    const startRes = await routerHttp(host.port, {
+      host: frontDoorHost,
+      path: '/sign-in',
+      jar,
+    });
+    expect(startRes.status).toBe(302);
+
+    const callbackUrl = await authorizeAtStandIn(String(startRes.headers['location'] ?? ''));
+    const callbackRes = await routerHttp(host.port, {
+      host: frontDoorHost,
+      path: `${callbackUrl.pathname}${callbackUrl.search}`,
+      jar,
+    });
+    expect(callbackRes.status).toBe(403);
+    expect(callbackRes.body).toContain('You have no invitation');
+    expect(homeLogs).toEqual([]);
+    expect(existsSync(join(dataDir, 'homes'))).toBe(false);
+    expect(findHomePids(join(dataDir, 'homes'))).toEqual([]);
+
+    let homesOutput = '';
+    const listCode = run(['homes', '--data', dataDir], {
+      out: (text) => {
+        homesOutput += text;
+      },
+      env: {},
+      now: () => Date.now(),
+    });
+    expect(listCode).toBe(0);
+    expect(homesOutput).toBe('No homes.\n');
+
+    await host.close();
+  });
+
+  it('answers 503 while a SIGKILLed or stopped home restarts, restarts it, and preserves its saved session on disk', async () => {
+    const logs: Array<{ home: string; line: string }> = [];
+    const logWaiters: Array<() => void> = [];
+    const waitForLog = (predicate: () => boolean, timeoutMs = 25_000): Promise<void> => {
+      if (predicate()) return Promise.resolve();
+      return new Promise((resolveWait, rejectWait) => {
+        const timer = setTimeout(() => {
+          rejectWait(new Error(`Timed out waiting for log:\n${JSON.stringify(logs)}`));
+        }, timeoutMs);
+        const check = () => {
+          if (predicate()) {
+            clearTimeout(timer);
+            resolveWait();
+            return;
+          }
+          logWaiters.push(check);
+        };
+        logWaiters.push(check);
+      });
+    };
+
+    const range = await reserveFreePortRange(6);
+    const host = await startHost({
+      dataDir,
+      domain,
+      ports: range,
+      oidc: {
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+      },
+      allowLoopbackHttp: true,
+      log: (home, line) => {
+        logs.push({ home, line });
+        for (const wake of logWaiters.splice(0)) wake();
+      },
+    });
+    onTestFinished(() => host.close());
+
+    inviteEmail(dataDir, 'alice@example.test');
+    idp.setAccount({ sub: 'sub-alice', email: 'alice@example.test', emailVerified: true });
+    const jar = new CookieJar();
+    const { home, homeHost } = await signInFromFrontDoor(host.port, jar);
+
+    const homeDataDir = join(dataDir, 'homes', home);
+    const initialPids = findHomePids(homeDataDir);
+    expect(initialPids).toHaveLength(1);
+    const firstPid = initialPids[0]!;
+
+    const countRunningLogs = () =>
+      logs.filter((entry) => entry.home === home && entry.line.startsWith('running on wall ')).length;
+    expect(countRunningLogs()).toBe(1);
+
+    process.kill(firstPid, 'SIGKILL');
+    await waitForLog(() =>
+      logs.some((entry) => entry.home === home && entry.line.startsWith('exited; restarting in ')),
+    );
+
+    const duringRestartRes = await routerHttp(host.port, {
+      host: homeHost,
+      path: '/api/state',
+      jar,
+    });
+    expect(duringRestartRes.status).toBe(503);
+
+    await waitForLog(() => countRunningLogs() >= 2);
+    const restartedPids = findHomePids(homeDataDir);
+    expect(restartedPids).toHaveLength(1);
+    expect(restartedPids[0]).not.toBe(firstPid);
+
+    const afterKillSameSession = await routerHttp(host.port, {
+      host: homeHost,
+      path: '/api/state',
+      jar,
+    });
+    expect(afterKillSameSession.status).toBe(200);
+
+    await host.stopHome(home);
+    expect(findHomePids(homeDataDir)).toEqual([]);
+
+    const whileStoppedRes = await routerHttp(host.port, {
+      host: homeHost,
+      path: '/api/state',
+      jar,
+    });
+    expect(whileStoppedRes.status).toBe(503);
+
+    const wakeJar = new CookieJar();
+    const wakeStart = await routerHttp(host.port, {
+      host: frontDoorHost,
+      path: '/sign-in',
+      jar: wakeJar,
+    });
+    expect(wakeStart.status).toBe(302);
+    const wakeCb = await authorizeAtStandIn(String(wakeStart.headers['location'] ?? ''));
+    const wakeFinish = await routerHttp(host.port, {
+      host: frontDoorHost,
+      path: `${wakeCb.pathname}${wakeCb.search}`,
+      jar: wakeJar,
+    });
+    expect(wakeFinish.status).toBe(302);
+    expect(wakeFinish.headers['location']).toBe(`https://${homeHost}/`);
+    expect(countRunningLogs()).toBeGreaterThanOrEqual(3);
+
+    const afterStoppedSameSession = await routerHttp(host.port, {
+      host: homeHost,
+      path: '/api/state',
+      jar,
+    });
+    expect(afterStoppedSameSession.status).toBe(200);
+
+    await signInAtRunningHome(host.port, homeHost, wakeJar);
+    const wakeAuthedRes = await routerHttp(host.port, {
+      host: homeHost,
+      path: '/api/state',
+      jar: wakeJar,
+    });
+    expect(wakeAuthedRes.status).toBe(200);
+
+    await host.close();
+  });
+
+  it('leaves no child process, no listening port, and no timer after close, and makes a second close harmless', async () => {
+    const activeTimeouts = new Map<
+      ReturnType<typeof setTimeout>,
+      { readonly handle: ReturnType<typeof setTimeout>; readonly stack: string }
+    >();
+    const activeIntervals = new Set<ReturnType<typeof setInterval>>();
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    const realSetInterval = globalThis.setInterval;
+    const realClearInterval = globalThis.clearInterval;
+
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      callback: (...args: unknown[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => {
+      const stack = new Error().stack ?? '';
+      const handle: ReturnType<typeof realSetTimeout> = realSetTimeout(
+        (...cbArgs: unknown[]) => {
+          activeTimeouts.delete(handle);
+          callback(...cbArgs);
+        },
+        ms,
+        ...args,
+      );
+      activeTimeouts.set(handle, { handle, stack });
+      return handle;
+    }) as typeof setTimeout);
+
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout').mockImplementation(((
+      handle?: ReturnType<typeof setTimeout>,
+    ) => {
+      if (handle !== undefined) {
+        activeTimeouts.delete(handle);
+      }
+      realClearTimeout(handle);
+    }) as typeof clearTimeout);
+
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval').mockImplementation(((
+      callback: (...args: unknown[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => {
+      const handle = realSetInterval(callback, ms, ...args);
+      activeIntervals.add(handle);
+      return handle;
+    }) as typeof setInterval);
+
+    const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval').mockImplementation(((
+      handle?: ReturnType<typeof setInterval>,
+    ) => {
+      if (handle !== undefined) {
+        activeIntervals.delete(handle);
+      }
+      realClearInterval(handle);
+    }) as typeof clearInterval);
+
+    onTestFinished(() => {
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
+      setIntervalSpy.mockRestore();
+      clearIntervalSpy.mockRestore();
+    });
+
+    const recordedPorts = new Map<string, { wall: number; dashboard: number }>();
+    const range = await reserveFreePortRange(6);
+    const host = await startHost({
+      dataDir,
+      domain,
+      ports: range,
+      oidc: {
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+      },
+      allowLoopbackHttp: true,
+      log: (home, line) => {
+        const match = /^running on wall (\d+), dashboard (\d+)$/.exec(line);
+        if (match?.[1] && match[2]) {
+          recordedPorts.set(home, {
+            wall: Number(match[1]),
+            dashboard: Number(match[2]),
+          });
+        }
+      },
+    });
+
+    inviteEmail(dataDir, 'one@example.test');
+    inviteEmail(dataDir, 'two@example.test');
+
+    idp.setAccount({ sub: 'sub-one', email: 'one@example.test', emailVerified: true });
+    const { home: homeOne } = await signInFromFrontDoor(host.port, new CookieJar());
+
+    idp.setAccount({ sub: 'sub-two', email: 'two@example.test', emailVerified: true });
+    const { home: homeTwo } = await signInFromFrontDoor(host.port, new CookieJar());
+
+    const pidsOne = findHomePids(join(dataDir, 'homes', homeOne));
+    const pidsTwo = findHomePids(join(dataDir, 'homes', homeTwo));
+    expect(pidsOne).toHaveLength(1);
+    expect(pidsTwo).toHaveLength(1);
+    const allPids = [...pidsOne, ...pidsTwo];
+
+    const portsOne = recordedPorts.get(homeOne);
+    const portsTwo = recordedPorts.get(homeTwo);
+    expect(portsOne).toBeDefined();
+    expect(portsTwo).toBeDefined();
+
+    const idleClient = tcpConnect({ port: host.port, host: '127.0.0.1' });
+    await new Promise<void>((resolveConnect, rejectConnect) => {
+      idleClient.once('connect', () => resolveConnect());
+      idleClient.once('error', rejectConnect);
+    });
+    idleClient.on('error', () => undefined);
+
+    await host.close();
+    await expect(host.close()).resolves.toBeUndefined();
+
+    for (const pid of allPids) {
+      expect(isPidAlive(pid)).toBe(false);
+    }
+
+    const portsToVerify = [
+      host.port,
+      portsOne!.wall,
+      portsOne!.dashboard,
+      portsTwo!.wall,
+      portsTwo!.dashboard,
+    ];
+    for (const port of portsToVerify) {
+      await expectPortRefused(port);
+      await assertPortFree(port);
+    }
+
+    expect(activeIntervals.size).toBe(0);
+    const leakedTimeouts = [...activeTimeouts.values()].filter(
+      (entry) => entry.handle.hasRef() || !entry.stack.includes('node:internal/deps/undici'),
+    );
+    expect(leakedTimeouts).toEqual([]);
+  });
+
+  it('tells a real home child process nothing secret in its command line, environment, or files on disk', async () => {
+    const parentSecretEnv = 'parent-oidc-env-secret-6d1a9e';
+    const parentCookieEnv = 'parent-cookie-key-marker-4f8c2b';
+    const prevOidc = process.env['FLIGHTDECK_HOST_OIDC_CLIENT_SECRET'];
+    const prevCookie = process.env['FLIGHTDECK_DOOR_COOKIE_KEY'];
+    process.env['FLIGHTDECK_HOST_OIDC_CLIENT_SECRET'] = parentSecretEnv;
+    process.env['FLIGHTDECK_DOOR_COOKIE_KEY'] = parentCookieEnv;
+    onTestFinished(() => {
+      if (prevOidc === undefined) delete process.env['FLIGHTDECK_HOST_OIDC_CLIENT_SECRET'];
+      else process.env['FLIGHTDECK_HOST_OIDC_CLIENT_SECRET'] = prevOidc;
+      if (prevCookie === undefined) delete process.env['FLIGHTDECK_DOOR_COOKIE_KEY'];
+      else process.env['FLIGHTDECK_DOOR_COOKIE_KEY'] = prevCookie;
+    });
+
+    const hostLogs: string[] = [];
+    const range = await reserveFreePortRange(4);
+    const host = await startHost({
+      dataDir,
+      domain,
+      ports: range,
+      oidc: {
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+      },
+      allowLoopbackHttp: true,
+      log: (home, line) => hostLogs.push(`[${home}] ${line}`),
+    });
+    onTestFinished(() => host.close());
+
+    inviteEmail(dataDir, 'alice@example.test');
+    idp.setAccount({ sub: 'sub-alice', email: 'alice@example.test', emailVerified: true });
+    const { home } = await signInFromFrontDoor(host.port, new CookieJar());
+
+    const homeDataDir = join(dataDir, 'homes', home);
+    const pids = findHomePids(homeDataDir);
+    expect(pids).toHaveLength(1);
+    const childPid = pids[0]!;
+
+    const cmdAndEnv = readProcessCommandAndEnv(childPid);
+    expect(cmdAndEnv).toContain('--hosted');
+    const keyMatch = /--ticket-key=([A-Za-z0-9_-]+)/.exec(cmdAndEnv);
+    expect(keyMatch?.[1]).toBeDefined();
+    const parsedKey = ticketKeyFrom(keyMatch?.[1] ?? '');
+    expect(parsedKey.type).toBe('public');
+    expect(parsedKey.asymmetricKeyType).toBe('ed25519');
+
+    for (const forbidden of [
+      idp.clientSecret,
+      parentSecretEnv,
+      parentCookieEnv,
+      'FLIGHTDECK_HOST_OIDC_CLIENT_SECRET',
+      'FLIGHTDECK_DOOR_COOKIE_KEY',
+      'PRIVATE KEY',
+    ]) {
+      expect(cmdAndEnv).not.toContain(forbidden);
+      expect(hostLogs.join('\n')).not.toContain(forbidden);
+    }
+
+    for (const file of listAllFiles(dataDir)) {
+      const content = readFileSync(file);
+      expect(content.includes(idp.clientSecret)).toBe(false);
+      expect(content.includes(parentSecretEnv)).toBe(false);
+      expect(content.includes('PRIVATE KEY')).toBe(false);
+    }
+
+    await host.close();
+  });
+});
