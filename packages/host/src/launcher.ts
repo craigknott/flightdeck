@@ -1,6 +1,5 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { Socket } from 'node:net';
-import { StringDecoder } from 'node:string_decoder';
 import { destroySocket } from './sockets.ts';
 import type { Launch, Launched, Launcher } from './types.ts';
 
@@ -71,7 +70,7 @@ function pipeLines(
   active?: () => boolean,
 ): void {
   if (!stream) return;
-  const decoder = new StringDecoder('utf8');
+  const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
   let rest = '';
   let continued = false;
   const emit = (raw: string, whole: boolean) => {
@@ -88,7 +87,7 @@ function pipeLines(
       continued = false;
       return;
     }
-    rest += typeof chunk === 'string' ? chunk : decoder.write(chunk);
+    rest += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
     let newline = rest.indexOf('\n');
     while (newline >= 0) {
       const whole = !continued;
@@ -109,7 +108,7 @@ function pipeLines(
       continued = false;
       return;
     }
-    rest += decoder.end();
+    rest += decoder.decode();
     while (rest.length > longestLine) {
       continued = true;
       emit(rest.slice(0, longestLine), false);

@@ -3631,4 +3631,357 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     expect(cliExit).toEqual({ code: 1, signal: null });
     expect(cliErr).toBe('Failed to stop Flightdeck host cleanly.\n');
   });
+
+  it('catches throwing end() on router error replies and both forwarding directions, destroys both endpoints, records the failure, and exits 1 cleanly in the CLI', async () => {
+    const uncaught: unknown[] = [];
+    const unhandled: unknown[] = [];
+    const onUncaught = (err: unknown) => {
+      uncaught.push(err);
+    };
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('uncaughtException', onUncaught);
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('uncaughtException', onUncaught);
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const routerReply = createRouter({
+      domain: 'example.test',
+      frontDoor: { name: 'app.example.test', port: 1 },
+      lookup: () => ({ state: 'unknown' }),
+      flushMs: 500,
+    });
+    await new Promise<void>((resolveListen) => routerReply.listen(0, '127.0.0.1', resolveListen));
+    const replyAccepted: Socket[] = [];
+    routerReply.on('connection', (sock) => {
+      replyAccepted.push(sock);
+      sock.end = () => {
+        throw new Error('reply-end-boom');
+      };
+    });
+
+    const replyClient = tcpConnect({
+      port: (routerReply.address() as AddressInfo).port,
+      host: '127.0.0.1',
+    });
+    replyClient.on('error', () => undefined);
+    onTestFinished(() => {
+      replyClient.destroy();
+    });
+    await new Promise<void>((resolveConn, rejectConn) => {
+      replyClient.once('connect', () => resolveConn());
+      replyClient.once('error', rejectConn);
+    });
+    const replyClientClosed = new Promise<void>((resolveClosed) => {
+      replyClient.once('close', () => resolveClosed());
+    });
+    replyClient.write('GET /healthz HTTP/1.0\r\nHost: missing.example.test\r\n\r\n');
+    await replyClientClosed;
+
+    expect(uncaught).toEqual([]);
+    expect(unhandled).toEqual([]);
+    expect(replyAccepted).toHaveLength(1);
+    expect(replyAccepted[0]!.destroyed).toBe(true);
+    await expect(closeRouter(routerReply, { timeoutMs: 2_000 })).rejects.toThrow('reply-end-boom');
+
+    let upstreamBehavior: 'hold-until-client-eof' | 'reply-and-end' = 'hold-until-client-eof';
+    const upstreamSockets = new Set<Socket>();
+    const upstreamServer = createServer({ allowHalfOpen: true }, (sock) => {
+      upstreamSockets.add(sock);
+      sock.on('close', () => upstreamSockets.delete(sock));
+      sock.on('error', () => undefined);
+      let head = '';
+      let answered = false;
+      sock.on('data', (chunk: Buffer) => {
+        if (answered) return;
+        head += chunk.toString('latin1');
+        if (!head.includes('\r\n\r\n')) return;
+        answered = true;
+        if (upstreamBehavior === 'reply-and-end') {
+          sock.end('HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok');
+        } else {
+          sock.write('HTTP/1.0 200 OK\r\n\r\nready-fwd-end\n');
+        }
+      });
+    });
+    await new Promise<void>((resolveListen) => upstreamServer.listen(0, '127.0.0.1', resolveListen));
+    onTestFinished(async () => {
+      for (const sock of upstreamSockets) {
+        sock.destroy();
+      }
+      if (upstreamServer.listening) {
+        await new Promise<void>((resolveClose) => upstreamServer.close(() => resolveClose()));
+      }
+    });
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+
+    const origConnect = Reflect.get(Socket.prototype, 'connect') as (
+      this: Socket,
+      ...args: unknown[]
+    ) => Socket;
+    const captureNextOutbound = (
+      onCreate?: (sock: Socket) => void,
+    ): {
+      readonly sockets: Socket[];
+      readonly restore: () => void;
+    } => {
+      const sockets: Socket[] = [];
+      const seen = new WeakSet<Socket>();
+      const spy = vi.spyOn(Socket.prototype, 'connect').mockImplementation(function (
+        this: Socket,
+        ...args: unknown[]
+      ) {
+        const first = args[0] as { readonly port?: unknown } | number | readonly unknown[] | undefined;
+        const port =
+          typeof first === 'number'
+            ? first
+            : Array.isArray(first)
+              ? typeof first[0] === 'number'
+                ? first[0]
+                : (first[0] as { readonly port?: number } | undefined)?.port
+              : (first as { readonly port?: number } | undefined)?.port;
+        if (port === upstreamPort && !seen.has(this)) {
+          seen.add(this);
+          onCreate?.(this);
+          sockets.push(this);
+        }
+        return origConnect.apply(this, args);
+      });
+      onTestFinished(() => spy.mockRestore());
+      return { sockets, restore: () => spy.mockRestore() };
+    };
+
+    upstreamBehavior = 'hold-until-client-eof';
+    const capOne = captureNextOutbound();
+    const routerDirOne = createRouter({
+      domain: 'example.test',
+      frontDoor: { name: 'app.example.test', port: upstreamPort },
+      lookup: () => ({ state: 'unknown' }),
+    });
+    await new Promise<void>((resolveListen) => routerDirOne.listen(0, '127.0.0.1', resolveListen));
+    const dirOneAccepted: Socket[] = [];
+    routerDirOne.on('connection', (sock) => dirOneAccepted.push(sock));
+
+    const clientDirOne = tcpConnect({
+      port: (routerDirOne.address() as AddressInfo).port,
+      host: '127.0.0.1',
+    });
+    clientDirOne.on('error', () => undefined);
+    onTestFinished(() => {
+      clientDirOne.destroy();
+    });
+    await new Promise<void>((resolveConn, rejectConn) => {
+      clientDirOne.once('connect', () => resolveConn());
+      clientDirOne.once('error', rejectConn);
+    });
+    clientDirOne.write('GET /stream HTTP/1.0\r\nHost: app.example.test\r\n\r\n');
+    await new Promise<void>((resolveReady, rejectReady) => {
+      let buf = '';
+      const timer = setTimeout(() => rejectReady(new Error('Timed out waiting for ready-fwd-end')), 10_000);
+      const onData = (chunk: Buffer) => {
+        buf += chunk.toString('latin1');
+        if (buf.includes('ready-fwd-end\n')) {
+          clearTimeout(timer);
+          clientDirOne.off('data', onData);
+          resolveReady();
+        }
+      };
+      clientDirOne.on('data', onData);
+    });
+    capOne.restore();
+
+    expect(dirOneAccepted).toHaveLength(1);
+    expect(capOne.sockets).toHaveLength(1);
+    const acceptedOne = dirOneAccepted[0]!;
+    const outboundOne = capOne.sockets[0]!;
+    outboundOne.end = () => {
+      throw new Error('client-to-upstream-end-boom');
+    };
+
+    clientDirOne.end();
+    await vi.waitFor(
+      () => {
+        expect(acceptedOne.destroyed).toBe(true);
+        expect(outboundOne.destroyed).toBe(true);
+      },
+      { timeout: 5_000 },
+    );
+    expect(uncaught).toEqual([]);
+    expect(unhandled).toEqual([]);
+    await expect(closeRouter(routerDirOne, { timeoutMs: 2_000 })).rejects.toThrow(
+      'client-to-upstream-end-boom',
+    );
+
+    for (const poisonTarget of ['upstream-end', 'client-end'] as const) {
+      upstreamBehavior = 'reply-and-end';
+      const capTwo = captureNextOutbound((sock) => {
+        if (poisonTarget === 'upstream-end') {
+          sock.end = () => {
+            throw new Error('upstream-halfclose-end-boom');
+          };
+        }
+      });
+      const routerDirTwo = createRouter({
+        domain: 'example.test',
+        frontDoor: { name: 'app.example.test', port: upstreamPort },
+        lookup: () => ({ state: 'unknown' }),
+      });
+      await new Promise<void>((resolveListen) => routerDirTwo.listen(0, '127.0.0.1', resolveListen));
+      const dirTwoAccepted: Socket[] = [];
+      routerDirTwo.on('connection', (sock) => {
+        dirTwoAccepted.push(sock);
+        if (poisonTarget === 'client-end') {
+          sock.end = () => {
+            throw new Error('upstream-to-client-end-boom');
+          };
+        }
+      });
+
+      const clientDirTwo = tcpConnect({
+        port: (routerDirTwo.address() as AddressInfo).port,
+        host: '127.0.0.1',
+      });
+      clientDirTwo.on('error', () => undefined);
+      onTestFinished(() => {
+        clientDirTwo.destroy();
+      });
+      await new Promise<void>((resolveConn, rejectConn) => {
+        clientDirTwo.once('connect', () => resolveConn());
+        clientDirTwo.once('error', rejectConn);
+      });
+      clientDirTwo.write('GET /healthz HTTP/1.0\r\nHost: app.example.test\r\n\r\n');
+      await vi.waitFor(() => expect(capTwo.sockets).toHaveLength(1), { timeout: 5_000 });
+      const outboundTwo = capTwo.sockets[0]!;
+      capTwo.restore();
+
+      await vi.waitFor(
+        () => {
+          expect(dirTwoAccepted[0]?.destroyed).toBe(true);
+          expect(outboundTwo.destroyed).toBe(true);
+        },
+        { timeout: 5_000 },
+      );
+      expect(uncaught).toEqual([]);
+      expect(unhandled).toEqual([]);
+      const expectedMsg =
+        poisonTarget === 'upstream-end' ? 'upstream-halfclose-end-boom' : 'upstream-to-client-end-boom';
+      await expect(closeRouter(routerDirTwo, { timeoutMs: 2_000 })).rejects.toThrow(expectedMsg);
+    }
+
+    const cliRoot = makeTempDir();
+    const secretFile = join(cliRoot, 'secret.txt');
+    writeFileSync(secretFile, 'cli-router-end-secret\n', { mode: 0o600 });
+    chmodSync(secretFile, 0o600);
+    const cliRange = await reserveFreePortRange(3);
+    const listenPort = cliRange.first;
+    const preloadPath = join(cliRoot, 'poison-router-end.mjs');
+    writeFileSync(
+      preloadPath,
+      [
+        "import { Server as NetServer } from 'node:net';",
+        'const routerPort = Number(process.env.ROUTER_LISTEN_PORT);',
+        'const origListen = NetServer.prototype.listen;',
+        'NetServer.prototype.listen = function (...args) {',
+        '  if (args[0] === routerPort) {',
+        "    this.on('connection', (sock) => {",
+        '      sock.end = () => {',
+        "        throw new Error('cli-router-end-boom');",
+        '      };',
+        '    });',
+        '  }',
+        '  return origListen.apply(this, args);',
+        '};',
+      ].join('\n'),
+    );
+
+    const cliChild = spawn(
+      process.execPath,
+      [
+        '--import',
+        pathToFileURL(preloadPath).href,
+        hostCliPath,
+        'start',
+        '--data',
+        join(cliRoot, 'cli-end-data'),
+        '--domain',
+        'example.test',
+        '--listen',
+        String(listenPort),
+        '--port-first',
+        String(cliRange.first + 1),
+        '--port-count',
+        '2',
+        '--oidc-issuer',
+        'https://accounts.example.test',
+        '--oidc-client-id',
+        'client-1',
+        '--oidc-client-secret-file',
+        secretFile,
+      ],
+      {
+        env: {
+          PATH: process.env['PATH'] ?? '',
+          HOME: cliRoot,
+          ROUTER_LISTEN_PORT: String(listenPort),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    onTestFinished(async () => {
+      if (cliChild.exitCode === null && cliChild.signalCode === null) {
+        cliChild.kill('SIGKILL');
+        await new Promise<void>((resolveExit) => cliChild.once('exit', () => resolveExit()));
+      }
+    });
+
+    let cliOut = '';
+    let cliErr = '';
+    cliChild.stderr.on('data', (chunk: Buffer) => {
+      cliErr += chunk.toString('utf8');
+    });
+    await new Promise<void>((resolveReady, rejectReady) => {
+      const timer = setTimeout(() => rejectReady(new Error('Router-end CLI did not start')), 15_000);
+      cliChild.stdout.on('data', (chunk: Buffer) => {
+        cliOut += chunk.toString('utf8');
+        if (cliOut.includes('Flightdeck host is running.\n')) {
+          clearTimeout(timer);
+          resolveReady();
+        }
+      });
+    });
+
+    const missingClient = tcpConnect({ port: listenPort, host: '127.0.0.1' });
+    missingClient.on('error', () => undefined);
+    onTestFinished(() => {
+      missingClient.destroy();
+    });
+    await new Promise<void>((resolveConn, rejectConn) => {
+      missingClient.once('connect', () => resolveConn());
+      missingClient.once('error', rejectConn);
+    });
+    const missingClosed = new Promise<void>((resolveClosed) => {
+      missingClient.once('close', () => resolveClosed());
+    });
+    missingClient.write('GET /healthz HTTP/1.0\r\nHost: missing.example.test\r\n\r\n');
+    await missingClosed;
+
+    const cliExit = await new Promise<{
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
+    }>((resolveClose, rejectClose) => {
+      const timer = setTimeout(() => rejectClose(new Error('Router-end CLI did not exit')), 10_000);
+      cliChild.once('close', (code, signal) => {
+        clearTimeout(timer);
+        resolveClose({ code, signal });
+      });
+      cliChild.kill('SIGTERM');
+    });
+
+    expect(cliExit).toEqual({ code: 1, signal: null });
+    expect(cliErr).toBe('Failed to stop Flightdeck host cleanly.\n');
+    await expectPortRefused(listenPort);
+  });
 });

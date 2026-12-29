@@ -14,7 +14,13 @@ import {
   signInPage,
   startAgainPage,
 } from './pages.ts';
-import { destroySocket, hasSocketDestroyFailed, socketDestroyFailure } from './sockets.ts';
+import {
+  destroySocket,
+  endSocket,
+  flattenCloseErrors,
+  hasSocketDestroyFailed,
+  socketCloseFailure,
+} from './sockets.ts';
 import type { Directory, Sealer } from './types.ts';
 
 export interface FrontDoorOptions {
@@ -812,7 +818,7 @@ async function writeOutgoingResponse(
   const body = Buffer.from(await response.arrayBuffer());
   res.setHeader('Content-Length', String(body.byteLength));
   res.statusCode = response.status;
-  res.end(body);
+  endSocket(res, body, [req.socket ?? undefined]);
 }
 
 export function createFrontDoorServer(frontDoor: FrontDoor): Server {
@@ -851,9 +857,14 @@ export function serveFrontDoor(
   }
   const server = createFrontDoorServer(frontDoor);
   const acceptedSockets = new Set<Socket>();
+  const recordedFailures = new Set<Error>();
   server.on('connection', (socket: Socket) => {
     acceptedSockets.add(socket);
     socket.once('close', () => {
+      const err = socketCloseFailure(socket);
+      if (err !== undefined) {
+        recordedFailures.add(err);
+      }
       acceptedSockets.delete(socket);
     });
   });
@@ -907,7 +918,21 @@ export function serveFrontDoor(
         if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > longestTimerMs) {
           throw new Error('Invalid front door close timeout.');
         }
-        const failures: unknown[] = [];
+        const failures: Error[] = [];
+        const seenFailures = new Set<Error>();
+        const addFailure = (cause: unknown): void => {
+          const flat: Error[] = [];
+          flattenCloseErrors(cause, flat);
+          for (const item of flat) {
+            if (!seenFailures.has(item)) {
+              seenFailures.add(item);
+              failures.push(item);
+            }
+          }
+        };
+        for (const err of recordedFailures) {
+          addFailure(err);
+        }
         let timedOut = false;
         let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
         const deadlinePromise = new Promise<void>((resolveDeadline) => {
@@ -929,13 +954,13 @@ export function serveFrontDoor(
                       err !== undefined &&
                       (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING'
                     ) {
-                      failures.push(err);
+                      addFailure(err);
                     }
                     resolveClose();
                   });
                 } catch (cause) {
                   serverCloseDone = true;
-                  failures.push(cause);
+                  addFailure(cause);
                   resolveClose();
                 }
               })
@@ -943,12 +968,12 @@ export function serveFrontDoor(
 
           const socketWaits: Promise<void>[] = [];
           for (const socket of [...acceptedSockets]) {
+            const priorErr = socketCloseFailure(socket);
+            if (priorErr !== undefined) {
+              addFailure(priorErr);
+            }
             if (socket.closed) continue;
             if (hasSocketDestroyFailed(socket)) {
-              const prev = socketDestroyFailure(socket);
-              if (prev !== undefined) {
-                failures.push(prev);
-              }
               continue;
             }
             const closed = new Promise<void>((resolveSocket) => {
@@ -957,7 +982,7 @@ export function serveFrontDoor(
             if (!socket.destroyed) {
               const err = destroySocket(socket);
               if (err !== undefined) {
-                failures.push(err);
+                addFailure(err);
                 continue;
               }
             }
@@ -971,7 +996,7 @@ export function serveFrontDoor(
             await Promise.race([serverClosed, deadlinePromise]);
           }
           if (timedOut && (acceptedSockets.size > 0 || !serverCloseDone)) {
-            failures.push(new Error(`Front door listener close timed out after ${timeoutMs}ms.`));
+            addFailure(new Error(`Front door listener close timed out after ${timeoutMs}ms.`));
           }
         } finally {
           if (deadlineTimer !== undefined) {
@@ -980,7 +1005,7 @@ export function serveFrontDoor(
         }
 
         if (failures.length === 1) {
-          throw failures[0];
+          throw failures[0]!;
         }
         if (failures.length > 1) {
           throw new AggregateError(failures, 'Failed to close front door listener cleanly.', {

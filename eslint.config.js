@@ -55,9 +55,9 @@ export default defineConfig([
         'error',
         {
           selector:
-            'CallExpression[callee.type="MemberExpression"][callee.property.name=/^(destroy|closeAllConnections|closeIdleConnections)$/]',
+            'CallExpression[callee.type="MemberExpression"][callee.property.name=/^(destroy|end|closeAllConnections|closeIdleConnections)$/]',
           message:
-            'Close a socket or a stream with destroySocket from sockets.ts, so that a failure is recorded and never thrown.',
+            'Close or end a socket or stream with destroySocket or endSocket from sockets.ts, so that a failure is recorded and never thrown.',
         },
       ],
     },

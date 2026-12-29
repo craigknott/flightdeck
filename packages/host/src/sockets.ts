@@ -4,7 +4,13 @@ export interface DestroyableSocket {
   readonly socket?: DestroyableSocket | null;
 }
 
+export interface EndableSocket extends DestroyableSocket {
+  readonly writableEnded?: boolean;
+  end(chunk?: Uint8Array | string): unknown;
+}
+
 const failedDestroys = new WeakMap<object, Error>();
+const failedCloses = new WeakMap<object, Error>();
 
 export function toCloseError(cause: unknown): Error {
   if (cause instanceof Error) {
@@ -53,6 +59,35 @@ export function socketDestroyFailure(target: DestroyableSocket): Error | undefin
   return undefined;
 }
 
+export function hasSocketCloseFailed(target: DestroyableSocket): boolean {
+  if (failedCloses.has(target)) {
+    return true;
+  }
+  const inner = target.socket;
+  return inner !== undefined && inner !== null && failedCloses.has(inner);
+}
+
+export function socketCloseFailure(target: DestroyableSocket): Error | undefined {
+  if (failedCloses.has(target)) {
+    return failedCloses.get(target);
+  }
+  const inner = target.socket;
+  if (inner !== undefined && inner !== null && failedCloses.has(inner)) {
+    return failedCloses.get(inner);
+  }
+  return socketDestroyFailure(target);
+}
+
+function recordCloseFailure(target: DestroyableSocket, error: Error): void {
+  if (!failedCloses.has(target)) {
+    failedCloses.set(target, error);
+  }
+  const inner = target.socket;
+  if (inner !== undefined && inner !== null && !failedCloses.has(inner)) {
+    failedCloses.set(inner, error);
+  }
+}
+
 function disableAutoDestroy(target: object): void {
   const writableState = Reflect.get(target, '_writableState') as { autoDestroy?: boolean } | undefined;
   if (writableState && typeof writableState === 'object') {
@@ -78,11 +113,51 @@ export function destroySocket(target: DestroyableSocket): Error | undefined {
   } catch (cause) {
     const error = toCloseError(cause);
     failedDestroys.set(target, error);
+    recordCloseFailure(target, error);
     disableAutoDestroy(target);
     const inner = target.socket;
     if (inner !== undefined && inner !== null) {
       failedDestroys.set(inner, error);
       disableAutoDestroy(inner);
+    }
+    return error;
+  }
+}
+
+export function endSocket(
+  target: EndableSocket,
+  payload?: Uint8Array | string,
+  related?: readonly (DestroyableSocket | undefined)[],
+): Error | undefined {
+  const existing = socketCloseFailure(target);
+  if (existing !== undefined) {
+    return existing;
+  }
+  if (target.destroyed) {
+    return undefined;
+  }
+  try {
+    if (payload !== undefined) {
+      target.end(payload);
+    } else {
+      target.end();
+    }
+    return undefined;
+  } catch (cause) {
+    const error = toCloseError(cause);
+    recordCloseFailure(target, error);
+    disableAutoDestroy(target);
+    const inner = target.socket;
+    if (inner !== undefined && inner !== null) {
+      disableAutoDestroy(inner);
+    }
+    destroySocket(target);
+    if (related !== undefined) {
+      for (const peer of related) {
+        if (peer !== undefined && peer !== target) {
+          destroySocket(peer);
+        }
+      }
     }
     return error;
   }
