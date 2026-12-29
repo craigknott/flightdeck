@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { lockFolder, ticketKeyText } from '@flightdeck/server';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
-import { createSupervisor, nodeLauncher } from '../src/index.ts';
+import { createSupervisor, nodeLauncher, type Supervisor } from '../src/index.ts';
 import {
   assertPortFree,
   createFakeLauncher,
@@ -1400,6 +1400,20 @@ describe('createSupervisor', () => {
 
     await assertPortFree(active.ports.wall);
     await assertPortFree(active.ports.dashboard);
+  });
+
+  it('keeps Supervisor assignable from an object with only the five original members', async () => {
+    const legacySupervisor: Supervisor = {
+      start: () => undefined,
+      stop: () => Promise.resolve(),
+      remove: () => Promise.resolve(),
+      route: () => ({ state: 'unknown' }),
+      close: () => Promise.resolve(),
+    };
+    expect(legacySupervisor.route('alpha')).toEqual({ state: 'unknown' });
+    await expect(legacySupervisor.stop('alpha')).resolves.toBeUndefined();
+    await expect(legacySupervisor.remove('alpha')).resolves.toBeUndefined();
+    await expect(legacySupervisor.close()).resolves.toBeUndefined();
   });
 });
 

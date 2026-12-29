@@ -34,12 +34,15 @@ export interface SupervisorOptions {
 
 export interface Supervisor {
   start(name: string): void;
-  park(name: string): void;
   stop(name: string): Promise<void>;
   remove(name: string): Promise<void>;
-  waitReady(name: string, timeoutMs?: number): Promise<boolean>;
   readonly route: Lookup;
   close(): Promise<void>;
+}
+
+export interface HomeSupervisor extends Supervisor {
+  waitReady(name: string, timeoutMs?: number): Promise<boolean>;
+  park(name: string): void;
 }
 
 interface ReadyWaiter {
@@ -146,7 +149,7 @@ function defaultProbe(port: number, host: string): Promise<boolean> {
   });
 }
 
-export function createSupervisor(options: SupervisorOptions): Supervisor {
+export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
   const { root, domain, frontDoor, ticketKey, launcher } = options;
   const rawLog = options.log;
   const { first, count } = options.ports;

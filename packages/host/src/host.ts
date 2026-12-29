@@ -13,7 +13,7 @@ import {
 } from './front-door.ts';
 import { nodeLauncher } from './launcher.ts';
 import { createRouter } from './router.ts';
-import { createSupervisor, NoFreePortsError, type Supervisor } from './supervisor.ts';
+import { createSupervisor, type HomeSupervisor, NoFreePortsError } from './supervisor.ts';
 import type { Directory, Sealer } from './types.ts';
 
 export interface HostOidcOptions {
@@ -254,7 +254,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 
   let directory: Directory | undefined;
   let directoryClosed = false;
-  let supervisor: Supervisor | undefined;
+  let supervisor: HomeSupervisor | undefined;
   let frontDoor: RunningFrontDoor | undefined;
   let frontDoorServer: FrontDoorServer | undefined;
   let router: NetServer | undefined;

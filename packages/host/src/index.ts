@@ -3,7 +3,13 @@ export { type Host, type HostOidcOptions, type HostOptions, startHost, validateH
 export { openDirectory, type DirectoryOptions } from './directory.ts';
 export { drawName, isName } from './names.ts';
 export { homeCommand, type NodeLauncherOptions, nodeLauncher } from './launcher.ts';
-export { createSupervisor, type Supervisor, type SupervisorOptions } from './supervisor.ts';
+export {
+  createSupervisor,
+  type HomeSupervisor,
+  NoFreePortsError,
+  type Supervisor,
+  type SupervisorOptions,
+} from './supervisor.ts';
 export { createRouter, type RouterOptions } from './router.ts';
 export {
   createFrontDoor,
