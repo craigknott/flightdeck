@@ -1,6 +1,6 @@
 import { generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
-import { type AddressInfo, isIP, type Server as NetServer, type Socket } from 'node:net';
+import { isIP, type Server as NetServer, type Socket } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseHttpsOrigin, sealTicket, ticketKeyText } from '@flightdeck/server';
@@ -14,6 +14,7 @@ import {
 import { defaultGraceMs, defaultPostKillTimeoutMs, nodeLauncher } from './launcher.ts';
 import { closeRouter, createRouter, defaultRouterCloseTimeoutMs, isTrackedRouter } from './router.ts';
 import {
+  bindAbortableServer,
   destroySocket,
   flattenCloseErrors,
   hasSocketDestroyFailed,
@@ -130,51 +131,19 @@ function listenNetServer(
   server: NetServer,
   port: number,
   host: string,
+  closeTimeoutMs: number,
   signal?: AbortSignal,
+  onAbortCleanupFailure?: (cause: unknown) => void,
 ): Promise<number> {
-  if (signal?.aborted) {
-    return Promise.reject(makeAbortError());
-  }
-  return new Promise((resolveListen, rejectListen) => {
-    let settled = false;
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      if (server.listening) {
-        server.close(() => {
-          server.off('error', onError);
-          server.off('listening', onListening);
-        });
-      }
-      rejectListen(makeAbortError());
-    };
-    const onError = (cause: Error) => {
-      server.off('listening', onListening);
-      signal?.removeEventListener('abort', onAbort);
-      if (settled) return;
-      settled = true;
-      rejectListen(cause);
-    };
-    const onListening = () => {
-      server.off('error', onError);
-      signal?.removeEventListener('abort', onAbort);
-      if (settled) {
-        server.close();
-        return;
-      }
-      if (signal?.aborted) {
-        settled = true;
-        server.close(() => rejectListen(makeAbortError()));
-        return;
-      }
-      settled = true;
-      const address = server.address() as AddressInfo | null;
-      resolveListen(address?.port ?? port);
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-    server.once('error', onError);
-    server.once('listening', onListening);
-    server.listen(port, host);
+  return bindAbortableServer({
+    server,
+    port,
+    host,
+    signal,
+    closeTimeoutMs,
+    makeAbortError,
+    closeBoundServer: (budgetMs) => closeRouter(server, { timeoutMs: budgetMs }),
+    onAbortCleanupFailure,
   });
 }
 
@@ -469,6 +438,10 @@ export async function startHost(options: HostOptions): Promise<Host> {
       throwIfAborted();
       frontDoorServer = await serveFrontDoor(frontDoor, requestedFrontDoorPort, {
         signal: options.signal,
+        closeTimeoutMs,
+        onAbortCleanupFailure: (closeCause) => {
+          startupCleanupFailures.push(closeCause);
+        },
       });
       throwIfAborted();
     } else {
@@ -476,6 +449,10 @@ export async function startHost(options: HostOptions): Promise<Host> {
         throwIfAborted();
         const candidate = await serveFrontDoor(frontDoor, 0, {
           signal: options.signal,
+          closeTimeoutMs,
+          onAbortCleanupFailure: (closeCause) => {
+            startupCleanupFailures.push(closeCause);
+          },
         });
         if (options.signal?.aborted) {
           try {
@@ -537,15 +514,33 @@ export async function startHost(options: HostOptions): Promise<Host> {
       }
     }
 
+    const recordRouterAbortFailure = (closeCause: unknown) => {
+      startupCleanupFailures.push(closeCause);
+      router = undefined;
+    };
     let boundPort: number | undefined;
     if (listenPort > 0) {
       throwIfAborted();
-      boundPort = await listenNetServer(router, listenPort, listenHost, options.signal);
+      boundPort = await listenNetServer(
+        router,
+        listenPort,
+        listenHost,
+        closeTimeoutMs,
+        options.signal,
+        recordRouterAbortFailure,
+      );
       throwIfAborted();
     } else {
       for (let attempt = 0; attempt < maxPortAttempts; attempt += 1) {
         throwIfAborted();
-        const candidatePort = await listenNetServer(router, 0, listenHost, options.signal);
+        const candidatePort = await listenNetServer(
+          router,
+          0,
+          listenHost,
+          closeTimeoutMs,
+          options.signal,
+          recordRouterAbortFailure,
+        );
         if (options.signal?.aborted) {
           try {
             await closeRouter(router, { timeoutMs: closeTimeoutMs });

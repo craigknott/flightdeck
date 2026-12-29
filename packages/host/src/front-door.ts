@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { AddressInfo, Socket } from 'node:net';
+import type { Socket } from 'node:net';
 import { parseHostHeader } from '@flightdeck/server';
 import { isName } from './names.ts';
 import { createOidcClient, pkceChallenge, safeEqualText } from './oidc.ts';
@@ -15,9 +15,10 @@ import {
   startAgainPage,
 } from './pages.ts';
 import {
+  bindAbortableServer,
+  closeServerWithDeadline,
   destroySocket,
   endSocket,
-  flattenCloseErrors,
   hasSocketDestroyFailed,
   socketCloseFailure,
 } from './sockets.ts';
@@ -846,14 +847,20 @@ function makeAbortError(): Error {
   return error;
 }
 
-export function serveFrontDoor(
+export interface ServeFrontDoorOptions {
+  readonly signal?: AbortSignal;
+  readonly closeTimeoutMs?: number;
+  readonly onAbortCleanupFailure?: (cause: unknown) => void;
+}
+
+export async function serveFrontDoor(
   frontDoor: FrontDoor,
   port = 0,
-  options?: { readonly signal?: AbortSignal },
+  options?: ServeFrontDoorOptions,
 ): Promise<FrontDoorServer> {
-  const signal = options?.signal;
-  if (signal?.aborted) {
-    return Promise.reject(makeAbortError());
+  const defaultCloseMs = options?.closeTimeoutMs ?? defaultFrontDoorCloseTimeoutMs;
+  if (!Number.isFinite(defaultCloseMs) || defaultCloseMs < 0 || defaultCloseMs > longestTimerMs) {
+    throw new Error('Invalid front door close timeout.');
   }
   const server = createFrontDoorServer(frontDoor);
   const acceptedSockets = new Set<Socket>();
@@ -868,156 +875,59 @@ export function serveFrontDoor(
       acceptedSockets.delete(socket);
     });
   });
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const closeQuietly = (done?: () => void) => {
-      if (!server.listening) {
-        done?.();
-        return;
-      }
-      server.close(() => done?.());
-      for (const socket of [...acceptedSockets]) {
-        destroySocket(socket);
-      }
-    };
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      if (server.listening) {
-        closeQuietly(() => {
-          server.off('error', onError);
-          server.off('listening', onListening);
-        });
-      }
-      reject(makeAbortError());
-    };
-    const onError = (cause: Error) => {
-      server.off('listening', onListening);
-      signal?.removeEventListener('abort', onAbort);
-      if (settled) return;
-      settled = true;
-      reject(cause);
-    };
-    const onListening = () => {
-      server.off('error', onError);
-      signal?.removeEventListener('abort', onAbort);
-      if (settled) {
-        closeQuietly();
-        return;
-      }
-      if (signal?.aborted) {
-        settled = true;
-        closeQuietly(() => reject(makeAbortError()));
-        return;
-      }
-      settled = true;
-      const address = server.address() as AddressInfo | null;
-      const boundPort = address?.port ?? port;
-      const close = async (closeOptions?: CloseFrontDoorOptions): Promise<void> => {
-        const timeoutMs = closeOptions?.timeoutMs ?? defaultFrontDoorCloseTimeoutMs;
-        if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > longestTimerMs) {
-          throw new Error('Invalid front door close timeout.');
-        }
-        const failures: Error[] = [];
-        const seenFailures = new Set<Error>();
-        const addFailure = (cause: unknown): void => {
-          const flat: Error[] = [];
-          flattenCloseErrors(cause, flat);
-          for (const item of flat) {
-            if (!seenFailures.has(item)) {
-              seenFailures.add(item);
-              failures.push(item);
-            }
+
+  const close = async (closeOptions?: CloseFrontDoorOptions): Promise<void> => {
+    const timeoutMs = closeOptions?.timeoutMs ?? defaultCloseMs;
+    await closeServerWithDeadline({
+      server,
+      timeoutMs,
+      maxTimeoutMs: longestTimerMs,
+      invalidTimeoutMessage: 'Invalid front door close timeout.',
+      aggregateMessage: 'Failed to close front door listener cleanly.',
+      priorFailures: recordedFailures,
+      drainBeforeServerClose: async (_isTimedOut, deadlinePromise, addFailure) => {
+        const socketWaits: Promise<void>[] = [];
+        for (const socket of [...acceptedSockets]) {
+          const priorErr = socketCloseFailure(socket);
+          if (priorErr !== undefined) {
+            addFailure(priorErr);
           }
-        };
-        for (const err of recordedFailures) {
-          addFailure(err);
-        }
-        let timedOut = false;
-        let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-        const deadlinePromise = new Promise<void>((resolveDeadline) => {
-          deadlineTimer = setTimeout(() => {
-            deadlineTimer = undefined;
-            timedOut = true;
-            resolveDeadline();
-          }, timeoutMs);
-        });
-
-        try {
-          let serverCloseDone = !server.listening;
-          const serverClosed = server.listening
-            ? new Promise<void>((resolveClose) => {
-                try {
-                  server.close((err) => {
-                    serverCloseDone = true;
-                    if (
-                      err !== undefined &&
-                      (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING'
-                    ) {
-                      addFailure(err);
-                    }
-                    resolveClose();
-                  });
-                } catch (cause) {
-                  serverCloseDone = true;
-                  addFailure(cause);
-                  resolveClose();
-                }
-              })
-            : Promise.resolve();
-
-          const socketWaits: Promise<void>[] = [];
-          for (const socket of [...acceptedSockets]) {
-            const priorErr = socketCloseFailure(socket);
-            if (priorErr !== undefined) {
-              addFailure(priorErr);
-            }
-            if (socket.closed) continue;
-            if (hasSocketDestroyFailed(socket)) {
+          if (socket.closed || hasSocketDestroyFailed(socket)) {
+            continue;
+          }
+          const closed = new Promise<void>((resolveSocket) => {
+            socket.once('close', () => resolveSocket());
+          });
+          if (!socket.destroyed) {
+            const err = destroySocket(socket);
+            if (err !== undefined) {
+              addFailure(err);
               continue;
             }
-            const closed = new Promise<void>((resolveSocket) => {
-              socket.once('close', () => resolveSocket());
-            });
-            if (!socket.destroyed) {
-              const err = destroySocket(socket);
-              if (err !== undefined) {
-                addFailure(err);
-                continue;
-              }
-            }
-            socketWaits.push(closed);
           }
+          socketWaits.push(closed);
+        }
+        if (socketWaits.length > 0) {
+          await Promise.race([Promise.allSettled(socketWaits), deadlinePromise]);
+        }
+      },
+      formatTimeoutError: (serverCloseDone) =>
+        acceptedSockets.size > 0 || !serverCloseDone
+          ? new Error(`Front door listener close timed out after ${timeoutMs}ms.`)
+          : undefined,
+    });
+  };
 
-          if (socketWaits.length > 0) {
-            await Promise.race([Promise.allSettled(socketWaits), deadlinePromise]);
-          }
-          if (!timedOut && !serverCloseDone) {
-            await Promise.race([serverClosed, deadlinePromise]);
-          }
-          if (timedOut && (acceptedSockets.size > 0 || !serverCloseDone)) {
-            addFailure(new Error(`Front door listener close timed out after ${timeoutMs}ms.`));
-          }
-        } finally {
-          if (deadlineTimer !== undefined) {
-            clearTimeout(deadlineTimer);
-          }
-        }
-
-        if (failures.length === 1) {
-          throw failures[0]!;
-        }
-        if (failures.length > 1) {
-          throw new AggregateError(failures, 'Failed to close front door listener cleanly.', {
-            cause: failures[0],
-          });
-        }
-      };
-      resolve({ server, port: boundPort, close });
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-    server.once('error', onError);
-    server.once('listening', onListening);
-    server.listen(port, '127.0.0.1');
+  const boundPort = await bindAbortableServer({
+    server,
+    port,
+    host: '127.0.0.1',
+    signal: options?.signal,
+    closeTimeoutMs: defaultCloseMs,
+    makeAbortError,
+    closeBoundServer: (budgetMs) => close({ timeoutMs: budgetMs }),
+    onAbortCleanupFailure: options?.onAbortCleanupFailure,
   });
+
+  return { server, port: boundPort, close };
 }

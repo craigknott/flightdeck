@@ -1,8 +1,8 @@
 import * as net from 'node:net';
 import {
+  closeServerWithDeadline,
   destroySocket,
   endSocket,
-  flattenCloseErrors,
   hasSocketCloseFailed,
   hasSocketDestroyFailed,
   socketCloseFailure,
@@ -847,107 +847,47 @@ export interface CloseRouterOptions {
 
 export async function closeRouter(server: net.Server, options?: CloseRouterOptions): Promise<void> {
   const timeoutMs = options?.timeoutMs ?? defaultRouterCloseTimeoutMs;
-  if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > LONGEST_TIMER_MS) {
-    throw new Error('Invalid router close timeout.');
-  }
-
   const tracked = activeConnectionsByRouter.get(server);
-  const priorFailures = recordedFailuresByRouter.get(server);
-  const failures: Error[] = [];
-  const seenFailures = new Set<Error>();
-  const addFailure = (cause: unknown): void => {
-    const flat: Error[] = [];
-    flattenCloseErrors(cause, flat);
-    for (const item of flat) {
-      if (!seenFailures.has(item)) {
-        seenFailures.add(item);
-        failures.push(item);
+  const drainTracked = async (
+    isTimedOut: () => boolean,
+    deadlinePromise: Promise<void>,
+    addFailure: (cause: unknown) => void,
+  ): Promise<void> => {
+    if (!tracked) return;
+    while (!isTimedOut() && tracked.size > 0) {
+      const snapshot = [...tracked];
+      const waits: Promise<void>[] = [];
+      for (const entry of snapshot) {
+        const attempt = entry.closeTracked();
+        for (const err of attempt.errors) {
+          addFailure(err);
+        }
+        for (const wait of attempt.waits) {
+          waits.push(wait);
+        }
       }
+      if (waits.length === 0) {
+        break;
+      }
+      await Promise.race([Promise.allSettled(waits), deadlinePromise]);
     }
   };
-  if (priorFailures !== undefined) {
-    for (const err of priorFailures) {
-      addFailure(err);
-    }
-  }
-  let timedOut = false;
-  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-  const deadlinePromise = new Promise<void>((resolveDeadline) => {
-    deadlineTimer = setTimeout(() => {
-      deadlineTimer = undefined;
-      timedOut = true;
-      resolveDeadline();
-    }, timeoutMs);
-  });
 
-  try {
-    let serverCloseDone = !server.listening;
-    const serverClosed = server.listening
-      ? new Promise<void>((resolveClose) => {
-          try {
-            server.close((err) => {
-              serverCloseDone = true;
-              if (err !== undefined && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING') {
-                addFailure(err);
-              }
-              resolveClose();
-            });
-          } catch (cause) {
-            serverCloseDone = true;
-            addFailure(cause);
-            resolveClose();
-          }
-        })
-      : Promise.resolve();
-
-    const drainTracked = async (): Promise<void> => {
-      if (!tracked) return;
-      while (!timedOut && tracked.size > 0) {
-        const snapshot = [...tracked];
-        const waits: Promise<void>[] = [];
-        for (const entry of snapshot) {
-          const attempt = entry.closeTracked();
-          for (const err of attempt.errors) {
-            addFailure(err);
-          }
-          for (const wait of attempt.waits) {
-            waits.push(wait);
-          }
-        }
-        if (waits.length === 0) {
-          break;
-        }
-        await Promise.race([Promise.allSettled(waits), deadlinePromise]);
-      }
-    };
-
-    await drainTracked();
-    if (!timedOut && !serverCloseDone) {
-      await Promise.race([serverClosed, deadlinePromise]);
-    }
-    if (!timedOut) {
-      await drainTracked();
-    }
-
-    if (timedOut) {
+  await closeServerWithDeadline({
+    server,
+    timeoutMs,
+    maxTimeoutMs: LONGEST_TIMER_MS,
+    invalidTimeoutMessage: 'Invalid router close timeout.',
+    aggregateMessage: 'Failed to close router cleanly.',
+    priorFailures: recordedFailuresByRouter.get(server),
+    drainBeforeServerClose: drainTracked,
+    drainAfterServerClose: drainTracked,
+    formatTimeoutError: (serverCloseDone) => {
       const unclosed = tracked?.size ?? 0;
       const listenerNote = serverCloseDone ? '' : '; listener close did not finish';
-      addFailure(
-        new Error(
-          `Router close timed out after ${timeoutMs}ms with ${unclosed} unclosed connection${unclosed === 1 ? '' : 's'}${listenerNote}.`,
-        ),
+      return new Error(
+        `Router close timed out after ${timeoutMs}ms with ${unclosed} unclosed connection${unclosed === 1 ? '' : 's'}${listenerNote}.`,
       );
-    }
-  } finally {
-    if (deadlineTimer !== undefined) {
-      clearTimeout(deadlineTimer);
-    }
-  }
-
-  if (failures.length === 1) {
-    throw failures[0]!;
-  }
-  if (failures.length > 1) {
-    throw new AggregateError(failures, 'Failed to close router cleanly.', { cause: failures[0] });
-  }
+    },
+  });
 }

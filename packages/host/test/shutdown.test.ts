@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type * as DirectoryModule from '../src/directory.ts';
 import type * as FrontDoorModule from '../src/front-door.ts';
 import type * as SupervisorModule from '../src/supervisor.ts';
+import { hasHostCleanupFailed } from '../src/host.ts';
 import { closeRouter, createRouter, openDirectory, routerOpenConnections, startHost } from '../src/index.ts';
 import { rawHttp10Get, reserveFreePortRange } from './support/harness.ts';
 
@@ -3983,5 +3984,316 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     expect(cliExit).toEqual({ code: 1, signal: null });
     expect(cliErr).toBe('Failed to stop Flightdeck host cleanly.\n');
     await expectPortRefused(listenPort);
+  });
+
+  it('bounds and captures listener close failures on abort from a first listening handler and on abort of a delayed bind, for both listeners in startHost and in the CLI', async () => {
+    const uncaught: unknown[] = [];
+    const unhandled: unknown[] = [];
+    const onUncaught = (err: unknown) => {
+      uncaught.push(err);
+    };
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('uncaughtException', onUncaught);
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('uncaughtException', onUncaught);
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const root = makeTempDir();
+    const origListen = Reflect.get(NetServer.prototype, 'listen') as (
+      this: NetServer,
+      ...args: unknown[]
+    ) => NetServer;
+    const origClose: (this: NetServer, cb?: (err?: Error) => void) => NetServer = Reflect.get(
+      NetServer.prototype,
+      'close',
+    );
+
+    for (const listenerKind of ['frontDoor', 'router'] as const) {
+      for (const trigger of ['first-listening', 'delayed-bind'] as const) {
+        for (const closeFault of ['throw', 'hang'] as const) {
+          const range = await reserveFreePortRange(4);
+          const doorPort = range.first;
+          const routerPort = range.first + 1;
+          const homeRange = { first: range.first + 2, count: 2 };
+          const targetPort = listenerKind === 'frontDoor' ? doorPort : routerPort;
+          const controller = new AbortController();
+          const touchedServers: NetServer[] = [];
+          let capturedDir: ReturnType<typeof openDirectory> | undefined;
+
+          seamHooks.onDirectory = (dir) => {
+            capturedDir = dir;
+            return dir;
+          };
+
+          const listenSpy = vi.spyOn(NetServer.prototype, 'listen').mockImplementation(function (
+            this: NetServer,
+            ...args: unknown[]
+          ) {
+            touchedServers.push(this);
+            if (args[0] === targetPort) {
+              const targetServer = touchedServers.at(-1)!;
+              targetServer.close = () => {
+                if (closeFault === 'throw') {
+                  throw new Error(`${listenerKind}-${trigger}-close-boom`);
+                }
+                return targetServer;
+              };
+              if (trigger === 'first-listening') {
+                targetServer.prependOnceListener('listening', () => {
+                  controller.abort();
+                });
+                return origListen.apply(targetServer, args);
+              }
+              setTimeout(() => {
+                controller.abort();
+              }, 10);
+              setTimeout(() => {
+                origListen.apply(targetServer, args);
+              }, 50);
+              return targetServer;
+            }
+            return origListen.apply(this, args);
+          });
+          onTestFinished(async () => {
+            listenSpy.mockRestore();
+            delete seamHooks.onDirectory;
+            for (const srv of touchedServers) {
+              if (srv.listening) {
+                await new Promise<void>((resolveClose) => origClose.call(srv, () => resolveClose()));
+              }
+            }
+          });
+
+          const closeBudget = trigger === 'first-listening' ? 30 : 250;
+          let caught: unknown;
+          const outcome = await Promise.race([
+            startHost({
+              dataDir: join(root, `lib-${listenerKind}-${trigger}-${closeFault}`),
+              domain: 'example.test',
+              frontDoorPort: doorPort,
+              listen: routerPort,
+              ports: homeRange,
+              closeTimeoutMs: closeBudget,
+              signal: controller.signal,
+              oidc: {
+                issuer: 'https://accounts.example.test',
+                clientId: 'client-1',
+                clientSecret: 'secret-1',
+              },
+            }).then(
+              () => 'resolved' as const,
+              (cause: unknown) => {
+                caught = cause;
+                return 'rejected' as const;
+              },
+            ),
+            new Promise<'hung'>((resolveHung) => {
+              const timer = setTimeout(() => resolveHung('hung'), 3_000);
+              timer.unref?.();
+            }),
+          ]);
+
+          listenSpy.mockRestore();
+          delete seamHooks.onDirectory;
+
+          expect(uncaught, `${listenerKind}/${trigger}/${closeFault}`).toEqual([]);
+          expect(unhandled, `${listenerKind}/${trigger}/${closeFault}`).toEqual([]);
+          expect(outcome, `${listenerKind}/${trigger}/${closeFault}`).toBe('rejected');
+          expect(caught, `${listenerKind}/${trigger}/${closeFault}`).toBeInstanceOf(AggregateError);
+          expect(hasHostCleanupFailed(caught), `${listenerKind}/${trigger}/${closeFault}`).toBe(true);
+          expect(() => capturedDir?.homes(), `${listenerKind}/${trigger}/${closeFault}`).toThrow();
+
+          const otherPort = listenerKind === 'frontDoor' ? routerPort : doorPort;
+          await expectPortRefused(otherPort);
+
+          for (const srv of touchedServers) {
+            try {
+              origClose.call(srv);
+            } catch {
+              void 0;
+            }
+          }
+          await expectPortRefused(targetPort);
+        }
+      }
+    }
+
+    const secretFile = join(root, 'secret.txt');
+    writeFileSync(secretFile, 'delayed-bind-abort-secret\n', { mode: 0o600 });
+    chmodSync(secretFile, 0o600);
+
+    for (const listenerKind of ['frontDoor', 'router'] as const) {
+      for (const closeFault of ['throw', 'hang'] as const) {
+        const cliRange = await reserveFreePortRange(3);
+        const listenPort = cliRange.first;
+        let markPending!: () => void;
+        const pendingPromise = new Promise<void>((resolvePending) => {
+          markPending = resolvePending;
+        });
+        const gate = createServer((sock) => {
+          sock.on('error', () => undefined);
+          sock.once('data', () => markPending());
+        });
+        await new Promise<void>((resolveGate) => gate.listen(0, '127.0.0.1', resolveGate));
+        onTestFinished(
+          () =>
+            new Promise<void>((resolveGateClose) => {
+              gate.close(() => resolveGateClose());
+            }),
+        );
+        const gatePort = (gate.address() as AddressInfo).port;
+        const frontDoorPortFile = join(root, `fd-port-${listenerKind}-${closeFault}.txt`);
+        const preloadPath = join(root, `delayed-bind-${listenerKind}-${closeFault}.mjs`);
+
+        writeFileSync(
+          preloadPath,
+          [
+            "import { writeFileSync } from 'node:fs';",
+            "import { connect, Server as NetServer } from 'node:net';",
+            `const listenerKind = ${JSON.stringify(listenerKind)};`,
+            `const closeFault = ${JSON.stringify(closeFault)};`,
+            `const routerPort = ${listenPort};`,
+            `const gatePort = ${gatePort};`,
+            `const portFile = ${JSON.stringify(frontDoorPortFile)};`,
+            'const origListen = NetServer.prototype.listen;',
+            'let intercepted = false;',
+            'NetServer.prototype.listen = function (...args) {',
+            "  const isFrontDoor = args[0] === 0 && listenerKind === 'frontDoor';",
+            "  const isRouter = args[0] === routerPort && listenerKind === 'router';",
+            '  if (args[0] === 0) {',
+            "    this.once('listening', () => {",
+            '      const addr = this.address();',
+            "      if (addr && typeof addr === 'object') {",
+            '        writeFileSync(portFile, String(addr.port));',
+            '      }',
+            '    });',
+            '  }',
+            '  if (!intercepted && (isFrontDoor || isRouter)) {',
+            '    intercepted = true;',
+            '    const srv = this;',
+            '    srv.close = () => {',
+            "      if (closeFault === 'throw') {",
+            "        throw new Error('delayed-bind-close-boom');",
+            '      }',
+            '      return srv;',
+            '    };',
+            "    const notify = connect(gatePort, '127.0.0.1', () => notify.end('1'));",
+            "    notify.on('error', () => undefined);",
+            '    setTimeout(() => {',
+            '      origListen.apply(srv, args);',
+            '    }, 300);',
+            '    return srv;',
+            '  }',
+            '  return origListen.apply(this, args);',
+            '};',
+          ].join('\n'),
+        );
+
+        const dataDir = join(root, `cli-delayed-${listenerKind}-${closeFault}`);
+        mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+        const seededHome = 'k7m2q9xw4d';
+        const seedDir = openDirectory(join(dataDir, 'directory.sqlite'), { draw: () => seededHome });
+        try {
+          seedDir.invite('owner@example.test', 1_000);
+          seedDir.admit(
+            {
+              issuer: 'https://accounts.example.test',
+              subject: `sub-db-${listenerKind}-${closeFault}`,
+              email: 'owner@example.test',
+            },
+            1_000,
+          );
+        } finally {
+          seedDir.close();
+        }
+        const homeDataDir = join(dataDir, 'homes', seededHome);
+
+        const child = spawn(
+          process.execPath,
+          [
+            '--import',
+            pathToFileURL(preloadPath).href,
+            hostCliPath,
+            'start',
+            '--data',
+            dataDir,
+            '--domain',
+            'example.test',
+            '--listen',
+            String(listenPort),
+            '--port-first',
+            String(cliRange.first + 1),
+            '--port-count',
+            '2',
+            '--oidc-issuer',
+            'https://accounts.example.test',
+            '--oidc-client-id',
+            'client-1',
+            '--oidc-client-secret-file',
+            secretFile,
+          ],
+          {
+            env: { PATH: process.env['PATH'] ?? '', HOME: root },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        );
+        onTestFinished(async () => {
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill('SIGKILL');
+            await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+          }
+          for (const pid of findHomePids(homeDataDir)) {
+            try {
+              process.kill(pid, 'SIGKILL');
+            } catch {
+              void 0;
+            }
+          }
+        });
+
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString('utf8');
+        });
+        child.stderr.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString('utf8');
+        });
+
+        await pendingPromise;
+        const exitResult = await new Promise<{
+          readonly code: number | null;
+          readonly signal: NodeJS.Signals | null;
+        }>((resolveClose, rejectClose) => {
+          const timer = setTimeout(
+            () =>
+              rejectClose(
+                new Error(`Delayed-bind CLI (${listenerKind}/${closeFault}) hung:\n${stdout}\n${stderr}`),
+              ),
+            12_000,
+          );
+          child.once('close', (code, signal) => {
+            clearTimeout(timer);
+            resolveClose({ code, signal });
+          });
+          child.kill('SIGTERM');
+        });
+
+        expect(exitResult, `${listenerKind}/${closeFault}`).toEqual({ code: 1, signal: null });
+        expect(stderr, `${listenerKind}/${closeFault}`).toBe('Failed to stop Flightdeck host cleanly.\n');
+        expect(findHomePids(homeDataDir), `${listenerKind}/${closeFault}`).toEqual([]);
+        await expectPortRefused(listenPort);
+        if (existsSync(frontDoorPortFile)) {
+          const doorPort = Number(readFileSync(frontDoorPortFile, 'utf8').trim());
+          if (doorPort > 0) {
+            await expectPortRefused(doorPort);
+          }
+        }
+      }
+    }
   });
 });
