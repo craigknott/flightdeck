@@ -221,9 +221,11 @@ An older firmware cannot use such an address. Change the wall back to its addres
 ## One home behind a TLS front end
 
 When a TLS front end can be reached from outside your home network, every wall arrives at Flightdeck from the front
-end's own address. Start the container with `--pair-by-number` and `--allow-host k7m2q9xw4d.example.com` (or set
-`FLIGHTDECK_PAIR_BY_NUMBER=1` and `FLIGHTDECK_ALLOW_HOSTS=k7m2q9xw4d.example.com`, plus `FLIGHTDECK_MDNS=0` when local
-discovery is not needed). With `--pair-by-number`, Flightdeck refuses to start unless `--allow-host` names the server.
+end's own address. Start the container with `FLIGHTDECK_PAIR_BY_NUMBER=1` and
+`FLIGHTDECK_ALLOW_HOSTS=k7m2q9xw4d.example.com` (plus `FLIGHTDECK_MDNS=0` when local discovery is not needed; outside
+Docker, pass `--pair-by-number` and `--allow-host k7m2q9xw4d.example.com`). The image's health check reads those
+environment variables so `/healthz` carries the configured `Host` name. With `--pair-by-number`, Flightdeck refuses to
+start unless `--allow-host` or `FLIGHTDECK_ALLOW_HOSTS` names the server.
 
 What the front end must do for wall requests to port `8770`:
 
