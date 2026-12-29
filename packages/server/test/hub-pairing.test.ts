@@ -684,12 +684,13 @@ describe('typing a number', () => {
       hub.pair(numberOn(wall) ?? '', 'Hall', false);
       const key = keyOn(wall) ?? Buffer.alloc(0);
       const signed = signs ? sign(id, key) : undefined;
+      const sealed = signed?.wall.of('S').length;
       const stop = failWrites(disk, files.access);
       expect(() => access.removeWall(id)).toThrow(/disk is full/);
       expect(vault.wallKey(id) ?? vault.waitingWallKey(id)).toBe(key.toString('hex'));
       expect(hub.challenge(id)).toBeUndefined();
       expect(hub.list()).toEqual([]);
-      if (signed) expect([signed.wall.closed, signed.wall.of('K')]).toEqual([1, []]);
+      if (signed) expect([signed.wall.closed, signed.wall.of('S').length]).toEqual([1, sealed]);
       stop();
       const after = setUp({ disk: disk.restart('names') });
       expect(after.access.wall(id)).toMatchObject({ name: 'Hall' });
@@ -944,6 +945,60 @@ describe('a disk that fails once in each of two tries', () => {
       expect(sends).toBeGreaterThan(100);
     },
   );
+});
+
+describe('a long run of pairings and removals on a disk that fails now and then', () => {
+  it.each(losses)('never leaves a record without a key, whenever the server stops (%s lost)', (loss) => {
+    let seed = 20_261_228;
+    const draw = (below: number): number => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+      return Math.floor((seed / 2_147_483_648) * below);
+    };
+    const counts = { sent: 0, removed: 0, refused: 0, restarted: 0 };
+    for (let round = 0; round < 250; round += 1) {
+      let run = setUp();
+      for (let step = 0; step < 6; step += 1) {
+        const act = draw(5);
+        if (draw(3) > 0) run.disk.failOnce(draw(9), draw(2) === 0 ? 'before' : 'after');
+        run.disk.blind = [undefined, undefined, files.access, files.secrets][draw(4)];
+        let sent: string | undefined;
+        if (act === 0) {
+          try {
+            run.access.removeWall(id);
+            counts.removed += 1;
+          } catch {
+            counts.refused += 1;
+          }
+        } else if (act === 1) {
+          vi.advanceTimersByTime(60_000 * draw(12));
+        } else {
+          const guest = run.join();
+          vi.advanceTimersByTime(100);
+          run.hub.pair(run.numberOn(guest.wall) ?? '', 'Hall', true);
+          const key = keyOn(guest.wall);
+          sent = key?.toString('hex');
+          if (key && draw(2) === 0) run.sign(id, key);
+        }
+        run.disk.blind = undefined;
+        run.disk.failOnce();
+        const after = setUp({ disk: run.disk.restart(loss) });
+        const record = after.access.wall(id);
+        const held = after.vault.wallKey(id) ?? after.vault.waitingWallKey(id);
+        if (record) expect(held).toBeDefined();
+        if (sent !== undefined) expect([record?.id, held]).toEqual([id, sent]);
+        if (sent !== undefined) counts.sent += 1;
+        if (draw(4) === 0) {
+          run.hub.stop();
+          run = after;
+          counts.restarted += 1;
+        } else {
+          after.hub.stop();
+        }
+      }
+      run.hub.stop();
+    }
+    expect(Math.min(counts.sent, counts.removed, counts.refused, counts.restarted)).toBeGreaterThan(50);
+  });
 });
 
 describe('a hub that pairs by number', () => {
