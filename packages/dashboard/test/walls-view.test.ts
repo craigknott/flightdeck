@@ -162,17 +162,36 @@ describe('WallsView', () => {
   });
 
   it.each([true, false])(
-    'shows no state of any wall and no count while the list is not known (pairByNumber %s)',
+    'renders only the title without a count, the notice, and Refresh while the state is not known (pairByNumber %s)',
     (pairByNumber) => {
-      const html = renderToStaticMarkup(
+      const stagedFirmware = {
+        available: { version: '0.6.1', sha256: 'abc123', size: 200_000 },
+        error: 'Bad archive',
+      };
+      const populatedHtml = renderToStaticMarkup(
         createElement(WallsView, {
           walls: [
+            makeWall({
+              id: '000000',
+              name: null,
+              approved: false,
+              secured: false,
+              number: '483 291',
+              connected: true,
+            }),
             makeWall({ id: '111111', name: 'One', pairing: 'waiting', connected: false }),
             makeWall({ id: '222222', name: 'Two', pairing: 'stalled', connected: false }),
-            makeWall({ id: '333333', name: 'Three', pairing: null, connected: true }),
+            makeWall({
+              id: '333333',
+              name: 'Three',
+              pairing: null,
+              connected: true,
+              version: '0.6.0',
+              location: { latitude: 52.12345, longitude: 4.54321 },
+            }),
             makeWall({ id: '444444', name: 'Four', pairing: null, connected: false, secured: false }),
           ],
-          firmware,
+          firmware: stagedFirmware,
           pairByNumber,
           waiting: { total: 3, numbered: 1 },
           unsure: true,
@@ -186,28 +205,79 @@ describe('WallsView', () => {
         }),
       );
 
-      expect(html).toContain('data-walls-unsure="true"');
-      expect(html).toContain('this list may be out of date');
-      expect(html.split('data-wall-pairing="unknown"')).toHaveLength(5);
-      expect(html.split('>Not known<')).toHaveLength(5);
-      for (const gone of [
-        '>Paired<',
-        '>Connected<',
-        '>Offline<',
-        '>Waiting for the wall<',
-        '>Did not finish<',
-        '>No key<',
-        'data-wall-link=',
-        'data-wall-pairing="paired"',
-        'dot green',
-        'dot amber',
-        'dot red',
-        'walls waiting to pair.',
-        'waiting for a number',
-      ]) {
-        expect(html).not.toContain(gone);
+      const emptyHtml = renderToStaticMarkup(
+        createElement(WallsView, {
+          walls: [],
+          firmware,
+          pairByNumber,
+          waiting: { total: 0, numbered: 0 },
+          unsure: true,
+          sharedPlace,
+          wallsMark: () => 0,
+          onWallsChanged: vi.fn(),
+          onOutcomeUnknown: vi.fn(),
+          onRefresh: vi.fn(),
+          onOpenSharedPlace: vi.fn(),
+          onError: vi.fn(),
+        }),
+      );
+
+      for (const html of [populatedHtml, emptyHtml]) {
+        expect(html).toContain('<h1>Walls</h1>');
+        expect(html).toContain('data-walls-unsure="true"');
+        expect(html).toContain('A change got no answer from the server');
+        expect(html).toContain('the state of the walls is not known');
+        expect(html).toContain('Press Refresh');
+        expect(html).toContain('<span>Refresh</span>');
+        for (const gone of [
+          'data-wall-id=',
+          'data-wall-pairing=',
+          'data-wall-link=',
+          'Not known',
+          '483 291',
+          '000000',
+          '111111',
+          '222222',
+          '333333',
+          '444444',
+          'One',
+          'Two',
+          'Three',
+          'Four',
+          'Approve',
+          'Dismiss',
+          'Rename',
+          'Remove',
+          'Pair a wall',
+          'pair-form',
+          'Pairing number',
+          'Wall name',
+          'Pair wall',
+          'Waiting for approval',
+          'Approved walls',
+          'section-title',
+          'No walls yet',
+          'No approved walls yet',
+          'walls waiting to pair',
+          'waiting for a number',
+          'Paired',
+          'Connected',
+          'Offline',
+          'Waiting for the wall',
+          'Did not finish',
+          'No key',
+          'Set location',
+          'Edit location',
+          '52.12345',
+          'Update to 0.6.1',
+          'Staged firmware',
+          'Bad archive',
+          'class="mono"',
+          'class="badge',
+        ]) {
+          expect(html).not.toContain(gone);
+        }
       }
-      if (pairByNumber) expect(html).toContain('The number of waiting walls is not known.');
     },
   );
 });

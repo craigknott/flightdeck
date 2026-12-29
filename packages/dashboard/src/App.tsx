@@ -728,7 +728,11 @@ export function App() {
     return <AuthGate setupRequired={auth.setupRequired} onAuthenticated={() => void checkAuth()} />;
   }
 
-  const pendingWalls = pairByNumber ? waitingWalls.total : walls.filter((wall) => !wall.approved).length;
+  const pendingWalls = wallsUnsure
+    ? 0
+    : pairByNumber
+      ? waitingWalls.total
+      : walls.filter((wall) => !wall.approved).length;
   const connDot = connection === 'live' ? 'green' : connection === 'closed' ? 'red' : 'amber';
   const connText =
     connection === 'live' ? 'Connected' : connection === 'reconnecting' ? 'Reconnecting' : 'Connecting';
@@ -938,6 +942,7 @@ export function App() {
               <SettingsView
                 settings={settings}
                 walls={walls}
+                wallsUnsure={wallsUnsure}
                 revision={revision}
                 epochSeq={settingsSnapshot.epochSeq}
                 snapshotVersion={snapshotVersion}

@@ -147,17 +147,22 @@ export function WallsView({
   const pending = pairByNumber ? [] : walls.filter((wall) => !wall.approved);
   const approved = walls.filter((wall) => wall.approved);
   const unnumbered = Math.max(0, waiting.total - waiting.numbered);
-  const waitingSummary = unsure
-    ? 'The number of waiting walls is not known.'
-    : waiting.total === 0
+  const waitingSummary =
+    waiting.total === 0
       ? 'No walls waiting to pair.'
       : waiting.total === 1
         ? '1 wall waiting to pair.'
         : `${waiting.total} walls waiting to pair.`;
 
   const takeFailure = (cause: unknown, asked: number) => {
-    if (cause instanceof ApiError && cause.walls) onWallsChanged(cause.walls, asked);
-    else onOutcomeUnknown();
+    if (cause instanceof ApiError && cause.walls) {
+      onWallsChanged(cause.walls, asked);
+    } else {
+      setConfirmPair(null);
+      setPairError(null);
+      setLocationId(null);
+      onOutcomeUnknown();
+    }
   };
 
   const reportFailure = (cause: unknown, fallback: string, asked: number) => {
@@ -172,13 +177,7 @@ export function WallsView({
     const asked = wallsMark();
     try {
       const res = await pairWall(number, name, again);
-      if (
-        typeof res === 'object' &&
-        res !== null &&
-        res.state === 'confirm' &&
-        typeof res.id === 'string' &&
-        typeof res.name === 'string'
-      ) {
+      if (res.state === 'confirm') {
         setConfirmPair({ id: res.id, name: res.name, number, draftName: name });
         onWallsChanged(res, asked);
         return;
@@ -190,14 +189,18 @@ export function WallsView({
     } catch (cause) {
       setConfirmPair(null);
       takeFailure(cause, asked);
-      if (cause instanceof ApiError) {
-        if (cause.status === 400 || cause.status === 404 || cause.status === 429 || cause.status === 503) {
-          setPairError(cause.message);
-        } else {
-          onError(cause.message, cause.status);
-        }
+      if (
+        !unsure &&
+        wallsMark() === asked &&
+        cause instanceof ApiError &&
+        cause.walls &&
+        (cause.status === 400 || cause.status === 404 || cause.status === 429 || cause.status === 503)
+      ) {
+        setPairError(cause.message);
+      } else if (cause instanceof ApiError) {
+        onError(cause.message, cause.status);
       } else {
-        setPairError('Could not pair wall.');
+        onError('Could not pair wall.');
       }
     } finally {
       setPairBusy(false);
@@ -308,6 +311,31 @@ export function WallsView({
     }
   };
 
+  if (unsure) {
+    return (
+      <div className="view-wrap">
+        <header className="view-header">
+          <div>
+            <h1>Walls</h1>
+          </div>
+          <div className="header-actions">
+            <button type="button" className="btn" onClick={onRefresh}>
+              <Icon name="refresh" size={14} />
+              <span>Refresh</span>
+            </button>
+          </div>
+        </header>
+
+        <div className="alert-banner warn" role="status" data-walls-unsure="true">
+          <span>
+            A change got no answer from the server, so the state of the walls is not known. Press Refresh to
+            read it again.
+          </span>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="view-wrap">
       <header className="view-header">
@@ -326,15 +354,6 @@ export function WallsView({
           </button>
         </div>
       </header>
-
-      {unsure && (
-        <div className="alert-banner warn" role="status" data-walls-unsure="true">
-          <span>
-            A change got no answer from the server, so this list may be out of date. Press Refresh to read it
-            again.
-          </span>
-        </div>
-      )}
 
       {firmware.error && (
         <div className="alert-banner warn">
@@ -355,16 +374,14 @@ export function WallsView({
         <section className="pane" style={{ paddingTop: 0 }}>
           <h3 className="section-title">
             <span>Pair a wall</span>
-            <span className={`badge${!unsure && waiting.total > 0 ? ' amber' : ''}`}>
-              {unsure ? '?' : waiting.total}
-            </span>
+            <span className={`badge${waiting.total > 0 ? ' amber' : ''}`}>{waiting.total}</span>
           </h3>
           <div className="pane-surface" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               <p className="field-desc" style={{ color: 'var(--text)' }}>
                 {waitingSummary}
               </p>
-              {!unsure && unnumbered > 0 && (
+              {unnumbered > 0 && (
                 <p className="field-desc">
                   {unnumbered === 1
                     ? '1 wall is waiting for a number and will get one soon.'
@@ -522,9 +539,8 @@ export function WallsView({
               const canOffer = firmware.available !== null && wall.version !== firmware.available.version;
               const isQueued = firmware.available !== null && wall.update === firmware.available.version;
               const link = linkLabel(wall);
-              const dotClass = unsure
-                ? ''
-                : pairByNumber && wall.pairing === 'waiting'
+              const dotClass =
+                pairByNumber && wall.pairing === 'waiting'
                   ? 'amber'
                   : pairByNumber && wall.pairing === 'stalled'
                     ? 'red'
@@ -537,15 +553,7 @@ export function WallsView({
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                       <span className={`dot ${dotClass}`} />
                       <strong style={{ fontSize: 15 }}>{wall.name ?? wall.id}</strong>
-                      {unsure ? (
-                        <span
-                          className="badge"
-                          title="A change got no answer from the server. Press Refresh."
-                          data-wall-pairing="unknown"
-                        >
-                          Not known
-                        </span>
-                      ) : pairByNumber ? (
+                      {pairByNumber ? (
                         wall.pairing === 'waiting' ? (
                           <span className="badge amber" data-wall-pairing="waiting">
                             Waiting for the wall

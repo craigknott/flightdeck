@@ -3,7 +3,17 @@ import type { flushSync as FlushSync } from 'react-dom';
 import type { createRoot, Root } from 'react-dom/client';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { App } from '../src/App.tsx';
-import { readWallsUpdate, type ApiError, type WallMutationResponse, type WallsResponse } from '../src/api.ts';
+import {
+  readWallsUpdate,
+  type ApiError,
+  type approveWall as RealApproveWall,
+  type dismissWall as RealDismissWall,
+  type pairWall as RealPairWall,
+  type removeWall as RealRemoveWall,
+  type updateWall as RealUpdateWall,
+  type WallMutationResponse,
+  type WallsResponse,
+} from '../src/api.ts';
 import { takeWallsList } from '../src/revision.ts';
 import type {
   AuthStatus,
@@ -39,6 +49,13 @@ const state = vi.hoisted(() => ({
   playlistProps: null as PlaylistViewProps | null,
   wallsProps: null as WallsViewProps | null,
   realWallsView: false,
+  realApi: null as {
+    readonly pairWall: typeof RealPairWall;
+    readonly approveWall: typeof RealApproveWall;
+    readonly updateWall: typeof RealUpdateWall;
+    readonly dismissWall: typeof RealDismissWall;
+    readonly removeWall: typeof RealRemoveWall;
+  } | null,
   getAuthStatus: vi.fn<() => Promise<AuthStatus>>(),
   getState: vi.fn<() => Promise<StateResponse>>(),
   getLogs: vi.fn<(limit?: number) => Promise<{ readonly logs: readonly LogEntry[] }>>(),
@@ -72,30 +89,22 @@ const state = vi.hoisted(() => ({
 }));
 
 vi.mock('../src/api.ts', async () => {
-  const actual = await vi.importActual<{ readonly readWallsUpdate: typeof readWallsUpdate }>('../src/api.ts');
-
-  class MockApiError extends Error {
-    override readonly name = 'ApiError';
-    readonly status: number;
-    readonly issues: readonly never[];
-    readonly retryAfter: number | undefined;
-
-    readonly walls: WallsUpdate | undefined;
-
-    constructor(
-      status: number,
-      message: string,
-      issues: readonly never[] = [],
-      retryAfter?: number,
-      walls?: WallsUpdate,
-    ) {
-      super(message);
-      this.status = status;
-      this.issues = issues;
-      this.retryAfter = retryAfter;
-      this.walls = walls;
-    }
-  }
+  const actual = await vi.importActual<{
+    readonly ApiError: typeof ApiError;
+    readonly readWallsUpdate: typeof readWallsUpdate;
+    readonly pairWall: typeof RealPairWall;
+    readonly approveWall: typeof RealApproveWall;
+    readonly updateWall: typeof RealUpdateWall;
+    readonly dismissWall: typeof RealDismissWall;
+    readonly removeWall: typeof RealRemoveWall;
+  }>('../src/api.ts');
+  state.realApi = {
+    pairWall: actual.pairWall,
+    approveWall: actual.approveWall,
+    updateWall: actual.updateWall,
+    dismissWall: actual.dismissWall,
+    removeWall: actual.removeWall,
+  };
 
   class MockLiveSocket {
     connected = false;
@@ -118,7 +127,7 @@ vi.mock('../src/api.ts', async () => {
   }
 
   return {
-    ApiError: MockApiError,
+    ApiError: actual.ApiError,
     LiveSocket: MockLiveSocket,
     readWallsUpdate: actual.readWallsUpdate,
     setUnauthorizedHandler: (handler: (() => void) | null) => {
@@ -279,6 +288,8 @@ class FakeElement extends FakeNode {
   private rawValue = '';
   type: string;
   disabled = false;
+  selected = false;
+  defaultSelected = false;
 
   constructor(tag: string, ownerDocument: FakeDocument) {
     super(1, ownerDocument);
@@ -305,6 +316,18 @@ class FakeElement extends FakeNode {
 
   getAttribute(name: string): string | null {
     return this.attributes.get(name) ?? null;
+  }
+
+  hasAttribute(name: string): boolean {
+    return this.attributes.has(name);
+  }
+
+  getAttributeNames(): string[] {
+    return [...this.attributes.keys()];
+  }
+
+  get options(): FakeElement[] {
+    return this.tagName === 'SELECT' ? findElements(this, (el) => el.tagName === 'OPTION') : [];
   }
 
   addEventListener(type: string, listener: FakeListener): void {
@@ -3286,8 +3309,9 @@ describe('App session isolation and full-load failure guards', () => {
     const socket = state.sockets.at(-1);
     if (!socket) throw new Error('Expected the live socket');
 
+    const rows = () => findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd');
     const row = () => {
-      const found = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')[0];
+      const found = rows()[0];
       if (!found) throw new Error('Expected the row of the wall');
       return found;
     };
@@ -3296,8 +3320,19 @@ describe('App session isolation and full-load failure guards', () => {
         el.getAttribute('data-wall-pairing'),
         el.textContent,
       ]);
-    const notKnown = [['unknown', 'Not known']];
     const notices = () => findElements(page, (el) => el.getAttribute('data-walls-unsure') !== null).length;
+    const assertNoticeOnly = () => {
+      expect(notices()).toBe(1);
+      expect(rows()).toHaveLength(0);
+      expect(findElements(page, (el) => el.getAttribute('data-wall-pairing') !== null)).toHaveLength(0);
+      expect(findElements(page, (el) => (el.getAttribute('class') ?? '').includes('nav-badge'))).toHaveLength(
+        0,
+      );
+      expect(findElements(page, (el) => el.tagName === 'FORM')).toHaveLength(0);
+      expect(page.textContent).not.toContain('Paired');
+      expect(page.textContent).not.toContain('1 wall waiting to pair.');
+      expect(page.textContent).not.toContain('Not known');
+    };
     const alerts = () =>
       findAlerts(page)
         .map((alert) => alert.textContent)
@@ -3347,20 +3382,14 @@ describe('App session isolation and full-load failure guards', () => {
 
     expect(state.pairWall).toHaveBeenCalledTimes(2);
     expect(state.getWalls).toHaveBeenCalledTimes(readsBefore + 1);
-    expect(badges()).toEqual(notKnown);
-    expect(row().textContent).not.toContain('Paired');
-    expect(row().textContent).not.toContain('Connected');
-    expect(notices()).toBe(1);
-    expect(page.textContent).toContain('The number of waiting walls is not known.');
-    expect(page.textContent).not.toContain('1 wall waiting to pair.');
+    assertNoticeOnly();
     expect(alerts()).toContain('Could not pair wall.');
     expect(alerts()).not.toContain('Refresh failed.');
 
     releaseHeld(listOf({ ...paired, name: 'Held Before' }, 9, oneWaiting));
     await flushAll();
     expect(state.wallsProps?.walls.map((wall) => wall.name)).toEqual(['Held Before']);
-    expect(badges()).toEqual(notKnown);
-    expect(notices()).toBe(1);
+    assertNoticeOnly();
 
     socket.handlers.onWalls?.([{ ...paired, name: 'Old Socket' }], {
       wallsOrder: { start: 900, n: 10 },
@@ -3369,7 +3398,7 @@ describe('App session isolation and full-load failure guards', () => {
     });
     await flushAll();
     expect(state.wallsProps?.walls.map((wall) => wall.name)).toEqual(['Old Socket']);
-    expect(badges()).toEqual(notKnown);
+    assertNoticeOnly();
     expect(alerts()).toContain('Could not pair wall.');
 
     state.getWalls.mockImplementationOnce(async () => listOf(waitingWall, 11));
@@ -3382,19 +3411,13 @@ describe('App session isolation and full-load failure guards', () => {
     state.updateWall.mockImplementationOnce(() => Promise.reject(new apiErrorCtor(502, 'Bad gateway.')));
     refreshFails();
     await rename('First Try');
-    expect(badges()).toEqual(notKnown);
-    expect(notices()).toBe(1);
+    assertNoticeOnly();
     expect(alerts()).toContain('Bad gateway.');
     expect(alerts()).not.toContain('Refresh failed.');
 
-    state.updateWall.mockImplementationOnce(async () => ({
-      ok: true,
-      walls: [{ ...waitingWall, name: 'Second Try' }],
-      pairByNumber: true,
-      waiting: noWaiting,
-      wallsOrder: { start: 900, n: 12 },
-    }));
-    await rename('Second Try');
+    state.getWalls.mockImplementationOnce(async () => listOf({ ...waitingWall, name: 'Second Try' }, 12));
+    findButtonByText(page, 'Refresh').click();
+    await flushAll();
     expect(state.wallsProps?.walls.map((wall) => wall.name)).toEqual(['Second Try']);
     expect(badges()).toEqual([['waiting', 'Waiting for the wall']]);
     expect(notices()).toBe(0);
@@ -3402,7 +3425,7 @@ describe('App session isolation and full-load failure guards', () => {
     state.updateWall.mockImplementationOnce(() => Promise.reject(new TypeError('Failed to fetch')));
     refreshFails();
     await rename('Third Try');
-    expect(badges()).toEqual(notKnown);
+    assertNoticeOnly();
 
     socket.handlers.onWalls?.([waitingWall], {
       wallsOrder: { start: 900, n: 13 },
@@ -3410,7 +3433,7 @@ describe('App session isolation and full-load failure guards', () => {
       waiting: noWaiting,
     });
     await flushAll();
-    expect(badges()).toEqual(notKnown);
+    assertNoticeOnly();
 
     socket.handlers.onConnection?.('reconnecting');
     socket.handlers.onConnection?.('live');
@@ -3516,5 +3539,408 @@ describe('App session isolation and full-load failure guards', () => {
     expect(state.updateWall).toHaveBeenCalledTimes(1);
     expect(names()).toEqual(['Renamed Elsewhere']);
     expect(alerts()).toContain('Rename failed.');
+  });
+
+  it('sets the mark, shows the error, triggers one quiet read, and hides all wall badges, counts, and controls when any wall change returns an unreadable status 200', async () => {
+    if (!root || !container || !state.realApi) throw new Error('Test root not initialized');
+    const page = container;
+    state.realWallsView = true;
+    state.pairWall.mockImplementation(state.realApi.pairWall);
+    state.approveWall.mockImplementation(state.realApi.approveWall);
+    state.updateWall.mockImplementation(state.realApi.updateWall);
+    state.dismissWall.mockImplementation(state.realApi.dismissWall);
+    state.removeWall.mockImplementation(state.realApi.removeWall);
+
+    const firmware: FirmwareStatus = {
+      available: { version: '0.6.1', sha256: 'abc123', size: 200_000 },
+      error: null,
+    };
+    const approvedWall: WallInfo = {
+      ...makeWall('ab12cd', 'Office Wall'),
+      version: '0.6.0',
+      location: { latitude: 30.27, longitude: -97.74 },
+    };
+    const pendingWall: WallInfo = {
+      ...makeWall('ef34ab', 'FlightWall'),
+      name: null,
+      approved: false,
+      secured: false,
+      bound: false,
+      number: '483 291',
+    };
+    let n = 0;
+    const nextWallsPayload = (pairByNumber: boolean): WallsResponse => {
+      n += 1;
+      return {
+        walls: pairByNumber ? [approvedWall] : [pendingWall, approvedWall],
+        firmware,
+        pairByNumber,
+        waiting: pairByNumber ? { total: 1, numbered: 1 } : noWaiting,
+        wallsOrder: { start: 1200, n },
+      };
+    };
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      ...nextWallsPayload(true),
+    }));
+    state.getWalls.mockImplementation(async () => nextWallsPayload(true));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-unreadable-200',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+
+    const setInput = (el: FakeElement, next: string) => {
+      Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    };
+
+    const actions: readonly {
+      readonly name: string;
+      readonly pairByNumber: boolean;
+      readonly prepare?: () => Promise<void>;
+      readonly trigger: () => Promise<void>;
+    }[] = [
+      {
+        name: 'pair',
+        pairByNumber: true,
+        trigger: async () => {
+          const form = findElements(page, (el) => el.tagName === 'FORM')[0]!;
+          const inputs = findElements(form, (el) => el.tagName === 'INPUT');
+          setInput(inputs[0]!, '592 814');
+          setInput(inputs[1]!, 'New Wall');
+          await flushAll();
+          form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        },
+      },
+      {
+        name: 'pair again',
+        pairByNumber: true,
+        prepare: async () => {
+          const confirmPayload = nextWallsPayload(true);
+          vi.stubGlobal(
+            'fetch',
+            vi.fn(() =>
+              Promise.resolve(
+                new Response(
+                  JSON.stringify({
+                    ok: false,
+                    state: 'confirm',
+                    id: 'ab12cd',
+                    name: 'Office Wall',
+                    walls: confirmPayload.walls,
+                    pairByNumber: confirmPayload.pairByNumber,
+                    waiting: confirmPayload.waiting,
+                    wallsOrder: confirmPayload.wallsOrder,
+                  }),
+                  { status: 200, headers: { 'Content-Type': 'application/json' } },
+                ),
+              ),
+            ),
+          );
+          const form = findElements(page, (el) => el.tagName === 'FORM')[0]!;
+          const inputs = findElements(form, (el) => el.tagName === 'INPUT');
+          setInput(inputs[0]!, '592 814');
+          setInput(inputs[1]!, 'Office Wall');
+          await flushAll();
+          form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+          await flushAll();
+          expect(page.textContent).toContain('Office Wall already has an entry. Pair it again?');
+        },
+        trigger: async () => {
+          findButtonByText(page, 'Pair again').click();
+        },
+      },
+      {
+        name: 'approve',
+        pairByNumber: false,
+        trigger: async () => {
+          const row = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ef34ab')[0]!;
+          findButtonByText(row, 'Approve').click();
+        },
+      },
+      {
+        name: 'rename',
+        pairByNumber: false,
+        trigger: async () => {
+          const row = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')[0]!;
+          const input = findElements(row, (el) => el.tagName === 'INPUT')[0]!;
+          setInput(input, 'Hall Wall');
+          await flushAll();
+          findButtonByText(row, 'Rename').click();
+        },
+      },
+      {
+        name: 'save location',
+        pairByNumber: false,
+        trigger: async () => {
+          const row = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')[0]!;
+          findButtonByText(row, 'Edit location').click();
+          await flushAll();
+          const locForm = findElements(
+            page,
+            (el) => el.tagName === 'FORM' && (el.getAttribute('class') ?? '').includes('wall-location-form'),
+          )[0]!;
+          locForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        },
+      },
+      {
+        name: 'offer firmware update',
+        pairByNumber: false,
+        trigger: async () => {
+          const row = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')[0]!;
+          findButtonByText(row, 'Update to 0.6.1').click();
+        },
+      },
+      {
+        name: 'dismiss',
+        pairByNumber: false,
+        trigger: async () => {
+          const row = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ef34ab')[0]!;
+          findButtonByText(row, 'Dismiss').click();
+        },
+      },
+      {
+        name: 'remove',
+        pairByNumber: false,
+        trigger: async () => {
+          const row = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')[0]!;
+          findButtonByText(row, 'Remove').click();
+        },
+      },
+    ];
+
+    const bodies: readonly { readonly kind: string; readonly makeResponse: () => Response }[] = [
+      {
+        kind: 'empty',
+        makeResponse: () => new Response('', { status: 200 }),
+      },
+      {
+        kind: 'not JSON',
+        makeResponse: () =>
+          new Response('not json', { status: 200, headers: { 'Content-Type': 'text/plain' } }),
+      },
+      {
+        kind: 'walls with null entry',
+        makeResponse: () =>
+          new Response(
+            JSON.stringify({
+              ok: true,
+              state: 'sent',
+              id: 'ab12cd',
+              walls: [null],
+              pairByNumber: true,
+              waiting: noWaiting,
+              wallsOrder: { start: 9999, n: 1 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+      },
+    ];
+
+    try {
+      for (const action of actions) {
+        for (const body of bodies) {
+          state.getWalls.mockImplementationOnce(async () => nextWallsPayload(action.pairByNumber));
+          findButtonByText(page, 'Refresh').click();
+          await flushAll();
+          expect(state.wallsProps?.unsure).toBe(false);
+
+          if (action.prepare) {
+            await action.prepare();
+          }
+
+          const fetchMock = vi.fn(() => Promise.resolve(body.makeResponse()));
+          vi.stubGlobal('fetch', fetchMock);
+          const readsBefore = state.getWalls.mock.calls.length;
+          state.getWalls.mockImplementationOnce(() =>
+            Promise.reject(new apiErrorCtor(503, 'Quiet recovery failed.')),
+          );
+
+          await action.trigger();
+          await flushAll();
+
+          expect(fetchMock, `${action.name} (${body.kind}) fetch`).toHaveBeenCalledTimes(1);
+          expect(state.getWalls, `${action.name} (${body.kind}) quiet read`).toHaveBeenCalledTimes(
+            readsBefore + 1,
+          );
+          expect(state.wallsProps?.unsure, `${action.name} (${body.kind}) mark`).toBe(true);
+
+          const alerts = findAlerts(page).map((el) => el.textContent);
+          expect(alerts, `${action.name} (${body.kind}) alert`).toHaveLength(1);
+          expect(alerts[0]).toContain("The server's answer could not be read.");
+
+          const view = findElements(page, (el) => el.getAttribute('class') === 'view-wrap')[0]!;
+          expect(
+            findElements(view, (el) => el.getAttribute('data-walls-unsure') === 'true'),
+            `${action.name} (${body.kind}) notice`,
+          ).toHaveLength(1);
+          expect(findElements(view, (el) => el.getAttribute('data-wall-id') !== null)).toHaveLength(0);
+          expect(findElements(view, (el) => (el.getAttribute('class') ?? '').includes('badge'))).toHaveLength(
+            0,
+          );
+          expect(findElements(view, (el) => el.tagName === 'SECTION')).toHaveLength(0);
+          expect(findElements(view, (el) => el.tagName === 'FORM')).toHaveLength(0);
+          expect(findElements(view, (el) => el.tagName === 'INPUT')).toHaveLength(0);
+          expect(findElements(view, (el) => el.tagName === 'BUTTON').map((b) => b.textContent)).toEqual([
+            'Refresh',
+          ]);
+          expect(
+            findElements(page, (el) => (el.getAttribute('class') ?? '').includes('nav-badge')),
+          ).toHaveLength(0);
+        }
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('hides the navigation count on both layouts and wall-derived Settings values while the mark is set, and restores them with a newer requested list', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const page = container;
+    state.realWallsView = true;
+    const firmware: FirmwareStatus = { available: null, error: null };
+    const pinnedWall: WallInfo = {
+      ...makeWall('ab12cd', 'Office Wall'),
+      location: { latitude: 30.27, longitude: -97.74 },
+    };
+    const pendingWall: WallInfo = {
+      ...makeWall('ef34ab', 'FlightWall'),
+      name: null,
+      approved: false,
+      secured: false,
+      bound: false,
+      number: '483 291',
+    };
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [pinnedWall],
+      pairByNumber: true,
+      waiting: { total: 2, numbered: 2 },
+      wallsOrder: { start: 1400, n: 1 },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [pinnedWall],
+      firmware,
+      pairByNumber: true,
+      waiting: { total: 2, numbered: 2 },
+      wallsOrder: { start: 1400, n: 2 },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-nav-counts',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+
+    const desktopBadges = () => {
+      const rail = findElements(page, (el) => el.getAttribute('aria-label') === 'Main navigation')[0]!;
+      return findElements(rail, (el) => el.getAttribute('class') === 'nav-badge').map((el) => el.textContent);
+    };
+    const mobileBadges = () => {
+      const bottom = findElements(page, (el) => el.getAttribute('aria-label') === 'Mobile navigation')[0]!;
+      return findElements(bottom, (el) => el.getAttribute('class') === 'nav-badge').map(
+        (el) => el.textContent,
+      );
+    };
+
+    expect(desktopBadges()).toEqual(['2']);
+    expect(mobileBadges()).toEqual(['2']);
+
+    findButtonByText(page, 'Settings').click();
+    await flushAll();
+    expect(page.textContent).toContain('Office Wall (ab12cd)');
+    expect(page.textContent).toContain('Office Wall supplies the show’s coordinates.');
+
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+    expect(desktopBadges()).toEqual(['2']);
+    expect(mobileBadges()).toEqual(['2']);
+
+    let releaseHeldRead!: (res: WallsResponse) => void;
+    state.getWalls.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseHeldRead = resolve;
+        }),
+    );
+    findButtonByText(page, 'Refresh').click();
+    await flushMicrotasks();
+
+    state.removeWall.mockImplementationOnce(() => Promise.reject(new TypeError('Failed to fetch')));
+    state.getWalls.mockImplementationOnce(() => Promise.reject(new apiErrorCtor(503, 'Quiet read failed.')));
+    const row = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')[0]!;
+    findButtonByText(row, 'Remove').click();
+    await flushAll();
+
+    expect(state.wallsProps?.unsure).toBe(true);
+    expect(desktopBadges()).toEqual([]);
+    expect(mobileBadges()).toEqual([]);
+
+    releaseHeldRead({
+      walls: [pinnedWall, pendingWall],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 1400, n: 3 },
+    });
+    await flushAll();
+    expect(state.wallsProps?.unsure).toBe(true);
+    expect(desktopBadges()).toEqual([]);
+    expect(mobileBadges()).toEqual([]);
+
+    state.sockets.at(-1)?.handlers.onWalls?.([pinnedWall, pendingWall], {
+      wallsOrder: { start: 1400, n: 4 },
+      pairByNumber: false,
+      waiting: noWaiting,
+    });
+    await flushAll();
+    expect(state.wallsProps?.unsure).toBe(true);
+    expect(desktopBadges()).toEqual([]);
+    expect(mobileBadges()).toEqual([]);
+
+    findButtonByText(page, 'Settings').click();
+    await flushAll();
+    expect(page.textContent).not.toContain('Office Wall (ab12cd)');
+    expect(page.textContent).not.toContain('Selected wall has no saved location');
+    expect(page.textContent).not.toContain('supplies the show’s coordinates.');
+    expect(findElements(page, (el) => el.getAttribute('id') === 'show-location-source')).toHaveLength(0);
+    expect(desktopBadges()).toEqual([]);
+    expect(mobileBadges()).toEqual([]);
+
+    state.getWalls.mockImplementationOnce(async () => ({
+      walls: [pinnedWall, pendingWall],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 1400, n: 5 },
+    }));
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+
+    expect(state.wallsProps?.unsure).toBe(false);
+    expect(desktopBadges()).toEqual(['1']);
+    expect(mobileBadges()).toEqual(['1']);
+
+    findButtonByText(page, 'Settings').click();
+    await flushAll();
+    expect(page.textContent).toContain('Office Wall (ab12cd)');
+    expect(page.textContent).toContain('Office Wall supplies the show’s coordinates.');
   });
 });
