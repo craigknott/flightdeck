@@ -196,6 +196,25 @@ describe('the host command line', () => {
     const badFlag = invoke(['--unknown-flag']);
     expect(badFlag.code).toBe(1);
     expect(badFlag.output.length).toBeGreaterThan(0);
+
+    const ambiguousFlag = invoke(['start', '--domain', '--listen', '8770']);
+    expect(ambiguousFlag.code).toBe(1);
+    expect(ambiguousFlag.output.endsWith('\n')).toBe(true);
+    expect(ambiguousFlag.output.slice(0, -1).split(/[\r\n]/)).toHaveLength(1);
+    expect(ambiguousFlag.output).toContain("Option '--domain' argument is ambiguous.");
+
+    const newlineDomain = invoke(['start', '--domain', 'alpha\nbeta\r\ngamma']);
+    expect(newlineDomain).toEqual({
+      code: 1,
+      output: 'Invalid host domain "alpha beta gamma".\n',
+    });
+
+    const longDomain = `UPPER-${'a'.repeat(1_200)}.example.test`;
+    const longValidation = invoke(['start', '--domain', longDomain]);
+    expect(longValidation).toEqual({
+      code: 1,
+      output: `Invalid host domain "${longDomain}".\n`,
+    });
   });
 
   it('validates flightdeck-host start options, refuses loose secret file modes without printing secrets, and runs and stops cleanly on SIGTERM', async () => {
@@ -1935,6 +1954,13 @@ describe('the host command line', () => {
     ]);
     expect(mainRejects.fakeProc.exitCode).toBe(1);
     expect(mainRejects.exitedCodes).toEqual([1]);
+
+    const multilineDiagnostic = makeHarness();
+    await multilineDiagnostic.exit.run(async () => {
+      multilineDiagnostic.exit.writeDiagnostic('first line\nsecond line\r\nthird line\n');
+      return { code: 1, forceExit: false };
+    });
+    expect(multilineDiagnostic.stderr.written).toEqual(['first line second line third line\n']);
   });
 
   it('rule D3 stand-in: watchdog locks status 1 and sweeps immediately, drains its tracked stderr line up to flushTimeoutMs, and prevents main completion from overriding status 1', async () => {

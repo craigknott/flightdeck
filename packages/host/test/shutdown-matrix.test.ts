@@ -1583,6 +1583,51 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
       };
     },
   },
+  {
+    id: 'r6-finding-4a-ambiguous-parseargs-single-line',
+    seedHome: false,
+    expectHomeHealthyBeforeTrigger: false,
+    expectFrontDoorBound: false,
+    cliArgs: () => ['start', '--domain', '--listen', '8770'],
+    waitEvent: 'self-exit',
+    signal: null,
+    expectedStatus: 1,
+    expectedStderr:
+      "Option '--domain' argument is ambiguous. Did you forget to specify the option argument for '--domain'? To specify an option argument starting with a dash use '--domain=-XYZ'.\n",
+    minElapsedMs: 0,
+    maxElapsedMs: 10_000,
+  },
+  {
+    id: 'r6-finding-4b-embedded-newline-domain-single-line',
+    seedHome: false,
+    expectHomeHealthyBeforeTrigger: false,
+    expectFrontDoorBound: false,
+    cliArgs: ({ dataDir, listenPort, portFirst, secretFile }) => [
+      'start',
+      '--data',
+      dataDir,
+      '--domain',
+      'alpha\nbeta\r\ngamma',
+      '--listen',
+      String(listenPort),
+      '--port-first',
+      String(portFirst),
+      '--port-count',
+      '2',
+      '--oidc-issuer',
+      'https://accounts.example.test',
+      '--oidc-client-id',
+      'client-1',
+      '--oidc-client-secret-file',
+      secretFile,
+    ],
+    waitEvent: 'self-exit',
+    signal: null,
+    expectedStatus: 1,
+    expectedStderr: 'Invalid host domain "alpha beta gamma".\n',
+    minElapsedMs: 0,
+    maxElapsedMs: 10_000,
+  },
 ];
 
 async function runMatrixRow(row: MatrixRow): Promise<void> {
@@ -1868,7 +1913,7 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
   const expectedErrText =
     typeof row.expectedStderr === 'function' ? row.expectedStderr(listenPort) : row.expectedStderr;
   const expectedDiagnosticCount = expectedErrText === '' ? 0 : 1;
-  const actualDiagnosticLines = stderr === '' ? [] : stderr.replace(/\n$/, '').split('\n');
+  const actualDiagnosticLines = stderr === '' ? [] : stderr.replace(/\r?\n$/, '').split(/\r\n|\r|\n/);
 
   expect(exitOutcome).toEqual({ code: row.expectedStatus, signal: null });
   if (row.closedReader === 'stderr') {

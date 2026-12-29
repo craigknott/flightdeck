@@ -85,6 +85,30 @@ function hasControlChars(value: string): boolean {
   return false;
 }
 
+function formatSingleLineDiagnostic(raw: string): string {
+  const withoutOuterBreaks = raw.replace(/^[\r\n]+|[\r\n]+$/g, '');
+  return `${withoutOuterBreaks.replace(/[\r\n]+/g, ' ')}\n`;
+}
+
+function formatCommandErrorLine(cause: unknown): string {
+  try {
+    if (cause instanceof Error) {
+      const rawMessage: unknown = cause.message;
+      if (typeof rawMessage === 'string' && rawMessage.length > 0) {
+        return formatSingleLineDiagnostic(rawMessage);
+      }
+      const rawName: unknown = cause.name;
+      if (typeof rawName === 'string' && rawName.length > 0) {
+        return formatSingleLineDiagnostic(rawName);
+      }
+      return 'unknown error\n';
+    }
+    return formatSingleLineDiagnostic(String(cause));
+  } catch {
+    return 'unknown error\n';
+  }
+}
+
 function resolveDataDir(flag: string | undefined, env: Record<string, string | undefined>): string {
   if (flag !== undefined) {
     if (flag.trim().length === 0) throw new Error('Data folder cannot be empty.');
@@ -315,7 +339,7 @@ function prepareOrRunSync(
       },
     }));
   } catch (cause) {
-    writeErr(`${cause instanceof Error ? cause.message : String(cause)}\n`);
+    writeErr(formatCommandErrorLine(cause));
     return { kind: 'done', code: 1 };
   }
 
@@ -335,13 +359,13 @@ function prepareOrRunSync(
       const startOptions = parseStartOptions(values, positionals, io.env);
       return { kind: 'start', options: startOptions };
     } catch (cause) {
-      writeErr(`${cause instanceof Error ? cause.message : String(cause)}\n`);
+      writeErr(formatCommandErrorLine(cause));
       return { kind: 'done', code: 1 };
     }
   }
 
   if (command !== 'invite' && command !== 'uninvite' && command !== 'invitations' && command !== 'homes') {
-    writeErr(`Unknown command "${command}". Run with --help for usage.\n`);
+    writeErr(formatSingleLineDiagnostic(`Unknown command "${command}". Run with --help for usage.`));
     return { kind: 'done', code: 1 };
   }
 
@@ -365,7 +389,7 @@ function prepareOrRunSync(
     dataDir = resolveDataDir(values.data, io.env);
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   } catch (cause) {
-    writeErr(`${cause instanceof Error ? cause.message : String(cause)}\n`);
+    writeErr(formatCommandErrorLine(cause));
     return { kind: 'done', code: 1 };
   }
 
@@ -373,7 +397,7 @@ function prepareOrRunSync(
   try {
     directory = openDirectory(join(dataDir, 'directory.sqlite'));
   } catch (cause) {
-    writeErr(`${cause instanceof Error ? cause.message : String(cause)}\n`);
+    writeErr(formatCommandErrorLine(cause));
     return { kind: 'done', code: 1 };
   }
 
@@ -418,7 +442,7 @@ function prepareOrRunSync(
     }
     return { kind: 'done', code: 0 };
   } catch (cause) {
-    writeErr(`${cause instanceof Error ? cause.message : String(cause)}\n`);
+    writeErr(formatCommandErrorLine(cause));
     return { kind: 'done', code: 1 };
   } finally {
     directory.close();
@@ -557,8 +581,7 @@ async function runMainOutcome(
         writeErr(cleanStopFailureLine);
         return { code: 1, forceExit: Boolean(hooks?.isFatalActive()) || hasHostCleanupFailed(cause) };
       }
-      const line = `${cause instanceof Error ? cause.message : String(cause)}\n`;
-      writeErr(line);
+      writeErr(formatCommandErrorLine(cause));
       return { code: 1, forceExit: Boolean(hooks?.isFatalActive()) || hasHostCleanupFailed(cause) };
     }
 
@@ -975,7 +998,7 @@ export function createExit(deps?: ExitDeps): ExitController {
     },
     writeDiagnostic: (text) => {
       if (claimDiagnostic()) {
-        stderrTracker.write(text);
+        stderrTracker.write(text === usage ? usage : formatSingleLineDiagnostic(text));
       }
     },
     isFatalActive: () => fatalActive,
