@@ -241,7 +241,7 @@ export class Vault {
         replaced = true;
       });
     } catch (cause) {
-      if (!replaced && this.disk.read(this.files.secrets) !== text) throw cause;
+      if (!(mustLast && replaced) && this.disk.read(this.files.secrets) !== text) throw cause;
       unsynced = cause;
     }
     this.secretsText = text;
