@@ -1530,6 +1530,19 @@ test('wall approval without live socket: keeps both walls approved when first ap
     await expect(rowA.getByRole('button', { name: 'Dismiss' })).toBeDisabled();
     await expect(rowB.getByRole('button', { name: 'Approve' })).toBeEnabled();
 
+    await nav.getByRole('button', { name: 'Live' }).click();
+    await expect(page.getByRole('heading', { name: 'Live console' })).toBeVisible();
+    const returnWallsDone = page.waitForResponse(
+      (res) => res.url().endsWith('/api/walls') && res.request().method() === 'GET',
+    );
+    await nav.getByRole('button', { name: 'Walls' }).click();
+    await (await returnWallsDone).finished();
+    await expect(page.getByRole('heading', { name: 'Walls', exact: true })).toBeVisible();
+    await expect(page.getByLabel('Wall name for dd33ee')).toBeDisabled();
+    await expect(rowA.getByRole('button', { name: 'Approve' })).toBeDisabled();
+    await expect(rowA.getByRole('button', { name: 'Dismiss' })).toBeDisabled();
+    await expect(rowB.getByRole('button', { name: 'Approve' })).toBeEnabled();
+
     let statusB = 0;
     let markBLost: () => void = () => undefined;
     const lostB = new Promise<void>((resolve) => {

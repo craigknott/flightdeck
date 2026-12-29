@@ -127,6 +127,8 @@ export function App() {
   const errorSeqRef = useRef(0);
   const wallsOrderRef = useRef<WallsOrderState>(emptyWallsOrderState());
   const [wallsUnsure, setWallsUnsure] = useState(false);
+  const [busyWallCounts, setBusyWallCounts] = useState<Readonly<Record<string, number>>>({});
+  const [pairBusyCount, setPairBusyCount] = useState(0);
   const unsureMarkRef = useRef(0);
   const liveAskedRef = useRef<WallsRequestMark>({ mark: 0, order: null });
   const firmwareGuardRef = useRef(createStaleGuard());
@@ -228,6 +230,8 @@ export function App() {
     wallsOrderRef.current = emptyWallsOrderState();
     liveAskedRef.current = { mark: unsureMarkRef.current, order: null };
     setWallsUnsure(false);
+    setBusyWallCounts({});
+    setPairBusyCount(0);
     firmwareGuardRef.current = recordGuardedWrite(firmwareGuardRef.current);
     mediaGuardRef.current = recordGuardedWrite(mediaGuardRef.current);
     setEngineState(null);
@@ -550,6 +554,46 @@ export function App() {
     (): WallsRequestMark => ({ mark: unsureMarkRef.current, order: wallsOrderRef.current }),
     [],
   );
+
+  const beginWallBusy = useCallback(
+    (id: string): (() => void) => {
+      if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) {
+        return () => undefined;
+      }
+      const startedAuthSession = authSessionRef.current;
+      let finished = false;
+      setBusyWallCounts((prev) => ({ ...prev, [id]: (prev[id] ?? 0) + 1 }));
+      return () => {
+        if (finished) return;
+        finished = true;
+        if (authSessionRef.current !== startedAuthSession) return;
+        setBusyWallCounts((prev) => {
+          const remaining = (prev[id] ?? 0) - 1;
+          if (remaining > 0) return { ...prev, [id]: remaining };
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      };
+    },
+    [sessionToken],
+  );
+
+  const beginPairBusy = useCallback((): (() => void) => {
+    if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) {
+      return () => undefined;
+    }
+    const startedAuthSession = authSessionRef.current;
+    let finished = false;
+    setPairBusyCount((prev) => prev + 1);
+    return () => {
+      if (finished) return;
+      finished = true;
+      if (authSessionRef.current !== startedAuthSession) return;
+      setPairBusyCount((prev) => (prev > 1 ? prev - 1 : 0));
+    };
+  }, [sessionToken]);
 
   const checkAuth = useCallback(async () => {
     await authCheckRunnerRef.current?.run();
@@ -985,11 +1029,18 @@ export function App() {
             )}
             {tab === 'walls' && (
               <WallsView
+                key={sessionToken}
                 walls={walls}
                 firmware={firmware}
                 pairByNumber={pairByNumber}
                 waiting={waitingWalls}
                 unsure={wallsUnsure}
+                busy={{
+                  walls: busyWallCounts,
+                  pair: pairBusyCount > 0,
+                  beginWall: beginWallBusy,
+                  beginPair: beginPairBusy,
+                }}
                 sharedPlace={settings.place}
                 wallsMark={readWallsMark}
                 onWallsChanged={handleWallsChanged}

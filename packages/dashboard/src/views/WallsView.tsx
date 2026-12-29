@@ -64,12 +64,20 @@ function linkLabel(wall: WallInfo): { readonly text: string; readonly tone: stri
   };
 }
 
+export interface WallsBusyState {
+  readonly walls: Readonly<Record<string, number>>;
+  readonly pair: boolean;
+  readonly beginWall: (id: string) => () => void;
+  readonly beginPair: () => () => void;
+}
+
 export interface WallsViewProps {
   readonly walls: readonly WallInfo[];
   readonly firmware: FirmwareStatus;
   readonly pairByNumber: boolean;
   readonly waiting: WaitingWalls;
   readonly unsure: boolean;
+  readonly busy: WallsBusyState;
   readonly sharedPlace: LocationDraft;
   readonly wallsMark: () => WallsRequestMark;
   readonly onWallsChanged: (update: WallsUpdate, asked: WallsRequestMark) => void;
@@ -131,6 +139,7 @@ export function WallsView({
   pairByNumber,
   waiting,
   unsure,
+  busy,
   sharedPlace,
   wallsMark,
   onWallsChanged,
@@ -140,11 +149,9 @@ export function WallsView({
   onError,
 }: WallsViewProps) {
   const [nameDrafts, setNameDrafts] = useState<Record<string, string>>({});
-  const [busyCounts, setBusyCounts] = useState<Record<string, number>>({});
   const [locationId, setLocationId] = useState<string | null>(null);
   const [pairNumber, setPairNumber] = useState('');
   const [pairName, setPairName] = useState('');
-  const [pairBusy, setPairBusy] = useState(false);
   const [pairError, setPairError] = useState<string | null>(null);
   const [confirmPair, setConfirmPair] = useState<{
     readonly id: string;
@@ -152,6 +159,7 @@ export function WallsView({
     readonly number: string;
     readonly draftName: string;
   } | null>(null);
+  const pairBusy = busy.pair;
   const sharedCoordinates = coordinatesOf(sharedPlace);
 
   useEffect(() => {
@@ -239,7 +247,7 @@ export function WallsView({
   };
 
   const submitPair = async (number: string, name: string, again: boolean) => {
-    setPairBusy(true);
+    const endPairBusy = busy.beginPair();
     setPairError(null);
     const asked = wallsMark();
     try {
@@ -277,7 +285,7 @@ export function WallsView({
         onError('Could not pair wall.');
       }
     } finally {
-      setPairBusy(false);
+      endPairBusy();
     }
   };
 
@@ -303,26 +311,11 @@ export function WallsView({
     void submitPair(pairNumber, trimmedName, false);
   };
 
-  const isWallBusy = (id: string): boolean => (busyCounts[id] ?? 0) > 0;
-
-  const beginWallBusy = (id: string) => {
-    setBusyCounts((prev) => ({ ...prev, [id]: (prev[id] ?? 0) + 1 }));
-  };
-
-  const endWallBusy = (id: string) => {
-    setBusyCounts((prev) => {
-      const remaining = (prev[id] ?? 0) - 1;
-      if (remaining > 0) return { ...prev, [id]: remaining };
-      if (!(id in prev)) return prev;
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
-  };
+  const isWallBusy = (id: string): boolean => (busy.walls[id] ?? 0) > 0;
 
   const handleApprove = async (wall: WallInfo) => {
     const name = (nameDrafts[wall.id] ?? wall.name ?? 'FlightWall').trim() || 'FlightWall';
-    beginWallBusy(wall.id);
+    const endWallBusy = busy.beginWall(wall.id);
     const asked = wallsMark();
     try {
       const res = await approveWall(wall.id, name, wall.address);
@@ -330,14 +323,14 @@ export function WallsView({
     } catch (cause) {
       reportFailure(cause, 'Could not approve wall.', asked);
     } finally {
-      endWallBusy(wall.id);
+      endWallBusy();
     }
   };
 
   const handleRename = async (wall: WallInfo) => {
     const name = (nameDrafts[wall.id] ?? wall.name ?? '').trim();
     if (!name) return;
-    beginWallBusy(wall.id);
+    const endWallBusy = busy.beginWall(wall.id);
     const asked = wallsMark();
     try {
       const res = await updateWall(wall.id, { name });
@@ -345,12 +338,12 @@ export function WallsView({
     } catch (cause) {
       reportFailure(cause, 'Could not rename wall.', asked);
     } finally {
-      endWallBusy(wall.id);
+      endWallBusy();
     }
   };
 
   const handleSaveLocation = async (id: string, location: Coordinates | null) => {
-    beginWallBusy(id);
+    const endWallBusy = busy.beginWall(id);
     const asked = wallsMark();
     try {
       const res = await updateWall(id, { location });
@@ -359,12 +352,12 @@ export function WallsView({
     } catch (cause) {
       reportFailure(cause, 'Could not save wall location.', asked);
     } finally {
-      endWallBusy(id);
+      endWallBusy();
     }
   };
 
   const handleOfferUpdate = async (wall: WallInfo, version: string | null) => {
-    beginWallBusy(wall.id);
+    const endWallBusy = busy.beginWall(wall.id);
     const asked = wallsMark();
     try {
       const res = await updateWall(wall.id, { update: version });
@@ -372,12 +365,12 @@ export function WallsView({
     } catch (cause) {
       reportFailure(cause, 'Could not schedule update.', asked);
     } finally {
-      endWallBusy(wall.id);
+      endWallBusy();
     }
   };
 
   const handleDismiss = async (wall: WallInfo) => {
-    beginWallBusy(wall.id);
+    const endWallBusy = busy.beginWall(wall.id);
     const asked = wallsMark();
     try {
       const res = await dismissWall(wall.id);
@@ -385,12 +378,12 @@ export function WallsView({
     } catch (cause) {
       reportFailure(cause, 'Could not dismiss wall.', asked);
     } finally {
-      endWallBusy(wall.id);
+      endWallBusy();
     }
   };
 
   const handleRemove = async (wall: WallInfo) => {
-    beginWallBusy(wall.id);
+    const endWallBusy = busy.beginWall(wall.id);
     const asked = wallsMark();
     try {
       const res = await removeWall(wall.id);
@@ -398,7 +391,7 @@ export function WallsView({
     } catch (cause) {
       reportFailure(cause, 'Could not remove wall.', asked);
     } finally {
-      endWallBusy(wall.id);
+      endWallBusy();
     }
   };
 

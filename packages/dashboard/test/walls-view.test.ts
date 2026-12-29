@@ -42,6 +42,12 @@ function makeWall(changes: Partial<WallInfo> = {}): WallInfo {
 
 const sharedPlace = { latitude: null, longitude: null };
 const firmware = { available: null, error: null };
+const idleBusy = {
+  walls: {},
+  pair: false,
+  beginWall: () => () => undefined,
+  beginPair: () => () => undefined,
+};
 
 describe('WallsView', () => {
   it('shows waiting counts, unnumbered notice, and waiting/stalled/paired states in pairByNumber mode', () => {
@@ -57,6 +63,7 @@ describe('WallsView', () => {
         waiting: { total: 3, numbered: 1 },
         unsure: false,
         sharedPlace,
+        busy: idleBusy,
         wallsMark: () => ({ mark: 0, order: null }),
         onWallsChanged: vi.fn(),
         onOutcomeUnknown: vi.fn(),
@@ -85,6 +92,7 @@ describe('WallsView', () => {
         waiting: { total: 0, numbered: 0 },
         unsure: false,
         sharedPlace,
+        busy: idleBusy,
         wallsMark: () => ({ mark: 0, order: null }),
         onWallsChanged: vi.fn(),
         onOutcomeUnknown: vi.fn(),
@@ -112,6 +120,7 @@ describe('WallsView', () => {
         waiting: { total: 0, numbered: 0 },
         unsure: false,
         sharedPlace,
+        busy: idleBusy,
         wallsMark: () => ({ mark: 0, order: null }),
         onWallsChanged: vi.fn(),
         onOutcomeUnknown: vi.fn(),
@@ -144,6 +153,7 @@ describe('WallsView', () => {
         waiting: { total: 0, numbered: 0 },
         unsure: false,
         sharedPlace,
+        busy: idleBusy,
         wallsMark: () => ({ mark: 0, order: null }),
         onWallsChanged: vi.fn(),
         onOutcomeUnknown: vi.fn(),
@@ -196,6 +206,7 @@ describe('WallsView', () => {
           waiting: { total: 3, numbered: 1 },
           unsure: true,
           sharedPlace,
+          busy: idleBusy,
           wallsMark: () => ({ mark: 0, order: null }),
           onWallsChanged: vi.fn(),
           onOutcomeUnknown: vi.fn(),
@@ -213,6 +224,7 @@ describe('WallsView', () => {
           waiting: { total: 0, numbered: 0 },
           unsure: true,
           sharedPlace,
+          busy: idleBusy,
           wallsMark: () => ({ mark: 0, order: null }),
           onWallsChanged: vi.fn(),
           onOutcomeUnknown: vi.fn(),

@@ -5446,4 +5446,267 @@ describe('App session isolation and full-load failure guards', () => {
     expect(state.wallsProps?.unsure).toBe(false);
     expect(page.textContent).toContain('Waiting for the wall');
   });
+
+  it('keeps running wall and pairing requests disabled across view switches and isolates busy counts across sessions', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const page = container;
+    state.realWallsView = true;
+
+    const firmware: FirmwareStatus = { available: null, error: null };
+    const pendingWall: WallInfo = {
+      ...makeWall('aa11bb', 'FlightWall'),
+      name: null,
+      approved: false,
+      secured: false,
+      bound: false,
+      number: '111 222',
+    };
+    const waitingWall: WallInfo = {
+      ...makeWall('ab12cd', 'Hall Wall'),
+      connected: false,
+      pairing: 'waiting',
+    };
+    let seq = 1;
+    const oneWaiting = { total: 1, numbered: 1 };
+
+    const setInput = (el: FakeElement, next: string) => {
+      Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    };
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [pendingWall],
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 4100, n: ++seq },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [pendingWall],
+      firmware,
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 4100, n: ++seq },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-busy-1',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+
+    let resolvePair1!: (res: PairWallResponse) => void;
+    state.pairWall.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePair1 = resolve;
+        }),
+    );
+
+    const pairNumberInput = () =>
+      findElements(page, (el) => el.getAttribute('placeholder') === '483 291')[0]!;
+    const pairNameInput = () =>
+      findElements(page, (el) => el.getAttribute('placeholder') === 'Office Wall')[0]!;
+    const submitPairForm = () => {
+      const form = findElements(
+        page,
+        (el) => el.tagName === 'FORM' && (el.getAttribute('class') ?? '').includes('pair-form'),
+      )[0]!;
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    };
+    setInput(pairNumberInput(), '592814');
+    setInput(pairNameInput(), 'Hall Wall');
+    await flushAll();
+    submitPairForm();
+    await flushAll();
+
+    expect(findButtonByText(page, 'Pairing…').disabled).toBe(true);
+
+    findButtonByText(page, 'Live').click();
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+
+    expect(findButtonByText(page, 'Pairing…').disabled).toBe(true);
+    expect(pairNumberInput().disabled).toBe(true);
+    expect(pairNameInput().disabled).toBe(true);
+
+    findButtonByText(page, 'Live').click();
+    await flushAll();
+    resolvePair1({
+      ok: true,
+      state: 'sent',
+      id: 'ab12cd',
+      walls: [waitingWall],
+      pairByNumber: true,
+      waiting: noWaiting,
+      wallsOrder: { start: 4100, n: ++seq },
+    });
+    await flushAll();
+
+    state.getWalls.mockImplementationOnce(async () => ({
+      walls: [pendingWall],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 4100, n: ++seq },
+    }));
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+
+    let rejectOldApprove!: (err: unknown) => void;
+    state.approveWall.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectOldApprove = reject;
+        }),
+    );
+    const oldRow = findElements(page, (el) => el.getAttribute('data-wall-id') === 'aa11bb')[0]!;
+    findButtonByText(oldRow, 'Approve').click();
+    await flushAll();
+    expect(findButtonByText(oldRow, 'Approve').disabled).toBe(true);
+
+    state.getWalls.mockImplementationOnce(async () => ({
+      walls: [pendingWall],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 4100, n: ++seq },
+    }));
+    findButtonByText(page, 'Live').click();
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+    const oldRowAfterReturn = findElements(page, (el) => el.getAttribute('data-wall-id') === 'aa11bb')[0]!;
+    expect(findButtonByText(oldRowAfterReturn, 'Approve').disabled).toBe(true);
+
+    const socket1 = state.sockets.at(-1)!;
+    socket1.handlers.onWalls?.([pendingWall], {
+      wallsOrder: { start: 4100, n: ++seq },
+      pairByNumber: true,
+      waiting: oneWaiting,
+    });
+    await flushAll();
+
+    let rejectOldPair!: (err: unknown) => void;
+    state.pairWall.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectOldPair = reject;
+        }),
+    );
+    setInput(pairNumberInput(), '654321');
+    setInput(pairNameInput(), 'Old Session Wall');
+    await flushAll();
+    submitPairForm();
+    await flushAll();
+    expect(findButtonByText(page, 'Pairing…').disabled).toBe(true);
+
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-busy-2',
+    });
+    state.getState.mockImplementationOnce(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [pendingWall],
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 4200, n: 1 },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [pendingWall],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 4200, n: ++seq },
+    }));
+    socket1.handlers.onRevoked?.();
+    await flushAll();
+
+    const newRow = findElements(page, (el) => el.getAttribute('data-wall-id') === 'aa11bb')[0]!;
+    expect(findButtonByText(newRow, 'Approve').disabled).toBe(false);
+
+    let resolveNewApprove!: (res: WallMutationResponse) => void;
+    state.approveWall.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveNewApprove = resolve;
+        }),
+    );
+    findButtonByText(newRow, 'Approve').click();
+    await flushAll();
+    expect(findButtonByText(newRow, 'Approve').disabled).toBe(true);
+
+    const socket2 = state.sockets.at(-1)!;
+    socket2.handlers.onWalls?.([pendingWall], {
+      wallsOrder: { start: 4200, n: ++seq },
+      pairByNumber: true,
+      waiting: oneWaiting,
+    });
+    await flushAll();
+
+    let resolveNewPair!: (res: PairWallResponse) => void;
+    state.pairWall.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveNewPair = resolve;
+        }),
+    );
+    setInput(pairNumberInput(), '123456');
+    setInput(pairNameInput(), 'New Session Wall');
+    await flushAll();
+    submitPairForm();
+    await flushAll();
+    expect(findButtonByText(page, 'Pairing…').disabled).toBe(true);
+
+    rejectOldApprove(new TypeError('Old session approve failed'));
+    rejectOldPair(new TypeError('Old session pair failed'));
+    await flushAll();
+
+    expect(findAlerts(page)).toHaveLength(0);
+    expect(state.wallsProps?.unsure).toBe(false);
+    expect(findButtonByText(page, 'Pairing…').disabled).toBe(true);
+
+    socket2.handlers.onWalls?.([pendingWall], {
+      wallsOrder: { start: 4200, n: ++seq },
+      pairByNumber: false,
+      waiting: noWaiting,
+    });
+    await flushAll();
+    const newRowStillBusy = findElements(page, (el) => el.getAttribute('data-wall-id') === 'aa11bb')[0]!;
+    expect(findButtonByText(newRowStillBusy, 'Approve').disabled).toBe(true);
+
+    resolveNewApprove({
+      ok: true,
+      walls: [{ ...pendingWall, approved: true, name: 'FlightWall', number: null }],
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 4200, n: ++seq },
+    });
+    resolveNewPair({
+      ok: true,
+      state: 'sent',
+      id: 'ab12cd',
+      walls: [{ ...pendingWall, approved: true, name: 'FlightWall', number: null }, waitingWall],
+      pairByNumber: true,
+      waiting: noWaiting,
+      wallsOrder: { start: 4200, n: ++seq },
+    });
+    await flushAll();
+
+    expect(findButtonByText(page, 'Pair wall').disabled).toBe(false);
+  });
 });
