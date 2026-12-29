@@ -9,7 +9,13 @@ export {
 } from './host.ts';
 export { openDirectory, type DirectoryOptions } from './directory.ts';
 export { drawName, isName } from './names.ts';
-export { homeCommand, type NodeLauncherOptions, nodeLauncher } from './launcher.ts';
+export {
+  defaultGraceMs,
+  defaultPostKillTimeoutMs,
+  homeCommand,
+  type NodeLauncherOptions,
+  nodeLauncher,
+} from './launcher.ts';
 export {
   createSupervisor,
   type HomeSupervisor,
@@ -25,8 +31,10 @@ export {
   type RouterOptions,
 } from './router.ts';
 export {
+  type CloseFrontDoorOptions,
   createFrontDoor,
   createFrontDoorServer,
+  defaultFrontDoorCloseTimeoutMs,
   type FrontDoor,
   type FrontDoorOptions,
   type FrontDoorServer,

@@ -1,4 +1,4 @@
-import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
+import { ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { type AddressInfo, connect as tcpConnect, createServer, Server as NetServer, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -2472,5 +2472,480 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     expect(routerOpenConnections(routerOne)).toBe(1);
     releaseOutbound?.();
     await vi.waitFor(() => expect(routerOpenConnections(routerOne)).toBe(0), { timeout: 5_000 });
+  });
+
+  it('bounds host.close() and closes the directory when a front-door socket _destroy is held, frontDoor.stop() is held, or a child close event is withheld after SIGKILL, in unit and CLI runs', async () => {
+    const root = makeTempDir();
+
+    const rangeDoorSock = await reserveFreePortRange(4);
+    const doorSockEvents: string[] = [];
+    let doorSockDir: ReturnType<typeof openDirectory> | undefined;
+    let releaseDoorSocket: (() => void) | undefined;
+    let markDoorSockAccepted!: () => void;
+    const doorSockAccepted = new Promise<void>((resolve) => {
+      markDoorSockAccepted = resolve;
+    });
+
+    seamHooks.onDirectory = (dir) => {
+      doorSockDir = dir;
+      const origClose = dir.close.bind(dir);
+      return {
+        ...dir,
+        close: () => {
+          doorSockEvents.push('directoryClose');
+          origClose();
+        },
+      };
+    };
+    seamHooks.onSupervisor = (sup) => ({
+      ...sup,
+      close: async () => {
+        doorSockEvents.push('supervisorClose');
+        await sup.close();
+      },
+    });
+    seamHooks.onFrontDoor = (door) => ({
+      ...door,
+      stop: async (...args) => {
+        doorSockEvents.push('frontDoorStop');
+        await door.stop(...args);
+      },
+    });
+    seamHooks.onFrontDoorServer = (srv) => {
+      srv.server.on('connection', (sock: Socket) => {
+        const origDestroy = sock._destroy.bind(sock);
+        sock._destroy = (err, cb) => {
+          releaseDoorSocket = () => origDestroy(err, cb);
+        };
+        markDoorSockAccepted();
+      });
+      return {
+        ...srv,
+        close: async (...args) => {
+          doorSockEvents.push('frontDoorServerClose');
+          await srv.close(...args);
+        },
+      };
+    };
+
+    const hostDoorSock = await startHost({
+      dataDir: join(root, 'held-door-sock'),
+      domain: 'example.test',
+      ports: rangeDoorSock,
+      closeTimeoutMs: 50,
+      oidc: {
+        issuer: 'https://accounts.example.test',
+        clientId: 'client-1',
+        clientSecret: 'secret-1',
+      },
+    });
+    const doorClient = tcpConnect({ port: hostDoorSock.frontDoorPort!, host: '127.0.0.1' });
+    doorClient.on('error', () => undefined);
+    onTestFinished(async () => {
+      doorClient.destroy();
+      releaseDoorSocket?.();
+      await hostDoorSock.close().catch(() => undefined);
+    });
+    await doorSockAccepted;
+
+    let doorSockErr: unknown;
+    const doorSockOutcome = await Promise.race([
+      hostDoorSock.close().then(
+        () => 'resolved' as const,
+        (cause: unknown) => {
+          doorSockErr = cause;
+          return 'rejected' as const;
+        },
+      ),
+      new Promise<'hung'>((resolveHung) => {
+        const timer = setTimeout(() => resolveHung('hung'), 500);
+        timer.unref?.();
+      }),
+    ]);
+
+    expect(doorSockOutcome).toBe('rejected');
+    expect(doorSockEvents).toContain('supervisorClose');
+    expect(doorSockEvents).toContain('frontDoorStop');
+    expect(doorSockEvents).toContain('frontDoorServerClose');
+    expect(doorSockEvents).toContain('directoryClose');
+    expect(doorSockEvents.at(-1)).toBe('directoryClose');
+    expect(() => doorSockDir?.homes()).toThrow();
+    expect(doorSockErr).toBeInstanceOf(AggregateError);
+    const doorSockMsgs = (doorSockErr as AggregateError).errors.map((err: unknown) =>
+      err instanceof Error ? err.message : String(err),
+    );
+    expect(doorSockMsgs.some((msg) => /front door listener close.*timed out/i.test(msg))).toBe(true);
+    doorClient.destroy();
+    releaseDoorSocket?.();
+    delete seamHooks.onDirectory;
+    delete seamHooks.onSupervisor;
+    delete seamHooks.onFrontDoor;
+    delete seamHooks.onFrontDoorServer;
+
+    const rangeDoorStop = await reserveFreePortRange(4);
+    const doorStopEvents: string[] = [];
+    let doorStopDir: ReturnType<typeof openDirectory> | undefined;
+    let releaseDoorStop!: () => void;
+    const doorStopGate = new Promise<void>((resolve) => {
+      releaseDoorStop = resolve;
+    });
+
+    seamHooks.onDirectory = (dir) => {
+      doorStopDir = dir;
+      const origClose = dir.close.bind(dir);
+      return {
+        ...dir,
+        close: () => {
+          doorStopEvents.push('directoryClose');
+          origClose();
+        },
+      };
+    };
+    seamHooks.onSupervisor = (sup) => ({
+      ...sup,
+      close: async () => {
+        doorStopEvents.push('supervisorClose');
+        await sup.close();
+      },
+    });
+    seamHooks.onFrontDoorServer = (srv) => ({
+      ...srv,
+      close: async (...args) => {
+        doorStopEvents.push('frontDoorServerClose');
+        await srv.close(...args);
+      },
+    });
+    seamHooks.onFrontDoor = (door) => ({
+      ...door,
+      stop: async (...args) => {
+        doorStopEvents.push('frontDoorStop');
+        await door.stop(...args);
+        await doorStopGate;
+      },
+    });
+
+    const hostDoorStop = await startHost({
+      dataDir: join(root, 'held-door-stop'),
+      domain: 'example.test',
+      ports: rangeDoorStop,
+      closeTimeoutMs: 50,
+      oidc: {
+        issuer: 'https://accounts.example.test',
+        clientId: 'client-1',
+        clientSecret: 'secret-1',
+      },
+    });
+    onTestFinished(async () => {
+      releaseDoorStop();
+      await hostDoorStop.close().catch(() => undefined);
+    });
+
+    let doorStopErr: unknown;
+    const doorStopOutcome = await Promise.race([
+      hostDoorStop.close().then(
+        () => 'resolved' as const,
+        (cause: unknown) => {
+          doorStopErr = cause;
+          return 'rejected' as const;
+        },
+      ),
+      new Promise<'hung'>((resolveHung) => {
+        const timer = setTimeout(() => resolveHung('hung'), 500);
+        timer.unref?.();
+      }),
+    ]);
+
+    expect(doorStopOutcome).toBe('rejected');
+    expect(doorStopEvents).toContain('supervisorClose');
+    expect(doorStopEvents).toContain('frontDoorStop');
+    expect(doorStopEvents).toContain('frontDoorServerClose');
+    expect(doorStopEvents).toContain('directoryClose');
+    expect(doorStopEvents.at(-1)).toBe('directoryClose');
+    expect(() => doorStopDir?.homes()).toThrow();
+    await expectPortRefused(hostDoorStop.port);
+    await expectPortRefused(hostDoorStop.frontDoorPort!);
+    expect(doorStopErr).toBeInstanceOf(AggregateError);
+    const doorStopMsgs = (doorStopErr as AggregateError).errors.map((err: unknown) =>
+      err instanceof Error ? err.message : String(err),
+    );
+    expect(doorStopMsgs.some((msg) => /front door stop.*timed out/i.test(msg))).toBe(true);
+    releaseDoorStop();
+    delete seamHooks.onDirectory;
+    delete seamHooks.onSupervisor;
+    delete seamHooks.onFrontDoor;
+    delete seamHooks.onFrontDoorServer;
+
+    const childDataDir = join(root, 'withheld-child-close');
+    mkdirSync(childDataDir, { recursive: true, mode: 0o700 });
+    const homeOne = 'k7m2q9xw4d';
+    const homeTwo = 'm3p8t4vz6n';
+    const homeNames = [homeOne, homeTwo];
+    let drawIdx = 0;
+    const seedChildDir = openDirectory(join(childDataDir, 'directory.sqlite'), {
+      draw: () => homeNames[drawIdx++]!,
+    });
+    try {
+      seedChildDir.invite('one@example.test', 1_000);
+      seedChildDir.invite('two@example.test', 1_100);
+      seedChildDir.admit(
+        { issuer: 'https://accounts.example.test', subject: 'sub-c1', email: 'one@example.test' },
+        1_000,
+      );
+      seedChildDir.admit(
+        { issuer: 'https://accounts.example.test', subject: 'sub-c2', email: 'two@example.test' },
+        1_100,
+      );
+    } finally {
+      seedChildDir.close();
+    }
+
+    const childEvents: string[] = [];
+    let childDirRef: ReturnType<typeof openDirectory> | undefined;
+    seamHooks.onDirectory = (dir) => {
+      childDirRef = dir;
+      const origClose = dir.close.bind(dir);
+      return {
+        ...dir,
+        close: () => {
+          childEvents.push('directoryClose');
+          origClose();
+        },
+      };
+    };
+    seamHooks.onFrontDoor = (door) => ({
+      ...door,
+      stop: async (...args) => {
+        childEvents.push('frontDoorStop');
+        await door.stop(...args);
+      },
+    });
+    seamHooks.onFrontDoorServer = (srv) => ({
+      ...srv,
+      close: async (...args) => {
+        childEvents.push('frontDoorServerClose');
+        await srv.close(...args);
+      },
+    });
+
+    const origChildKill: (this: ChildProcess, signal?: NodeJS.Signals | number) => boolean = Reflect.get(
+      ChildProcess.prototype,
+      'kill',
+    );
+    const killSpy = vi.spyOn(ChildProcess.prototype, 'kill').mockImplementation(function (
+      this: ChildProcess,
+      signal?: NodeJS.Signals | number,
+    ) {
+      if (this.spawnargs.some((arg) => arg.includes(`homes/${homeOne}`))) {
+        if (signal === 'SIGTERM') {
+          return true;
+        }
+        if (signal === 'SIGKILL') {
+          const origEmit = this.emit.bind(this);
+          this.emit = ((event: string | symbol, ...rest: unknown[]): boolean => {
+            if (event === 'close') {
+              return false;
+            }
+            return origEmit(event, ...rest);
+          }) as typeof this.emit;
+        }
+      }
+      return origChildKill.call(this, signal);
+    });
+    onTestFinished(() => {
+      killSpy.mockRestore();
+    });
+
+    const rangeChildren = await reserveFreePortRange(4);
+    const hostChildren = await startHost({
+      dataDir: childDataDir,
+      domain: 'example.test',
+      ports: rangeChildren,
+      childStopGraceMs: 25,
+      childPostKillTimeoutMs: 35,
+      oidc: {
+        issuer: 'https://accounts.example.test',
+        clientId: 'client-1',
+        clientSecret: 'secret-1',
+      },
+    });
+    const homeOneDataDir = join(childDataDir, 'homes', homeOne);
+    const homeTwoDataDir = join(childDataDir, 'homes', homeTwo);
+    onTestFinished(async () => {
+      killSpy.mockRestore();
+      await hostChildren.close().catch(() => undefined);
+      for (const pid of [...findHomePids(homeOneDataDir), ...findHomePids(homeTwoDataDir)]) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          void 0;
+        }
+      }
+    });
+
+    await vi.waitFor(
+      async () => {
+        const r1 = await rawHttp10Get(hostChildren.port, '/healthz', `${homeOne}.example.test`);
+        const r2 = await rawHttp10Get(hostChildren.port, '/healthz', `${homeTwo}.example.test`);
+        expect(r1.statusLine).toContain('200');
+        expect(r2.statusLine).toContain('200');
+      },
+      { timeout: 25_000 },
+    );
+    const homeTwoPidsBefore = findHomePids(homeTwoDataDir);
+    expect(homeTwoPidsBefore).toHaveLength(1);
+
+    let childCloseErr: unknown;
+    const childCloseOutcome = await Promise.race([
+      hostChildren.close().then(
+        () => 'resolved' as const,
+        (cause: unknown) => {
+          childCloseErr = cause;
+          return 'rejected' as const;
+        },
+      ),
+      new Promise<'hung'>((resolveHung) => {
+        const timer = setTimeout(() => resolveHung('hung'), 700);
+        timer.unref?.();
+      }),
+    ]);
+    killSpy.mockRestore();
+
+    expect(childCloseOutcome).toBe('rejected');
+    expect(childEvents).toContain('frontDoorStop');
+    expect(childEvents).toContain('frontDoorServerClose');
+    expect(childEvents).toContain('directoryClose');
+    expect(childEvents.at(-1)).toBe('directoryClose');
+    expect(() => childDirRef?.homes()).toThrow();
+    expect(isPidAlive(homeTwoPidsBefore[0]!)).toBe(false);
+    expect(findHomePids(homeOneDataDir)).toEqual([]);
+    expect(findHomePids(homeTwoDataDir)).toEqual([]);
+    expect(childCloseErr).toBeInstanceOf(AggregateError);
+    const childCloseMsgs = (childCloseErr as AggregateError).errors.map((err: unknown) =>
+      err instanceof Error ? err.message : String(err),
+    );
+    expect(childCloseMsgs.some((msg) => /child stop.*k7m2q9xw4d.*timed out/i.test(msg))).toBe(true);
+    delete seamHooks.onDirectory;
+    delete seamHooks.onFrontDoor;
+    delete seamHooks.onFrontDoorServer;
+
+    const cliRoot = makeTempDir();
+    const secretFile = join(cliRoot, 'secret.txt');
+    writeFileSync(secretFile, 'cli-held-door-secret\n', { mode: 0o600 });
+    chmodSync(secretFile, 0o600);
+    const cliRange = await reserveFreePortRange(3);
+    const listenPort = cliRange.first;
+    const frontDoorPortFile = join(cliRoot, 'front-door-port.txt');
+    const heldAckFile = join(cliRoot, 'door-held.ack');
+    const preloadPath = join(cliRoot, 'hold-front-door-socket.mjs');
+
+    writeFileSync(
+      preloadPath,
+      [
+        "import { writeFileSync } from 'node:fs';",
+        "import { Server as NetServer } from 'node:net';",
+        'const portFile = process.env.FRONT_DOOR_PORT_FILE;',
+        'const ackFile = process.env.DOOR_HELD_ACK_FILE;',
+        'const origListen = NetServer.prototype.listen;',
+        'NetServer.prototype.listen = function (...args) {',
+        '  if (args[0] === 0) {',
+        "    this.once('listening', () => {",
+        '      const addr = this.address();',
+        "      if (addr && typeof addr === 'object' && portFile) {",
+        '        writeFileSync(portFile, String(addr.port));',
+        '      }',
+        '    });',
+        "    this.on('connection', (socket) => {",
+        '      socket._destroy = () => {};',
+        "      if (ackFile) writeFileSync(ackFile, '1');",
+        '    });',
+        '  }',
+        '  return origListen.apply(this, args);',
+        '};',
+      ].join('\n'),
+    );
+
+    const cliChild = spawn(
+      process.execPath,
+      [
+        '--import',
+        pathToFileURL(preloadPath).href,
+        hostCliPath,
+        'start',
+        '--data',
+        join(cliRoot, 'cli-door-data'),
+        '--domain',
+        'example.test',
+        '--listen',
+        String(listenPort),
+        '--port-first',
+        String(cliRange.first + 1),
+        '--port-count',
+        '2',
+        '--oidc-issuer',
+        'https://accounts.example.test',
+        '--oidc-client-id',
+        'client-1',
+        '--oidc-client-secret-file',
+        secretFile,
+      ],
+      {
+        env: {
+          PATH: process.env['PATH'] ?? '',
+          HOME: cliRoot,
+          FRONT_DOOR_PORT_FILE: frontDoorPortFile,
+          DOOR_HELD_ACK_FILE: heldAckFile,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    onTestFinished(async () => {
+      if (cliChild.exitCode === null && cliChild.signalCode === null) {
+        cliChild.kill('SIGKILL');
+        await new Promise<void>((resolveExit) => cliChild.once('exit', () => resolveExit()));
+      }
+    });
+
+    let cliOut = '';
+    let cliErr = '';
+    cliChild.stderr.on('data', (chunk: Buffer) => {
+      cliErr += chunk.toString('utf8');
+    });
+    await new Promise<void>((resolveReady, rejectReady) => {
+      const timer = setTimeout(() => rejectReady(new Error('CLI did not reach running')), 15_000);
+      cliChild.stdout.on('data', (chunk: Buffer) => {
+        cliOut += chunk.toString('utf8');
+        if (cliOut.includes('Flightdeck host is running.\n')) {
+          clearTimeout(timer);
+          resolveReady();
+        }
+      });
+    });
+
+    const cliDoorPort = Number(readFileSync(frontDoorPortFile, 'utf8').trim());
+    const heldDoorConn = tcpConnect({ port: cliDoorPort, host: '127.0.0.1' });
+    heldDoorConn.on('error', () => undefined);
+    onTestFinished(() => {
+      heldDoorConn.destroy();
+    });
+    await vi.waitFor(() => expect(existsSync(heldAckFile)).toBe(true), { timeout: 10_000 });
+
+    const cliExit = await new Promise<{
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
+    }>((resolveClose, rejectClose) => {
+      const timer = setTimeout(
+        () => rejectClose(new Error(`CLI with held front-door socket hung:\n${cliOut}\n${cliErr}`)),
+        10_000,
+      );
+      cliChild.once('close', (code, signal) => {
+        clearTimeout(timer);
+        resolveClose({ code, signal });
+      });
+      cliChild.kill('SIGTERM');
+    });
+
+    expect(cliExit).toEqual({ code: 1, signal: null });
+    expect(cliErr).toBe('Failed to stop Flightdeck host cleanly.\n');
+    await expectPortRefused(listenPort);
   });
 });

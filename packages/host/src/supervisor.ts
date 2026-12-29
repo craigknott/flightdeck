@@ -70,6 +70,8 @@ interface ActiveRun {
   ownerStopped: boolean;
   ended: boolean;
   runningAt: number | undefined;
+  stopError: Error | undefined;
+  stopSettlement: Promise<void> | undefined;
 }
 
 interface HomeRecord {
@@ -278,6 +280,10 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     clearTimer(run.probeDeadlineTimer);
   }
 
+  function toError(cause: unknown): Error {
+    return cause instanceof Error ? cause : new Error(String(cause), { cause });
+  }
+
   function stopRun(run: ActiveRun, byOwner: boolean): void {
     cancelProbes(run);
     if (byOwner) {
@@ -286,9 +292,22 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     if (run.stopRequested || run.ended) return;
     run.stopRequested = true;
     try {
-      void run.launched.stop().catch(() => undefined);
-    } catch {
-      void 0;
+      run.stopSettlement = Promise.resolve(run.launched.stop()).then(
+        () => undefined,
+        (cause: unknown) => {
+          run.stopError = toError(cause);
+        },
+      );
+    } catch (cause) {
+      run.stopError = toError(cause);
+      run.stopSettlement = Promise.resolve();
+    }
+  }
+
+  async function waitRunStopped(run: ActiveRun): Promise<void> {
+    await Promise.all([run.done, run.stopSettlement]);
+    if (run.stopError !== undefined) {
+      throw run.stopError;
     }
   }
 
@@ -426,6 +445,8 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       ownerStopped: false,
       ended: false,
       runningAt: undefined,
+      stopError: undefined,
+      stopSettlement: undefined,
     };
 
     home.active = run;
@@ -580,7 +601,7 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     if (!home.active) return Promise.resolve();
     const active = home.active;
     stopRun(active, true);
-    return active.done;
+    return waitRunStopped(active);
   }
 
   function remove(name: string): Promise<void> {
@@ -597,7 +618,7 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     }
     const active = home.active;
     stopRun(active, true);
-    return active.done;
+    return waitRunStopped(active);
   }
 
   function waitReady(name: string, timeoutMs = startupTimeoutMs): Promise<boolean> {
@@ -649,10 +670,24 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       clearTimer(home.restartTimer);
       if (home.active) {
         stopRun(home.active, true);
-        waits.push(home.active.done);
+        waits.push(waitRunStopped(home.active));
       }
     }
-    await Promise.all(waits);
+    const results = await Promise.allSettled(waits);
+    const failures: Error[] = [];
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        failures.push(toError(result.reason));
+      }
+    }
+    if (failures.length === 1) {
+      throw failures[0]!;
+    }
+    if (failures.length > 1) {
+      throw new AggregateError(failures, 'Failed to stop supervised homes cleanly.', {
+        cause: failures[0],
+      });
+    }
   }
 
   return { start, park, stop, remove, waitReady, route, close };

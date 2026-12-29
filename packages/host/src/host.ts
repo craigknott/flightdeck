@@ -11,7 +11,7 @@ import {
   type RunningFrontDoor,
   serveFrontDoor,
 } from './front-door.ts';
-import { nodeLauncher } from './launcher.ts';
+import { defaultGraceMs, defaultPostKillTimeoutMs, nodeLauncher } from './launcher.ts';
 import { closeRouter, createRouter, defaultRouterCloseTimeoutMs, isTrackedRouter } from './router.ts';
 import { destroySocket, hasSocketDestroyFailed, socketDestroyFailure } from './sockets.ts';
 import { createSupervisor, type HomeSupervisor, NoFreePortsError } from './supervisor.ts';
@@ -42,6 +42,8 @@ export interface HostOptions {
   readonly listenHost?: string;
   readonly frontDoorPort?: number;
   readonly closeTimeoutMs?: number;
+  readonly childStopGraceMs?: number;
+  readonly childPostKillTimeoutMs?: number;
   readonly readyTimeoutMs?: number;
   readonly startupTimeoutMs?: number;
   readonly allowLoopbackHttp?: boolean;
@@ -237,6 +239,20 @@ export async function startHost(options: HostOptions): Promise<Host> {
     throw new Error('Invalid host closeTimeoutMs.');
   }
 
+  const childStopGraceMs = options.childStopGraceMs ?? defaultGraceMs;
+  if (!Number.isFinite(childStopGraceMs) || childStopGraceMs < 0 || childStopGraceMs > longestTimerMs) {
+    throw new Error('Invalid host childStopGraceMs.');
+  }
+
+  const childPostKillTimeoutMs = options.childPostKillTimeoutMs ?? defaultPostKillTimeoutMs;
+  if (
+    !Number.isFinite(childPostKillTimeoutMs) ||
+    childPostKillTimeoutMs < 0 ||
+    childPostKillTimeoutMs > longestTimerMs
+  ) {
+    throw new Error('Invalid host childPostKillTimeoutMs.');
+  }
+
   const resolvedDataDir = resolve(options.dataDir);
   if (!existsSync(resolvedDataDir)) {
     mkdirSync(resolvedDataDir, { recursive: true, mode: 0o700 });
@@ -267,6 +283,15 @@ export async function startHost(options: HostOptions): Promise<Host> {
     closing = true;
     closePromise = (async () => {
       const failures: unknown[] = [];
+      const pushFailure = (cause: unknown): void => {
+        if (cause instanceof AggregateError) {
+          for (const item of cause.errors as unknown[]) {
+            failures.push(item);
+          }
+        } else {
+          failures.push(cause);
+        }
+      };
 
       const closeDeadlineAt = Date.now() + closeTimeoutMs;
       const remainingCloseMs = (): number => Math.max(0, closeDeadlineAt - Date.now());
@@ -275,13 +300,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
         try {
           await closeRouter(router, { timeoutMs: remainingCloseMs() });
         } catch (cause) {
-          if (cause instanceof AggregateError) {
-            for (const item of cause.errors as unknown[]) {
-              failures.push(item);
-            }
-          } else {
-            failures.push(cause);
-          }
+          pushFailure(cause);
         }
       }
 
@@ -340,14 +359,40 @@ export async function startHost(options: HostOptions): Promise<Host> {
         await step();
       };
 
+      const runFrontDoorStop = async (): Promise<void> => {
+        if (frontDoor === undefined) return;
+        const budget = remainingCloseMs();
+        const pending = Promise.resolve().then(() => frontDoor!.stop({ timeoutMs: budget }));
+        let timedOut = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const deadline = new Promise<void>((resolveDeadline) => {
+          timer = setTimeout(() => {
+            timer = undefined;
+            timedOut = true;
+            resolveDeadline();
+          }, budget);
+        });
+        try {
+          await Promise.race([pending, deadline]);
+        } finally {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+          }
+        }
+        if (timedOut) {
+          pending.catch(() => undefined);
+          throw new Error(`Front door stop timed out after ${budget}ms.`);
+        }
+      };
+
       const results = await Promise.allSettled([
         runStep(() => supervisor?.close()),
-        runStep(() => frontDoor?.stop()),
-        runStep(() => frontDoorServer?.close()),
+        runFrontDoorStop(),
+        runStep(() => frontDoorServer?.close({ timeoutMs: remainingCloseMs() })),
       ]);
       for (const result of results) {
         if (result.status === 'rejected') {
-          failures.push(result.reason);
+          pushFailure(result.reason);
         }
       }
 
@@ -376,6 +421,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
 
     const launcher = nodeLauncher({
       cli: serverCliPath,
+      graceMs: childStopGraceMs,
+      postKillTimeoutMs: childPostKillTimeoutMs,
       log: options.log,
     });
 
@@ -423,14 +470,14 @@ export async function startHost(options: HostOptions): Promise<Host> {
           signal: options.signal,
         });
         if (options.signal?.aborted) {
-          await candidate.close();
+          await candidate.close({ timeoutMs: closeTimeoutMs });
           throw makeAbortError();
         }
         if (!isHomePort(candidate.port) && (listenPort === 0 || candidate.port !== listenPort)) {
           frontDoorServer = candidate;
           break;
         }
-        await candidate.close();
+        await candidate.close({ timeoutMs: closeTimeoutMs });
         throwIfAborted();
       }
       if (frontDoorServer === undefined) {
@@ -483,14 +530,14 @@ export async function startHost(options: HostOptions): Promise<Host> {
         throwIfAborted();
         const candidatePort = await listenNetServer(router, 0, listenHost, options.signal);
         if (options.signal?.aborted) {
-          await closeRouter(router);
+          await closeRouter(router, { timeoutMs: closeTimeoutMs });
           throw makeAbortError();
         }
         if (!isHomePort(candidatePort) && candidatePort !== frontDoorServer.port) {
           boundPort = candidatePort;
           break;
         }
-        await closeRouter(router);
+        await closeRouter(router, { timeoutMs: closeTimeoutMs });
         throwIfAborted();
       }
       if (boundPort === undefined) {

@@ -5,7 +5,8 @@ import { destroySocket } from './sockets.ts';
 import type { Launch, Launched, Launcher } from './types.ts';
 
 const allowedEnvKeys = ['PATH', 'TZ', 'LANG', 'LC_ALL'] as const;
-const defaultGraceMs = 10_000;
+export const defaultGraceMs = 10_000;
+export const defaultPostKillTimeoutMs = 2_000;
 const readyLine = 'Flightdeck is running.';
 const longestLine = 16_384;
 
@@ -14,6 +15,7 @@ export interface NodeLauncherOptions {
   readonly command?: typeof homeCommand;
   readonly log?: (home: string, line: string) => void;
   readonly graceMs?: number;
+  readonly postKillTimeoutMs?: number;
 }
 
 export function homeCommand(launch: Launch, cli: string): { file: string; args: string[] } {
@@ -126,6 +128,7 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
   const buildCommand = options.command ?? homeCommand;
   const log = options.log;
   const graceMs = Math.max(0, options.graceMs ?? defaultGraceMs);
+  const postKillTimeoutMs = Math.max(0, options.postKillTimeoutMs ?? defaultPostKillTimeoutMs);
 
   return (launch: Launch): Launched => {
     const { file, args } = buildCommand(launch, options.cli);
@@ -151,6 +154,9 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
     let ended = false;
     let stopping = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let postKillTimer: ReturnType<typeof setTimeout> | undefined;
+    let stopError: Error | undefined;
+    let stopOutcomePromise: Promise<void> | undefined;
     let resolveReady: (() => void) | undefined;
     const ready = new Promise<void>((resolve) => {
       resolveReady = resolve;
@@ -191,6 +197,10 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
         clearTimeout(killTimer);
         killTimer = undefined;
       }
+      if (postKillTimer !== undefined) {
+        clearTimeout(postKillTimer);
+        postKillTimer = undefined;
+      }
       if (child.stdin) {
         destroySocket(child.stdin);
       }
@@ -213,19 +223,69 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
       ready,
       exited,
       stop(): Promise<void> {
-        if (!ended && !stopping) {
-          stopping = true;
-          resolveReady = undefined;
-          if (child.pid !== undefined) {
-            child.kill('SIGTERM');
-            killTimer = setTimeout(() => {
-              if (!ended) {
-                child.kill('SIGKILL');
-              }
-            }, graceMs);
-          }
+        if (stopOutcomePromise !== undefined) {
+          return stopOutcomePromise;
         }
-        return exited;
+        if (ended) {
+          return stopError !== undefined ? Promise.reject(stopError) : exited;
+        }
+        stopping = true;
+        resolveReady = undefined;
+
+        let rejectStop!: (cause: Error) => void;
+        stopOutcomePromise = new Promise<void>((resolveStop, rejStop) => {
+          rejectStop = rejStop;
+          void exited.then(() => {
+            if (stopError === undefined) {
+              resolveStop();
+            }
+          });
+        });
+        stopOutcomePromise.catch(() => undefined);
+
+        const startPostKillTimer = () => {
+          postKillTimer = setTimeout(() => {
+            postKillTimer = undefined;
+            if (ended) return;
+            ended = true;
+            resolveReady = undefined;
+            if (child.stdin) {
+              destroySocket(child.stdin);
+            }
+            if (child.stdout) {
+              destroySocket(child.stdout);
+            }
+            if (child.stderr) {
+              destroySocket(child.stderr);
+            }
+            stopError = new Error(
+              `Child stop for home "${launch.name}" timed out ${postKillTimeoutMs}ms after SIGKILL.`,
+            );
+            rejectStop(stopError);
+            resolveExited();
+          }, postKillTimeoutMs);
+        };
+
+        if (child.pid !== undefined) {
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            void 0;
+          }
+          killTimer = setTimeout(() => {
+            killTimer = undefined;
+            if (ended) return;
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              void 0;
+            }
+            startPostKillTimer();
+          }, graceMs);
+        } else {
+          startPostKillTimer();
+        }
+        return stopOutcomePromise;
       },
     };
   };

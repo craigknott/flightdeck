@@ -14,7 +14,7 @@ import {
   signInPage,
   startAgainPage,
 } from './pages.ts';
-import { destroySocket } from './sockets.ts';
+import { destroySocket, hasSocketDestroyFailed, socketDestroyFailure } from './sockets.ts';
 import type { Directory, Sealer } from './types.ts';
 
 export interface FrontDoorOptions {
@@ -37,19 +37,25 @@ export interface FrontDoorOptions {
   readonly allowLoopbackHttp?: boolean;
 }
 
+export const defaultFrontDoorCloseTimeoutMs = 2_000;
+
+export interface CloseFrontDoorOptions {
+  readonly timeoutMs?: number;
+}
+
 export interface FrontDoor {
   readonly handle: (request: Request) => Promise<Response>;
-  readonly stop?: () => Promise<void>;
+  readonly stop?: (options?: CloseFrontDoorOptions) => Promise<void>;
 }
 
 export interface RunningFrontDoor extends FrontDoor {
-  readonly stop: () => Promise<void>;
+  readonly stop: (options?: CloseFrontDoorOptions) => Promise<void>;
 }
 
 export interface FrontDoorServer {
   readonly server: Server;
   readonly port: number;
-  readonly close: () => Promise<void>;
+  readonly close: (options?: CloseFrontDoorOptions) => Promise<void>;
 }
 
 interface SealedDoorCookie {
@@ -680,22 +686,47 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
     return responsePromise;
   };
 
-  const stop = (): Promise<void> => {
-    if (stopPromise !== undefined) {
-      return stopPromise;
+  const stop = async (stopOptions?: CloseFrontDoorOptions): Promise<void> => {
+    const timeoutMs = stopOptions?.timeoutMs ?? defaultFrontDoorCloseTimeoutMs;
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > longestTimerMs) {
+      throw new Error('Invalid front door close timeout.');
     }
-    stopped = true;
-    stopController.abort();
-    for (const wake of [...readyAbortWaiters]) {
-      wake();
-    }
-    stopPromise = (async () => {
-      while (activeHandlers.size > 0) {
-        await Promise.allSettled([...activeHandlers]);
+    if (stopPromise === undefined) {
+      stopped = true;
+      stopController.abort();
+      for (const wake of [...readyAbortWaiters]) {
+        wake();
       }
-      await Promise.resolve();
-    })();
-    return stopPromise;
+      stopPromise = (async () => {
+        while (activeHandlers.size > 0) {
+          await Promise.allSettled([...activeHandlers]);
+        }
+        await Promise.resolve();
+      })();
+    }
+    if (activeHandlers.size === 0) {
+      await stopPromise;
+      return;
+    }
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolveDeadline) => {
+      timer = setTimeout(() => {
+        timer = undefined;
+        timedOut = true;
+        resolveDeadline();
+      }, timeoutMs);
+    });
+    try {
+      await Promise.race([stopPromise, deadline]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+    if (timedOut && activeHandlers.size > 0) {
+      throw new Error(`Front door stop timed out after ${timeoutMs}ms.`);
+    }
   };
 
   return { handle, stop };
@@ -871,17 +902,92 @@ export function serveFrontDoor(
       settled = true;
       const address = server.address() as AddressInfo | null;
       const boundPort = address?.port ?? port;
-      const close = (): Promise<void> =>
-        new Promise((resolveClose) => {
-          if (!server.listening) {
-            resolveClose();
-            return;
-          }
-          server.close(() => resolveClose());
-          for (const socket of [...acceptedSockets]) {
-            destroySocket(socket);
-          }
+      const close = async (closeOptions?: CloseFrontDoorOptions): Promise<void> => {
+        const timeoutMs = closeOptions?.timeoutMs ?? defaultFrontDoorCloseTimeoutMs;
+        if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > longestTimerMs) {
+          throw new Error('Invalid front door close timeout.');
+        }
+        const failures: unknown[] = [];
+        let timedOut = false;
+        let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+        const deadlinePromise = new Promise<void>((resolveDeadline) => {
+          deadlineTimer = setTimeout(() => {
+            deadlineTimer = undefined;
+            timedOut = true;
+            resolveDeadline();
+          }, timeoutMs);
         });
+
+        try {
+          let serverCloseDone = !server.listening;
+          const serverClosed = server.listening
+            ? new Promise<void>((resolveClose) => {
+                try {
+                  server.close((err) => {
+                    serverCloseDone = true;
+                    if (
+                      err !== undefined &&
+                      (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING'
+                    ) {
+                      failures.push(err);
+                    }
+                    resolveClose();
+                  });
+                } catch (cause) {
+                  serverCloseDone = true;
+                  failures.push(cause);
+                  resolveClose();
+                }
+              })
+            : Promise.resolve();
+
+          const socketWaits: Promise<void>[] = [];
+          for (const socket of [...acceptedSockets]) {
+            if (socket.closed) continue;
+            if (hasSocketDestroyFailed(socket)) {
+              const prev = socketDestroyFailure(socket);
+              if (prev !== undefined) {
+                failures.push(prev);
+              }
+              continue;
+            }
+            const closed = new Promise<void>((resolveSocket) => {
+              socket.once('close', () => resolveSocket());
+            });
+            if (!socket.destroyed) {
+              const err = destroySocket(socket);
+              if (err !== undefined) {
+                failures.push(err);
+                continue;
+              }
+            }
+            socketWaits.push(closed);
+          }
+
+          if (socketWaits.length > 0) {
+            await Promise.race([Promise.allSettled(socketWaits), deadlinePromise]);
+          }
+          if (!timedOut && !serverCloseDone) {
+            await Promise.race([serverClosed, deadlinePromise]);
+          }
+          if (timedOut && (acceptedSockets.size > 0 || !serverCloseDone)) {
+            failures.push(new Error(`Front door listener close timed out after ${timeoutMs}ms.`));
+          }
+        } finally {
+          if (deadlineTimer !== undefined) {
+            clearTimeout(deadlineTimer);
+          }
+        }
+
+        if (failures.length === 1) {
+          throw failures[0];
+        }
+        if (failures.length > 1) {
+          throw new AggregateError(failures, 'Failed to close front door listener cleanly.', {
+            cause: failures[0],
+          });
+        }
+      };
       resolve({ server, port: boundPort, close });
     };
     signal?.addEventListener('abort', onAbort, { once: true });
