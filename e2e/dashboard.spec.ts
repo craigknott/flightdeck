@@ -31,8 +31,18 @@ const cliPath = join(repoRoot, 'packages', 'server', 'src', 'cli.ts');
 const pluginsDir = join(repoRoot, 'plugins');
 const dashboardDir = join(repoRoot, 'packages', 'dashboard', 'dist');
 
-async function startFlightdeck(extraArgs: readonly string[] = []): Promise<SpawnedServer> {
-  const dataDir = mkdtempSync(join(tmpdir(), 'flightdeck-e2e-'));
+async function startFlightdeck(
+  extraArgs: readonly string[] = [],
+  options: {
+    readonly dataDir?: string;
+    readonly apiPort?: number;
+    readonly wallPort?: number;
+    readonly keepDataDirOnClose?: boolean;
+    readonly expectSetupCode?: boolean;
+  } = {},
+): Promise<SpawnedServer> {
+  const dataDir = options.dataDir ?? mkdtempSync(join(tmpdir(), 'flightdeck-e2e-'));
+  const expectSetupCode = options.expectSetupCode ?? true;
   const child: ChildProcess = spawn(
     process.execPath,
     [
@@ -43,11 +53,11 @@ async function startFlightdeck(extraArgs: readonly string[] = []): Promise<Spawn
       '--host',
       '127.0.0.1',
       '--port',
-      '0',
+      String(options.apiPort ?? 0),
       '--wall-host',
       '127.0.0.1',
       '--wall-port',
-      '0',
+      String(options.wallPort ?? 0),
       '--no-mdns',
       '--dashboard',
       dashboardDir,
@@ -73,12 +83,13 @@ async function startFlightdeck(extraArgs: readonly string[] = []): Promise<Spawn
         const apiMatch = /Dashboard:\s+http:\/\/127\.0\.0\.1:(\d+)/.exec(stdout);
         const wallMatch = /Wall feed:\s+http:\/\/127\.0\.0\.1:(\d+)/.exec(stdout);
         const codeMatch = /One-time setup code:\s+(\S+)/.exec(stdout);
-        if (apiMatch?.[1] && wallMatch?.[1] && codeMatch?.[1]) {
+        const dataMatch = /Data dir:\s+/.test(stdout);
+        if (apiMatch?.[1] && wallMatch?.[1] && (expectSetupCode ? Boolean(codeMatch?.[1]) : dataMatch)) {
           clearTimeout(timer);
           resolveStart({
             apiPort: Number(apiMatch[1]),
             wallPort: Number(wallMatch[1]),
-            setupCode: codeMatch[1],
+            setupCode: codeMatch?.[1] ?? '',
           });
         }
       };
@@ -116,7 +127,9 @@ async function startFlightdeck(extraArgs: readonly string[] = []): Promise<Spawn
         child.kill('SIGTERM');
       });
     }
-    rmSync(dataDir, { recursive: true, force: true });
+    if (!options.keepDataDirOnClose) {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   };
 
   return { ...started, dataDir, close };
@@ -1758,5 +1771,194 @@ test('pair by number: confirmed re-pair replaces signed wall state after refresh
   } finally {
     for (const wall of walls) wall.drop();
     await server.close();
+  }
+});
+
+test('pair by number: held GET /api/walls from before a server restart does not lock out re-pairing', async ({
+  page,
+}, testInfo) => {
+  const wallHost = 'k7m2q9xw4d.example.com';
+  const wallId = 'ab12cd';
+  const caps = 'state,btn,hmac';
+  const dataDir = mkdtempSync(join(tmpdir(), 'flightdeck-e2e-restart-'));
+  let activeServer: SpawnedServer | null = null;
+  const walls: SimWall[] = [];
+  const pageErrors: string[] = [];
+
+  page.on('pageerror', (error) => {
+    pageErrors.push(error.message);
+  });
+
+  const openWaiting = async (wallPort: number) => {
+    const wall = new SimWall(wallPort, wallId, '0.6.0');
+    wall.host = wallHost;
+    walls.push(wall);
+    const feed = await wall.open(caps);
+    await feed.until(() => feed.of('F').length >= 1);
+    const number = readWaitingNumber(pictureFromFrames(feed.of('F')));
+    if (!number) throw new Error('Could not read the pairing number from the waiting picture.');
+    return { wall, feed, number };
+  };
+
+  try {
+    activeServer = await startFlightdeck(['--pair-by-number', '--allow-host', wallHost], {
+      dataDir,
+      keepDataDirOnClose: true,
+    });
+    const { apiPort, wallPort } = activeServer;
+    const baseUrl = `http://127.0.0.1:${apiPort}`;
+    const isMobile = testInfo.project.name === 'mobile';
+    const nav = page.locator(
+      isMobile ? 'nav[aria-label="Mobile navigation"]' : 'aside[aria-label="Main navigation"]',
+    );
+
+    const first = await openWaiting(wallPort);
+
+    await page.goto(baseUrl);
+    await page.getByLabel('Setup code').fill(activeServer.setupCode);
+    await page.getByLabel('New password').fill('flightdeck-test-pass-123');
+    await page.getByLabel('Confirm password').fill('flightdeck-test-pass-123');
+    await page.getByRole('button', { name: 'Finish setup' }).click();
+    await expect(page.getByRole('heading', { name: 'Live console' })).toBeVisible();
+
+    await nav.getByRole('button', { name: 'Walls' }).click();
+    await expect(page.getByRole('heading', { name: 'Walls', exact: true })).toBeVisible();
+    await page.getByLabel('Pairing number').fill(first.number);
+    await page.getByLabel('Wall name').fill('Office Wall');
+    await page.getByRole('button', { name: 'Pair wall' }).click();
+
+    const row = page.locator(`[data-wall-id="${wallId}"]`);
+    await expect(row.locator('[data-wall-pairing="waiting"]')).toHaveText('Waiting for the wall');
+
+    await first.feed.until(() => first.feed.ended);
+    first.wall.key = first.feed.of('K')[0];
+    expect(first.wall.key).toBeDefined();
+    const signed = await first.wall.open(caps);
+    await signed.until(() => signed.heard.length >= 3);
+    await expect(row.locator('[data-wall-pairing="paired"]')).toHaveText('Paired');
+    await expect(row).toContainText('Connected');
+
+    let markFirstWallsCaptured: () => void = () => undefined;
+    const firstWallsCaptured = new Promise<void>((resolve) => {
+      markFirstWallsCaptured = resolve;
+    });
+    let markStateReached: () => void = () => undefined;
+    const stateReached = new Promise<void>((resolve) => {
+      markStateReached = resolve;
+    });
+    let releaseSecondServerRequests: () => void = () => undefined;
+    const secondServerReady = new Promise<void>((resolve) => {
+      releaseSecondServerRequests = resolve;
+    });
+    let releaseFirstWalls: () => void = () => undefined;
+    const firstWallsReleaseGate = new Promise<void>((resolve) => {
+      releaseFirstWalls = resolve;
+    });
+    let markSecondStateFulfilled: () => void = () => undefined;
+    const secondStateFulfilled = new Promise<void>((resolve) => {
+      markSecondStateFulfilled = resolve;
+    });
+    let markFirstWallsFulfilled: () => void = () => undefined;
+    const firstWallsFulfilled = new Promise<void>((resolve) => {
+      markFirstWallsFulfilled = resolve;
+    });
+
+    let interceptedWalls = false;
+    let interceptedState = false;
+    const wallsPattern = '**/api/walls';
+    const statePattern = '**/api/state';
+    const deferredLoadPatterns = ['**/api/logs*', '**/api/settings', '**/api/plugins', '**/api/media'];
+
+    await page.route(wallsPattern, async (route) => {
+      if (!interceptedWalls && route.request().method() === 'GET') {
+        interceptedWalls = true;
+        const response = await route.fetch();
+        const status = response.status();
+        const headers = response.headers();
+        const body = await response.body();
+        markFirstWallsCaptured();
+        await firstWallsReleaseGate;
+        await route.fulfill({ status, headers, body });
+        markFirstWallsFulfilled();
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.route(statePattern, async (route) => {
+      if (!interceptedState && route.request().method() === 'GET') {
+        interceptedState = true;
+        markStateReached();
+        await secondServerReady;
+        const response = await route.fetch();
+        await route.fulfill({ response });
+        markSecondStateFulfilled();
+        return;
+      }
+      await route.continue();
+    });
+
+    for (const pattern of deferredLoadPatterns) {
+      await page.route(pattern, async (route) => {
+        await secondServerReady;
+        await route.continue();
+      });
+    }
+
+    let dropReloadSocket = true;
+    await page.routeWebSocket('**/api/live', (ws) => {
+      if (dropReloadSocket) {
+        dropReloadSocket = false;
+        void ws.close();
+        return;
+      }
+      ws.connectToServer();
+    });
+
+    const reloadDone = page.reload();
+    await Promise.all([firstWallsCaptured, stateReached]);
+
+    for (const wall of walls.splice(0)) wall.drop();
+    await activeServer.close();
+    activeServer = await startFlightdeck(['--pair-by-number', '--allow-host', wallHost], {
+      dataDir,
+      apiPort,
+      wallPort,
+      keepDataDirOnClose: true,
+      expectSetupCode: false,
+    });
+
+    releaseSecondServerRequests();
+    await secondStateFulfilled;
+    releaseFirstWalls();
+    await firstWallsFulfilled;
+    await reloadDone;
+
+    await page.unroute(wallsPattern);
+    await page.unroute(statePattern);
+    for (const pattern of deferredLoadPatterns) {
+      await page.unroute(pattern);
+    }
+
+    await expect(page.getByRole('heading', { name: 'Live console' })).toBeVisible();
+    await nav.getByRole('button', { name: 'Walls' }).click();
+    await expect(page.getByRole('heading', { name: 'Walls', exact: true })).toBeVisible();
+
+    const second = await openWaiting(wallPort);
+    await page.getByLabel('Pairing number').fill(second.number);
+    await page.getByLabel('Wall name').fill('Office Wall');
+    await page.getByRole('button', { name: 'Pair wall' }).click();
+    await expect(page.getByText('Office Wall already has an entry. Pair it again?')).toBeVisible();
+    await page.getByRole('button', { name: 'Pair again' }).click();
+
+    await expect(row.locator('[data-wall-pairing="waiting"]')).toHaveText('Waiting for the wall');
+    await expect(row.locator('[data-wall-pairing="paired"]')).toHaveCount(0);
+    await expect(row).not.toContainText('Paired');
+    await expect(row).not.toContainText('Connected');
+    expect(pageErrors).toEqual([]);
+  } finally {
+    for (const wall of walls) wall.drop();
+    await activeServer?.close();
+    rmSync(dataDir, { recursive: true, force: true });
   }
 });
