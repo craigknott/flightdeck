@@ -37,6 +37,7 @@ import {
   finishGuardedRead,
   isActiveSession,
   isFreshWallChangeList,
+  isGuardedReadOutdated,
   isGuardedReadSuperseded,
   recordGuardedWrite,
   resetDashboardState,
@@ -410,7 +411,7 @@ export function App() {
           reportError(invalidWallsMessage);
         } else if (
           (!wallsFirmware || !stateFirmware) &&
-          !isGuardedReadSuperseded(firmwareGuardRef.current, firmwareRead.token)
+          !isGuardedReadOutdated(firmwareGuardRef.current, firmwareRead.token)
         ) {
           reportError(unreadableAnswerMessage);
         }

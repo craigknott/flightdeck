@@ -4708,38 +4708,87 @@ describe('App session isolation and full-load failure guards', () => {
       expect(alerts()).toHaveLength(1);
       expect(alerts()[0]).toContain('could not be read');
 
-      state.wallsProps?.onError('Conflict before reload.', 409);
-      await flushAll();
-      const loadWall: WallInfo = { ...baseWall, name: `FullLoad ${bad.name}` };
-      state.getState.mockImplementationOnce(async () => ({
-        ...makeEngineState(),
-        revision: `r-${n}`,
-        panel: { width: 128, height: 64 },
-        firmware: goodFirmware,
-        walls: [loadWall],
-        pairByNumber: false,
-        waiting: noWaiting,
-        wallsOrder: nextOrder500(),
-      }));
-      state.getWalls.mockImplementationOnce(async () => ({
-        walls: [loadWall],
-        firmware: bad.value as FirmwareStatus,
-        pairByNumber: false,
-        waiting: noWaiting,
-        wallsOrder: nextOrder500(),
-      }));
-      findButtonByText(page, 'Reload latest').click();
-      await flushAll();
+      for (const combo of [
+        { label: 'state-bad', stateFw: bad.value as FirmwareStatus, wallsFw: goodFirmware },
+        { label: 'walls-bad', stateFw: goodFirmware, wallsFw: bad.value as FirmwareStatus },
+        { label: 'both-bad', stateFw: bad.value as FirmwareStatus, wallsFw: bad.value as FirmwareStatus },
+      ]) {
+        state.wallsProps?.onError('Conflict before reload.', 409);
+        await flushAll();
+        const loadWall: WallInfo = { ...baseWall, name: `FullLoad ${combo.label} ${bad.name}` };
+        state.getState.mockImplementationOnce(async () => ({
+          ...makeEngineState(),
+          revision: `r-${n}`,
+          panel: { width: 128, height: 64 },
+          firmware: combo.stateFw,
+          walls: [loadWall],
+          pairByNumber: false,
+          waiting: noWaiting,
+          wallsOrder: nextOrder500(),
+        }));
+        state.getWalls.mockImplementationOnce(async () => ({
+          walls: [loadWall],
+          firmware: combo.wallsFw,
+          pairByNumber: false,
+          waiting: noWaiting,
+          wallsOrder: nextOrder500(),
+        }));
+        findButtonByText(page, 'Reload latest').click();
+        await flushAll();
 
-      expect(findElements(page, (el) => el.tagName === 'H1')[0]?.textContent).toBe('Walls');
-      expect(page.textContent).toContain(`FullLoad ${bad.name}`);
-      expect(page.textContent).toContain('Staged firmware 0.6.1');
-      expect(alerts()).toHaveLength(1);
-      expect(alerts()[0]).toContain('could not be read');
+        expect(findElements(page, (el) => el.tagName === 'H1')[0]?.textContent).toBe('Walls');
+        expect(page.textContent).toContain(`FullLoad ${combo.label} ${bad.name}`);
+        expect(page.textContent).toContain('Staged firmware 0.6.1');
+        expect(alerts(), `${combo.label} ${bad.name}`).toHaveLength(1);
+        expect(alerts()[0], `${combo.label} ${bad.name}`).toContain('could not be read');
 
-      findButtonByText(page, 'Dismiss').click();
-      await flushAll();
+        findButtonByText(page, 'Dismiss').click();
+        await flushAll();
+      }
     }
+
+    state.wallsProps?.onError('Conflict before superseded firmware reload.', 409);
+    await flushAll();
+    let resolveHeldStateLogs!: (res: { readonly logs: readonly LogEntry[] }) => void;
+    state.getLogs.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveHeldStateLogs = resolve;
+        }),
+    );
+    state.getState.mockImplementationOnce(async () => ({
+      ...makeEngineState(),
+      revision: 'r-superseded',
+      panel: { width: 128, height: 64 },
+      firmware: {} as FirmwareStatus,
+      walls: [baseWall],
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: nextOrder500(),
+    }));
+    state.getWalls.mockImplementationOnce(async () => ({
+      walls: [baseWall],
+      firmware: goodFirmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: nextOrder500(),
+    }));
+    findButtonByText(page, 'Reload latest').click();
+    await flushAll();
+
+    state.getWalls.mockImplementationOnce(async () => ({
+      walls: [baseWall],
+      firmware: goodFirmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: nextOrder500(),
+    }));
+    findButtonByText(page, 'Refresh').click();
+    await flushAll();
+
+    resolveHeldStateLogs({ logs: [] });
+    await flushAll();
+    expect(alerts()).toHaveLength(0);
   });
 
   it('drops a late pairing confirmation and stale per-wall view state after the wall is removed or the outcome becomes unknown', async () => {

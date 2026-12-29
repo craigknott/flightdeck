@@ -101,6 +101,10 @@ export function isGuardedReadSuperseded(state: StaleGuardState, token: StaleGuar
   return token.readSeq <= state.appliedReadSeq;
 }
 
+export function isGuardedReadOutdated(state: StaleGuardState, token: StaleGuardToken): boolean {
+  return token.writeSeq !== state.writeSeq || token.readSeq < state.appliedReadSeq;
+}
+
 export function revisionAfter(current: string, previous: string, next: string): string {
   return current === previous ? next : current;
 }
