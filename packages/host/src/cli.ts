@@ -24,7 +24,7 @@ import {
   startHost,
   validateHostDomain,
 } from './host.ts';
-import { defaultGraceMs, defaultPostKillTimeoutMs } from './launcher.ts';
+import { defaultGraceMs, defaultPostKillTimeoutMs, killUnreapedChildren } from './launcher.ts';
 import { isAllowedOidcUrl } from './oidc.ts';
 import { defaultRouterCloseTimeoutMs } from './router.ts';
 
@@ -724,6 +724,7 @@ function isEntryPoint(): boolean {
 if (isEntryPoint()) {
   const stdoutTracker = trackOutputStream(process.stdout);
   const stderrTracker = trackOutputStream(process.stderr);
+  const isStartCommand = process.argv[2] === 'start';
 
   let activeOptions: HostOptions | undefined;
   let fatalActive = false;
@@ -740,6 +741,7 @@ if (isEntryPoint()) {
       } catch {
         void 0;
       }
+      killUnreapedChildren();
       process.exit(1);
     }, limitMs);
     timer.unref();
@@ -761,6 +763,9 @@ if (isEntryPoint()) {
     void (async () => {
       await mainSettled;
       await flushTrackedStreams([stdoutTracker, stderrTracker], defaultFlushTimeoutMs);
+      if (isStartCommand) {
+        killUnreapedChildren();
+      }
       process.exit(1);
     })();
   };
@@ -806,6 +811,9 @@ if (isEntryPoint()) {
     }
     const flushed = await flushTrackedStreams([stdoutTracker, stderrTracker], defaultFlushTimeoutMs);
     if (!fatalActive && (forceExit || !flushed)) {
+      if (isStartCommand && code !== 0) {
+        killUnreapedChildren();
+      }
       process.exit(code);
     }
   });

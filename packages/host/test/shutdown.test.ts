@@ -4546,6 +4546,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       ChildProcess.prototype,
       'kill',
     );
+    const origProcessKill = process.kill.bind(process);
     const killSpy = vi.spyOn(ChildProcess.prototype, 'kill').mockImplementation(function (
       this: ChildProcess,
       signal?: NodeJS.Signals | number,
@@ -4555,7 +4556,14 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       }
       return origChildKill.call(this, signal);
     });
+    const procKillSpy = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid === homePid && signal !== 0) {
+        throw new Error(`blocked-proc-kill-${String(signal)}`);
+      }
+      return origProcessKill(pid, signal);
+    });
     onTestFinished(() => {
+      procKillSpy.mockRestore();
       killSpy.mockRestore();
     });
 
@@ -4568,6 +4576,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     await expect(host.close()).rejects.toThrow(AggregateError);
     expect(isPidAlive(homePid)).toBe(true);
 
+    procKillSpy.mockRestore();
     killSpy.mockRestore();
     await reapStoppedHome();
     expect(isPidAlive(homePid)).toBe(false);
@@ -4591,7 +4600,14 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       spawnedChildPid = this.pid;
       throw new Error('direct-kill-blocked');
     });
+    const directProcKillSpy = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (spawnedChildPid !== undefined && pid === spawnedChildPid && signal !== 0) {
+        throw new Error('direct-proc-kill-blocked');
+      }
+      return origProcessKill(pid, signal);
+    });
     onTestFinished(async () => {
+      directProcKillSpy.mockRestore();
       directKillSpy.mockRestore();
       if (spawnedChildPid !== undefined) {
         try {
@@ -4624,6 +4640,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     await expect(launched.stop()).rejects.toThrow(/timed out/);
     expect(exitedSettled).toBe(false);
 
+    directProcKillSpy.mockRestore();
     directKillSpy.mockRestore();
     if (spawnedChildPid !== undefined) {
       process.kill(spawnedChildPid, 'SIGKILL');
@@ -5654,5 +5671,231 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
 
     await new Promise<void>((resolveRealClose) => realClose(() => resolveRealClose()));
     await expectPortRefused(port);
+  });
+
+  it('falls back to process.kill when ChildProcess.kill throws or returns false on a SIGSTOPped child and reaps unreaped children as a last resort before non-zero CLI start exit', async () => {
+    const root = makeTempDir();
+    const launcherScript = join(root, 'sigstop-child.mjs');
+    writeFileSync(
+      launcherScript,
+      ["process.stdout.write('Flightdeck is running.\\n');", 'setInterval(() => {}, 1000);'].join('\n'),
+    );
+
+    const origChildKill: (this: ChildProcess, signal?: NodeJS.Signals | number) => boolean = Reflect.get(
+      ChildProcess.prototype,
+      'kill',
+    );
+
+    for (const mode of ['throws', 'returns-false'] as const) {
+      const directLauncher = nodeLauncher({
+        cli: launcherScript,
+        command: (_launch, cli) => ({ file: process.execPath, args: [cli] }),
+        graceMs: 60,
+        postKillTimeoutMs: 250,
+      });
+
+      const launched = directLauncher({
+        name: `home-${mode}`,
+        dataDir: join(root, `dir-${mode}`),
+        origin: `https://${mode}.example.test`,
+        frontDoor: 'https://app.example.test',
+        ticketKey: 'ed25519-public-key',
+        ports: { wall: 29_100, dashboard: 29_101 },
+      });
+      await launched.ready;
+
+      const pidRaw = execFileSync('pgrep', ['-f', '--', launcherScript], { encoding: 'utf8' })
+        .split(/\r?\n/)
+        .map((line) => Number(line.trim()))
+        .find((pid) => pid > 0 && pid !== process.pid);
+      expect(pidRaw).toBeDefined();
+      const targetPid = pidRaw!;
+
+      const killSpy = vi.spyOn(ChildProcess.prototype, 'kill').mockImplementation(function (
+        this: ChildProcess,
+        signal?: NodeJS.Signals | number,
+      ) {
+        if (this.pid === targetPid) {
+          if (mode === 'throws') {
+            throw new Error(`child-kill-threw-${String(signal)}`);
+          }
+          return false;
+        }
+        return origChildKill.call(this, signal);
+      });
+      onTestFinished(() => {
+        killSpy.mockRestore();
+        try {
+          process.kill(targetPid, 'SIGKILL');
+        } catch {
+          void 0;
+        }
+      });
+
+      process.kill(targetPid, 'SIGSTOP');
+
+      if (mode === 'throws') {
+        await expect(launched.stop()).rejects.toThrow('child-kill-threw-SIGTERM');
+      } else {
+        await expect(launched.stop()).resolves.toBeUndefined();
+      }
+      await launched.exited;
+      await vi.waitFor(() => expect(isPidAlive(targetPid)).toBe(false), { timeout: 5_000 });
+      killSpy.mockRestore();
+    }
+
+    const cliRange = await reserveFreePortRange(3);
+    const listenPort = cliRange.first;
+    const wallPort = cliRange.first + 1;
+    const dashPort = cliRange.first + 2;
+    const dataDir = join(root, 'last-resort-cli-data');
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    const secretFile = join(root, 'last-resort-secret.txt');
+    writeFileSync(secretFile, 'last-resort-secret\n', { mode: 0o600 });
+    chmodSync(secretFile, 0o600);
+
+    const seededHome = 'k7m2q9xw4d';
+    const seedDir = openDirectory(join(dataDir, 'directory.sqlite'), { draw: () => seededHome });
+    try {
+      seedDir.invite('owner@example.test', 1_000);
+      seedDir.admit(
+        {
+          issuer: 'https://accounts.example.test',
+          subject: 'sub-last-resort',
+          email: 'owner@example.test',
+        },
+        1_000,
+      );
+    } finally {
+      seedDir.close();
+    }
+    const homeDataDir = join(dataDir, 'homes', seededHome);
+    const blockLauncherKillFlag = join(root, 'block-launcher-kill.flag');
+    const preloadPath = join(root, 'last-resort-preload.mjs');
+    writeFileSync(
+      preloadPath,
+      [
+        "import { ChildProcess } from 'node:child_process';",
+        "import { existsSync } from 'node:fs';",
+        `const flagFile = ${JSON.stringify(blockLauncherKillFlag)};`,
+        'const origProcessKill = process.kill.bind(process);',
+        'let childPid;',
+        'const origSpawn = ChildProcess.prototype.spawn;',
+        'ChildProcess.prototype.spawn = function (...args) {',
+        '  const res = origSpawn.apply(this, args);',
+        '  childPid = this.pid;',
+        '  return res;',
+        '};',
+        'ChildProcess.prototype.kill = function () {',
+        '  if (existsSync(flagFile)) {',
+        "    throw new Error('blocked-child-kill');",
+        '  }',
+        '  return true;',
+        '};',
+        'process.kill = function (pid, signal) {',
+        '  if (existsSync(flagFile) && pid === childPid) {',
+        '    const stack = new Error().stack ?? "";',
+        "    if (!stack.includes('killUnreapedChildren')) {",
+        "      throw new Error('blocked-launcher-fallback-kill');",
+        '    }',
+        '  }',
+        '  return origProcessKill(pid, signal);',
+        '};',
+      ].join('\n'),
+    );
+
+    const child = spawn(
+      process.execPath,
+      [
+        '--import',
+        pathToFileURL(preloadPath).href,
+        hostCliPath,
+        'start',
+        '--data',
+        dataDir,
+        '--domain',
+        'example.test',
+        '--listen',
+        String(listenPort),
+        '--port-first',
+        String(wallPort),
+        '--port-count',
+        '2',
+        '--oidc-issuer',
+        'https://accounts.example.test',
+        '--oidc-client-id',
+        'client-1',
+        '--oidc-client-secret-file',
+        secretFile,
+      ],
+      {
+        env: { PATH: process.env['PATH'] ?? '', HOME: root },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    const trackedHomePids = new Set<number>();
+    onTestFinished(async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+        await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+      }
+      for (const pid of [...trackedHomePids, ...findHomePids(homeDataDir)]) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          void 0;
+        }
+      }
+    });
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+
+    await vi.waitFor(() => expect(stdout).toContain('Flightdeck host is running.\n'), { timeout: 15_000 });
+    await vi.waitFor(
+      async () => {
+        const pids = findHomePids(homeDataDir);
+        expect(pids.length).toBe(1);
+        trackedHomePids.add(pids[0]!);
+        const reply = await rawHttp10Get(listenPort, '/healthz', `${seededHome}.example.test`);
+        expect(reply.statusLine).toContain('200');
+      },
+      { timeout: 20_000 },
+    );
+    const homePid = [...trackedHomePids][0]!;
+
+    process.kill(homePid, 'SIGSTOP');
+    writeFileSync(blockLauncherKillFlag, '1');
+
+    const exitOutcome = await new Promise<{
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
+    }>((resolveClose, rejectClose) => {
+      const timer = setTimeout(() => rejectClose(new Error('Last-resort CLI hung')), 20_000);
+      child.once('close', (code, signal) => {
+        clearTimeout(timer);
+        resolveClose({ code, signal });
+      });
+      child.kill('SIGTERM');
+    });
+
+    expect(exitOutcome).toEqual({ code: 1, signal: null });
+    expect(stderr).toBe('Failed to stop Flightdeck host cleanly.\n');
+    await vi.waitFor(
+      () => {
+        expect(isPidAlive(homePid)).toBe(false);
+        expect(findHomePids(homeDataDir)).toEqual([]);
+      },
+      { timeout: 5_000 },
+    );
+    await expectPortRefused(listenPort);
+    await expectPortRefused(wallPort);
+    await expectPortRefused(dashPort);
   });
 });

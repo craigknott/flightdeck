@@ -427,16 +427,26 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
 
   async function waitRunStopped(run: ActiveRun, probeBudgetMs = defaultCloseTimeoutMs): Promise<void> {
     const probeDrainErrors: Error[] = [];
+    const readStopError = (): Error | undefined => run.stopError;
     const childWait = (async () => {
-      if (run.ended) return;
-      if (run.stopError !== undefined) {
-        throw run.stopError;
+      const initialErr = readStopError();
+      if (initialErr !== undefined) {
+        throw initialErr;
       }
+      if (run.ended) return;
       if (run.stopFailed !== undefined) {
         await Promise.race([Promise.all([run.done, run.stopSettlement]), run.stopFailed]);
+        const settledErr = readStopError();
+        if (settledErr !== undefined) {
+          throw settledErr;
+        }
         return;
       }
       await Promise.all([run.done, run.stopSettlement]);
+      const finalErr = readStopError();
+      if (finalErr !== undefined) {
+        throw finalErr;
+      }
     })();
 
     const [childOutcome] = await Promise.allSettled([

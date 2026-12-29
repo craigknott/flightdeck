@@ -1,7 +1,19 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { Socket } from 'node:net';
-import { destroySocket } from './sockets.ts';
+import { destroySocket, toCloseError } from './sockets.ts';
 import type { Launch, Launched, Launcher } from './types.ts';
+
+const unreapedChildPids = new Set<number>();
+
+export function killUnreapedChildren(): void {
+  for (const pid of [...unreapedChildPids]) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      void 0;
+    }
+  }
+}
 
 const allowedEnvKeys = ['PATH', 'TZ', 'LANG', 'LC_ALL'] as const;
 export const defaultGraceMs = 10_000;
@@ -145,15 +157,22 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
       return { ready: never, exited: done, stop: () => done };
     }
 
+    const childPid = child.pid;
+    if (childPid !== undefined) {
+      unreapedChildPids.add(childPid);
+    }
+
     if (child.stdin) {
       child.stdin.on('error', () => undefined);
       if (child.stdin instanceof Socket) child.stdin.unref();
     }
 
     let ended = false;
+    let exitObserved = false;
     let stopping = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     let postKillTimer: ReturnType<typeof setTimeout> | undefined;
+    let killError: Error | undefined;
     let stopError: Error | undefined;
     let stopOutcomePromise: Promise<void> | undefined;
     let resolveReady: (() => void) | undefined;
@@ -212,6 +231,10 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
       }
     });
     child.once('exit', () => {
+      exitObserved = true;
+      if (childPid !== undefined) {
+        unreapedChildPids.delete(childPid);
+      }
       if (child.stdin) {
         destroySocket(child.stdin);
       }
@@ -235,12 +258,34 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
         stopOutcomePromise = new Promise<void>((resolveStop, rejStop) => {
           rejectStop = rejStop;
           void exited.then(() => {
-            if (stopError === undefined) {
-              resolveStop();
+            if (stopError !== undefined) {
+              return;
             }
+            if (killError !== undefined) {
+              rejStop(killError);
+              return;
+            }
+            resolveStop();
           });
         });
         stopOutcomePromise.catch(() => undefined);
+
+        const sendSignal = (signal: NodeJS.Signals) => {
+          if (ended || exitObserved || childPid === undefined) return;
+          let delivered = false;
+          try {
+            delivered = child.kill(signal);
+          } catch (cause) {
+            killError ??= toCloseError(cause);
+          }
+          if (!delivered && !ended && !exitObserved) {
+            try {
+              process.kill(childPid, signal);
+            } catch (fallbackCause) {
+              killError ??= toCloseError(fallbackCause);
+            }
+          }
+        };
 
         const startPostKillTimer = () => {
           postKillTimer = setTimeout(() => {
@@ -257,20 +302,12 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
           }, postKillTimeoutMs);
         };
 
-        if (child.pid !== undefined) {
-          try {
-            child.kill('SIGTERM');
-          } catch {
-            void 0;
-          }
+        if (childPid !== undefined) {
+          sendSignal('SIGTERM');
           killTimer = setTimeout(() => {
             killTimer = undefined;
             if (ended) return;
-            try {
-              child.kill('SIGKILL');
-            } catch {
-              void 0;
-            }
+            sendSignal('SIGKILL');
             startPostKillTimer();
           }, graceMs);
         } else {

@@ -160,7 +160,7 @@ interface MatrixRowContext {
 
 interface MatrixRowSetupResult {
   readonly preloadLines?: readonly string[];
-  readonly beforeWait?: () => Promise<void>;
+  readonly beforeWait?: (info: { readonly homePids: ReadonlySet<number> }) => Promise<void>;
   readonly afterSignal?: (info: { readonly homePids: ReadonlySet<number> }) => Promise<void>;
   readonly afterExit?: (info: { readonly elapsedMs: number }) => Promise<void>;
 }
@@ -454,11 +454,69 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
     setup: () => ({
       preloadLines: [
         "import { ChildProcess } from 'node:child_process';",
+        'const origProcessKill = process.kill.bind(process);',
+        'let childPid;',
+        'const origSpawn = ChildProcess.prototype.spawn;',
+        'ChildProcess.prototype.spawn = function (...args) {',
+        '  const res = origSpawn.apply(this, args);',
+        '  childPid = this.pid;',
+        '  return res;',
+        '};',
         'ChildProcess.prototype.kill = function () {',
         "  throw new Error('matrix-kill-eperm');",
         '};',
+        'process.kill = function (pid, signal) {',
+        '  if (pid === childPid) {',
+        "    throw new Error('matrix-process-kill-eperm');",
+        '  }',
+        '  return origProcessKill(pid, signal);',
+        '};',
       ],
     }),
+  },
+  {
+    id: 'r5-finding-1-sigstop-failed-child-kill',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: true,
+    waitEvent: 'running-and-home',
+    signal: 'SIGTERM',
+    expectedStatus: 1,
+    expectedStderr: 'Failed to stop Flightdeck host cleanly.\n',
+    minElapsedMs: 8_500,
+    maxElapsedMs: stopWatchdogMs(),
+    setup: (ctx) => {
+      const armKillThrowFile = join(ctx.root, 'arm-sigstop-kill-throw.flag');
+      return {
+        preloadLines: [
+          "import { ChildProcess } from 'node:child_process';",
+          "import { existsSync } from 'node:fs';",
+          `const armFile = ${JSON.stringify(armKillThrowFile)};`,
+          'const origKill = ChildProcess.prototype.kill;',
+          'ChildProcess.prototype.kill = function (signal) {',
+          "  if (existsSync(armFile) && (signal === 'SIGTERM' || signal === 'SIGKILL' || signal === undefined)) {",
+          '    throw new Error(`sigstop-child-kill-boom-${String(signal)}`);',
+          '  }',
+          '  return origKill.call(this, signal);',
+          '};',
+        ],
+        beforeWait: async ({ homePids }) => {
+          for (const port of [ctx.portFirst, ctx.portFirst + 1]) {
+            const probe = tcpConnect({ port, host: '127.0.0.1' });
+            probe.on('error', () => undefined);
+            await new Promise<void>((resolveConn, rejectConn) => {
+              probe.once('connect', () => resolveConn());
+              probe.once('error', rejectConn);
+            });
+            probe.destroy();
+          }
+          expect(homePids.size).toBe(1);
+          for (const pid of homePids) {
+            process.kill(pid, 'SIGSTOP');
+          }
+          writeFileSync(armKillThrowFile, '1');
+        },
+      };
+    },
   },
   {
     id: 'finding-5-held-health-probe',
@@ -913,7 +971,7 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
 
   if (setupResult?.beforeWait !== undefined) {
     stopClockStart = Date.now();
-    await setupResult.beforeWait();
+    await setupResult.beforeWait({ homePids: trackedHomePids });
   }
 
   if (row.signal !== null) {
