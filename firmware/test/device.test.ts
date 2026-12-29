@@ -2112,7 +2112,7 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
   });
 
   describe.skipIf(!isSafe)('when the server pairs walls by number', () => {
-    const guestCaps = 'rle,state,btn,hmac,card,fade';
+    const guestCaps = 'rle,state,btn,hmac,card,film,fade';
 
     interface HostedStation extends Door {
       readonly wallPort: number;
@@ -2253,7 +2253,7 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
     });
 
     it('pairs a wall by its number next to an intruder under the same id', async () => {
-      offer(hosted, newer, 0x41);
+      const bytes = offer(hosted, newer, 0x41);
       aim(hosted);
       hosted.hub.show(green);
       const wall = await boot(true);
@@ -2263,7 +2263,8 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
       expect(wall.state.panel).toBe(sum(waitingPicture(wallNumber ?? '', true)));
 
       const intruder = newIntruder();
-      const theirs = await intruder.open(guestCaps);
+      const theirs = await intruder.open(`${guestCaps}&film=`);
+      expect(theirs.target).toContain('caps=rle,state,btn,hmac,card,film,fade&film=');
       await shownOn(theirs);
       const intruderNumber = numberOnFeed(theirs);
       expect(intruderNumber).toMatch(/^\d{6}$/);
@@ -2298,9 +2299,25 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
       await pass(wall, second);
       expect(wall.state.panel).toBe(sum(blue));
 
-      hosted.hub.setFilm(liveFilm(1, 30));
+      const film = liveFilm(1, 30);
+      hosted.hub.setFilm(film);
       hosted.hub.showCard(clockCard({ until: clock + 10 * minute }));
-      await pass(wall, second);
+      await pass(wall, 8 * second);
+      expect(first(hosted)).toMatchObject({ theme: 'stored' });
+      expect(first(hosted)?.cards).toBeGreaterThanOrEqual(1);
+      expect(wires.last('/film', hosted.port)?.target).toMatch(
+        new RegExp(`^/film\\?id=${id}&f=${film.id}&from=0&c=\\d+&sig=[0-9a-f]+$`),
+      );
+      expect(existsSync(`${state}.films`) && readFileSync(`${state}.films`).includes(film.body)).toBe(true);
+
+      hosted.access.changeWall(id, { update: newer });
+      await pass(wall, 6 * second);
+      expect(wall.left).toBe('restart');
+      expect(wires.last('/firmware.bin', hosted.port)).toMatchObject({ status: 200 });
+      expect(wires.last('/firmware.bin', hosted.port)?.target).toMatch(
+        new RegExp(`^/firmware\\.bin\\?id=${id}&c=\\d+&sig=[0-9a-f]+$`),
+      );
+      expect(flash()).toMatchObject({ images: ['usb', sum(bytes)], kept: { trying: newer } });
 
       expect(theirs.ended).toBe(false);
       expect(hosted.hub.waiting).toEqual({ total: 1, numbered: 1 });
@@ -2312,6 +2329,7 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
       expect(theirs.of('U')).toEqual([]);
       expect(theirs.of('S')).toEqual([]);
       expect(theirs.of('F').length + theirs.of('R').length).toBe(1);
+      expect((await rawGet(hosted.wallPort, `/film?id=${id}&f=${film.id}`, [], safeName)).status).toBe(401);
       expect((await rawGet(hosted.wallPort, '/firmware.bin', [], safeName)).status).toBe(403);
     });
 
