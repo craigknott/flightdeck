@@ -21,7 +21,16 @@ function parseNamedHost(raw: string): string | undefined {
   return hostnamePattern.test(host) ? host : undefined;
 }
 
+function hostedHost(raw: string): string | undefined {
+  const prefix = 'https://';
+  if (raw.trim() !== raw || !raw.toLowerCase().startsWith(prefix)) return undefined;
+  const host = raw.slice(prefix.length).toLowerCase();
+  if (host.length === 0 || host.length > 253 || isIP(host) !== 0) return undefined;
+  return hostnamePattern.test(host) ? host : undefined;
+}
+
 function configuredHost(env: NodeJS.ProcessEnv): string | undefined {
+  if (env['FLIGHTDECK_HOSTED'] === '1') return hostedHost(env['FLIGHTDECK_ORIGIN'] ?? '');
   if (env['FLIGHTDECK_PAIR_BY_NUMBER'] !== '1') return undefined;
   for (const entry of (env['FLIGHTDECK_ALLOW_HOSTS'] ?? '').split(',')) {
     const named = parseNamedHost(entry);

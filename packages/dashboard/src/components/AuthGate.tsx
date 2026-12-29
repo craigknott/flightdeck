@@ -2,16 +2,93 @@ import { type FormEvent, useState } from 'react';
 import { ApiError, setupAccount, signIn } from '../api.ts';
 
 export interface AuthGateProps {
+  readonly hosted?: boolean;
+  readonly unavailable?: boolean;
   readonly setupRequired: boolean;
   readonly onAuthenticated: () => void;
+  readonly onRetry?: () => void;
 }
 
-export function AuthGate({ setupRequired, onAuthenticated }: AuthGateProps) {
+export function AuthGate({
+  hosted = false,
+  unavailable = false,
+  setupRequired,
+  onAuthenticated,
+  onRetry,
+}: AuthGateProps) {
   const [code, setCode] = useState('');
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  if (unavailable) {
+    return (
+      <div className="auth-page">
+        <div className="auth-panel">
+          <div className="brand" style={{ padding: 0 }}>
+            <span className="brand-mark" aria-hidden="true">
+              <span className="brand-dot lit" />
+              <span className="brand-dot" />
+              <span className="brand-dot" />
+              <span className="brand-dot lit" />
+            </span>
+            <span>Flightdeck</span>
+          </div>
+
+          <h1>Could not reach Flightdeck</h1>
+          <p>The server did not answer. Check your connection and try again.</p>
+
+          <div className="auth-form">
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ width: '100%' }}
+              onClick={() => {
+                onRetry?.();
+              }}
+            >
+              Try again
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (hosted) {
+    return (
+      <div className="auth-page">
+        <div className="auth-panel">
+          <div className="brand" style={{ padding: 0 }}>
+            <span className="brand-mark" aria-hidden="true">
+              <span className="brand-dot lit" />
+              <span className="brand-dot" />
+              <span className="brand-dot" />
+              <span className="brand-dot lit" />
+            </span>
+            <span>Flightdeck</span>
+          </div>
+
+          <h1>Sign in to Flightdeck</h1>
+          <p>Sign in with your account to control your wall and settings.</p>
+
+          <div className="auth-form">
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ width: '100%' }}
+              onClick={() => {
+                window.location.assign('/auth/sign-in');
+              }}
+            >
+              Sign in
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();

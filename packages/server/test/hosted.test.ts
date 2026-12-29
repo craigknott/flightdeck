@@ -1,0 +1,1709 @@
+import { spawn, spawnSync } from 'node:child_process';
+import { generateKeyPairSync, type KeyObject, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, request as httpRequest } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import sharp from 'sharp';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
+import WebSocket from 'ws';
+import {
+  bindOf,
+  type HostedOptions,
+  parseHttpsOrigin,
+  realDisk,
+  type RunningServer,
+  sealTicket,
+  startServer,
+  type TicketClaims,
+  ticketKeyText,
+} from '../src/index.ts';
+
+const homeHost = 'k7m2q9xw4d.example.com';
+const homeOrigin = `https://${homeHost}`;
+const frontDoorOrigin = 'https://app.example.com';
+const cliPath = resolve(process.cwd(), 'packages', 'server', 'src', 'cli.ts');
+
+const networkProbePluginSource = `import { definePlugin, z } from '@flightdeck/sdk';
+
+export default definePlugin({
+  sdk: 1,
+  id: 'netprobe',
+  name: 'Net Probe',
+  summary: 'Tests outbound requests from a plugin.',
+  icon: 'globe',
+  category: 'tools',
+  network: ['*', 'home', '127.0.0.1', '192.168.1.5', 'nas.local', 'localhost'],
+  credits: [{ name: 'Example', url: 'https://example.com' }],
+  config: z.object({}),
+  setup: (wall) => {
+    wall.screen('card', {
+      name: 'Card',
+      samples: [{ name: 'Default', data: 'hi' }],
+      items: () => [{ id: '1', data: 'hi' }],
+      render: (canvas) => {
+        canvas.text('hi', 4, 20, { color: 'white' });
+      },
+    });
+    wall.action('reach', {
+      name: 'Reach',
+      input: z.object({ url: z.string() }),
+      hook: { guide: 'Fetch a URL.', example: { url: 'https://example.com' } },
+      run: async ({ url }) => ({ text: await wall.fetch.text(url) }),
+    });
+    wall.action('picture', {
+      name: 'Picture',
+      input: z.object({ url: z.string() }),
+      run: async ({ url }) => {
+        const loaded = await wall.pictures.load(url, { width: 8, height: 8 });
+        return { loaded: loaded !== null };
+      },
+    });
+    wall.options('probe', async (url) => {
+      const text = await wall.fetch.text(url);
+      return [{ value: text, label: text }];
+    });
+  },
+});
+`;
+
+const userPluginSource = `import { definePlugin, z } from '@flightdeck/sdk';
+
+export default definePlugin({
+  sdk: 1,
+  id: 'customuser',
+  name: 'Custom User Plugin',
+  summary: 'Lives in the data folder plugin directory.',
+  icon: 'star',
+  category: 'tools',
+  network: [],
+  config: z.object({}),
+  setup: (wall) => {
+    wall.screen('hello', {
+      name: 'Hello',
+      samples: [{ name: 'Default', data: 'custom' }],
+      items: () => [{ id: '1', data: 'custom' }],
+      render: (canvas) => {
+        canvas.text('custom', 4, 20, { color: 'white' });
+      },
+    });
+  },
+});
+`;
+
+function sendHttp(
+  port: number,
+  method: string,
+  path: string,
+  headers: Record<string, string> = {},
+  body?: string | Buffer,
+): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: Buffer }> {
+  return new Promise((resolveReq, rejectReq) => {
+    const req = httpRequest({ hostname: '127.0.0.1', port, method, path, headers }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => chunks.push(chunk));
+      res.on('end', () =>
+        resolveReq({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }),
+      );
+    });
+    req.on('error', rejectReq);
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
+}
+
+function setCookiesOf(headers: Record<string, string | string[] | undefined>): string[] {
+  const raw = headers['set-cookie'];
+  if (!raw) return [];
+  return Array.isArray(raw) ? raw : [raw];
+}
+
+function parseCookieLine(line: string): {
+  readonly name: string;
+  readonly value: string;
+  readonly attrs: ReadonlyMap<string, string | true>;
+} {
+  const parts = line.split(';').map((part) => part.trim());
+  const first = parts[0] ?? '';
+  const eq = first.indexOf('=');
+  const name = eq >= 0 ? first.slice(0, eq) : first;
+  const value = eq >= 0 ? first.slice(eq + 1) : '';
+  const attrs = new Map<string, string | true>();
+  for (const attr of parts.slice(1)) {
+    const idx = attr.indexOf('=');
+    if (idx < 0) attrs.set(attr.toLowerCase(), true);
+    else attrs.set(attr.slice(0, idx).toLowerCase(), attr.slice(idx + 1));
+  }
+  return { name, value, attrs };
+}
+
+function runCli(args: readonly string[], env: Record<string, string | undefined> = {}) {
+  const cleanEnv: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (!k.startsWith('FLIGHTDECK_') && v !== undefined) cleanEnv[k] = v;
+  }
+  for (const [k, v] of Object.entries(env)) {
+    if (v !== undefined) cleanEnv[k] = v;
+  }
+  return spawnSync(process.execPath, [cliPath, ...args], {
+    encoding: 'utf8',
+    env: cleanEnv,
+    timeout: 15_000,
+  });
+}
+
+function openWs(
+  port: number,
+  headers: Record<string, string>,
+): Promise<
+  | { readonly ok: true; readonly firstMessage: string; readonly hsts: string | undefined }
+  | { readonly ok: false; readonly status: number }
+> {
+  return new Promise((resolveWs, rejectWs) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/live`, { headers });
+    let settled = false;
+    let hsts: string | undefined;
+    ws.on('upgrade', (res) => {
+      const value = res.headers['strict-transport-security'];
+      hsts = typeof value === 'string' ? value : undefined;
+    });
+    ws.on('unexpected-response', (_req, res) => {
+      settled = true;
+      res.resume();
+      resolveWs({ ok: false, status: res.statusCode ?? 0 });
+    });
+    ws.on('message', (data, isBinary) => {
+      if (isBinary || settled) return;
+      settled = true;
+      const text = Buffer.isBuffer(data) ? data.toString('utf8') : JSON.stringify(data);
+      ws.close();
+      resolveWs({ ok: true, firstMessage: text, hsts });
+    });
+    ws.on('error', (cause) => {
+      if (!settled) rejectWs(cause);
+    });
+  });
+}
+
+let rootDir: string;
+let dataDir: string;
+let pluginsDir: string;
+let dashboardDir: string;
+let running: RunningServer | undefined;
+let keyPair: { publicKey: KeyObject; privateKey: KeyObject };
+let hostedOptions: HostedOptions;
+let currentNow: number;
+
+beforeEach(() => {
+  rootDir = mkdtempSync(join(tmpdir(), 'flightdeck-hosted-'));
+  dataDir = join(rootDir, 'data');
+  pluginsDir = join(rootDir, 'plugins');
+  dashboardDir = join(rootDir, 'dist');
+  mkdirSync(join(pluginsDir, 'clock'), { recursive: true });
+  mkdirSync(join(pluginsDir, 'netprobe'), { recursive: true });
+  mkdirSync(dashboardDir, { recursive: true });
+  writeFileSync(
+    join(pluginsDir, 'clock', 'index.ts'),
+    readFileSync(join(process.cwd(), 'plugins', 'clock', 'index.ts')),
+  );
+  writeFileSync(join(pluginsDir, 'netprobe', 'index.ts'), networkProbePluginSource);
+  writeFileSync(join(dashboardDir, 'index.html'), '<!doctype html><title>Flightdeck</title>');
+
+  keyPair = generateKeyPairSync('ed25519');
+  hostedOptions = {
+    origin: homeOrigin,
+    frontDoor: frontDoorOrigin,
+    ticketKey: ticketKeyText(keyPair.publicKey),
+  };
+  currentNow = Date.parse('2026-12-28T15:00:00Z');
+});
+
+afterEach(async () => {
+  if (running) {
+    await running.close();
+    running = undefined;
+  }
+  rmSync(rootDir, { recursive: true, force: true });
+});
+
+async function startHosted(extra: Partial<Parameters<typeof startServer>[0]> = {}): Promise<RunningServer> {
+  running = await startServer({
+    dataDir,
+    pluginsDir,
+    dashboardDir,
+    apiPort: 0,
+    apiHost: '127.0.0.1',
+    wallPort: 0,
+    wallHost: '127.0.0.1',
+    passwordCost: 1024,
+    now: () => currentNow,
+    hosted: hostedOptions,
+    ...extra,
+  });
+  return running;
+}
+
+function makeTicket(
+  cookieValue: string,
+  overrides: Partial<TicketClaims> = {},
+  signer: KeyObject = keyPair.privateKey,
+): string {
+  return sealTicket(
+    {
+      v: 1,
+      home: homeHost,
+      iss: 'https://accounts.google.com',
+      sub: 'user-sub-42',
+      email: 'someone@example.com',
+      bind: bindOf(cookieValue),
+      id: randomBytes(16).toString('base64url'),
+      at: currentNow,
+      ...overrides,
+    },
+    signer,
+  );
+}
+
+async function signInWithTicket(server: RunningServer): Promise<string> {
+  const start = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost });
+  expect(start.status).toBe(302);
+  const signInCookie = setCookiesOf(start.headers)
+    .map(parseCookieLine)
+    .find((item) => item.name === '__Host-fd-signin');
+  if (!signInCookie) throw new Error('Expected __Host-fd-signin cookie');
+  const ticket = makeTicket(signInCookie.value);
+  const finish = await sendHttp(server.apiPort, 'GET', `/auth/ticket?t=${encodeURIComponent(ticket)}`, {
+    Host: homeHost,
+    Cookie: `__Host-fd-signin=${signInCookie.value}`,
+  });
+  expect(finish.status).toBe(200);
+  const sessionCookie = setCookiesOf(finish.headers)
+    .map(parseCookieLine)
+    .find((item) => item.name === '__Host-fd-session');
+  if (!sessionCookie) throw new Error('Expected __Host-fd-session cookie');
+  return sessionCookie.value;
+}
+
+describe('hosted start-up options and CLI validation', () => {
+  it('refuses --hosted when missing any of the three settings or given http://, path, port, user, or a bad key', async () => {
+    const validKey = hostedOptions.ticketKey;
+
+    await expect(
+      startHosted({ hosted: { origin: '', frontDoor: frontDoorOrigin, ticketKey: validKey } }),
+    ).rejects.toThrow(/origin/i);
+    await expect(
+      startHosted({ hosted: { origin: homeOrigin, frontDoor: '', ticketKey: validKey } }),
+    ).rejects.toThrow(/frontDoor/i);
+    await expect(
+      startHosted({ hosted: { origin: homeOrigin, frontDoor: frontDoorOrigin, ticketKey: '' } }),
+    ).rejects.toThrow(/ticketKey/i);
+    await expect(
+      startHosted({
+        hosted: { origin: `http://${homeHost}`, frontDoor: frontDoorOrigin, ticketKey: validKey },
+      }),
+    ).rejects.toThrow(/https:\/\//i);
+    await expect(
+      startHosted({
+        hosted: { origin: homeOrigin, frontDoor: 'http://app.example.com', ticketKey: validKey },
+      }),
+    ).rejects.toThrow(/https:\/\//i);
+    await expect(
+      startHosted({
+        hosted: { origin: `${homeOrigin}/sub`, frontDoor: frontDoorOrigin, ticketKey: validKey },
+      }),
+    ).rejects.toThrow(/path|port|user/i);
+    await expect(
+      startHosted({
+        hosted: { origin: `${homeOrigin}/`, frontDoor: frontDoorOrigin, ticketKey: validKey },
+      }),
+    ).rejects.toThrow(/path|port|user/i);
+    await expect(
+      startHosted({
+        hosted: { origin: `${homeOrigin}:8443`, frontDoor: frontDoorOrigin, ticketKey: validKey },
+      }),
+    ).rejects.toThrow(/path|port|user/i);
+    await expect(
+      startHosted({
+        hosted: { origin: `${homeOrigin}:443`, frontDoor: frontDoorOrigin, ticketKey: validKey },
+      }),
+    ).rejects.toThrow(/path|port|user/i);
+    await expect(
+      startHosted({
+        hosted: {
+          origin: `https://someone@${homeHost}`,
+          frontDoor: frontDoorOrigin,
+          ticketKey: validKey,
+        },
+      }),
+    ).rejects.toThrow(/path|port|user/i);
+    await expect(
+      startHosted({
+        hosted: { origin: homeOrigin, frontDoor: frontDoorOrigin, ticketKey: 'not-a-valid-key' },
+      }),
+    ).rejects.toThrow(/key/i);
+
+    const missingOriginCli = runCli([
+      'start',
+      '--data',
+      dataDir,
+      '--hosted',
+      '--front-door',
+      frontDoorOrigin,
+      `--ticket-key=${validKey}`,
+    ]);
+    expect(missingOriginCli.status).toBe(1);
+    expect(missingOriginCli.stderr).toMatch(/--origin/);
+
+    const missingFrontDoorCli = runCli([
+      'start',
+      '--data',
+      dataDir,
+      '--hosted',
+      '--origin',
+      homeOrigin,
+      `--ticket-key=${validKey}`,
+    ]);
+    expect(missingFrontDoorCli.status).toBe(1);
+    expect(missingFrontDoorCli.stderr).toMatch(/--front-door/);
+
+    const missingKeyCli = runCli([
+      'start',
+      '--data',
+      dataDir,
+      '--hosted',
+      '--origin',
+      homeOrigin,
+      '--front-door',
+      frontDoorOrigin,
+    ]);
+    expect(missingKeyCli.status).toBe(1);
+    expect(missingKeyCli.stderr).toMatch(/--ticket-key/);
+
+    const badSchemeCli = runCli([
+      'start',
+      '--data',
+      dataDir,
+      '--hosted',
+      '--origin',
+      `http://${homeHost}`,
+      '--front-door',
+      frontDoorOrigin,
+      `--ticket-key=${validKey}`,
+    ]);
+    expect(badSchemeCli.status).toBe(1);
+    expect(badSchemeCli.stderr).toMatch(/https:\/\//);
+
+    const badPathCli = runCli([
+      'start',
+      '--data',
+      dataDir,
+      '--hosted',
+      '--origin',
+      `${homeOrigin}/extra`,
+      '--front-door',
+      frontDoorOrigin,
+      `--ticket-key=${validKey}`,
+    ]);
+    expect(badPathCli.status).toBe(1);
+    expect(badPathCli.stderr).toMatch(/path/);
+
+    const badPortCli = runCli([
+      'start',
+      '--data',
+      dataDir,
+      '--hosted',
+      '--origin',
+      `${homeOrigin}:9443`,
+      '--front-door',
+      frontDoorOrigin,
+      `--ticket-key=${validKey}`,
+    ]);
+    expect(badPortCli.status).toBe(1);
+    expect(badPortCli.stderr).toMatch(/port/);
+
+    const badKeyCli = runCli([
+      'start',
+      '--data',
+      dataDir,
+      '--hosted',
+      '--origin',
+      homeOrigin,
+      '--front-door',
+      frontDoorOrigin,
+      '--ticket-key',
+      'bad-key',
+    ]);
+    expect(badKeyCli.status).toBe(1);
+    expect(badKeyCli.stderr).toMatch(/key/i);
+  });
+
+  it('refuses --origin, --front-door, and --ticket-key without --hosted, and documents them in --help', () => {
+    const validKey = hostedOptions.ticketKey;
+
+    for (const flag of [
+      ['--origin', homeOrigin],
+      ['--front-door', frontDoorOrigin],
+      [`--ticket-key=${validKey}`],
+    ] as const) {
+      const res = runCli(['start', '--data', dataDir, ...flag]);
+      expect(res.status).toBe(1);
+      expect(res.stderr).toMatch(/--hosted/);
+    }
+
+    for (const env of [
+      { FLIGHTDECK_ORIGIN: homeOrigin },
+      { FLIGHTDECK_FRONT_DOOR: frontDoorOrigin },
+      { FLIGHTDECK_TICKET_KEY: validKey },
+    ]) {
+      const res = runCli(['start', '--data', dataDir], env);
+      expect(res.status).toBe(1);
+      expect(res.stderr).toMatch(/--hosted/);
+    }
+
+    const help = runCli(['--help']);
+    expect(help.status).toBe(0);
+    expect(help.stdout).toContain('--hosted');
+    expect(help.stdout).toContain('--origin <https://name>');
+    expect(help.stdout).toContain('--front-door <https://name>');
+    expect(help.stdout).toContain('--ticket-key <text>');
+  });
+
+  it('starts from the CLI with a valid Ed25519 public key beginning with "-" in both flag forms and rejects missing values', async () => {
+    const dashPrefixedPublicKey = '-dpp1f_5nKomET8jC9E6GToh-4MllCk1LoABHiCTlSw';
+
+    const missingTrailingValue = runCli([
+      'start',
+      '--data',
+      dataDir,
+      '--hosted',
+      '--origin',
+      homeOrigin,
+      '--front-door',
+      frontDoorOrigin,
+      '--ticket-key',
+    ]);
+    expect(missingTrailingValue.status).toBe(1);
+    expect(missingTrailingValue.stderr).toMatch(/--ticket-key/);
+
+    const missingBeforeNextFlag = runCli([
+      'start',
+      '--data',
+      dataDir,
+      '--hosted',
+      '--origin',
+      homeOrigin,
+      '--front-door',
+      frontDoorOrigin,
+      '--ticket-key',
+      '--no-mdns',
+    ]);
+    expect(missingBeforeNextFlag.status).toBe(1);
+    expect(missingBeforeNextFlag.stderr).toMatch(/--ticket-key/);
+
+    const forms: readonly (readonly string[])[] = [
+      ['--origin', homeOrigin, '--front-door', frontDoorOrigin, '--ticket-key', dashPrefixedPublicKey],
+      [`--origin=${homeOrigin}`, `--front-door=${frontDoorOrigin}`, `--ticket-key=${dashPrefixedPublicKey}`],
+    ];
+
+    for (const [idx, hostedFlags] of forms.entries()) {
+      const cliData = join(rootDir, `dash-key-cli-${idx}`);
+      const child = spawn(
+        process.execPath,
+        [
+          cliPath,
+          'start',
+          '--data',
+          cliData,
+          '--plugins',
+          pluginsDir,
+          '--dashboard',
+          dashboardDir,
+          '--host',
+          '127.0.0.1',
+          '--port',
+          '0',
+          '--wall-host',
+          '127.0.0.1',
+          '--wall-port',
+          '0',
+          '--hosted',
+          ...hostedFlags,
+        ],
+        {
+          env: { PATH: process.env['PATH'] ?? '', HOME: rootDir },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+
+      let stdout = '';
+      let stderr = '';
+      const port = await new Promise<number>((resolveReady, rejectReady) => {
+        const timer = setTimeout(
+          () => rejectReady(new Error(`CLI timed out:\nstdout:\n${stdout}\nstderr:\n${stderr}`)),
+          15_000,
+        );
+        child.stdout?.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString('utf8');
+          const match = /Dashboard:\s+http:\/\/127\.0\.0\.1:(\d+)/.exec(stdout);
+          if (match?.[1] && stdout.includes('Data dir:')) {
+            clearTimeout(timer);
+            resolveReady(Number(match[1]));
+          }
+        });
+        child.stderr?.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString('utf8');
+        });
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          rejectReady(new Error(`CLI exited early (${code}):\nstderr:\n${stderr}`));
+        });
+      });
+
+      try {
+        const statusRes = await sendHttp(port, 'GET', '/api/auth/status', { Host: homeHost });
+        expect(statusRes.status).toBe(200);
+        expect(JSON.parse(statusRes.body.toString('utf8'))).toMatchObject({ hosted: true });
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          await new Promise<void>((resolveExit) => {
+            child.once('exit', () => resolveExit());
+            child.kill('SIGTERM');
+          });
+        }
+      }
+    }
+  });
+
+  it('never repeats rejected --origin or --front-door values in error messages or CLI output', () => {
+    const validKey = hostedOptions.ticketKey;
+    const userMarker = 'USER_SECRET_MARKER_11';
+    const passMarker = 'PASS_SECRET_MARKER_22';
+    const pathMarker = 'PATH_SECRET_MARKER_33';
+
+    const invalidInputs = [
+      `https://${userMarker}:${passMarker}@${homeHost}/${pathMarker}`,
+      `https://${userMarker}@${homeHost}`,
+      `https://${homeHost}/${pathMarker}`,
+      `http://${userMarker}.${homeHost}`,
+      ` https://${pathMarker}.${homeHost} `,
+      `https://bad..${userMarker}.example.com`,
+    ];
+
+    for (const raw of invalidInputs) {
+      let caught: unknown;
+      try {
+        parseHttpsOrigin(raw, 'origin');
+      } catch (cause) {
+        caught = cause;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      const msg = (caught as Error).message;
+      expect(msg).toMatch(/origin/i);
+      expect(msg).not.toContain(userMarker);
+      expect(msg).not.toContain(passMarker);
+      expect(msg).not.toContain(pathMarker);
+    }
+
+    for (const badOrigin of [
+      `https://${userMarker}:${passMarker}@${homeHost}/${pathMarker}`,
+      `https://${homeHost}/${pathMarker}`,
+    ]) {
+      const res = runCli([
+        'start',
+        '--data',
+        dataDir,
+        '--hosted',
+        `--origin=${badOrigin}`,
+        `--front-door=${frontDoorOrigin}`,
+        `--ticket-key=${validKey}`,
+      ]);
+      expect(res.status).toBe(1);
+      const combined = `${res.stdout}${res.stderr}`;
+      expect(combined).toMatch(/origin/i);
+      expect(combined).toContain('https://<hostname>');
+      expect(combined).not.toContain(userMarker);
+      expect(combined).not.toContain(passMarker);
+      expect(combined).not.toContain(pathMarker);
+    }
+
+    for (const badFrontDoor of [
+      `https://${userMarker}:${passMarker}@app.example.com/${pathMarker}`,
+      `https://app.example.com/${pathMarker}`,
+    ]) {
+      const res = runCli([
+        'start',
+        '--data',
+        dataDir,
+        '--hosted',
+        `--origin=${homeOrigin}`,
+        `--front-door=${badFrontDoor}`,
+        `--ticket-key=${validKey}`,
+      ]);
+      expect(res.status).toBe(1);
+      const combined = `${res.stdout}${res.stderr}`;
+      expect(combined).toMatch(/front door/i);
+      expect(combined).toContain('https://<hostname>');
+      expect(combined).not.toContain(userMarker);
+      expect(combined).not.toContain(passMarker);
+      expect(combined).not.toContain(pathMarker);
+    }
+  });
+});
+
+describe('hosted passwordless authentication and ticket hand-over', () => {
+  it('answers 404 on setup, login, and password, writes no setup-code file, and prints no setup code', async () => {
+    const server = await startHosted();
+    expect(server.setupCode).toBeUndefined();
+    expect(existsSync(join(dataDir, 'setup-code.txt'))).toBe(false);
+
+    const statusRes = await sendHttp(server.apiPort, 'GET', '/api/auth/status', { Host: homeHost });
+    expect(statusRes.status).toBe(200);
+    expect(JSON.parse(statusRes.body.toString('utf8'))).toEqual({
+      hosted: true,
+      setupRequired: false,
+      authenticated: false,
+      role: null,
+      sessionId: null,
+    });
+
+    const sessionSecret = await signInWithTicket(server);
+    const authedHeaders = {
+      Host: homeHost,
+      Origin: homeOrigin,
+      Cookie: `__Host-fd-session=${sessionSecret}`,
+      'Content-Type': 'application/json',
+    };
+
+    for (const [path, payload] of [
+      ['/api/auth/setup', { code: 'ABCD-EFGH', password: 'correct horse battery' }],
+      ['/api/auth/login', { password: 'correct horse battery' }],
+      ['/api/auth/password', { before: 'correct horse battery', after: 'another horse battery' }],
+    ] as const) {
+      const res = await sendHttp(server.apiPort, 'POST', path, authedHeaders, JSON.stringify(payload));
+      expect(res.status).toBe(404);
+    }
+
+    const cliData = join(rootDir, 'cli-data');
+    const child = spawn(
+      process.execPath,
+      [
+        cliPath,
+        'start',
+        '--data',
+        cliData,
+        '--plugins',
+        pluginsDir,
+        '--dashboard',
+        dashboardDir,
+        '--host',
+        '127.0.0.1',
+        '--port',
+        '0',
+        '--wall-host',
+        '127.0.0.1',
+        '--wall-port',
+        '0',
+      ],
+      {
+        env: {
+          PATH: process.env['PATH'] ?? '',
+          HOME: rootDir,
+          FLIGHTDECK_HOSTED: '1',
+          FLIGHTDECK_ORIGIN: homeOrigin,
+          FLIGHTDECK_FRONT_DOOR: frontDoorOrigin,
+          FLIGHTDECK_TICKET_KEY: hostedOptions.ticketKey,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+
+    let output = '';
+    await new Promise<void>((resolveReady, rejectReady) => {
+      const timer = setTimeout(() => rejectReady(new Error(`CLI timed out:\n${output}`)), 15_000);
+      child.stdout?.on('data', (chunk: Buffer) => {
+        output += chunk.toString('utf8');
+        if (output.includes('Data dir:')) {
+          clearTimeout(timer);
+          resolveReady();
+        }
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        output += chunk.toString('utf8');
+      });
+      child.once('exit', (code) => {
+        clearTimeout(timer);
+        rejectReady(new Error(`CLI exited early (${code}):\n${output}`));
+      });
+    });
+
+    await new Promise<void>((resolveExit) => {
+      child.once('exit', () => resolveExit());
+      child.kill('SIGTERM');
+    });
+
+    expect(output).not.toMatch(/setup code/i);
+    expect(output).not.toMatch(/[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}/);
+    expect(existsSync(join(cliData, 'setup-code.txt'))).toBe(false);
+  });
+
+  it('sets __Host-fd-signin on GET /auth/sign-in and redirects to the front door with home and bind', async () => {
+    const server = await startHosted();
+    const res = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost });
+
+    expect(res.status).toBe(302);
+    expect(res.headers['cache-control']).toBe('no-store');
+    const cookies = setCookiesOf(res.headers).map(parseCookieLine);
+    expect(cookies).toHaveLength(1);
+    const cookie = cookies[0];
+    if (!cookie) throw new Error('Expected sign-in cookie');
+
+    expect(cookie.name).toBe('__Host-fd-signin');
+    expect(Buffer.from(cookie.value, 'base64url')).toHaveLength(32);
+    expect(cookie.attrs.get('path')).toBe('/');
+    expect(cookie.attrs.get('secure')).toBe(true);
+    expect(cookie.attrs.get('httponly')).toBe(true);
+    expect(cookie.attrs.get('samesite')).toBe('Lax');
+    expect(cookie.attrs.get('max-age')).toBe('600');
+    expect(cookie.attrs.has('domain')).toBe(false);
+
+    const location = String(res.headers['location'] ?? '');
+    expect(location).toBe(`${frontDoorOrigin}/sign-in?home=k7m2q9xw4d&bind=${bindOf(cookie.value)}`);
+  });
+
+  it('completes the full ticket hand-over with __Host-fd-session, cleared sign-in cookie, safe HTML, and working session', async () => {
+    const server = await startHosted();
+    const signInRes = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost });
+    const signInCookie = setCookiesOf(signInRes.headers)
+      .map(parseCookieLine)
+      .find((entry) => entry.name === '__Host-fd-signin');
+    if (!signInCookie) throw new Error('Missing sign-in cookie');
+
+    const ticket = makeTicket(signInCookie.value);
+    const handOver = await sendHttp(server.apiPort, 'GET', `/auth/ticket?t=${encodeURIComponent(ticket)}`, {
+      Host: homeHost,
+      Cookie: `__Host-fd-signin=${signInCookie.value}`,
+      'User-Agent': 'FlightdeckTestBrowser/1.0',
+    });
+
+    expect(handOver.status).toBe(200);
+    expect(handOver.headers['cache-control']).toBe('no-store');
+    expect(handOver.headers['referrer-policy']).toBe('no-referrer');
+    expect(handOver.headers['content-security-policy']).toBe(
+      "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+    );
+
+    const html = handOver.body.toString('utf8');
+    expect(html).toContain('<meta http-equiv="refresh" content="0;url=/"');
+    expect(html).toContain('href="/"');
+    expect(html).not.toContain(ticket);
+    expect(html).not.toContain(ticket.split('.')[0] ?? '');
+    expect(html).not.toContain('someone@example.com');
+
+    const cookies = setCookiesOf(handOver.headers).map(parseCookieLine);
+    const cleared = cookies.find((entry) => entry.name === '__Host-fd-signin');
+    const session = cookies.find((entry) => entry.name === '__Host-fd-session');
+    if (!cleared || !session) throw new Error('Expected cleared sign-in and new session cookies');
+
+    expect(cleared.value).toBe('');
+    expect(cleared.attrs.get('max-age')).toBe('0');
+    expect(cleared.attrs.get('path')).toBe('/');
+    expect(cleared.attrs.get('secure')).toBe(true);
+    expect(cleared.attrs.get('httponly')).toBe(true);
+    expect(cleared.attrs.has('domain')).toBe(false);
+
+    expect(session.value.length).toBeGreaterThan(20);
+    expect(session.attrs.get('path')).toBe('/');
+    expect(session.attrs.get('secure')).toBe(true);
+    expect(session.attrs.get('httponly')).toBe(true);
+    expect(session.attrs.get('samesite')).toBe('Strict');
+    expect(session.attrs.has('domain')).toBe(false);
+
+    expect(server.deck.access.sessions).toHaveLength(1);
+    expect(server.deck.access.sessions[0]?.label).toBe('FlightdeckTestBrowser/1.0');
+    expect(server.deck.access.sessions[0]?.label).not.toContain('someone@example.com');
+    expect(JSON.stringify(server.deck.logs())).not.toContain(ticket);
+    expect(JSON.stringify(server.deck.logs())).not.toContain('someone@example.com');
+
+    const statusWithHostedCookie = await sendHttp(server.apiPort, 'GET', '/api/auth/status', {
+      Host: homeHost,
+      Cookie: `__Host-fd-session=${session.value}`,
+    });
+    expect(JSON.parse(statusWithHostedCookie.body.toString('utf8'))).toMatchObject({
+      hosted: true,
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+    });
+
+    const statusWithLegacyCookie = await sendHttp(server.apiPort, 'GET', '/api/auth/status', {
+      Host: homeHost,
+      Cookie: `fd_session=${session.value}`,
+    });
+    expect(JSON.parse(statusWithLegacyCookie.body.toString('utf8'))).toMatchObject({
+      authenticated: false,
+    });
+
+    const logoutRes = await sendHttp(server.apiPort, 'POST', '/api/auth/logout', {
+      Host: homeHost,
+      Origin: homeOrigin,
+      Cookie: `__Host-fd-session=${session.value}`,
+    });
+    expect(logoutRes.status).toBe(200);
+    const clearedSession = setCookiesOf(logoutRes.headers)
+      .map(parseCookieLine)
+      .find((entry) => entry.name === '__Host-fd-session');
+    expect(clearedSession?.attrs.get('max-age')).toBe('0');
+    expect(clearedSession?.attrs.get('secure')).toBe(true);
+    expect(server.deck.access.sessions).toHaveLength(0);
+  });
+
+  it('refuses /auth/ticket without creating a session on missing cookie, wrong cookie, replay, wrong home, expired ticket, and pre-restart ticket', async () => {
+    let server = await startHosted();
+
+    const getSignInCookie = async (): Promise<string> => {
+      const res = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost });
+      const found = setCookiesOf(res.headers)
+        .map(parseCookieLine)
+        .find((entry) => entry.name === '__Host-fd-signin');
+      if (!found) throw new Error('Expected sign-in cookie');
+      return found.value;
+    };
+
+    const assertRefused = (
+      res: Awaited<ReturnType<typeof sendHttp>>,
+      usedTicket: string,
+      expectedSessionCount: number,
+    ) => {
+      expect(res.status).toBe(403);
+      expect(res.headers['cache-control']).toBe('no-store');
+      expect(res.headers['referrer-policy']).toBe('no-referrer');
+      expect(res.headers['content-security-policy']).toBe(
+        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+      );
+      const cookies = setCookiesOf(res.headers).map(parseCookieLine);
+      expect(cookies.find((entry) => entry.name === '__Host-fd-session')).toBeUndefined();
+      expect(cookies.find((entry) => entry.name === '__Host-fd-signin')).toBeUndefined();
+      const html = res.body.toString('utf8');
+      expect(html).toContain('href="/auth/sign-in"');
+      expect(html).not.toContain(usedTicket);
+      expect(html).not.toContain('someone@example.com');
+      expect(server.deck.access.sessions).toHaveLength(expectedSessionCount);
+    };
+
+    const cookie1 = await getSignInCookie();
+    const ticket1 = makeTicket(cookie1);
+    const noCookieRes = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(ticket1)}`,
+      { Host: homeHost },
+    );
+    assertRefused(noCookieRes, ticket1, 0);
+
+    const otherBrowserCookie = await getSignInCookie();
+    const wrongCookieRes = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(ticket1)}`,
+      {
+        Host: homeHost,
+        Cookie: `__Host-fd-signin=${otherBrowserCookie}`,
+      },
+    );
+    assertRefused(wrongCookieRes, ticket1, 0);
+
+    const cookieForReplay = await getSignInCookie();
+    const replayId = randomBytes(16).toString('base64url');
+    const firstUseTicket = makeTicket(cookieForReplay, { id: replayId });
+    const firstUseRes = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(firstUseTicket)}`,
+      {
+        Host: homeHost,
+        Cookie: `__Host-fd-signin=${cookieForReplay}`,
+      },
+    );
+    expect(firstUseRes.status).toBe(200);
+    expect(server.deck.access.sessions).toHaveLength(1);
+    server.deck.access.signOut(server.deck.access.sessions[0]?.id ?? '');
+    expect(server.deck.access.sessions).toHaveLength(0);
+
+    const freshCookie = await getSignInCookie();
+    const replayedSameTicket = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(firstUseTicket)}`,
+      {
+        Host: homeHost,
+        Cookie: `__Host-fd-signin=${freshCookie}`,
+      },
+    );
+    assertRefused(replayedSameTicket, firstUseTicket, 0);
+
+    const freshCookie2 = await getSignInCookie();
+    const replayedSameIdTicket = makeTicket(freshCookie2, { id: replayId });
+    const replayedSameIdRes = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(replayedSameIdTicket)}`,
+      {
+        Host: homeHost,
+        Cookie: `__Host-fd-signin=${freshCookie2}`,
+      },
+    );
+    assertRefused(replayedSameIdRes, replayedSameIdTicket, 0);
+
+    const cookieOtherHome = await getSignInCookie();
+    const otherHomeTicket = makeTicket(cookieOtherHome, { home: 'otherhome.example.com' });
+    const otherHomeRes = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(otherHomeTicket)}`,
+      {
+        Host: homeHost,
+        Cookie: `__Host-fd-signin=${cookieOtherHome}`,
+      },
+    );
+    assertRefused(otherHomeRes, otherHomeTicket, 0);
+
+    const cookieOld = await getSignInCookie();
+    const oldTicket = makeTicket(cookieOld, { at: currentNow });
+    currentNow += 60_001;
+    const oldRes = await sendHttp(server.apiPort, 'GET', `/auth/ticket?t=${encodeURIComponent(oldTicket)}`, {
+      Host: homeHost,
+      Cookie: `__Host-fd-signin=${cookieOld}`,
+    });
+    assertRefused(oldRes, oldTicket, 0);
+
+    const cookiePreRestart = await getSignInCookie();
+    const preRestartTicket = makeTicket(cookiePreRestart, { at: currentNow });
+    currentNow += 1000;
+    await server.close();
+    running = undefined;
+    server = await startHosted();
+
+    const preRestartRes = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(preRestartTicket)}`,
+      {
+        Host: homeHost,
+        Cookie: `__Host-fd-signin=${cookiePreRestart}`,
+      },
+    );
+    assertRefused(preRestartRes, preRestartTicket, 0);
+  });
+
+  it('keeps a sign-in in progress when something else opens the sign-in addresses of the home', async () => {
+    const server = await startHosted();
+    const signInCookieOf = (res: Awaited<ReturnType<typeof sendHttp>>) =>
+      setCookiesOf(res.headers)
+        .map(parseCookieLine)
+        .find((entry) => entry.name === '__Host-fd-signin');
+
+    const start = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost });
+    const first = signInCookieOf(start);
+    if (!first) throw new Error('Expected sign-in cookie');
+    expect(first.value).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    const cookie = `__Host-fd-signin=${first.value}`;
+    const bindInLocation = (res: Awaited<ReturnType<typeof sendHttp>>) =>
+      new URL(String(res.headers['location'])).searchParams.get('bind');
+    expect(bindInLocation(start)).toBe(bindOf(first.value));
+
+    for (const path of ['/auth/ticket', '/auth/ticket?t=', '/auth/ticket?t=x', '/auth/ticket?t=a.b']) {
+      const strayed = await sendHttp(server.apiPort, 'GET', path, { Host: homeHost, Cookie: cookie });
+      expect(strayed.status, path).toBe(403);
+      expect(signInCookieOf(strayed), path).toBeUndefined();
+    }
+
+    const again = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost, Cookie: cookie });
+    expect(again.status).toBe(302);
+    const kept = signInCookieOf(again);
+    expect(kept?.value).toBe(first.value);
+    expect(kept?.attrs.get('max-age')).toBe('600');
+    expect(kept?.attrs.get('secure')).toBe(true);
+    expect(kept?.attrs.get('httponly')).toBe(true);
+    expect(kept?.attrs.get('samesite')).toBe('Lax');
+    expect(kept?.attrs.get('path')).toBe('/');
+    expect(kept?.attrs.has('domain')).toBe(false);
+    expect(bindInLocation(again)).toBe(bindOf(first.value));
+
+    for (const odd of ['x', 'a'.repeat(42), 'a'.repeat(44), `${'a'.repeat(42)}.`, '']) {
+      const fresh = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', {
+        Host: homeHost,
+        Cookie: `__Host-fd-signin=${odd}`,
+      });
+      const made = signInCookieOf(fresh);
+      expect(made?.value, odd).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(made?.value, odd).not.toBe(odd);
+      expect(bindInLocation(fresh), odd).toBe(bindOf(made?.value ?? ''));
+    }
+
+    const finish = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(makeTicket(first.value))}`,
+      { Host: homeHost, Cookie: cookie },
+    );
+    expect(finish.status).toBe(200);
+    expect(signInCookieOf(finish)?.attrs.get('max-age')).toBe('0');
+    expect(server.deck.access.sessions).toHaveLength(1);
+  });
+
+  it('uses up every ticket of an address that carries more than one, and gives no session for it', async () => {
+    const server = await startHosted();
+    const start = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost });
+    const signIn = setCookiesOf(start.headers)
+      .map(parseCookieLine)
+      .find((entry) => entry.name === '__Host-fd-signin');
+    if (!signIn) throw new Error('Expected sign-in cookie');
+    const headers = { Host: homeHost, Cookie: `__Host-fd-signin=${signIn.value}` };
+    const show = (query: string) => sendHttp(server.apiPort, 'GET', `/auth/ticket?${query}`, headers);
+    const t = (ticket: string) => `t=${encodeURIComponent(ticket)}`;
+
+    const one = makeTicket(signIn.value);
+    const two = makeTicket(signIn.value);
+    const three = makeTicket(signIn.value);
+    const four = makeTicket(signIn.value);
+    const control = makeTicket(signIn.value);
+
+    expect((await show(`${t(one)}&${t(two)}`)).status).toBe(403);
+    expect((await show(`${t(three)}&t=x`)).status).toBe(403);
+    expect((await show(`t=&${t(four)}`)).status).toBe(403);
+    expect(server.deck.access.sessions).toHaveLength(0);
+    for (const used of [one, two, three, four]) {
+      expect((await show(t(used))).status).toBe(403);
+    }
+    expect(server.deck.access.sessions).toHaveLength(0);
+
+    expect((await show(t(control))).status).toBe(200);
+    expect(server.deck.access.sessions).toHaveLength(1);
+  });
+
+  it('writes one line to the log when the clock of the machine went back by more than five seconds', async () => {
+    const server = await startHosted();
+    const clockLines = () =>
+      server.deck.logs().filter((entry) => entry.message.includes('clock of this machine went back'));
+    const start = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost });
+    const signIn = setCookiesOf(start.headers)
+      .map(parseCookieLine)
+      .find((entry) => entry.name === '__Host-fd-signin');
+    if (!signIn) throw new Error('Expected sign-in cookie');
+    const headers = { Host: homeHost, Cookie: `__Host-fd-signin=${signIn.value}` };
+    const show = (ticket: string) =>
+      sendHttp(server.apiPort, 'GET', `/auth/ticket?t=${encodeURIComponent(ticket)}`, headers);
+
+    expect((await show(makeTicket(signIn.value))).status).toBe(200);
+    expect(clockLines()).toHaveLength(0);
+
+    currentNow -= 5001;
+    expect((await show('x')).status).toBe(403);
+    expect(clockLines()).toHaveLength(0);
+    await show(makeTicket(signIn.value));
+    await show(makeTicket(signIn.value));
+    expect(clockLines()).toHaveLength(1);
+    const line = JSON.stringify(clockLines());
+    expect(line).not.toContain(signIn.value);
+    expect(line).not.toContain('someone@example.com');
+  });
+
+  it('burns an eligible ticket presented without a cookie or with a wrong cookie so the right cookie cannot use it afterwards', async () => {
+    const server = await startHosted();
+
+    const getSignInCookie = async (): Promise<string> => {
+      const res = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost });
+      const found = setCookiesOf(res.headers)
+        .map(parseCookieLine)
+        .find((entry) => entry.name === '__Host-fd-signin');
+      if (!found) throw new Error('Expected sign-in cookie');
+      return found.value;
+    };
+
+    const rightCookie0 = await getSignInCookie();
+    const ticketDirectNoCookieFirst = makeTicket(rightCookie0);
+    const directNoCookie = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(ticketDirectNoCookieFirst)}`,
+      { Host: homeHost },
+    );
+    expect(directNoCookie.status).toBe(403);
+
+    const directRightAfterNoCookie = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(ticketDirectNoCookieFirst)}`,
+      { Host: homeHost, Cookie: `__Host-fd-signin=${rightCookie0}` },
+    );
+    expect(directRightAfterNoCookie.status).toBe(403);
+    expect(server.deck.access.sessions).toHaveLength(0);
+
+    const rightCookie1 = await getSignInCookie();
+    const wrongCookie1 = await getSignInCookie();
+    const ticketNoCookieFirst = makeTicket(rightCookie1);
+
+    const firstNoCookie = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(ticketNoCookieFirst)}`,
+      { Host: homeHost },
+    );
+    expect(firstNoCookie.status).toBe(403);
+
+    const secondWrongCookie = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(ticketNoCookieFirst)}`,
+      { Host: homeHost, Cookie: `__Host-fd-signin=${wrongCookie1}` },
+    );
+    expect(secondWrongCookie.status).toBe(403);
+
+    const thirdRightCookie = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(ticketNoCookieFirst)}`,
+      { Host: homeHost, Cookie: `__Host-fd-signin=${rightCookie1}` },
+    );
+    expect(thirdRightCookie.status).toBe(403);
+    expect(
+      setCookiesOf(thirdRightCookie.headers)
+        .map(parseCookieLine)
+        .find((entry) => entry.name === '__Host-fd-session'),
+    ).toBeUndefined();
+    expect(server.deck.access.sessions).toHaveLength(0);
+
+    const rightCookie2 = await getSignInCookie();
+    const wrongCookie2 = await getSignInCookie();
+    const ticketWrongCookieFirst = makeTicket(rightCookie2);
+
+    const wrongFirst = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(ticketWrongCookieFirst)}`,
+      { Host: homeHost, Cookie: `__Host-fd-signin=${wrongCookie2}` },
+    );
+    expect(wrongFirst.status).toBe(403);
+
+    const rightAfterWrong = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(ticketWrongCookieFirst)}`,
+      { Host: homeHost, Cookie: `__Host-fd-signin=${rightCookie2}` },
+    );
+    expect(rightAfterWrong.status).toBe(403);
+    expect(server.deck.access.sessions).toHaveLength(0);
+
+    const otherKey = generateKeyPairSync('ed25519');
+    const rightCookie3 = await getSignInCookie();
+    const sharedId = randomBytes(16).toString('base64url');
+    const badSigSameId = makeTicket(rightCookie3, { id: sharedId }, otherKey.privateKey);
+    const goodSameId = makeTicket(rightCookie3, { id: sharedId });
+
+    const badSigRes = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(badSigSameId)}`,
+      { Host: homeHost, Cookie: `__Host-fd-signin=${rightCookie3}` },
+    );
+    expect(badSigRes.status).toBe(403);
+
+    const goodAfterBadSig = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(goodSameId)}`,
+      { Host: homeHost, Cookie: `__Host-fd-signin=${rightCookie3}` },
+    );
+    expect(goodAfterBadSig.status).toBe(200);
+    expect(server.deck.access.sessions).toHaveLength(1);
+  });
+
+  it('persists used ticket ids in tickets.json across hosted server restarts, refuses on write failure or corrupt file, and writes no tickets.json without --hosted', async () => {
+    let server = await startHosted();
+
+    const signInRes = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost });
+    const signInCookie = setCookiesOf(signInRes.headers)
+      .map(parseCookieLine)
+      .find((entry) => entry.name === '__Host-fd-signin');
+    if (!signInCookie) throw new Error('Expected sign-in cookie');
+
+    const skewedTicket = makeTicket(signInCookie.value, { at: currentNow + 5000 });
+    const firstAccept = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(skewedTicket)}`,
+      {
+        Host: homeHost,
+        Cookie: `__Host-fd-signin=${signInCookie.value}`,
+      },
+    );
+    expect(firstAccept.status).toBe(200);
+    expect(existsSync(join(dataDir, 'tickets.json'))).toBe(true);
+
+    const createdSessionId = server.deck.access.sessions[0]?.id ?? '';
+    server.deck.access.signOut(createdSessionId);
+    expect(server.deck.access.sessions).toHaveLength(0);
+
+    await server.close();
+    running = undefined;
+
+    currentNow += 1000;
+    server = await startHosted();
+
+    const replayAfterRestart = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(skewedTicket)}`,
+      {
+        Host: homeHost,
+        Cookie: `__Host-fd-signin=${signInCookie.value}`,
+      },
+    );
+    expect(replayAfterRestart.status).toBe(403);
+    expect(
+      setCookiesOf(replayAfterRestart.headers)
+        .map(parseCookieLine)
+        .find((entry) => entry.name === '__Host-fd-session'),
+    ).toBeUndefined();
+    expect(server.deck.access.sessions).toHaveLength(0);
+
+    await server.close();
+    running = undefined;
+
+    let failTicketWrites = true;
+    const flakyDisk = {
+      ...realDisk,
+      create: (path: string, text: string) => {
+        if (failTicketWrites && path.includes('tickets.json')) {
+          throw new Error('Simulated disk full on tickets.json');
+        }
+        realDisk.create(path, text);
+      },
+    };
+    server = await startHosted({ disk: flakyDisk });
+
+    const signInRes2 = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost });
+    const signInCookie2 = setCookiesOf(signInRes2.headers)
+      .map(parseCookieLine)
+      .find((entry) => entry.name === '__Host-fd-signin');
+    if (!signInCookie2) throw new Error('Expected sign-in cookie');
+    const unwritableTicket = makeTicket(signInCookie2.value);
+
+    const failedWriteRes = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(unwritableTicket)}`,
+      {
+        Host: homeHost,
+        Cookie: `__Host-fd-signin=${signInCookie2.value}`,
+      },
+    );
+    expect(failedWriteRes.status).toBe(403);
+    expect(
+      setCookiesOf(failedWriteRes.headers)
+        .map(parseCookieLine)
+        .find((entry) => entry.name === '__Host-fd-session'),
+    ).toBeUndefined();
+    expect(server.deck.access.sessions).toHaveLength(0);
+
+    failTicketWrites = false;
+    const retrySameTicketRes = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(unwritableTicket)}`,
+      {
+        Host: homeHost,
+        Cookie: `__Host-fd-signin=${signInCookie2.value}`,
+      },
+    );
+    expect(retrySameTicketRes.status).toBe(403);
+    expect(server.deck.access.sessions).toHaveLength(0);
+
+    await server.close();
+    running = undefined;
+
+    const marker = 'CORRUPT_TICKETS_SECRET_MARKER';
+    writeFileSync(join(dataDir, 'tickets.json'), `{not-json:${marker}}`, { mode: 0o600 });
+    let startError: unknown;
+    try {
+      await startHosted();
+    } catch (cause) {
+      startError = cause;
+    }
+    expect(startError).toBeInstanceOf(Error);
+    expect((startError as Error).message).toContain('tickets.json');
+    expect((startError as Error).message).not.toContain(marker);
+
+    const localDataDir = join(rootDir, 'local-no-hosted');
+    running = await startServer({
+      dataDir: localDataDir,
+      pluginsDir,
+      dashboardDir,
+      apiPort: 0,
+      apiHost: '127.0.0.1',
+      wallPort: 0,
+      wallHost: '127.0.0.1',
+      passwordCost: 1024,
+    });
+    const code = running.setupCode ?? '';
+    const setupRes = await sendHttp(
+      running.apiPort,
+      'POST',
+      '/api/auth/setup',
+      {
+        Host: '127.0.0.1',
+        Origin: 'http://127.0.0.1',
+        'Content-Type': 'application/json',
+      },
+      JSON.stringify({ code, password: 'correct horse battery' }),
+    );
+    expect(setupRes.status).toBe(200);
+    expect(existsSync(join(localDataDir, 'tickets.json'))).toBe(false);
+  });
+});
+
+describe('hosted origin, Host header, plugin reach, shipped plugins, and mDNS isolation', () => {
+  it('enforces exact hosted.origin on mutating cookie requests and WebSocket, and exact Host on dashboard port', async () => {
+    const server = await startHosted({ allowedHosts: ['extra.example.com', 'localhost'] });
+    const sessionSecret = await signInWithTicket(server);
+    const cookie = `__Host-fd-session=${sessionSecret}`;
+
+    for (const badHost of [
+      'other.example.com',
+      'app.example.com',
+      'extra.example.com',
+      'sub.k7m2q9xw4d.example.com',
+      '127.0.0.1',
+      `127.0.0.1:${server.apiPort}`,
+      '[::1]',
+      'localhost',
+      `localhost:${server.apiPort}`,
+      `${homeHost}:${server.apiPort}`,
+    ]) {
+      const httpRes = await sendHttp(server.apiPort, 'GET', '/api/auth/status', {
+        Host: badHost,
+        Cookie: cookie,
+      });
+      expect(httpRes.status).toBe(403);
+
+      const wsRes = await openWs(server.apiPort, {
+        Host: badHost,
+        Origin: homeOrigin,
+        Cookie: cookie,
+      });
+      expect(wsRes).toEqual({ ok: false, status: 403 });
+    }
+
+    for (const badOrigin of [
+      'https://other.example.com',
+      `http://${homeHost}`,
+      `https://sub.${homeHost}`,
+      frontDoorOrigin,
+      'null',
+    ]) {
+      const mutateRes = await sendHttp(server.apiPort, 'POST', '/api/skip', {
+        Host: homeHost,
+        Origin: badOrigin,
+        Cookie: cookie,
+      });
+      expect(mutateRes.status).toBe(403);
+
+      const wsRes = await openWs(server.apiPort, {
+        Host: homeHost,
+        Origin: badOrigin,
+        Cookie: cookie,
+      });
+      expect(wsRes).toEqual({ ok: false, status: 403 });
+    }
+
+    const noOriginMutate = await sendHttp(server.apiPort, 'POST', '/api/skip', {
+      Host: homeHost,
+      Cookie: cookie,
+    });
+    expect(noOriginMutate.status).toBe(403);
+
+    const sameSiteMutate = await sendHttp(server.apiPort, 'POST', '/api/skip', {
+      Host: homeHost,
+      Origin: homeOrigin,
+      'Sec-Fetch-Site': 'same-site',
+      Cookie: cookie,
+    });
+    expect(sameSiteMutate.status).toBe(403);
+
+    const validMutate = await sendHttp(server.apiPort, 'POST', '/api/skip', {
+      Host: homeHost,
+      Origin: homeOrigin,
+      Cookie: cookie,
+    });
+    expect(validMutate.status).toBe(200);
+
+    const validWs = await openWs(server.apiPort, {
+      Host: homeHost,
+      Origin: homeOrigin,
+      Cookie: cookie,
+    });
+    expect(validWs.ok).toBe(true);
+  });
+
+  it('prevents a plugin in a hosted home from reaching 127.0.0.1, private IPs, .local names, and local DNS names while allowing the same plugin without hosted', async () => {
+    const pngBytes = await sharp({
+      create: { width: 4, height: 4, channels: 4, background: { r: 0, g: 255, b: 0, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+
+    let targetPort = 0;
+    const localTarget = createServer((req, res) => {
+      if (req.url === '/redirect') {
+        res.writeHead(302, { Location: `http://127.0.0.1:${targetPort}/secret` });
+        res.end();
+        return;
+      }
+      if (req.url === '/pic.png') {
+        res.writeHead(200, { 'Content-Type': 'image/png' });
+        res.end(pngBytes);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('home-network-data');
+    });
+    localTarget.listen(0, '127.0.0.1');
+    await once(localTarget, 'listening');
+    onTestFinished(() => void localTarget.close());
+    targetPort = (localTarget.address() as AddressInfo).port;
+
+    const hostedServer = await startHosted();
+    await hostedServer.deck.savePluginConfig('netprobe', { on: true, config: {} });
+    const sessionSecret = await signInWithTicket(hostedServer);
+    const hookToken = hostedServer.deck.access.createToken({
+      name: 'Hook',
+      scope: 'hook:netprobe/reach',
+      input: {},
+      inUrl: false,
+      expires: null,
+    });
+
+    for (const url of [
+      `http://127.0.0.1:${targetPort}/secret`,
+      `http://192.168.1.5:${targetPort}/secret`,
+      `http://nas.local:${targetPort}/secret`,
+      `http://localhost:${targetPort}/secret`,
+      `http://127.0.0.1:${targetPort}/redirect`,
+    ]) {
+      const actionRes = await sendHttp(
+        hostedServer.apiPort,
+        'POST',
+        '/api/actions/netprobe/reach',
+        {
+          Host: homeHost,
+          Origin: homeOrigin,
+          Cookie: `__Host-fd-session=${sessionSecret}`,
+          'Content-Type': 'application/json',
+        },
+        JSON.stringify({ url }),
+      );
+      expect(actionRes.status).toBe(500);
+
+      const hookRes = await sendHttp(
+        hostedServer.apiPort,
+        'POST',
+        '/hooks/netprobe/reach',
+        {
+          Host: homeHost,
+          Authorization: `Bearer ${hookToken.secret}`,
+          'Content-Type': 'application/json',
+        },
+        JSON.stringify({ url }),
+      );
+      expect(hookRes.status).toBe(500);
+
+      const optionsRes = await sendHttp(
+        hostedServer.apiPort,
+        'GET',
+        `/api/plugins/netprobe/options/probe?q=${encodeURIComponent(url)}`,
+        {
+          Host: homeHost,
+          Cookie: `__Host-fd-session=${sessionSecret}`,
+        },
+      );
+      expect(optionsRes.status).toBe(500);
+    }
+
+    const picRes = await sendHttp(
+      hostedServer.apiPort,
+      'POST',
+      '/api/actions/netprobe/picture',
+      {
+        Host: homeHost,
+        Origin: homeOrigin,
+        Cookie: `__Host-fd-session=${sessionSecret}`,
+        'Content-Type': 'application/json',
+      },
+      JSON.stringify({ url: `http://127.0.0.1:${targetPort}/pic.png` }),
+    );
+    expect(picRes.status).toBe(200);
+    expect(JSON.parse(picRes.body.toString('utf8'))).toEqual({
+      ok: true,
+      result: { loaded: false },
+    });
+
+    await hostedServer.close();
+    running = undefined;
+
+    const homeDataDir = join(rootDir, 'home-data');
+    running = await startServer({
+      dataDir: homeDataDir,
+      pluginsDir,
+      dashboardDir,
+      apiPort: 0,
+      apiHost: '127.0.0.1',
+      wallPort: 0,
+      wallHost: '127.0.0.1',
+      passwordCost: 1024,
+    });
+    await running.deck.savePluginConfig('netprobe', { on: true, config: {} });
+    await expect(
+      running.deck.act('netprobe/reach', { url: `http://127.0.0.1:${targetPort}/secret` }, 'dashboard'),
+    ).resolves.toEqual({ text: 'home-network-data' });
+    await expect(
+      running.deck.act('netprobe/reach', { url: `http://127.0.0.1:${targetPort}/redirect` }, 'dashboard'),
+    ).resolves.toEqual({ text: 'home-network-data' });
+    await expect(
+      running.deck.act('netprobe/picture', { url: `http://127.0.0.1:${targetPort}/pic.png` }, 'dashboard'),
+    ).resolves.toEqual({ loaded: true });
+  });
+
+  it('does not create or load plugins from the data folder in a hosted home, and loads them without hosted', async () => {
+    const freshDataDir = join(rootDir, 'fresh-hosted-data');
+    const freshHosted = await startHosted({ dataDir: freshDataDir });
+    expect(existsSync(join(freshDataDir, 'plugins'))).toBe(false);
+    await freshHosted.close();
+    running = undefined;
+
+    mkdirSync(join(dataDir, 'plugins', 'customuser'), { recursive: true });
+    writeFileSync(join(dataDir, 'plugins', 'customuser', 'index.ts'), userPluginSource);
+
+    const hostedServer = await startHosted();
+    expect(hostedServer.deck.catalogue().map((entry) => entry.id)).not.toContain('customuser');
+    await hostedServer.deck.reloadPlugins();
+    expect(hostedServer.deck.catalogue().map((entry) => entry.id)).not.toContain('customuser');
+    await hostedServer.close();
+    running = undefined;
+
+    running = await startServer({
+      dataDir,
+      pluginsDir,
+      dashboardDir,
+      apiPort: 0,
+      apiHost: '127.0.0.1',
+      wallPort: 0,
+      wallHost: '127.0.0.1',
+      passwordCost: 1024,
+    });
+    expect(running.deck.catalogue().map((entry) => entry.id)).toContain('customuser');
+  });
+
+  it('keeps announcing off in a hosted home even when discovery is true', async () => {
+    const server = await startHosted({ discovery: true });
+    expect(server.announcing).toBe('off');
+  });
+
+  it('sends Strict-Transport-Security on every hosted dashboard response and omits it without --hosted', async () => {
+    const expectedHsts = 'max-age=31536000; includeSubDomains';
+    writeFileSync(join(dashboardDir, 'app.css'), 'body { background: #000; }');
+
+    const server = await startHosted();
+    const signInRes = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost });
+    expect(signInRes.status).toBe(302);
+    expect(signInRes.headers['strict-transport-security']).toBe(expectedHsts);
+
+    const signInCookie = setCookiesOf(signInRes.headers)
+      .map(parseCookieLine)
+      .find((entry) => entry.name === '__Host-fd-signin');
+    if (!signInCookie) throw new Error('Expected sign-in cookie');
+
+    const refusedTicketRes = await sendHttp(server.apiPort, 'GET', '/auth/ticket?t=invalid', {
+      Host: homeHost,
+    });
+    expect(refusedTicketRes.status).toBe(403);
+    expect(refusedTicketRes.headers['strict-transport-security']).toBe(expectedHsts);
+
+    const validTicket = makeTicket(signInCookie.value);
+    const acceptedTicketRes = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(validTicket)}`,
+      {
+        Host: homeHost,
+        Cookie: `__Host-fd-signin=${signInCookie.value}`,
+      },
+    );
+    expect(acceptedTicketRes.status).toBe(200);
+    expect(acceptedTicketRes.headers['strict-transport-security']).toBe(expectedHsts);
+
+    const auth404Res = await sendHttp(server.apiPort, 'GET', '/auth/unknown', { Host: homeHost });
+    expect(auth404Res.status).toBe(404);
+    expect(auth404Res.headers['strict-transport-security']).toBe(expectedHsts);
+
+    const statusRes = await sendHttp(server.apiPort, 'GET', '/api/auth/status', { Host: homeHost });
+    expect(statusRes.status).toBe(200);
+    expect(statusRes.headers['strict-transport-security']).toBe(expectedHsts);
+
+    const api404Res = await sendHttp(server.apiPort, 'GET', '/api/does-not-exist', { Host: homeHost });
+    expect(api404Res.status).toBe(404);
+    expect(api404Res.headers['strict-transport-security']).toBe(expectedHsts);
+
+    const static404Res = await sendHttp(server.apiPort, 'GET', '/missing.css', { Host: homeHost });
+    expect(static404Res.status).toBe(404);
+    expect(static404Res.headers['strict-transport-security']).toBe(expectedHsts);
+
+    const staticCssRes = await sendHttp(server.apiPort, 'GET', '/app.css', { Host: homeHost });
+    expect(staticCssRes.status).toBe(200);
+    expect(staticCssRes.headers['strict-transport-security']).toBe(expectedHsts);
+
+    const badHostRes = await sendHttp(server.apiPort, 'GET', '/api/auth/status', {
+      Host: 'evil.example.com',
+    });
+    expect(badHostRes.status).toBe(403);
+    expect(badHostRes.headers['strict-transport-security']).toBe(expectedHsts);
+
+    const hostedWs = await openWs(server.apiPort, {
+      Host: homeHost,
+      Origin: homeOrigin,
+      Cookie: `__Host-fd-session=${await signInWithTicket(server)}`,
+    });
+    if (!hostedWs.ok) throw new Error('Expected the hosted live socket to open');
+    expect(hostedWs.hsts).toBe(expectedHsts);
+
+    await server.close();
+    running = undefined;
+
+    running = await startServer({
+      dataDir: join(rootDir, 'local-no-hsts'),
+      pluginsDir,
+      dashboardDir,
+      apiPort: 0,
+      apiHost: '127.0.0.1',
+      wallPort: 0,
+      wallHost: '127.0.0.1',
+      passwordCost: 1024,
+    });
+
+    for (const path of ['/api/auth/status', '/app.css', '/missing.css', '/api/does-not-exist']) {
+      const localRes = await sendHttp(running.apiPort, 'GET', path, { Host: '127.0.0.1' });
+      expect(localRes.headers['strict-transport-security']).toBeUndefined();
+    }
+
+    const localHost = `127.0.0.1:${running.apiPort}`;
+    const localWs = await openWs(running.apiPort, {
+      Host: localHost,
+      Origin: `http://${localHost}`,
+      Cookie: `fd_session=${running.deck.access.createSession('Test browser')}`,
+    });
+    if (!localWs.ok) throw new Error('Expected the local live socket to open');
+    expect(localWs.firstMessage.length).toBeGreaterThan(0);
+    expect(localWs.hsts).toBeUndefined();
+  });
+});

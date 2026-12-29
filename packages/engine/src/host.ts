@@ -13,6 +13,7 @@ export interface HostOptions {
   readonly folders: readonly PluginFolder[];
   readonly store: string;
   readonly media: string;
+  readonly publicOnly?: boolean;
   readonly memoryMb?: number;
   readonly checkMs?: number;
   readonly patience?: number;
@@ -156,7 +157,7 @@ export class PluginHost extends EventEmitter<HostEvents> {
   private launch(): void {
     if (this.stopped) return;
     const gen = this.generation;
-    const { folders, store, media, memoryMb = 768, checkMs = 1000, patience = 8 } = this.options;
+    const { folders, store, media, publicOnly, memoryMb = 768, checkMs = 1000, patience = 8 } = this.options;
     const memory = new SharedArrayBuffer(watchSize);
     const early = [...this.held]
       .filter(([, hold]) => hold.early)
@@ -166,6 +167,7 @@ export class PluginHost extends EventEmitter<HostEvents> {
       folders,
       store,
       media,
+      publicOnly,
       memory,
       held: Object.fromEntries(early),
       life: this.lives,

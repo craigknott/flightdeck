@@ -3,7 +3,7 @@ export { FetchError } from './fetcher.ts';
 export type { Film, Wears } from './film.ts';
 export * from './host.ts';
 export { type Library, type LoadedPlugin, loadPlugins, type PluginFolder } from './loader.ts';
-export { isPrivateAddress } from './network.ts';
+export { isHomeName, isPrivateAddress, reachOf } from './network.ts';
 export { type Media, toPicture } from './pictures.ts';
 export { checkConfig, checkPlugin, type ConfigIssue, InputError, type PluginStatus } from './plugins.ts';
 export type { DisplayState } from './rules.ts';

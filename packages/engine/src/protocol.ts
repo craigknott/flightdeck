@@ -26,6 +26,7 @@ export interface WorkerSetup {
   readonly held: Readonly<Record<string, string>>;
   readonly store: string;
   readonly media: string;
+  readonly publicOnly?: boolean;
   readonly memory: SharedArrayBuffer;
   readonly life: number;
 }

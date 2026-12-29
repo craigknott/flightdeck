@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { type Fetcher, type RequestOptions, type Span, toMs } from '@flightdeck/sdk';
 import type { z } from 'zod';
-import { type Reach, reachOf, type Requester } from './network.ts';
+import { isHomeName, type Reach, reachOf, type Requester } from './network.ts';
 import type { CachedAnswer, Store } from './store.ts';
 import { pause, type Secrets, signalOf } from './work.ts';
 
@@ -55,6 +55,7 @@ export interface FetcherContext {
   readonly lanes: Lanes;
   readonly stopping: AbortSignal;
   readonly request: Requester;
+  readonly publicOnly?: boolean;
 }
 
 interface Prepared {
@@ -128,7 +129,7 @@ function codeOf(cause: unknown): string {
 }
 
 export function createFetcher(context: FetcherContext): Fetcher {
-  const { plugin, hosts, pace, secrets, store, lanes, stopping, request } = context;
+  const { plugin, hosts, pace, secrets, store, lanes, stopping, request, publicOnly = false } = context;
   const memory = new Map<string, CachedAnswer>();
   const underway = new Map<string, Promise<CachedAnswer>>();
 
@@ -136,8 +137,13 @@ export function createFetcher(context: FetcherContext): Fetcher {
     if (url.protocol !== 'https:' && url.protocol !== 'http:') {
       throw new Error(`Flightdeck reads only http and https addresses, not ${url.protocol}`);
     }
-    const reach = reachOf(url.hostname, hosts);
+    const reach = reachOf(url.hostname, hosts, publicOnly);
     if (reach !== undefined) return reach;
+    if (publicOnly && isHomeName(url.hostname, true)) {
+      throw new Error(
+        `The plugin "${plugin}" may not reach ${url.hostname}: a hosted home reaches public addresses only.`,
+      );
+    }
     throw new Error(
       `The plugin "${plugin}" may not reach ${url.hostname}. Add it to "network" in the plugin.`,
     );

@@ -38,6 +38,7 @@ function formatDate(ms: number): string {
 }
 
 export interface SettingsViewProps {
+  readonly hosted?: boolean;
   readonly settings: Settings;
   readonly walls: readonly WallInfo[];
   readonly wallsUnsure: boolean;
@@ -74,6 +75,7 @@ export interface SettingsViewProps {
 }
 
 export function SettingsView({
+  hosted = false,
   settings,
   walls,
   wallsUnsure,
@@ -866,52 +868,54 @@ export function SettingsView({
 
       {tab === 'security' && (
         <>
-          <form
-            className="pane schema-form"
-            style={{ paddingTop: 0 }}
-            onSubmit={(e) => void handlePasswordChange(e)}
-          >
-            <h3 className="section-title">Change password</h3>
-            <div className="field-grid">
-              <label className="field">
-                <span className="field-label">Current password</span>
-                <input
-                  className="input"
-                  type="password"
-                  autoComplete="current-password"
-                  value={pwBefore}
-                  onChange={(event) => setPwBefore(event.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span className="field-label">New password</span>
-                <input
-                  className="input"
-                  type="password"
-                  autoComplete="new-password"
-                  value={pwAfter}
-                  onChange={(event) => setPwAfter(event.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span className="field-label">Confirm new password</span>
-                <input
-                  className="input"
-                  type="password"
-                  autoComplete="new-password"
-                  value={pwConfirm}
-                  onChange={(event) => setPwConfirm(event.target.value)}
-                />
-              </label>
-            </div>
-            <div>
-              <button type="submit" className="btn btn-primary" disabled={secBusy}>
-                {secBusy ? 'Updating...' : 'Update password'}
-              </button>
-            </div>
-          </form>
+          {!hosted && (
+            <form
+              className="pane schema-form"
+              style={{ paddingTop: 0 }}
+              onSubmit={(e) => void handlePasswordChange(e)}
+            >
+              <h3 className="section-title">Change password</h3>
+              <div className="field-grid">
+                <label className="field">
+                  <span className="field-label">Current password</span>
+                  <input
+                    className="input"
+                    type="password"
+                    autoComplete="current-password"
+                    value={pwBefore}
+                    onChange={(event) => setPwBefore(event.target.value)}
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-label">New password</span>
+                  <input
+                    className="input"
+                    type="password"
+                    autoComplete="new-password"
+                    value={pwAfter}
+                    onChange={(event) => setPwAfter(event.target.value)}
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-label">Confirm new password</span>
+                  <input
+                    className="input"
+                    type="password"
+                    autoComplete="new-password"
+                    value={pwConfirm}
+                    onChange={(event) => setPwConfirm(event.target.value)}
+                  />
+                </label>
+              </div>
+              <div>
+                <button type="submit" className="btn btn-primary" disabled={secBusy}>
+                  {secBusy ? 'Updating...' : 'Update password'}
+                </button>
+              </div>
+            </form>
+          )}
 
-          <section className="pane">
+          <section className="pane" style={hosted ? { paddingTop: 0 } : undefined}>
             <div className="section-title">
               <span>Active sessions</span>
               <button

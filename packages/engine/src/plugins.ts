@@ -48,6 +48,7 @@ export interface Services {
   readonly place: Place;
   readonly format: Format;
   readonly request: Requester;
+  readonly publicOnly?: boolean;
   readonly watch: Watch;
   readonly now: () => Date;
   readonly isOff: () => boolean;
@@ -322,6 +323,7 @@ export class PluginInstance {
       lanes,
       stopping: this.stopper.signal,
       request,
+      publicOnly: services.publicOnly,
     });
     const pictures = createPictures({ fetch: fetcher, media, log });
     const serve = async <Result>(what: string, run: () => Promise<Result>): Promise<Result> => {

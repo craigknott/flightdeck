@@ -180,6 +180,48 @@ describe('the Dockerfile HEALTHCHECK command', () => {
     ).toBe(1);
   });
 
+  it('takes the name from the origin of a hosted home, whatever the other settings say', async () => {
+    const { port } = await startWall({ pairByNumber: true, allowedHosts: [configuredName] });
+    const hosted = { FLIGHTDECK_WALL_PORT: String(port), FLIGHTDECK_HOSTED: '1' };
+    expect(await runHealthcheck({ ...hosted, FLIGHTDECK_ORIGIN: `https://${configuredName}` })).toBe(0);
+    expect(
+      await runHealthcheck({ ...hosted, FLIGHTDECK_ORIGIN: `HTTPS://${configuredName.toUpperCase()}` }),
+    ).toBe(0);
+    expect(
+      await runHealthcheck({
+        ...hosted,
+        FLIGHTDECK_ORIGIN: `https://${configuredName}`,
+        FLIGHTDECK_ALLOW_HOSTS: 'other.example.com',
+      }),
+    ).toBe(0);
+    for (const origin of [
+      '',
+      'https://other.example.com',
+      `http://${configuredName}`,
+      configuredName,
+      `https://${configuredName}:443`,
+      `https://${configuredName}/`,
+      `https://${configuredName}.`,
+      ` https://${configuredName}`,
+    ]) {
+      expect(await runHealthcheck({ ...hosted, FLIGHTDECK_ORIGIN: origin }), origin).toBe(1);
+    }
+    expect(
+      await runHealthcheck({
+        ...hosted,
+        FLIGHTDECK_PAIR_BY_NUMBER: '1',
+        FLIGHTDECK_ALLOW_HOSTS: configuredName,
+      }),
+    ).toBe(1);
+    expect(
+      await runHealthcheck({
+        FLIGHTDECK_WALL_PORT: String(port),
+        FLIGHTDECK_HOSTED: '0',
+        FLIGHTDECK_ORIGIN: `https://${configuredName}`,
+      }),
+    ).toBe(1);
+  });
+
   it('reads the wall port the way the server does', async () => {
     const { port } = await startWall({ pairByNumber: false });
     expect(await runHealthcheck({ FLIGHTDECK_WALL_PORT: `0${String(port)}` })).toBe(0);
@@ -189,13 +231,15 @@ describe('the Dockerfile HEALTHCHECK command', () => {
     }
   });
 
-  it('exits 1 when the answer ends before it is whole', async () => {
+  it('exits 1 when the answer is cut off, has another status, or has another body', async () => {
     const answers = [
       'HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n',
       'HTTP/1.0 200 OK\r\nContent-Length: 10\r\n\r\nok',
       'HTTP/1.0 403 Forbidden\r\nContent-Length: 9\r\n\r\n',
       'HTTP/1.0 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbu',
       'HTTP/1.0 200 OK\r\nContent-Le',
+      'HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nno',
+      'HTTP/1.0 503 Service Unavailable\r\nContent-Length: 2\r\n\r\nok',
     ];
     for (const answer of answers) {
       const server = createTcpServer((socket) => {

@@ -1,8 +1,10 @@
+import { Socket as DgramSocket } from 'node:dgram';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
 import { Engine } from './engine.ts';
 import { loadPlugins } from './loader.ts';
+import { installDatagramGuard } from './network.ts';
 import type { FromWorker, ToWorker, WorkerSetup } from './protocol.ts';
 import { openStore } from './store.ts';
 import { SharedWatch } from './watch.ts';
@@ -13,7 +15,19 @@ if (!port) throw new Error('worker.ts runs only as a worker thread.');
 
 const beatMs = 200;
 const mediaName = /^[\w-]{1,80}\.[a-z0-9]{1,8}$/;
-const { folders, held, store: storePath, media, memory, life } = workerData as WorkerSetup;
+const {
+  folders,
+  held,
+  store: storePath,
+  media,
+  publicOnly = false,
+  memory,
+  life,
+} = workerData as WorkerSetup;
+
+if (publicOnly) {
+  installDatagramGuard(DgramSocket.prototype);
+}
 const watch = new SharedWatch(memory);
 const post = (message: FromWorker) => port.postMessage(message);
 const current: { engine?: Engine } = {};
@@ -42,6 +56,7 @@ const engine = new Engine({
   store,
   watch,
   life,
+  publicOnly,
   media: {
     read: async (id) => {
       if (!mediaName.test(id)) return undefined;

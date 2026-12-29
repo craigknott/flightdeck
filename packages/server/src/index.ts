@@ -1,20 +1,21 @@
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { hostname } from 'node:os';
-import { createApi } from './api.ts';
+import { createApi, type HostedOptions, validateHostedOptions } from './api.ts';
 import { Deck } from './deck.ts';
+import type { Disk } from './disk.ts';
 import { namedHosts } from './hosts.ts';
 import { discoveryState, interfacesFor, MdnsAdvertiser, mdnsHostLabel, privateInterfaces } from './mdns.ts';
 import { createWallServer } from './wall-server.ts';
 
 export { Access, AccessError, scope, ThrottledError, wallId } from './access.ts';
 export type { Caller, Revocation, Scope, Session, Token, Wall } from './access.ts';
-export { createApi } from './api.ts';
-export type { ApiHandle, ApiOptions } from './api.ts';
+export { createApi, validateHostedOptions } from './api.ts';
+export type { ApiHandle, ApiOptions, HostedOptions, ValidatedHosted } from './api.ts';
 export { ConfigValidationError, Deck, maxMediaBytes, rgb565ToPng } from './deck.ts';
 export type { DeckEvents, DeckOptions, LogEntry, MediaInfo, PngOptions, SettingsPatch } from './deck.ts';
 export { openDataFolder, realDisk, replaceFile } from './disk.ts';
-export type { DataFolder, Disk } from './disk.ts';
+export type { DataFolder, Disk, OpenDataFolderOptions } from './disk.ts';
 export { FirmwareStore, maxFirmwareBytes, maxFirmwareOfferBytes, minFirmwareOfferBytes } from './firmware.ts';
 export type { FirmwareBundle, FirmwareStatus } from './firmware.ts';
 export {
@@ -22,11 +23,14 @@ export {
   hasProxyHeaders,
   isAllowedDashboardHost,
   isAllowedWallHost,
+  isHostedDashboardHost,
   isPrivateIp,
   isSameOrigin,
   normalizeAddress,
   parseHostHeader,
+  parseHttpsOrigin,
 } from './hosts.ts';
+export type { ParsedHost, ParsedHttpsOrigin, SameOriginInput } from './hosts.ts';
 export { pairingPicture, waitingPicture, WallHub } from './hub.ts';
 export type {
   HubOptions,
@@ -42,6 +46,8 @@ export type {
 export { AlreadyRunningError, claimFolder, LockFileError, lockFolder } from './lock.ts';
 export { flightdeckServiceType, MdnsAdvertiser } from './mdns.ts';
 export type { MdnsAdvertiserOptions, MdnsInterface, MdnsService } from './mdns.ts';
+export { bindOf, sealTicket, TicketGate, ticketKeyFrom, ticketKeyText } from './ticket.ts';
+export type { TicketClaims, TicketGateOptions } from './ticket.ts';
 export { ConflictError, SecretUseError, Vault, VaultError } from './vault.ts';
 export { createWallServer } from './wall-server.ts';
 export type { WallServerOptions } from './wall-server.ts';
@@ -60,6 +66,8 @@ export interface StartServerOptions {
   readonly now?: () => number;
   readonly discovery?: boolean;
   readonly pairByNumber?: boolean;
+  readonly hosted?: HostedOptions;
+  readonly disk?: Disk;
 }
 
 export interface RunningServer {
@@ -114,14 +122,34 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
     passwordCost,
     now,
     discovery = false,
-    pairByNumber = false,
+    pairByNumber: asked = false,
+    hosted,
+    disk,
   } = options;
-  if (pairByNumber && namedHosts(allowedHosts).size === 0) {
+  const home = hosted === undefined ? undefined : validateHostedOptions(hosted);
+  const pairByNumber = asked || home !== undefined;
+  const wallNames = home === undefined ? allowedHosts : [home.host];
+  if (pairByNumber && namedHosts(wallNames).size === 0) {
     throw new Error('Pairing by number needs the name of this server: give it with --allow-host.');
   }
-  const deck = new Deck({ dataDir, pluginsDir, streamOnly, passwordCost, now, pairByNumber });
-  const wallServer = createWallServer({ hub: deck.hub, firmware: deck.firmware, allowedHosts });
-  const api = createApi({ deck, allowedHosts, dashboardDir });
+  const startedAt = home === undefined ? undefined : (now ?? Date.now)();
+  const deck = new Deck({
+    dataDir,
+    pluginsDir,
+    streamOnly,
+    passwordCost,
+    now,
+    pairByNumber,
+    hosted: home !== undefined,
+  });
+  const wallServer = createWallServer({ hub: deck.hub, firmware: deck.firmware, allowedHosts: wallNames });
+  let api: ReturnType<typeof createApi>;
+  try {
+    api = createApi({ deck, allowedHosts, dashboardDir, hosted, startedAt, now, disk });
+  } catch (cause) {
+    await deck.stop();
+    throw cause;
+  }
   let advertiser: MdnsAdvertiser | undefined;
   const close = async () => {
     const wallClosed = closeServer(wallServer);
@@ -140,7 +168,7 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
     await deck.start();
     const boundWallPort = await listen(wallServer, wallPort, wallHost);
     const boundApiPort = await listen(api.server, apiPort, apiHost);
-    if (discovery) {
+    if (discovery && hosted === undefined) {
       advertiser = new MdnsAdvertiser({
         service: {
           instance: 'Flightdeck',
