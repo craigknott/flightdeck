@@ -1,4 +1,4 @@
-import { isSecretRef, type WallsOrder } from './types.ts';
+import { isSecretRef, type WaitingWalls, type WallsOrder } from './types.ts';
 
 export type WallsOrderState = WallsOrder | null;
 
@@ -7,6 +7,10 @@ export interface WallsRequestMark {
   readonly order: WallsOrder | null;
   readonly pairByNumber?: boolean;
   readonly unsure?: boolean;
+  readonly waiting?: WaitingWalls;
+  readonly wallIds?: ReadonlySet<string>;
+  readonly lastZeroNumberedOrder?: WallsOrder | null;
+  readonly lastWallLeftOrders?: ReadonlyMap<string, WallsOrder>;
 }
 
 export function emptyWallsOrderState(): WallsOrderState {
@@ -36,6 +40,42 @@ export function isCurrentPairFeedbackStart(
   currentOrder: WallsOrder | null,
 ): boolean {
   return feedbackStart === null || currentOrder === null || currentOrder.start === feedbackStart;
+}
+
+export function canAcceptPairConfirm(input: {
+  readonly wallId: string;
+  readonly answerOrder: WallsOrder;
+  readonly requestOrder: WallsOrder | null;
+  readonly currentOrder: WallsOrder | null;
+  readonly currentWaitingNumbered: number;
+  readonly currentHasWall: boolean;
+  readonly lastZeroNumberedOrder: WallsOrder | null;
+  readonly lastWallLeftOrder?: WallsOrder | undefined;
+}): boolean {
+  if (input.currentOrder !== null && input.currentOrder.start !== input.answerOrder.start) {
+    return false;
+  }
+  if (input.currentWaitingNumbered <= 0 || !input.currentHasWall) {
+    return false;
+  }
+  const originOrder = input.requestOrder ?? input.answerOrder;
+  if (
+    input.lastZeroNumberedOrder !== null &&
+    input.lastZeroNumberedOrder.start >= input.answerOrder.start &&
+    (takeWallsList(originOrder, input.lastZeroNumberedOrder) ||
+      takeWallsList(input.answerOrder, input.lastZeroNumberedOrder))
+  ) {
+    return false;
+  }
+  if (
+    input.lastWallLeftOrder !== undefined &&
+    input.lastWallLeftOrder.start >= input.answerOrder.start &&
+    (takeWallsList(originOrder, input.lastWallLeftOrder) ||
+      takeWallsList(input.answerOrder, input.lastWallLeftOrder))
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export function isActiveSession(

@@ -27,6 +27,7 @@ import {
   applySettingsSyncState,
   type AuthCheckRunner,
   beginGuardedRead,
+  canAcceptPairConfirm,
   createAuthCheckRunner,
   createStaleGuard,
   createSyncRunner,
@@ -64,6 +65,7 @@ import type {
   SettingsSubTab,
   WaitingWalls,
   WallInfo,
+  WallsOrder,
   WallsUpdate,
 } from './types.ts';
 import { AutomationsView } from './views/AutomationsView.tsx';
@@ -139,6 +141,10 @@ export function App() {
   const fullLoadSeqRef = useRef(0);
   const errorSeqRef = useRef(0);
   const wallsOrderRef = useRef<WallsOrderState>(emptyWallsOrderState());
+  const wallsRef = useRef<readonly WallInfo[]>([]);
+  const waitingWallsRef = useRef<WaitingWalls>({ total: 0, numbered: 0 });
+  const lastZeroNumberedOrderRef = useRef<WallsOrder | null>(null);
+  const lastWallLeftOrdersRef = useRef<Map<string, WallsOrder>>(new Map());
   const [wallsStart, setWallsStart] = useState<number | null>(null);
   const [wallsUnsure, setWallsUnsure] = useState(false);
   const wallsUnsureRef = useRef(false);
@@ -216,8 +222,25 @@ export function App() {
         setWallsUnsure(false);
       }
       if (takeWallsList(wallsOrderRef.current, next.wallsOrder)) {
+        const previousOrder = wallsOrderRef.current;
+        const previousWalls = wallsRef.current;
         const wasPairByNumber = pairByNumberRef.current;
+        if (previousOrder !== null && previousOrder.start !== next.wallsOrder.start) {
+          lastWallLeftOrdersRef.current.clear();
+        } else {
+          const nextWallIds = new Set(next.walls.map((wall) => wall.id));
+          for (const previousWall of previousWalls) {
+            if (!nextWallIds.has(previousWall.id)) {
+              lastWallLeftOrdersRef.current.set(previousWall.id, next.wallsOrder);
+            }
+          }
+        }
+        if (!next.pairByNumber || next.waiting.numbered === 0) {
+          lastZeroNumberedOrderRef.current = next.wallsOrder;
+        }
         wallsOrderRef.current = next.wallsOrder;
+        wallsRef.current = next.walls;
+        waitingWallsRef.current = next.waiting;
         pairByNumberRef.current = next.pairByNumber;
         setWallsStart(next.wallsOrder.start);
         setWalls(next.walls);
@@ -272,6 +295,10 @@ export function App() {
     fullLoadSeqRef.current += 1;
     unsureMarkRef.current += 1;
     wallsOrderRef.current = emptyWallsOrderState();
+    wallsRef.current = [];
+    waitingWallsRef.current = { total: 0, numbered: 0 };
+    lastZeroNumberedOrderRef.current = null;
+    lastWallLeftOrdersRef.current.clear();
     liveAskedRef.current = { mark: unsureMarkRef.current, order: null };
     wallsUnsureRef.current = false;
     pairByNumberRef.current = false;
@@ -625,6 +652,10 @@ export function App() {
       order: wallsOrderRef.current,
       pairByNumber: pairByNumberRef.current,
       unsure: wallsUnsureRef.current,
+      waiting: waitingWallsRef.current,
+      wallIds: new Set(wallsRef.current.map((wall) => wall.id)),
+      lastZeroNumberedOrder: lastZeroNumberedOrderRef.current,
+      lastWallLeftOrders: lastWallLeftOrdersRef.current,
     }),
     [],
   );
@@ -684,6 +715,7 @@ export function App() {
         };
       }
       const startedAuthSession = authSessionRef.current;
+      const requestOrder = wallsOrderRef.current;
       let finished = false;
       setPairFormError(null);
       if (!again) setPairConfirm(null);
@@ -707,6 +739,29 @@ export function App() {
           }
           if (wallsUnsureRef.current || !pairByNumberRef.current) return;
           if (wallsOrderRef.current !== null && wallsOrderRef.current.start !== prompt.start) return;
+          const answerOrder =
+            prompt.order ?? (prompt.start !== null ? { start: prompt.start, n: requestOrder?.n ?? 1 } : null);
+          if (answerOrder !== null) {
+            if (
+              !canAcceptPairConfirm({
+                wallId: prompt.id,
+                answerOrder,
+                requestOrder,
+                currentOrder: wallsOrderRef.current,
+                currentWaitingNumbered: waitingWallsRef.current.numbered,
+                currentHasWall: wallsRef.current.some((wall) => wall.id === prompt.id),
+                lastZeroNumberedOrder: lastZeroNumberedOrderRef.current,
+                lastWallLeftOrder: lastWallLeftOrdersRef.current.get(prompt.id),
+              })
+            ) {
+              return;
+            }
+          } else if (
+            waitingWallsRef.current.numbered === 0 ||
+            !wallsRef.current.some((wall) => wall.id === prompt.id)
+          ) {
+            return;
+          }
           setPairConfirm(prompt);
         },
         setError: (message: string, start: number | null) => {

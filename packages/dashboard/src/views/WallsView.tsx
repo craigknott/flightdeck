@@ -19,12 +19,20 @@ import {
   type LocationDraft,
 } from '../components/LocationPicker.tsx';
 import {
+  canAcceptPairConfirm,
   isCurrentPairFeedbackStart,
   isFreshWallChangeList,
   pairFeedbackStart,
   type WallsRequestMark,
 } from '../revision.ts';
-import type { Coordinates, FirmwareStatus, WaitingWalls, WallInfo, WallsUpdate } from '../types.ts';
+import type {
+  Coordinates,
+  FirmwareStatus,
+  WaitingWalls,
+  WallInfo,
+  WallsOrder,
+  WallsUpdate,
+} from '../types.ts';
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -79,6 +87,7 @@ export interface PairConfirmPrompt {
   readonly number: string;
   readonly draftName: string;
   readonly start: number | null;
+  readonly order?: WallsOrder;
 }
 
 export interface PairRequestHandle {
@@ -342,18 +351,33 @@ export function WallsView({
       if (res.state === 'confirm') {
         const stillKnown = !(current.unsure ?? unsure);
         const stillPairsByNumber = current.pairByNumber ?? pairByNumber;
+        const currentWaitingNumbered = current.waiting?.numbered ?? res.waiting.numbered;
+        const currentHasWall = current.wallIds
+          ? current.wallIds.has(res.id)
+          : res.walls.some((wall) => wall.id === res.id);
         if (
           stillKnown &&
           current.mark === asked.mark &&
           stillPairsByNumber &&
           sameStartAsFeedback &&
-          res.waiting.numbered > 0
+          res.waiting.numbered > 0 &&
+          canAcceptPairConfirm({
+            wallId: res.id,
+            answerOrder: checked.wallsOrder,
+            requestOrder: asked.order,
+            currentOrder: current.order,
+            currentWaitingNumbered,
+            currentHasWall,
+            lastZeroNumberedOrder: current.lastZeroNumberedOrder ?? null,
+            lastWallLeftOrder: current.lastWallLeftOrders?.get(res.id),
+          })
         ) {
           pairHandle.setConfirm({
             id: res.id,
             number,
             draftName: name,
             start: feedbackStart,
+            order: checked.wallsOrder,
           });
         } else if (sameStartAsFeedback) {
           pairHandle.setConfirm(null, feedbackStart);
