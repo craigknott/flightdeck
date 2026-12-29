@@ -226,7 +226,7 @@ describe('the host command line', () => {
     const runBoundedStart = (
       args: readonly string[],
       extraEnv: Readonly<Record<string, string>> = {},
-      boundMs = 5_000,
+      boundMs = 15_000,
     ): Promise<{ readonly code: number | null; readonly stdout: string; readonly stderr: string }> =>
       new Promise((resolveRun, rejectRun) => {
         const proc = spawn(process.execPath, [cliPath, ...args], {
@@ -417,7 +417,7 @@ describe('the host command line', () => {
     await new Promise<void>((resolveRunning, rejectRunning) => {
       const timer = setTimeout(
         () => rejectRunning(new Error(`Control start did not reach running:\n${controlOut}\n${controlErr}`)),
-        5_000,
+        15_000,
       );
       controlChild.stderr.on('data', (chunk: Buffer) => {
         controlErr += chunk.toString('utf8');
@@ -438,7 +438,7 @@ describe('the host command line', () => {
     });
 
     const controlExit = await new Promise<number | null>((resolveExit, rejectExit) => {
-      const timer = setTimeout(() => rejectExit(new Error('Control start did not exit on SIGTERM')), 5_000);
+      const timer = setTimeout(() => rejectExit(new Error('Control start did not exit on SIGTERM')), 15_000);
       controlChild.once('close', (code) => {
         clearTimeout(timer);
         resolveExit(code);

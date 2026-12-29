@@ -1,0 +1,973 @@
+import { execFileSync, spawn } from 'node:child_process';
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
+import { type AddressInfo, connect as tcpConnect, createServer, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { openDirectory, stopWatchdogMs } from '../src/index.ts';
+import { rawHttp10Get, reserveFreePortRange } from './support/harness.ts';
+
+const hostCliPath = resolve(import.meta.dirname, '..', 'src', 'cli.ts');
+const seededHomeName = 'k7m2q9xw4d';
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'flightdeck-host-matrix-'));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function findHomePids(homeDataDir: string): number[] {
+  try {
+    const raw = execFileSync('pgrep', ['-f', '--', `--data=${homeDataDir}`], { encoding: 'utf8' });
+    return raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => /^\d+$/.test(line))
+      .map((line) => Number(line))
+      .filter((pid) => pid > 0 && pid !== process.pid);
+  } catch {
+    return [];
+  }
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function expectPortRefused(port: number): Promise<void> {
+  return new Promise<void>((resolveRefused, rejectRefused) => {
+    const probe = tcpConnect({ port, host: '127.0.0.1' });
+    const timer = setTimeout(() => {
+      probe.destroy();
+      rejectRefused(new Error(`Timed out probing port ${port}`));
+    }, 3_000);
+    probe.once('connect', () => {
+      clearTimeout(timer);
+      probe.destroy();
+      rejectRefused(new Error(`Expected port ${port} to refuse connections`));
+    });
+    probe.once('error', () => {
+      clearTimeout(timer);
+      probe.destroy();
+      resolveRefused();
+    });
+  });
+}
+
+interface FullFifoPipe {
+  readonly readFd: number;
+  readonly writeFd: number;
+  readonly fillerBytes: number;
+  readonly drainPostFiller: () => string;
+  readonly closeRead: () => void;
+}
+
+function openFullFifoPipe(root: string, tag: string): FullFifoPipe {
+  const fifoPath = join(root, `matrix-${tag}.fifo`);
+  execFileSync('mkfifo', [fifoPath]);
+  const readFd = openSync(fifoPath, constants.O_RDONLY | constants.O_NONBLOCK);
+  const writeFd = openSync(fifoPath, constants.O_WRONLY | constants.O_NONBLOCK);
+  const chunk = Buffer.alloc(4096, 0x78);
+  let fillerBytes = 0;
+  while (true) {
+    try {
+      const n = writeSync(writeFd, chunk);
+      if (n <= 0) break;
+      fillerBytes += n;
+    } catch (cause) {
+      const code = (cause as NodeJS.ErrnoException).code;
+      if (code === 'EAGAIN' || code === 'EWOULDBLOCK') break;
+      throw cause;
+    }
+  }
+  const collected: Buffer[] = [];
+  let closed = false;
+  const pullAvailable = () => {
+    if (closed) return;
+    const buf = Buffer.alloc(16384);
+    while (true) {
+      try {
+        const n = readSync(readFd, buf, 0, buf.length, null);
+        if (n <= 0) break;
+        collected.push(Buffer.from(buf.subarray(0, n)));
+      } catch (cause) {
+        const code = (cause as NodeJS.ErrnoException).code;
+        if (code === 'EAGAIN' || code === 'EWOULDBLOCK') break;
+        throw cause;
+      }
+    }
+  };
+  const closeRead = () => {
+    if (closed) return;
+    closed = true;
+    try {
+      closeSync(readFd);
+    } catch {
+      void 0;
+    }
+  };
+  return {
+    readFd,
+    writeFd,
+    fillerBytes,
+    drainPostFiller: () => {
+      pullAvailable();
+      return Buffer.concat(collected).subarray(fillerBytes).toString('utf8');
+    },
+    closeRead,
+  };
+}
+
+interface MatrixRowContext {
+  readonly root: string;
+  readonly listenPort: number;
+  readonly portFirst: number;
+  readonly readyFlagFile: string;
+  readonly frontDoorPortFile: string;
+  readonly extraEnv: Record<string, string>;
+}
+
+interface MatrixRowSetupResult {
+  readonly preloadLines?: readonly string[];
+  readonly beforeWait?: () => Promise<void>;
+  readonly afterSignal?: (info: { readonly homePids: ReadonlySet<number> }) => Promise<void>;
+  readonly afterExit?: (info: { readonly elapsedMs: number }) => Promise<void>;
+}
+
+interface MatrixRow {
+  readonly id: string;
+  readonly seedHome: boolean;
+  readonly expectHomeHealthyBeforeTrigger: boolean;
+  readonly waitEvent: 'running-and-home' | 'router-home-ready' | 'ready-flag' | 'self-exit';
+  readonly signal: NodeJS.Signals | null;
+  readonly fullPipe?: 'stdout' | 'stderr-unread' | 'stderr-drained';
+  readonly occupyRouterPort?: boolean;
+  readonly expectedStatus: number;
+  readonly expectedStderr: string | ((listenPort: number) => string);
+  readonly minElapsedMs: number;
+  readonly maxElapsedMs: number;
+  readonly setup?: (ctx: MatrixRowContext) => Promise<MatrixRowSetupResult> | MatrixRowSetupResult;
+}
+
+const basePortRecorderLines = [
+  "import { writeFileSync as recordWriteFileSync } from 'node:fs';",
+  "import { Server as RecordNetServer } from 'node:net';",
+  'const recordFrontDoorPortFile = process.env.FRONT_DOOR_PORT_FILE;',
+  'const origBaseListen = RecordNetServer.prototype.listen;',
+  'RecordNetServer.prototype.listen = function (...args) {',
+  '  if (args[0] === 0) {',
+  "    this.prependOnceListener('listening', () => {",
+  '      const addr = this.address();',
+  "      if (addr && typeof addr === 'object' && recordFrontDoorPortFile) {",
+  '        recordWriteFileSync(recordFrontDoorPortFile, String(addr.port));',
+  '      }',
+  '    });',
+  '  }',
+  '  return origBaseListen.apply(this, args);',
+  '};',
+];
+
+const shutdownMatrixRows: readonly MatrixRow[] = [
+  {
+    id: 'finding-1-full-stdout',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: true,
+    waitEvent: 'router-home-ready',
+    signal: 'SIGTERM',
+    fullPipe: 'stdout',
+    expectedStatus: 0,
+    expectedStderr: '',
+    minElapsedMs: 1_500,
+    maxElapsedMs: 12_000,
+  },
+  {
+    id: 'finding-1-full-stderr-unread',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: false,
+    waitEvent: 'self-exit',
+    signal: null,
+    fullPipe: 'stderr-unread',
+    occupyRouterPort: true,
+    expectedStatus: 1,
+    expectedStderr: '',
+    minElapsedMs: 1_500,
+    maxElapsedMs: 12_000,
+  },
+  {
+    id: 'finding-1-full-stderr-drained',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: false,
+    waitEvent: 'self-exit',
+    signal: null,
+    fullPipe: 'stderr-drained',
+    occupyRouterPort: true,
+    expectedStatus: 1,
+    expectedStderr: (listenPort) => `listen EADDRINUSE: address already in use 127.0.0.1:${listenPort}\n`,
+    minElapsedMs: 50,
+    maxElapsedMs: 12_000,
+  },
+  {
+    id: 'finding-2-delayed-front-door-throw',
+    seedHome: false,
+    expectHomeHealthyBeforeTrigger: false,
+    waitEvent: 'ready-flag',
+    signal: 'SIGTERM',
+    expectedStatus: 1,
+    expectedStderr: 'Failed to stop Flightdeck host cleanly.\n',
+    minElapsedMs: 150,
+    maxElapsedMs: 12_000,
+    setup: (ctx) => ({
+      preloadLines: [
+        "import { writeFileSync } from 'node:fs';",
+        "import { Server as NetServer } from 'node:net';",
+        `const readyFlag = ${JSON.stringify(ctx.readyFlagFile)};`,
+        'const origListen = NetServer.prototype.listen;',
+        'const origClose = NetServer.prototype.close;',
+        'let doorServer;',
+        'let delayed = false;',
+        'NetServer.prototype.listen = function (...args) {',
+        '  if (!delayed && args[0] === 0) {',
+        '    delayed = true;',
+        '    doorServer = this;',
+        "    writeFileSync(readyFlag, '1');",
+        '    setTimeout(() => origListen.apply(this, args), 300);',
+        '    return this;',
+        '  }',
+        '  return origListen.apply(this, args);',
+        '};',
+        'NetServer.prototype.close = function (...args) {',
+        '  if (this === doorServer) {',
+        "    throw new Error('matrix-delayed-door-close-boom');",
+        '  }',
+        '  return origClose.apply(this, args);',
+        '};',
+      ],
+    }),
+  },
+  {
+    id: 'finding-2-delayed-front-door-withheld',
+    seedHome: false,
+    expectHomeHealthyBeforeTrigger: false,
+    waitEvent: 'ready-flag',
+    signal: 'SIGTERM',
+    expectedStatus: 1,
+    expectedStderr: 'Failed to stop Flightdeck host cleanly.\n',
+    minElapsedMs: 1_500,
+    maxElapsedMs: 14_000,
+    setup: (ctx) => ({
+      preloadLines: [
+        "import { writeFileSync } from 'node:fs';",
+        "import { Server as NetServer } from 'node:net';",
+        `const readyFlag = ${JSON.stringify(ctx.readyFlagFile)};`,
+        'const origListen = NetServer.prototype.listen;',
+        'const origClose = NetServer.prototype.close;',
+        'let doorServer;',
+        'let delayed = false;',
+        'NetServer.prototype.listen = function (...args) {',
+        '  if (!delayed && args[0] === 0) {',
+        '    delayed = true;',
+        '    doorServer = this;',
+        "    writeFileSync(readyFlag, '1');",
+        '    setTimeout(() => origListen.apply(this, args), 300);',
+        '    return this;',
+        '  }',
+        '  return origListen.apply(this, args);',
+        '};',
+        'NetServer.prototype.close = function (...args) {',
+        '  if (this === doorServer) {',
+        '    return this;',
+        '  }',
+        '  return origClose.apply(this, args);',
+        '};',
+      ],
+    }),
+  },
+  {
+    id: 'finding-2-delayed-router-throw',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: false,
+    waitEvent: 'ready-flag',
+    signal: 'SIGTERM',
+    expectedStatus: 1,
+    expectedStderr: 'Failed to stop Flightdeck host cleanly.\n',
+    minElapsedMs: 150,
+    maxElapsedMs: 14_000,
+    setup: (ctx) => ({
+      preloadLines: [
+        "import { writeFileSync } from 'node:fs';",
+        "import { Server as NetServer } from 'node:net';",
+        `const readyFlag = ${JSON.stringify(ctx.readyFlagFile)};`,
+        `const routerPort = ${ctx.listenPort};`,
+        'const origListen = NetServer.prototype.listen;',
+        'const origClose = NetServer.prototype.close;',
+        'let routerServer;',
+        'let delayed = false;',
+        'NetServer.prototype.listen = function (...args) {',
+        '  if (!delayed && args[0] === routerPort) {',
+        '    delayed = true;',
+        '    routerServer = this;',
+        "    writeFileSync(readyFlag, '1');",
+        '    setTimeout(() => origListen.apply(this, args), 300);',
+        '    return this;',
+        '  }',
+        '  return origListen.apply(this, args);',
+        '};',
+        'NetServer.prototype.close = function (...args) {',
+        '  if (this === routerServer) {',
+        "    throw new Error('matrix-delayed-router-close-boom');",
+        '  }',
+        '  return origClose.apply(this, args);',
+        '};',
+      ],
+    }),
+  },
+  {
+    id: 'finding-2-delayed-router-withheld',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: false,
+    waitEvent: 'ready-flag',
+    signal: 'SIGTERM',
+    expectedStatus: 1,
+    expectedStderr: 'Failed to stop Flightdeck host cleanly.\n',
+    minElapsedMs: 1_500,
+    maxElapsedMs: 14_000,
+    setup: (ctx) => ({
+      preloadLines: [
+        "import { writeFileSync } from 'node:fs';",
+        "import { Server as NetServer } from 'node:net';",
+        `const readyFlag = ${JSON.stringify(ctx.readyFlagFile)};`,
+        `const routerPort = ${ctx.listenPort};`,
+        'const origListen = NetServer.prototype.listen;',
+        'const origClose = NetServer.prototype.close;',
+        'let routerServer;',
+        'let delayed = false;',
+        'NetServer.prototype.listen = function (...args) {',
+        '  if (!delayed && args[0] === routerPort) {',
+        '    delayed = true;',
+        '    routerServer = this;',
+        "    writeFileSync(readyFlag, '1');",
+        '    setTimeout(() => origListen.apply(this, args), 300);',
+        '    return this;',
+        '  }',
+        '  return origListen.apply(this, args);',
+        '};',
+        'NetServer.prototype.close = function (...args) {',
+        '  if (this === routerServer) {',
+        '    return this;',
+        '  }',
+        '  return origClose.apply(this, args);',
+        '};',
+      ],
+    }),
+  },
+  {
+    id: 'finding-3-child-stdin-destroy',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: true,
+    waitEvent: 'running-and-home',
+    signal: 'SIGTERM',
+    expectedStatus: 1,
+    expectedStderr: 'Flightdeck host stopped after an unexpected error: matrix-stdin-destroy-boom\n',
+    minElapsedMs: 10_000,
+    maxElapsedMs: stopWatchdogMs(),
+    setup: () => ({
+      preloadLines: [
+        "import { ChildProcess } from 'node:child_process';",
+        'const origKill = ChildProcess.prototype.kill;',
+        'ChildProcess.prototype.kill = function (signal) {',
+        "  if ((signal === 'SIGTERM' || signal === undefined) && this.stdin) {",
+        '    this.stdin.destroy = () => {',
+        "      throw new Error('matrix-stdin-destroy-boom');",
+        '    };',
+        '  }',
+        '  return origKill.call(this, signal);',
+        '};',
+      ],
+    }),
+  },
+  {
+    id: 'finding-3-child-stdout-destroy',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: true,
+    waitEvent: 'running-and-home',
+    signal: 'SIGTERM',
+    expectedStatus: 1,
+    expectedStderr: 'Flightdeck host stopped after an unexpected error: matrix-stdout-destroy-boom\n',
+    minElapsedMs: 10_000,
+    maxElapsedMs: stopWatchdogMs(),
+    setup: () => ({
+      preloadLines: [
+        "import { ChildProcess } from 'node:child_process';",
+        'const origKill = ChildProcess.prototype.kill;',
+        'ChildProcess.prototype.kill = function (signal) {',
+        "  if ((signal === 'SIGTERM' || signal === undefined) && this.stdout) {",
+        '    this.stdout.destroy = () => {',
+        "      throw new Error('matrix-stdout-destroy-boom');",
+        '    };',
+        '  }',
+        '  return origKill.call(this, signal);',
+        '};',
+      ],
+    }),
+  },
+  {
+    id: 'finding-4-failed-kill-escalation',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: true,
+    waitEvent: 'running-and-home',
+    signal: 'SIGTERM',
+    expectedStatus: 1,
+    expectedStderr: 'Failed to stop Flightdeck host cleanly.\n',
+    minElapsedMs: 10_500,
+    maxElapsedMs: stopWatchdogMs(),
+    setup: () => ({
+      preloadLines: [
+        "import { ChildProcess } from 'node:child_process';",
+        'ChildProcess.prototype.kill = function () {',
+        "  throw new Error('matrix-kill-eperm');",
+        '};',
+      ],
+    }),
+  },
+  {
+    id: 'finding-5-held-health-probe',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: false,
+    waitEvent: 'ready-flag',
+    signal: 'SIGTERM',
+    expectedStatus: 0,
+    expectedStderr: '',
+    minElapsedMs: 0,
+    maxElapsedMs: 10_000,
+    setup: async (ctx) => {
+      const heldProbeSockets = new Set<Socket>();
+      let probeClosedAt = 0;
+      let probeAcceptedAt = 0;
+      const holdServer = createServer((sock) => {
+        heldProbeSockets.add(sock);
+        sock.on('error', () => undefined);
+        sock.once('close', () => {
+          probeClosedAt = Date.now();
+          heldProbeSockets.delete(sock);
+        });
+        let head = '';
+        sock.on('data', (chunk: Buffer) => {
+          head += chunk.toString('latin1');
+          if (head.includes('\r\n\r\n') && probeAcceptedAt === 0) {
+            probeAcceptedAt = Date.now();
+            writeFileSync(ctx.readyFlagFile, '1');
+          }
+        });
+      });
+      await new Promise<void>((resolveListen) => holdServer.listen(0, '127.0.0.1', resolveListen));
+      onTestFinished(async () => {
+        for (const sock of heldProbeSockets) {
+          sock.destroy();
+        }
+        if (holdServer.listening) {
+          await new Promise<void>((resolveClose) => holdServer.close(() => resolveClose()));
+        }
+      });
+      const holdPort = (holdServer.address() as AddressInfo).port;
+      return {
+        preloadLines: [
+          "import { Socket } from 'node:net';",
+          `const wallPort = ${ctx.portFirst};`,
+          `const holdPort = ${holdPort};`,
+          'const origConnect = Socket.prototype.connect;',
+          'Socket.prototype.connect = function (...args) {',
+          '  const first = args[0];',
+          '  if (Array.isArray(first) && first[0] && typeof first[0] === "object" && first[0].port === wallPort) {',
+          '    first[0] = { ...first[0], port: holdPort };',
+          '    return origConnect.apply(this, args);',
+          '  }',
+          "  if (first && typeof first === 'object' && !Array.isArray(first) && first.port === wallPort) {",
+          '    return origConnect.call(this, { ...first, port: holdPort }, ...args.slice(1));',
+          '  }',
+          '  return origConnect.apply(this, args);',
+          '};',
+        ],
+        afterExit: async () => {
+          expect(probeAcceptedAt).toBeGreaterThan(0);
+          expect(probeClosedAt).toBeGreaterThan(0);
+          expect(heldProbeSockets.size).toBe(0);
+          await new Promise<void>((resolveClose) => holdServer.close(() => resolveClose()));
+        },
+      };
+    },
+  },
+  {
+    id: 'finding-6-throwing-router-end',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: true,
+    waitEvent: 'running-and-home',
+    signal: 'SIGTERM',
+    expectedStatus: 1,
+    expectedStderr: 'Failed to stop Flightdeck host cleanly.\n',
+    minElapsedMs: 0,
+    maxElapsedMs: 10_000,
+    setup: (ctx) => {
+      const armFile = join(ctx.root, 'arm-end-throw.flag');
+      return {
+        preloadLines: [
+          "import { existsSync } from 'node:fs';",
+          "import { Server as NetServer } from 'node:net';",
+          `const routerPort = ${ctx.listenPort};`,
+          `const armFile = ${JSON.stringify(armFile)};`,
+          'const origListen = NetServer.prototype.listen;',
+          'NetServer.prototype.listen = function (...args) {',
+          '  if (args[0] === routerPort) {',
+          "    this.on('connection', (sock) => {",
+          '      if (existsSync(armFile)) {',
+          '        sock.end = () => {',
+          "          throw new Error('matrix-router-end-boom');",
+          '        };',
+          '      }',
+          '    });',
+          '  }',
+          '  return origListen.apply(this, args);',
+          '};',
+        ],
+        beforeWait: async () => {
+          writeFileSync(armFile, '1');
+          const client = tcpConnect({ port: ctx.listenPort, host: '127.0.0.1' });
+          client.on('error', () => undefined);
+          await new Promise<void>((resolveConn, rejectConn) => {
+            client.once('connect', () => resolveConn());
+            client.once('error', rejectConn);
+          });
+          const closed = new Promise<void>((resolveClosed) => {
+            client.once('close', () => resolveClosed());
+          });
+          client.write('GET /healthz HTTP/1.0\r\nHost: missing.example.test\r\n\r\n');
+          await closed;
+        },
+      };
+    },
+  },
+  {
+    id: 'c1-timer-uncaught-exception',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: true,
+    waitEvent: 'running-and-home',
+    signal: 'SIGTERM',
+    expectedStatus: 1,
+    expectedStderr: 'Flightdeck host stopped after an unexpected error: matrix-timer-uncaught-boom\n',
+    minElapsedMs: 0,
+    maxElapsedMs: 12_000,
+    setup: (ctx) => {
+      const firedFile = join(ctx.root, 'timer-uncaught-fired.flag');
+      return {
+        preloadLines: [
+          "import { writeFileSync } from 'node:fs';",
+          `const firedFile = ${JSON.stringify(firedFile)};`,
+          "process.on('SIGUSR2', () => {",
+          '  setTimeout(() => {',
+          "    writeFileSync(firedFile, '1');",
+          '    setTimeout(() => {',
+          "      throw new Error('ignored-second-uncaught');",
+          '    }, 5);',
+          "    throw new Error('matrix-timer-uncaught-boom');",
+          '  }, 10);',
+          '});',
+        ],
+        beforeWait: async () => {
+          const hostPid = Number(readFileSync(join(ctx.root, 'host.pid'), 'utf8'));
+          process.kill(hostPid, 'SIGUSR2');
+          await vi.waitFor(() => expect(existsSync(firedFile)).toBe(true), { timeout: 5_000 });
+        },
+      };
+    },
+  },
+  {
+    id: 'c1-unhandled-rejection',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: true,
+    waitEvent: 'running-and-home',
+    signal: 'SIGTERM',
+    expectedStatus: 1,
+    expectedStderr: 'Flightdeck host stopped after an unexpected error: matrix-unhandled-rejection-boom\n',
+    minElapsedMs: 0,
+    maxElapsedMs: 12_000,
+    setup: (ctx) => {
+      const firedFile = join(ctx.root, 'rejection-fired.flag');
+      return {
+        preloadLines: [
+          "import { writeFileSync } from 'node:fs';",
+          `const firedFile = ${JSON.stringify(firedFile)};`,
+          "process.on('SIGUSR2', () => {",
+          "  writeFileSync(firedFile, '1');",
+          "  void Promise.reject(new Error('matrix-unhandled-rejection-boom'));",
+          "  void Promise.reject(new Error('ignored-second-rejection'));",
+          '});',
+        ],
+        beforeWait: async () => {
+          const hostPid = Number(readFileSync(join(ctx.root, 'host.pid'), 'utf8'));
+          process.kill(hostPid, 'SIGUSR2');
+          await vi.waitFor(() => expect(existsSync(firedFile)).toBe(true), { timeout: 5_000 });
+        },
+      };
+    },
+  },
+  {
+    id: 'c1-non-error-rejection',
+    seedHome: false,
+    expectHomeHealthyBeforeTrigger: false,
+    waitEvent: 'running-and-home',
+    signal: 'SIGTERM',
+    expectedStatus: 1,
+    expectedStderr: 'Flightdeck host stopped after an unexpected error: non-error value\n',
+    minElapsedMs: 0,
+    maxElapsedMs: 10_000,
+    setup: (ctx) => {
+      const firedFile = join(ctx.root, 'non-error-fired.flag');
+      return {
+        preloadLines: [
+          "import { writeFileSync } from 'node:fs';",
+          `const firedFile = ${JSON.stringify(firedFile)};`,
+          "process.on('SIGUSR2', () => {",
+          "  writeFileSync(firedFile, '1');",
+          "  void Promise.reject('raw-non-error-reason');",
+          '});',
+        ],
+        beforeWait: async () => {
+          const hostPid = Number(readFileSync(join(ctx.root, 'host.pid'), 'utf8'));
+          process.kill(hostPid, 'SIGUSR2');
+          await vi.waitFor(() => expect(existsSync(firedFile)).toBe(true), { timeout: 5_000 });
+        },
+      };
+    },
+  },
+  {
+    id: 'c2-watchdog-leaked-handle',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: true,
+    waitEvent: 'running-and-home',
+    signal: 'SIGTERM',
+    expectedStatus: 1,
+    expectedStderr: `Flightdeck host did not stop within ${stopWatchdogMs()} ms.\n`,
+    minElapsedMs: stopWatchdogMs() - 1_500,
+    maxElapsedMs: stopWatchdogMs() + 10_000,
+    setup: (ctx) => {
+      const fakedCloseFile = join(ctx.root, 'faked-home-close.flag');
+      return {
+        preloadLines: [
+          "import { ChildProcess } from 'node:child_process';",
+          "import { writeFileSync } from 'node:fs';",
+          `const fakedCloseFile = ${JSON.stringify(fakedCloseFile)};`,
+          'let leakedHandle;',
+          'ChildProcess.prototype.kill = function (signal) {',
+          "  if (signal === 'SIGTERM' || signal === undefined) {",
+          '    if (this.stdin) {',
+          '      this.stdin.destroy = () => this.stdin;',
+          '    }',
+          '    leakedHandle = setInterval(() => {}, 60_000);',
+          '    void leakedHandle;',
+          '    setImmediate(() => {',
+          "      this.emit('close', 0, null);",
+          "      writeFileSync(fakedCloseFile, '1');",
+          '    });',
+          '    return true;',
+          '  }',
+          '  return true;',
+          '};',
+        ],
+        afterSignal: async ({ homePids }) => {
+          await vi.waitFor(() => expect(existsSync(fakedCloseFile)).toBe(true), { timeout: 5_000 });
+          expect(homePids.size).toBe(1);
+          for (const pid of homePids) {
+            expect(isPidAlive(pid)).toBe(true);
+          }
+        },
+      };
+    },
+  },
+];
+
+async function runMatrixRow(row: MatrixRow): Promise<void> {
+  const root = makeTempDir();
+  const dataDir = join(root, 'data');
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const secretFile = join(root, 'secret.txt');
+  writeFileSync(secretFile, `matrix-secret-${row.id}\n`, { mode: 0o600 });
+  chmodSync(secretFile, 0o600);
+
+  if (row.seedHome) {
+    const dir = openDirectory(join(dataDir, 'directory.sqlite'), { draw: () => seededHomeName });
+    try {
+      dir.invite('owner@example.test', 1_000);
+      dir.admit(
+        {
+          issuer: 'https://accounts.example.test',
+          subject: `sub-${row.id}`,
+          email: 'owner@example.test',
+        },
+        1_000,
+      );
+    } finally {
+      dir.close();
+    }
+  }
+
+  const range = await reserveFreePortRange(3);
+  const listenPort = range.first;
+  const portFirst = range.first + 1;
+  const frontDoorPortFile = join(root, 'front-door.port');
+  const readyFlagFile = join(root, 'ready.flag');
+  const homeDataDir = join(dataDir, 'homes', seededHomeName);
+  const extraEnv: Record<string, string> = {};
+
+  let blocker: ReturnType<typeof createServer> | undefined;
+  if (row.occupyRouterPort) {
+    blocker = createServer();
+    await new Promise<void>((resolveListen) => blocker!.listen(listenPort, '127.0.0.1', resolveListen));
+    onTestFinished(async () => {
+      if (blocker !== undefined && blocker.listening) {
+        await new Promise<void>((resolveClose) => blocker!.close(() => resolveClose()));
+      }
+    });
+  }
+
+  const setupResult = await row.setup?.({
+    root,
+    listenPort,
+    portFirst,
+    readyFlagFile,
+    frontDoorPortFile,
+    extraEnv,
+  });
+
+  const preloadPath = join(root, 'preload.mjs');
+  writeFileSync(preloadPath, [...basePortRecorderLines, ...(setupResult?.preloadLines ?? [])].join('\n'));
+
+  let fullPipe: FullFifoPipe | undefined;
+  if (row.fullPipe !== undefined) {
+    fullPipe = openFullFifoPipe(root, row.id);
+    onTestFinished(() => {
+      fullPipe?.closeRead();
+    });
+  }
+
+  const stdio: ['ignore', 'pipe' | number, 'pipe' | number] = [
+    'ignore',
+    row.fullPipe === 'stdout' ? fullPipe!.writeFd : 'pipe',
+    row.fullPipe === 'stderr-unread' || row.fullPipe === 'stderr-drained' ? fullPipe!.writeFd : 'pipe',
+  ];
+
+  let stopClockStart = Date.now();
+  const child = spawn(
+    process.execPath,
+    [
+      '--import',
+      pathToFileURL(preloadPath).href,
+      hostCliPath,
+      'start',
+      '--data',
+      dataDir,
+      '--domain',
+      'example.test',
+      '--listen',
+      String(listenPort),
+      '--port-first',
+      String(portFirst),
+      '--port-count',
+      '2',
+      '--oidc-issuer',
+      'https://accounts.example.test',
+      '--oidc-client-id',
+      'client-1',
+      '--oidc-client-secret-file',
+      secretFile,
+    ],
+    {
+      env: {
+        PATH: process.env['PATH'] ?? '',
+        HOME: root,
+        FRONT_DOOR_PORT_FILE: frontDoorPortFile,
+        ...extraEnv,
+      },
+      stdio,
+    },
+  );
+  if (fullPipe !== undefined) {
+    closeSync(fullPipe.writeFd);
+  }
+  if (child.pid !== undefined) {
+    writeFileSync(join(root, 'host.pid'), String(child.pid));
+  }
+
+  const trackedHomePids = new Set<number>();
+  onTestFinished(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL');
+      await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+    }
+    for (const pid of [...trackedHomePids, ...findHomePids(homeDataDir)]) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        void 0;
+      }
+    }
+  });
+
+  let stdout = '';
+  let stderr = '';
+  child.stdout?.on('data', (chunk: Buffer) => {
+    stdout += chunk.toString('utf8');
+  });
+  child.stderr?.on('data', (chunk: Buffer) => {
+    stderr += chunk.toString('utf8');
+  });
+
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
+  let drainInterval: ReturnType<typeof setInterval> | undefined;
+  onTestFinished(() => {
+    if (drainTimer !== undefined) clearTimeout(drainTimer);
+    if (drainInterval !== undefined) clearInterval(drainInterval);
+  });
+
+  if (row.fullPipe === 'stderr-drained' && fullPipe !== undefined) {
+    const activePipe = fullPipe;
+    drainTimer = setTimeout(() => {
+      stderr = activePipe.drainPostFiller();
+      drainInterval = setInterval(() => {
+        stderr = activePipe.drainPostFiller();
+      }, 15);
+    }, 150);
+  }
+
+  const closePromise = new Promise<{
+    readonly code: number | null;
+    readonly signal: NodeJS.Signals | null;
+  }>((resolveClose, rejectClose) => {
+    const timer = setTimeout(
+      () => rejectClose(new Error(`Matrix row ${row.id} child did not exit within 35s`)),
+      35_000,
+    );
+    child.once('close', (code, signal) => {
+      clearTimeout(timer);
+      resolveClose({ code, signal });
+    });
+  });
+
+  if (row.waitEvent === 'running-and-home') {
+    await vi.waitFor(
+      () => {
+        expect(stdout).toContain('Flightdeck host is running.\n');
+      },
+      { timeout: 15_000 },
+    );
+  } else if (row.waitEvent === 'ready-flag') {
+    await vi.waitFor(() => expect(existsSync(readyFlagFile)).toBe(true), { timeout: 15_000 });
+  }
+
+  if (row.expectHomeHealthyBeforeTrigger) {
+    await vi.waitFor(
+      async () => {
+        const pids = findHomePids(homeDataDir);
+        expect(pids.length).toBe(1);
+        trackedHomePids.add(pids[0]!);
+        const reply = await rawHttp10Get(listenPort, '/healthz', `${seededHomeName}.example.test`);
+        expect(reply.statusLine).toContain('200');
+      },
+      { timeout: 20_000 },
+    );
+  } else if (row.seedHome && row.waitEvent !== 'self-exit') {
+    for (const pid of findHomePids(homeDataDir)) {
+      trackedHomePids.add(pid);
+    }
+  }
+
+  if (setupResult?.beforeWait !== undefined) {
+    stopClockStart = Date.now();
+    await setupResult.beforeWait();
+  }
+
+  if (row.signal !== null) {
+    if (setupResult?.beforeWait === undefined) {
+      stopClockStart = Date.now();
+    }
+    child.kill(row.signal);
+    if (setupResult?.afterSignal !== undefined) {
+      await setupResult.afterSignal({ homePids: trackedHomePids });
+    }
+  }
+
+  const exitOutcome = await closePromise;
+  const elapsedMs = Date.now() - stopClockStart;
+
+  if (drainTimer !== undefined) clearTimeout(drainTimer);
+  if (drainInterval !== undefined) clearInterval(drainInterval);
+  if (row.fullPipe === 'stderr-unread' || row.fullPipe === 'stderr-drained') {
+    stderr = fullPipe!.drainPostFiller();
+  }
+  fullPipe?.closeRead();
+
+  if (blocker !== undefined && blocker.listening) {
+    const activeBlocker = blocker;
+    await new Promise<void>((resolveClose) => activeBlocker.close(() => resolveClose()));
+  }
+
+  await vi.waitFor(() => expect(existsSync(frontDoorPortFile)).toBe(true), { timeout: 5_000 });
+  const frontDoorPort = Number(readFileSync(frontDoorPortFile, 'utf8').trim());
+  expect(frontDoorPort).toBeGreaterThan(0);
+
+  const expectedErrText =
+    typeof row.expectedStderr === 'function' ? row.expectedStderr(listenPort) : row.expectedStderr;
+
+  expect(exitOutcome).toEqual({ code: row.expectedStatus, signal: null });
+  expect(stderr).not.toMatch(/^ {4}at /m);
+  expect(stderr).toBe(expectedErrText);
+
+  await vi.waitFor(
+    () => {
+      for (const pid of trackedHomePids) {
+        expect(isPidAlive(pid)).toBe(false);
+      }
+      expect(findHomePids(homeDataDir)).toEqual([]);
+    },
+    { timeout: 10_000 },
+  );
+
+  await expectPortRefused(listenPort);
+  await expectPortRefused(frontDoorPort);
+  await expectPortRefused(portFirst);
+  await expectPortRefused(portFirst + 1);
+
+  expect(elapsedMs).toBeGreaterThanOrEqual(row.minElapsedMs);
+  expect(elapsedMs).toBeLessThan(row.maxElapsedMs);
+
+  if (setupResult?.afterExit !== undefined) {
+    await setupResult.afterExit({ elapsedMs });
+  }
+}
+
+describe('subprocess shutdown matrix', () => {
+  it.each(shutdownMatrixRows)(
+    '$id',
+    async (row) => {
+      await runMatrixRow(row);
+    },
+    45_000,
+  );
+});
