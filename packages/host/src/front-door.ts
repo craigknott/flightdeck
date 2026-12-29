@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { parseHostHeader } from '@flightdeck/server';
+import { isName } from './names.ts';
 import { createOidcClient, pkceChallenge, safeEqualText } from './oidc.ts';
 import { methodNotAllowedPage, noInvitationPage, notFoundPage, signInPage, startAgainPage } from './pages.ts';
 import type { Directory, Sealer } from './types.ts';
@@ -46,7 +47,6 @@ const pendingLifetimeMs = 600_000;
 const maxPendingEntries = 10_000;
 const maxCookieValueLength = 256;
 const maxCodeLength = 4096;
-const homeNamePattern = /^[a-z0-9]{10}$/;
 const bindPattern = /^[A-Za-z0-9_-]{43}$/;
 const domainPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
 
@@ -154,7 +154,7 @@ function parseSignInQuery(
   }
   const home = homes[0];
   const bind = binds[0];
-  if (home === undefined || bind === undefined || !homeNamePattern.test(home) || !bindPattern.test(bind)) {
+  if (home === undefined || bind === undefined || !isName(home) || !bindPattern.test(bind)) {
     return { ok: false };
   }
   return { ok: true, home, bind };
@@ -324,7 +324,7 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
     }
 
     const homeName = admission.home.name;
-    if (!homeNamePattern.test(homeName)) {
+    if (!isName(homeName)) {
       return failCallback();
     }
 

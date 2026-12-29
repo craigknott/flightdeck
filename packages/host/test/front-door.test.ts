@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { type OutgoingHttpHeaders, request as httpRequest } from 'node:http';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createFrontDoor, type FrontDoor, serveFrontDoor } from '../src/front-door.ts';
+import { isName } from '../src/names.ts';
 import { escapeHtml, renderPage } from '../src/pages.ts';
 import type { Sealer, TicketClaims } from '../src/types.ts';
 import { type StandInIdp, startStandInIdp } from './support/idp.ts';
@@ -11,6 +12,14 @@ const origin = 'https://app.example.com';
 const domain = 'example.com';
 const sampleBind = 'b'.repeat(43);
 const secondBind = 'c'.repeat(43);
+
+const fixtureHomes = {
+  primary: 'k7m2q9xw4d',
+  first: 'h2m5q8xw3d',
+  second: 'p3n8r5tv6y',
+  own: 'w4x7z2bc8f',
+  other: 't5v9y3df6g',
+} as const;
 
 const requiredSecurityHeaders: Readonly<Record<string, string>> = {
   'cache-control': 'no-store',
@@ -580,8 +589,8 @@ describe('front door', () => {
   });
 
   it('completes two concurrent sign-ins in two browsers, each receiving a ticket for its own home and bind', async () => {
-    const homeOne = 'home111111';
-    const homeTwo = 'home222222';
+    const homeOne = fixtureHomes.first;
+    const homeTwo = fixtureHomes.second;
     const directory = new MemoryDirectory({ homeNames: [homeOne, homeTwo] });
     directory.invite('one@example.com', clock);
     directory.invite('two@example.com', clock);
@@ -740,8 +749,8 @@ describe('front door', () => {
   });
 
   it('redirects to the account own home without a ticket when another home was requested', async () => {
-    const ownHome = 'ownhome123';
-    const otherHome = 'other45678';
+    const ownHome = fixtureHomes.own;
+    const otherHome = fixtureHomes.other;
     const directory = new MemoryDirectory({ homeNames: [ownHome] });
     directory.invite('someone@example.com', clock);
     const { seal, sealed } = makeTestSealer();
@@ -779,6 +788,51 @@ describe('front door', () => {
       expect(response.status).toBe(400);
       expectSecurityHeaders(response.headers);
       expect(response.headers.get('set-cookie')).toBeNull();
+    }
+  });
+
+  it('uses and draws only home names that satisfy isName and rejects 10-character labels outside isName', async () => {
+    for (const name of Object.values(fixtureHomes)) {
+      expect(isName(name)).toBe(true);
+    }
+
+    const directory = new MemoryDirectory();
+    const { seal } = makeTestSealer();
+    const door = makeDoor(directory, seal);
+
+    const disallowedTenCharNames = [
+      'home111111',
+      'home222222',
+      'ownhome123',
+      'other45678',
+      '27m2q9xw4d',
+      'k0m2q9xw4d',
+      'k1m2q9xw4d',
+      'kim2q9xw4d',
+      'klm2q9xw4d',
+      'kom2q9xw4d',
+    ];
+    for (const invalidHome of disallowedTenCharNames) {
+      expect(isName(invalidHome)).toBe(false);
+      expect(() => new MemoryDirectory({ homeNames: [invalidHome] })).toThrow();
+      const response = await door.handle(
+        new Request(`${origin}/sign-in?home=${invalidHome}&bind=${sampleBind}`),
+      );
+      expect(response.status).toBe(400);
+      expect(response.headers.get('set-cookie')).toBeNull();
+    }
+
+    for (let index = 0; index < 100; index += 1) {
+      const email = `person-${index}@example.com`;
+      directory.invite(email, clock);
+      const admitted = directory.admit({ issuer: idp.issuer, subject: `sub-${index}`, email }, clock);
+      expect(admitted).toBeDefined();
+      expect(isName(admitted?.home.name ?? '')).toBe(true);
+    }
+
+    expect(MemoryDirectory.allocatedNames.length).toBeGreaterThanOrEqual(100);
+    for (const allocated of MemoryDirectory.allocatedNames) {
+      expect(isName(allocated)).toBe(true);
     }
   });
 

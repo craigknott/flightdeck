@@ -1,19 +1,8 @@
-import { randomInt } from 'node:crypto';
+import { drawName, isName } from '../../src/names.ts';
 import type { Account, Admission, Directory, Home, Person } from '../../src/types.ts';
-
-const homeAlphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
-const homeNamePattern = /^[a-z0-9]{10}$/;
 
 function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
-}
-
-function randomHomeName(): string {
-  let out = '';
-  for (let index = 0; index < 10; index += 1) {
-    out += homeAlphabet[randomInt(homeAlphabet.length)] ?? 'a';
-  }
-  return out;
 }
 
 export interface MemoryDirectoryOptions {
@@ -21,6 +10,8 @@ export interface MemoryDirectoryOptions {
 }
 
 export class MemoryDirectory implements Directory {
+  static readonly allocatedNames: string[] = [];
+
   private readonly invitedEmails = new Map<string, number>();
   private readonly accountsByKey = new Map<string, Account>();
   private readonly accountsById = new Map<number, Account>();
@@ -32,6 +23,11 @@ export class MemoryDirectory implements Directory {
   readonly admitCalls: Array<{ readonly person: Person; readonly now: number }> = [];
 
   constructor(options: MemoryDirectoryOptions = {}) {
+    for (const candidate of options.homeNames ?? []) {
+      if (!isName(candidate)) {
+        throw new Error(`Invalid planned home name: ${candidate}`);
+      }
+    }
     this.plannedNames = [...(options.homeNames ?? [])];
   }
 
@@ -44,16 +40,18 @@ export class MemoryDirectory implements Directory {
       const candidate = this.plannedNames.shift();
       if (
         candidate !== undefined &&
-        homeNamePattern.test(candidate) &&
+        isName(candidate) &&
         !this.homesByName.has(candidate) &&
         !this.retiredHomes.has(candidate)
       ) {
+        MemoryDirectory.allocatedNames.push(candidate);
         return candidate;
       }
     }
     while (true) {
-      const candidate = randomHomeName();
+      const candidate = drawName();
       if (!this.homesByName.has(candidate) && !this.retiredHomes.has(candidate)) {
+        MemoryDirectory.allocatedNames.push(candidate);
         return candidate;
       }
     }
