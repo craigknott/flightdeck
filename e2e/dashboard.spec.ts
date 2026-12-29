@@ -1093,3 +1093,76 @@ test('pair by number: delayed pairing response does not overwrite signed wall st
     await server.close();
   }
 });
+
+test('pair by number: wraps a 60-character unbroken wall name inside the confirmation', async ({
+  page,
+}, testInfo) => {
+  const wallHost = 'k7m2q9xw4d.example.com';
+  const wallId = 'ef56ab';
+  const caps = 'state,btn,hmac';
+  const longName = 'W'.repeat(60);
+  const server = await startFlightdeck(['--pair-by-number', '--allow-host', wallHost]);
+  const walls: SimWall[] = [];
+
+  const openWaiting = async () => {
+    const wall = new SimWall(server.wallPort, wallId, '0.6.0');
+    wall.host = wallHost;
+    walls.push(wall);
+    const feed = await wall.open(caps);
+    await feed.until(() => feed.of('F').length >= 1);
+    const number = readWaitingNumber(pictureFromFrames(feed.of('F')));
+    if (!number) throw new Error('Could not read the pairing number from the waiting picture.');
+    return { wall, feed, number };
+  };
+
+  try {
+    const baseUrl = `http://127.0.0.1:${server.apiPort}`;
+    const isMobile = testInfo.project.name === 'mobile';
+    const nav = page.locator(
+      isMobile ? 'nav[aria-label="Mobile navigation"]' : 'aside[aria-label="Main navigation"]',
+    );
+
+    await page.goto(baseUrl);
+    await page.getByLabel('Setup code').fill(server.setupCode);
+    await page.getByLabel('New password').fill('flightdeck-test-pass-123');
+    await page.getByLabel('Confirm password').fill('flightdeck-test-pass-123');
+    await page.getByRole('button', { name: 'Finish setup' }).click();
+    await expect(page.getByRole('heading', { name: 'Live console' })).toBeVisible();
+
+    await nav.getByRole('button', { name: 'Walls' }).click();
+    await expect(page.getByRole('heading', { name: 'Walls', exact: true })).toBeVisible();
+
+    const first = await openWaiting();
+    await expect(page.getByText('1 wall waiting to pair.')).toBeVisible();
+    await page.getByLabel('Pairing number').fill(first.number);
+    await page.getByLabel('Wall name').fill(longName);
+    await page.getByRole('button', { name: 'Pair wall' }).click();
+    await expect(page.locator(`[data-wall-id="${wallId}"]`)).toBeVisible();
+    await first.feed.until(() => first.feed.ended);
+
+    const second = await openWaiting();
+    await expect(page.getByText('1 wall waiting to pair.')).toBeVisible();
+    await page.getByLabel('Pairing number').fill(second.number);
+    await page.getByLabel('Wall name').fill('Replacement');
+    await page.getByRole('button', { name: 'Pair wall' }).click();
+
+    const confirm = page.getByRole('status');
+    const nameEl = confirm.locator('strong');
+    await expect(nameEl).toHaveText(longName);
+
+    const viewport = page.viewportSize();
+    const nameBox = await nameEl.boundingBox();
+    const confirmBox = await confirm.boundingBox();
+    if (!viewport || !nameBox || !confirmBox) {
+      throw new Error('Expected viewport and confirmation bounding boxes.');
+    }
+    expect(nameBox.x).toBeGreaterThanOrEqual(0);
+    expect(nameBox.x + nameBox.width).toBeLessThanOrEqual(viewport.width);
+    expect(confirmBox.x).toBeGreaterThanOrEqual(0);
+    expect(confirmBox.x + confirmBox.width).toBeLessThanOrEqual(viewport.width);
+    await assertNoHorizontalOverflow(page);
+  } finally {
+    for (const wall of walls) wall.drop();
+    await server.close();
+  }
+});

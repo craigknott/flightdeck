@@ -380,8 +380,8 @@ export function WallsView({
               </button>
             </form>
             {confirmPair && (
-              <div className="alert-banner warn" role="status" style={{ marginBottom: 0 }}>
-                <span>
+              <div className="alert-banner warn pair-confirm" role="status" style={{ marginBottom: 0 }}>
+                <span className="pair-confirm-text">
                   <strong>{confirmPair.name}</strong> already has an entry. Pair it again?
                 </span>
                 <div className="row-controls">
