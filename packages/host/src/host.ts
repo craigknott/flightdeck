@@ -77,9 +77,14 @@ const maxPortAttempts = 8;
 const maxDomainLength = 242;
 const domainPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
 const errorsWithCleanupFailure = new WeakSet<object>();
+const abortedStartupCleanupFailures = new WeakSet<object>();
 
 export function hasHostCleanupFailed(cause: unknown): boolean {
   return cause !== null && typeof cause === 'object' && errorsWithCleanupFailure.has(cause);
+}
+
+export function hasAbortedHostCleanupFailed(cause: unknown): boolean {
+  return cause !== null && typeof cause === 'object' && abortedStartupCleanupFailures.has(cause);
 }
 
 function hasControlChars(value: string): boolean {
@@ -657,13 +662,15 @@ export async function startHost(options: HostOptions): Promise<Host> {
       close,
     };
   } catch (cause) {
+    const abortedStartup = isAbortError(cause);
     try {
       await close();
     } catch (closeCause) {
       canReportStartupCleanupFailures = false;
-      if (isAbortError(cause)) {
+      if (abortedStartup) {
         if (closeCause !== null && typeof closeCause === 'object') {
           errorsWithCleanupFailure.add(closeCause);
+          abortedStartupCleanupFailures.add(closeCause);
         }
         throw closeCause;
       }

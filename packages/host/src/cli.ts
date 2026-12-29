@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { openDirectory } from './directory.ts';
 import {
+  hasAbortedHostCleanupFailed,
   hasHostCleanupFailed,
   type Host,
   type HostOptions,
@@ -522,6 +523,7 @@ async function runMainOutcome(
   }
   let host: Host | undefined;
   let stopping = false;
+  let abortCallFailed = false;
   let resolveStopSignal: (() => void) | undefined;
   let closePromise: Promise<void> | undefined;
 
@@ -545,6 +547,7 @@ async function runMainOutcome(
       try {
         abortController.abort();
       } catch (cause) {
+        abortCallFailed = true;
         closePromise = Promise.reject(cause instanceof Error ? cause : new Error(String(cause), { cause }));
         closePromise.catch(() => undefined);
       }
@@ -572,14 +575,18 @@ async function runMainOutcome(
     } catch (cause) {
       hooks?.onStopBegin();
       if (stopping && isAbortError(cause)) {
+        if (abortCallFailed) {
+          writeErr(cleanStopFailureLine);
+          return { code: 1, forceExit: true };
+        }
         if (hooks?.isFatalActive()) {
           return { code: 1, forceExit: true };
         }
         return { code: 0, forceExit: false };
       }
-      if (stopping) {
+      if (stopping && (hasAbortedHostCleanupFailed(cause) || abortCallFailed)) {
         writeErr(cleanStopFailureLine);
-        return { code: 1, forceExit: Boolean(hooks?.isFatalActive()) || hasHostCleanupFailed(cause) };
+        return { code: 1, forceExit: true };
       }
       writeErr(formatCommandErrorLine(cause));
       return { code: 1, forceExit: Boolean(hooks?.isFatalActive()) || hasHostCleanupFailed(cause) };

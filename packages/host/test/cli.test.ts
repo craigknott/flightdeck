@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { execFileSync, spawn } from 'node:child_process';
+import { ChildProcess, execFileSync, spawn } from 'node:child_process';
 import {
   chmodSync,
   closeSync,
@@ -2077,5 +2077,106 @@ describe('the host command line', () => {
     await new Promise<void>((resolveImmediate) => setImmediate(resolveImmediate));
     expect(hTimedOut.fakeProc.exitCode).toBe(1);
     expect(hTimedOut.exitedCodes).toEqual([1]);
+  });
+
+  it('preserves original EADDRINUSE startup failure when SIGTERM arrives while startup cleanup is stopping a seeded home', async () => {
+    const root = temporaryFolder();
+    const dataDir = join(root, 'f5-data');
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    const dir = openDirectory(join(dataDir, 'directory.sqlite'), { draw: () => 'k7m2q9xw4d' });
+    try {
+      dir.invite('owner@example.test', 1_000);
+      dir.admit(
+        {
+          issuer: 'https://accounts.example.test',
+          subject: 'sub-f5',
+          email: 'owner@example.test',
+        },
+        1_000,
+      );
+    } finally {
+      dir.close();
+    }
+
+    const secretFile = join(root, 'f5-secret.txt');
+    writeFileSync(secretFile, 'f5-secret\n', { mode: 0o600 });
+    chmodSync(secretFile, 0o600);
+
+    const range = await reserveFreePortRange(3);
+    const listenPort = range.first;
+    const portFirst = range.first + 1;
+
+    const blocker = createServer();
+    await new Promise<void>((resolveListen) => blocker.listen(listenPort, '127.0.0.1', resolveListen));
+    onTestFinished(async () => {
+      if (blocker.listening) {
+        await new Promise<void>((resolveClose) => blocker.close(() => resolveClose()));
+      }
+    });
+
+    const origChildKill: (this: ChildProcess, signal?: NodeJS.Signals | number) => boolean = Reflect.get(
+      ChildProcess.prototype,
+      'kill',
+    );
+    let intercepted = false;
+    const killSpy = vi.spyOn(ChildProcess.prototype, 'kill').mockImplementation(function (
+      this: ChildProcess,
+      signal?: NodeJS.Signals | number,
+    ) {
+      if (!intercepted && (signal === 'SIGTERM' || signal === undefined)) {
+        intercepted = true;
+        process.emit('SIGTERM', 'SIGTERM');
+        setImmediate(() => {
+          origChildKill.call(this, signal);
+        });
+        return true;
+      }
+      return origChildKill.call(this, signal);
+    });
+    onTestFinished(() => {
+      killSpy.mockRestore();
+    });
+
+    let outText = '';
+    let errText = '';
+    const code = await runMain(
+      [
+        'start',
+        '--data',
+        dataDir,
+        '--domain',
+        'example.test',
+        '--listen',
+        String(listenPort),
+        '--port-first',
+        String(portFirst),
+        '--port-count',
+        '2',
+        '--oidc-issuer',
+        'https://accounts.example.test',
+        '--oidc-client-id',
+        'client-1',
+        '--oidc-client-secret-file',
+        secretFile,
+      ],
+      {
+        out: (t) => {
+          outText += t;
+        },
+        env: {},
+        now: () => Date.now(),
+      },
+      (t) => {
+        errText += t;
+      },
+    );
+
+    killSpy.mockRestore();
+    await new Promise<void>((resolveClose) => blocker.close(() => resolveClose()));
+
+    expect(intercepted).toBe(true);
+    expect(code).toBe(1);
+    expect(outText).toBe('');
+    expect(errText).toBe(`listen EADDRINUSE: address already in use 127.0.0.1:${listenPort}\n`);
   });
 });

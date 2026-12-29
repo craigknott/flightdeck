@@ -1628,6 +1628,89 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
     minElapsedMs: 0,
     maxElapsedMs: 10_000,
   },
+  {
+    id: 'r6-finding-5-eaddrinuse-then-sigterm-during-cleanup',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: false,
+    occupyRouterPort: true,
+    waitEvent: 'self-exit',
+    signal: null,
+    expectedStatus: 1,
+    expectedStderr: (listenPort) => `listen EADDRINUSE: address already in use 127.0.0.1:${listenPort}\n`,
+    minElapsedMs: 0,
+    maxElapsedMs: 12_000,
+    setup: async (ctx) => {
+      let gateSocket: Socket | undefined;
+      const gate = createServer((sock) => {
+        gateSocket = sock;
+        sock.on('error', () => undefined);
+        let buf = '';
+        let sentTerm = false;
+        let released = false;
+        sock.on('data', (chunk: Buffer) => {
+          buf += chunk.toString('utf8');
+          if (!sentTerm && buf.includes('child-term-pending\n')) {
+            sentTerm = true;
+            const hostPid = Number(readFileSync(join(ctx.root, 'host.pid'), 'utf8'));
+            process.kill(hostPid, 'SIGTERM');
+          }
+          if (!released && buf.includes('host-term-seen\n')) {
+            released = true;
+            sock.write('release\n');
+          }
+        });
+      });
+      await new Promise<void>((resolveListen) => gate.listen(0, '127.0.0.1', resolveListen));
+      onTestFinished(() => {
+        gateSocket?.destroy();
+        return new Promise<void>((resolveClose) => gate.close(() => resolveClose()));
+      });
+      const gatePort = (gate.address() as AddressInfo).port;
+
+      return {
+        preloadLines: [
+          "import { ChildProcess } from 'node:child_process';",
+          "import { connect } from 'node:net';",
+          `const gatePort = ${gatePort};`,
+          'let homeChild;',
+          'let gateSock;',
+          'const origSpawn = ChildProcess.prototype.spawn;',
+          'ChildProcess.prototype.spawn = function (...args) {',
+          '  const res = origSpawn.apply(this, args);',
+          '  homeChild = this;',
+          '  return res;',
+          '};',
+          "process.on('SIGTERM', () => {",
+          '  if (gateSock) {',
+          "    gateSock.write('host-term-seen\\n');",
+          '  }',
+          '});',
+          'const origKill = ChildProcess.prototype.kill;',
+          'let gatedOnce = false;',
+          'ChildProcess.prototype.kill = function (signal) {',
+          "  if (this === homeChild && !gatedOnce && (signal === 'SIGTERM' || signal === undefined)) {",
+          '    gatedOnce = true;',
+          '    const target = this;',
+          "    gateSock = connect({ port: gatePort, host: '127.0.0.1' }, () => {",
+          "      gateSock.write('child-term-pending\\n');",
+          '    });',
+          "    gateSock.on('error', () => {});",
+          "    let recv = '';",
+          "    gateSock.on('data', (chunk) => {",
+          "      recv += chunk.toString('utf8');",
+          "      if (recv.includes('release\\n')) {",
+          '        gateSock.end();',
+          '        origKill.call(target, signal);',
+          '      }',
+          '    });',
+          '    return true;',
+          '  }',
+          '  return origKill.call(this, signal);',
+          '};',
+        ],
+      };
+    },
+  },
 ];
 
 async function runMatrixRow(row: MatrixRow): Promise<void> {
