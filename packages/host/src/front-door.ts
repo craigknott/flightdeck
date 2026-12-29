@@ -24,6 +24,7 @@ export interface FrontDoorOptions {
   readonly seal: Sealer;
   readonly cookieKey?: Uint8Array;
   readonly maxExchanges?: number;
+  readonly maxRememberedStates?: number;
   readonly now?: () => number;
   readonly fetch?: typeof fetch;
   readonly random?: (bytes: number) => Buffer;
@@ -64,7 +65,9 @@ const maxSealedCookieLength = 1024;
 const maxCookieHeaderLength = 8192;
 const maxCodeLength = 4096;
 const defaultMaxExchanges = 16;
+const defaultMaxRememberedStates = 10_000;
 const busyRetryAfterSeconds = '5';
+const owsTrimPattern = /^[ \t]+|[ \t]+$/g;
 const base64UrlPattern = /^[A-Za-z0-9_-]+$/;
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
 const bindPattern = /^[A-Za-z0-9_-]{43}$/;
@@ -88,6 +91,10 @@ function buildSetDoorCookie(value: string): string {
 
 const clearDoorCookieHeader = `${doorCookieName}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`;
 
+function trimOws(value: string): string {
+  return value.replace(owsTrimPattern, '');
+}
+
 function readDoorCookies(cookieHeader: string | null): readonly string[] | 'oversize' {
   if (!cookieHeader) return [];
   if (cookieHeader.length > maxCookieHeaderLength) return 'oversize';
@@ -95,9 +102,9 @@ function readDoorCookies(cookieHeader: string | null): readonly string[] | 'over
   for (const part of cookieHeader.split(';')) {
     const equals = part.indexOf('=');
     if (equals < 0) continue;
-    const name = part.slice(0, equals).trim();
+    const name = trimOws(part.slice(0, equals));
     if (name !== doorCookieName) continue;
-    const value = part.slice(equals + 1).trim();
+    const value = trimOws(part.slice(equals + 1));
     matches.push(value);
   }
   return matches;
@@ -186,8 +193,13 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
   }
 
   const maxExchanges = options.maxExchanges ?? defaultMaxExchanges;
-  if (!Number.isInteger(maxExchanges) || maxExchanges < 1) {
+  if (!Number.isSafeInteger(maxExchanges) || maxExchanges < 1) {
     throw new Error('Invalid front door maxExchanges');
+  }
+
+  const maxRememberedStates = options.maxRememberedStates ?? defaultMaxRememberedStates;
+  if (!Number.isSafeInteger(maxRememberedStates) || maxRememberedStates < 1) {
+    throw new Error('Invalid front door maxRememberedStates');
   }
 
   const expectedHost = originUrl.host.toLowerCase();
@@ -226,6 +238,28 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
   });
 
   let activeExchanges = 0;
+  let lastRememberedAt = Number.NEGATIVE_INFINITY;
+  const rememberedStates = new Map<string, number>();
+  const inFlightStates = new Set<string>();
+
+  const pruneRememberedStates = (currentTime: number): void => {
+    const monotonic = currentTime >= lastRememberedAt;
+    for (const [stateKey, recordedAt] of rememberedStates) {
+      if (currentTime - recordedAt >= signInLifetimeMs) {
+        rememberedStates.delete(stateKey);
+      } else if (monotonic) {
+        break;
+      }
+    }
+  };
+
+  const rememberState = (stateKey: string, recordedAt: number): void => {
+    pruneRememberedStates(recordedAt);
+    if (recordedAt > lastRememberedAt) {
+      lastRememberedAt = recordedAt;
+    }
+    rememberedStates.set(stateKey, recordedAt);
+  };
 
   const sealDoorCookie = (payload: SealedDoorCookie): string => {
     const iv = randomBuffer(cookieIvLength);
@@ -366,6 +400,12 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
   const failAfterStateMatch = (): Response =>
     htmlResponse(400, startAgainPage(), { 'Set-Cookie': clearDoorCookieHeader });
 
+  const busyResponse = (): Response =>
+    htmlResponse(503, busyPage(), {
+      'Retry-After': busyRetryAfterSeconds,
+      Refresh: busyRetryAfterSeconds,
+    });
+
   const handleCallback = async (request: Request, url: URL): Promise<Response> => {
     const cookies = readDoorCookies(request.headers.get('cookie'));
     if (cookies === 'oversize' || cookies.length !== 1) {
@@ -376,7 +416,8 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
       return failBeforeStateMatch();
     }
 
-    const entry = openDoorCookie(cookieValue, now());
+    const currentTime = now();
+    const entry = openDoorCookie(cookieValue, currentTime);
     if (!entry) {
       return failBeforeStateMatch();
     }
@@ -386,6 +427,11 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
       states.length === 1 && states[0] !== undefined && safeEqualText(states[0], entry.state);
     if (!stateMatches) {
       return failBeforeStateMatch();
+    }
+
+    pruneRememberedStates(currentTime);
+    if (rememberedStates.has(entry.state) || inFlightStates.has(entry.state)) {
+      return failAfterStateMatch();
     }
 
     const providerErrors = url.searchParams.getAll('error');
@@ -398,13 +444,14 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
       return failAfterStateMatch();
     }
 
-    if (activeExchanges >= maxExchanges) {
-      return htmlResponse(503, busyPage(), { 'Retry-After': busyRetryAfterSeconds });
+    if (activeExchanges >= maxExchanges || rememberedStates.size + activeExchanges >= maxRememberedStates) {
+      return busyResponse();
     }
 
     try {
       let verified: Awaited<ReturnType<typeof oidc.exchangeCode>>;
       activeExchanges += 1;
+      inFlightStates.add(entry.state);
       try {
         verified = await oidc.exchangeCode({
           code,
@@ -413,6 +460,7 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
           expectedNonce: entry.nonce,
         });
       } finally {
+        inFlightStates.delete(entry.state);
         activeExchanges -= 1;
       }
 
@@ -427,6 +475,7 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
       );
 
       if (!admission) {
+        rememberState(entry.state, admittedAt);
         return htmlResponse(403, noInvitationPage(), { 'Set-Cookie': clearDoorCookieHeader });
       }
 
@@ -435,6 +484,8 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
         return failAfterStateMatch();
       }
 
+      rememberState(entry.state, admittedAt);
+
       const homeHost = `${homeName}.${domain}`;
       if (entry.home !== undefined && entry.bind !== undefined && entry.home === homeName) {
         const ticket = seal({
@@ -442,7 +493,7 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
           home: homeHost,
           iss: issuer,
           sub: verified.subject,
-          email: verified.email,
+          email: admission.account.email,
           bind: entry.bind,
           id: randomToken(16),
           at: admittedAt,

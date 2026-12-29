@@ -3,11 +3,13 @@ import { type OutgoingHttpHeaders, request as httpRequest } from 'node:http';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createFrontDoor, doorCookieAad, type FrontDoor, serveFrontDoor } from '../src/front-door.ts';
+import { openDirectory } from '../src/directory.ts';
 import { isName } from '../src/names.ts';
 import { escapeHtml, renderPage } from '../src/pages.ts';
 import type { Directory, Sealer, TicketClaims } from '../src/types.ts';
 import { type StandInIdp, startStandInIdp } from './support/idp.ts';
 import { MemoryDirectory } from './support/memory-directory.ts';
+import { sendRawRequest } from './support/stand-in.ts';
 
 const origin = 'https://app.example.com';
 const domain = 'example.com';
@@ -1838,5 +1840,455 @@ describe('front door', () => {
     const error405 = await door.handle(new Request(`${origin}/sign-in`, { method: 'POST' }));
     expect(error405.status).toBe(405);
     expect(error405.headers.get('strict-transport-security')).toBe(expectedHsts);
+  });
+
+  it('seals the stored directory email address into the ticket rather than the raw ID token email claim', async () => {
+    const plannedHome = fixtureHomes.primary;
+    const directory = openDirectory(':memory:', { draw: () => plannedHome });
+    try {
+      directory.invite('someone@example.com', clock);
+      const { seal, decode } = makeTestSealer();
+      const door = createFrontDoor({
+        origin,
+        domain,
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        directory,
+        seal,
+        now: () => clock,
+        allowLoopbackHttp: true,
+      });
+
+      idp.setAccount({ sub: 'subject-1', email: 'SOMEONE@Example.COM', emailVerified: true });
+      const firstBrowser = new BrowserSession();
+      const firstStart = await firstBrowser.get(door, `/sign-in?home=${plannedHome}&bind=${sampleBind}`);
+      const firstCb = callbackPathFromUrl(await authorizeAtIdp(firstStart.headers.get('location') ?? ''));
+      const firstFinish = await firstBrowser.get(door, firstCb);
+      expect(firstFinish.status).toBe(302);
+      const firstClaims = decode(
+        new URL(firstFinish.headers.get('location') ?? '').searchParams.get('t') ?? '',
+      );
+      expect(firstClaims.email).toBe('someone@example.com');
+      expect(firstClaims.email).toBe(directory.account(idp.issuer, 'subject-1')?.email);
+
+      for (const noisyClaim of [' Other@Evil.Example\u0007<b> ', ' \tSOMEONE@Example.COM\u0007 ']) {
+        clock += 10_000;
+        idp.setAccount({ sub: 'subject-1', email: noisyClaim, emailVerified: true });
+        const nextBrowser = new BrowserSession();
+        const nextStart = await nextBrowser.get(door, `/sign-in?home=${plannedHome}&bind=${secondBind}`);
+        const nextCb = callbackPathFromUrl(await authorizeAtIdp(nextStart.headers.get('location') ?? ''));
+        const nextFinish = await nextBrowser.get(door, nextCb);
+        expect(nextFinish.status).toBe(302);
+        const storedEmail = directory.account(idp.issuer, 'subject-1')?.email;
+        expect(storedEmail).toBe('someone@example.com');
+        const nextClaims = decode(
+          new URL(nextFinish.headers.get('location') ?? '').searchParams.get('t') ?? '',
+        );
+        expect(nextClaims.email).toBe(storedEmail);
+      }
+    } finally {
+      directory.close();
+    }
+  });
+
+  it('refuses a replayed callback without making a token request against an IdP that honours a code twice', async () => {
+    idp.setMisbehavior({ tokenReuseCodes: true });
+    const plannedHome = fixtureHomes.primary;
+    const directory = new MemoryDirectory({ homeNames: [plannedHome, fixtureHomes.second] });
+    directory.invite('someone@example.com', clock);
+    const { seal, sealed } = makeTestSealer();
+    const door = makeDoor(directory, seal);
+
+    const browser = new BrowserSession();
+    const start = await browser.get(door, `/sign-in?home=${plannedHome}&bind=${sampleBind}`);
+    const savedCookie = browser.cookieValue ?? '';
+    const cbPath = callbackPathFromUrl(await authorizeAtIdp(start.headers.get('location') ?? ''));
+
+    const firstFinish = await browser.get(door, cbPath);
+    expect(firstFinish.status).toBe(302);
+    expect(sealed).toHaveLength(1);
+    expect(idp.counts.token).toBe(1);
+
+    clock += 5 * 60_000;
+    const replayAfterTicket = await door.handle(
+      new Request(`${origin}${cbPath}`, {
+        method: 'GET',
+        headers: { cookie: `__Host-fd-door=${savedCookie}` },
+      }),
+    );
+    expect(replayAfterTicket.status).toBe(400);
+    expect(idp.counts.token).toBe(1);
+    expect(sealed).toHaveLength(1);
+
+    idp.setAccount({ sub: 'uninvited-sub', email: 'uninvited@example.com', emailVerified: true });
+    const uninvitedBrowser = new BrowserSession();
+    const uninvitedStart = await uninvitedBrowser.get(
+      door,
+      `/sign-in?home=${fixtureHomes.second}&bind=${secondBind}`,
+    );
+    const uninvitedCookie = uninvitedBrowser.cookieValue ?? '';
+    const uninvitedCbPath = callbackPathFromUrl(
+      await authorizeAtIdp(uninvitedStart.headers.get('location') ?? ''),
+    );
+
+    const refused403 = await uninvitedBrowser.get(door, uninvitedCbPath);
+    expect(refused403.status).toBe(403);
+    expect(idp.counts.token).toBe(2);
+
+    directory.invite('uninvited@example.com', clock);
+    clock += 60_000;
+    const replayAfterRefusal = await door.handle(
+      new Request(`${origin}${uninvitedCbPath}`, {
+        method: 'GET',
+        headers: { cookie: `__Host-fd-door=${uninvitedCookie}` },
+      }),
+    );
+    expect(replayAfterRefusal.status).toBe(400);
+    expect(idp.counts.token).toBe(2);
+    expect(directory.account(idp.issuer, 'uninvited-sub')).toBeUndefined();
+    expect(sealed).toHaveLength(1);
+  });
+
+  it('bounds remembered states at 10,000 live entries, refuses excess exchanges with 503 without forgetting live entries, and drops entries after ten minutes', async () => {
+    const directory = new MemoryDirectory();
+    const { seal, sealed } = makeTestSealer();
+
+    for (const badCap of [0, -1, 1.5, Number.NaN]) {
+      expect(() =>
+        createFrontDoor({
+          origin,
+          domain,
+          issuer: idp.issuer,
+          clientId: idp.clientId,
+          clientSecret: idp.clientSecret,
+          directory,
+          seal,
+          maxRememberedStates: badCap,
+          allowLoopbackHttp: true,
+        }),
+      ).toThrow();
+    }
+
+    const fixedIssuer = 'https://idp.example.test';
+    const fixedClientId = 'bound-test-client';
+    const fixedSecret = 'bound-test-secret';
+    const pair = await generateKeyPair('ES256');
+    const publicJwk = await exportJWK(pair.publicKey);
+    publicJwk.kid = 'bound-kid';
+    publicJwk.use = 'sig';
+    publicJwk.alg = 'ES256';
+
+    const fixedNonceBytes = Buffer.alloc(32, 0x41);
+    const fixedNonce = fixedNonceBytes.toString('base64url');
+    const fixedVerifierBytes = Buffer.alloc(32, 0x42);
+
+    let randomStep = 0;
+    let stateSeq = 0;
+    let ivSeq = 0;
+    const deterministicRandom = (bytes: number): Buffer => {
+      if (bytes === 32) {
+        const mod = randomStep % 3;
+        randomStep += 1;
+        if (mod === 0) {
+          const buf = Buffer.alloc(32, 0);
+          buf.writeUInt32BE(stateSeq, 0);
+          stateSeq += 1;
+          return buf;
+        }
+        if (mod === 1) {
+          return Buffer.from(fixedNonceBytes);
+        }
+        return Buffer.from(fixedVerifierBytes);
+      }
+      if (bytes === 12) {
+        const buf = Buffer.alloc(12, 0);
+        buf.writeUInt32BE(ivSeq, 0);
+        ivSeq += 1;
+        return buf;
+      }
+      return Buffer.alloc(bytes, 0x5a);
+    };
+
+    const signTokenAt = async (sub: string, email: string, atMs: number): Promise<string> => {
+      const nowSec = Math.floor(atMs / 1000);
+      return await new SignJWT({
+        iss: fixedIssuer,
+        aud: fixedClientId,
+        sub,
+        email,
+        email_verified: true,
+        nonce: fixedNonce,
+        iat: nowSec,
+        exp: nowSec + 600,
+      })
+        .setProtectedHeader({ alg: 'ES256', kid: 'bound-kid', typ: 'JWT' })
+        .sign(pair.privateKey);
+    };
+
+    let activeToken = await signTokenAt('sub-member', 'member@example.com', clock);
+    let tokenCalls = 0;
+    let failTokenEndpoint = false;
+
+    const fastFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/.well-known/openid-configuration')) {
+        return new Response(
+          JSON.stringify({
+            issuer: fixedIssuer,
+            authorization_endpoint: `${fixedIssuer}/authorize`,
+            token_endpoint: `${fixedIssuer}/token`,
+            jwks_uri: `${fixedIssuer}/jwks`,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/jwks')) {
+        return new Response(JSON.stringify({ keys: [publicJwk] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/token')) {
+        tokenCalls += 1;
+        if (failTokenEndpoint) {
+          return new Response(JSON.stringify({ error: 'invalid_grant' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            access_token: 'access',
+            token_type: 'Bearer',
+            expires_in: 300,
+            id_token: activeToken,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    directory.invite('member@example.com', clock);
+    const created = directory.admit(
+      { issuer: fixedIssuer, subject: 'sub-member', email: 'member@example.com' },
+      clock,
+    );
+    const memberHome = created?.home.name ?? '';
+    expect(isName(memberHome)).toBe(true);
+
+    const door = createFrontDoor({
+      origin,
+      domain,
+      issuer: fixedIssuer,
+      clientId: fixedClientId,
+      clientSecret: fixedSecret,
+      directory,
+      seal,
+      cookieKey: Buffer.alloc(32, 0x77),
+      now: () => clock,
+      fetch: fastFetch,
+      random: deterministicRandom,
+    });
+
+    const startSignIn = async (withHome: boolean): Promise<{ cookie: string; state: string }> => {
+      const browser = new BrowserSession();
+      const query = withHome ? `/sign-in?home=${memberHome}&bind=${sampleBind}` : '/sign-in';
+      const res = await browser.get(door, query);
+      expect(res.status).toBe(302);
+      const state = new URL(res.headers.get('location') ?? '').searchParams.get('state') ?? '';
+      return { cookie: browser.cookieValue ?? '', state };
+    };
+
+    failTokenEndpoint = true;
+    for (let i = 0; i < 25; i += 1) {
+      const failed = await startSignIn(true);
+      const res = await door.handle(
+        new Request(`${origin}/callback?code=bad_${i}&state=${encodeURIComponent(failed.state)}`, {
+          headers: { cookie: `__Host-fd-door=${failed.cookie}` },
+        }),
+      );
+      expect(res.status).toBe(400);
+    }
+    failTokenEndpoint = false;
+
+    const baseTime = clock;
+    let firstEntry = { cookie: '', state: '' };
+    for (let i = 0; i < 5_000; i += 1) {
+      const started = await startSignIn(true);
+      if (i === 0) {
+        firstEntry = started;
+      }
+      const res = await door.handle(
+        new Request(`${origin}/callback?code=ok_${i}&state=${encodeURIComponent(started.state)}`, {
+          headers: { cookie: `__Host-fd-door=${started.cookie}` },
+        }),
+      );
+      expect(res.status).toBe(302);
+    }
+    expect(sealed).toHaveLength(5_000);
+
+    clock = baseTime + 1_000;
+    const uninvitedToken = await signTokenAt('sub-outsider', 'outsider@example.com', clock);
+    activeToken = uninvitedToken;
+    let secondBatchFirst = { cookie: '', state: '' };
+    for (let i = 0; i < 5_000; i += 1) {
+      const started = await startSignIn(false);
+      if (i === 0) {
+        secondBatchFirst = started;
+      }
+      const res = await door.handle(
+        new Request(`${origin}/callback?code=no_${i}&state=${encodeURIComponent(started.state)}`, {
+          headers: { cookie: `__Host-fd-door=${started.cookie}` },
+        }),
+      );
+      expect(res.status).toBe(403);
+    }
+
+    clock = baseTime + 599_999;
+    activeToken = await signTokenAt('sub-member', 'member@example.com', clock);
+    const overflow = await startSignIn(true);
+    const callsBeforeOverflow = tokenCalls;
+    const busyOverflow = await door.handle(
+      new Request(`${origin}/callback?code=overflow&state=${encodeURIComponent(overflow.state)}`, {
+        headers: { cookie: `__Host-fd-door=${overflow.cookie}` },
+      }),
+    );
+    expect(busyOverflow.status).toBe(503);
+    expect(busyOverflow.headers.get('set-cookie')).toBeNull();
+    expect(tokenCalls).toBe(callsBeforeOverflow);
+
+    const replayFirstWhileFull = await door.handle(
+      new Request(`${origin}/callback?code=ok_0&state=${encodeURIComponent(firstEntry.state)}`, {
+        headers: { cookie: `__Host-fd-door=${firstEntry.cookie}` },
+      }),
+    );
+    expect(replayFirstWhileFull.status).toBe(400);
+    expect(tokenCalls).toBe(callsBeforeOverflow);
+
+    clock = baseTime + 600_000;
+    const afterExpiry = await door.handle(
+      new Request(`${origin}/callback?code=overflow&state=${encodeURIComponent(overflow.state)}`, {
+        headers: { cookie: `__Host-fd-door=${overflow.cookie}` },
+      }),
+    );
+    expect(afterExpiry.status).toBe(302);
+    expect(tokenCalls).toBe(callsBeforeOverflow + 1);
+    expect(sealed).toHaveLength(5_001);
+
+    const callsBeforeSecondReplay = tokenCalls;
+    const replaySecondBatchStillLive = await door.handle(
+      new Request(`${origin}/callback?code=no_0&state=${encodeURIComponent(secondBatchFirst.state)}`, {
+        headers: { cookie: `__Host-fd-door=${secondBatchFirst.cookie}` },
+      }),
+    );
+    expect(replaySecondBatchStillLive.status).toBe(400);
+    expect(tokenCalls).toBe(callsBeforeSecondReplay);
+  });
+
+  it('ignores a Cookie header with a leading 0xA0 latin1 byte while accepting spaces and tabs over a raw socket', async () => {
+    const plannedHome = fixtureHomes.primary;
+    const directory = new MemoryDirectory({ homeNames: [plannedHome] });
+    directory.invite('someone@example.com', clock);
+    const { seal, sealed } = makeTestSealer();
+    const door = makeDoor(directory, seal);
+    const running = await serveFrontDoor(door, 0);
+
+    try {
+      const browser = new BrowserSession();
+      const start = await browser.get(door, `/sign-in?home=${plannedHome}&bind=${sampleBind}`);
+      const cookieValue = browser.cookieValue ?? '';
+      const cbPath = callbackPathFromUrl(await authorizeAtIdp(start.headers.get('location') ?? ''));
+
+      for (const badCookieHeader of [
+        `\xa0__Host-fd-door=${cookieValue}`,
+        `other=1;\xa0__Host-fd-door=${cookieValue}`,
+        `__Host-fd-door\xa0=${cookieValue}`,
+        `__Host-fd-door=\xa0${cookieValue}`,
+      ]) {
+        const rawReq = Buffer.from(
+          `GET ${cbPath} HTTP/1.1\r\nHost: app.example.com\r\nCookie: ${badCookieHeader}\r\nConnection: close\r\n\r\n`,
+          'latin1',
+        );
+        const rawRes = (await sendRawRequest(running.port, rawReq)).toString('latin1');
+        expect(rawRes.startsWith('HTTP/1.1 400 ')).toBe(true);
+      }
+      expect(idp.counts.token).toBe(0);
+      expect(sealed).toEqual([]);
+
+      const goodReq = Buffer.from(
+        `GET ${cbPath} HTTP/1.1\r\nHost: app.example.com\r\nCookie: \t other=1 \t ; \t __Host-fd-door \t = \t ${cookieValue} \t \r\nConnection: close\r\n\r\n`,
+        'latin1',
+      );
+      const goodRes = (await sendRawRequest(running.port, goodReq)).toString('latin1');
+      expect(goodRes.startsWith('HTTP/1.1 302 ')).toBe(true);
+      expect(goodRes).toContain(`https://${plannedHome}.${domain}/auth/ticket?t=`);
+      expect(idp.counts.token).toBe(1);
+      expect(sealed).toHaveLength(1);
+    } finally {
+      await running.close();
+    }
+  });
+
+  it('sends Refresh: 5 and self-retry text without clearing the door cookie on a busy 503, then finishes into a ticket redirect', async () => {
+    const homeOne = fixtureHomes.first;
+    const homeTwo = fixtureHomes.second;
+    const directory = new MemoryDirectory({ homeNames: [homeOne, homeTwo] });
+    directory.invite('one@example.com', clock);
+    directory.invite('two@example.com', clock);
+    const { seal, decode } = makeTestSealer();
+    const door = createFrontDoor({
+      origin,
+      domain,
+      issuer: idp.issuer,
+      clientId: idp.clientId,
+      clientSecret: idp.clientSecret,
+      directory,
+      seal,
+      maxExchanges: 1,
+      now: () => clock,
+      allowLoopbackHttp: true,
+    });
+
+    idp.enqueueAccount({ sub: 'sub-1', email: 'one@example.com', emailVerified: true });
+    idp.enqueueAccount({ sub: 'sub-2', email: 'two@example.com', emailVerified: true });
+
+    const browser1 = new BrowserSession();
+    const browser2 = new BrowserSession();
+    const start1 = await browser1.get(door, `/sign-in?home=${homeOne}&bind=${sampleBind}`);
+    const start2 = await browser2.get(door, `/sign-in?home=${homeTwo}&bind=${secondBind}`);
+    const cb1 = callbackPathFromUrl(await authorizeAtIdp(start1.headers.get('location') ?? ''));
+    const cb2 = callbackPathFromUrl(await authorizeAtIdp(start2.headers.get('location') ?? ''));
+
+    const heldPromise = idp.holdNextToken();
+    const pending1 = browser1.get(door, cb1);
+    const held1 = await heldPromise;
+
+    const savedCookie2 = browser2.cookieValue;
+    const busy2 = await browser2.get(door, cb2);
+    expect(busy2.status).toBe(503);
+    expectSecurityHeaders(busy2.headers);
+    expect(busy2.headers.get('retry-after')).toBe('5');
+    expect(busy2.headers.get('refresh')).toBe('5');
+    expect(busy2.headers.get('set-cookie')).toBeNull();
+    expect(busy2.headers.getSetCookie()).toEqual([]);
+    expect(browser2.cookieValue).toBe(savedCookie2);
+    const busyHtml = await busy2.text();
+    expect(busyHtml).toContain('tries again by itself');
+    expect(busyHtml).not.toContain('Start again');
+
+    held1.release();
+    expect((await pending1).status).toBe(302);
+
+    const retried2 = await browser2.get(door, cb2);
+    expect(retried2.status).toBe(302);
+    const finalUrl2 = new URL(retried2.headers.get('location') ?? '');
+    expect(finalUrl2.origin).toBe(`https://${homeTwo}.${domain}`);
+    expect(finalUrl2.pathname).toBe('/auth/ticket');
+    const claims2 = decode(finalUrl2.searchParams.get('t') ?? '');
+    expect(claims2.home).toBe(`${homeTwo}.${domain}`);
+    expect(claims2.sub).toBe('sub-2');
+    expect(claims2.bind).toBe(secondBind);
   });
 });
