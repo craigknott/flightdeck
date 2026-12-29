@@ -152,7 +152,7 @@ wall gave up on it and opened the stream it now uses.
 | `U` | Offer of new firmware: version, SHA-256, size | Every wall without a key |
 | `R` | Picture, packed: the same 8 bytes, then runs for each row (keep, literal dots, or one dot repeated) | Walls that sent `rle` |
 | `C` | How to write the clock (24 hours, day before month) and whether the wall still waits for approval | Walls that sent `state` |
-| `K` | A key of 32 bytes for a wall that has none | Walls that sent `hmac`, once approved at their address |
+| `K` | A key of 32 bytes for a wall that has none | Walls that sent `hmac`, once approved at their address, or on the connection whose number was typed |
 | `A` | The server's proof that it holds the wall's key. Always the first message | Walls that signed their request |
 | `S` | A sealed command: 32 bytes of HMAC, then a letter and its bytes. Carries `U`, or `K` with no bytes for "forget your key" | Walls that signed their request |
 | `P` | A [card](#cards): a page that the wall draws itself | Walls that sent `card` |
@@ -287,7 +287,7 @@ stream and the firmware ends it, so both keep their own requests.
 
 ### A server behind TLS
 
-A wall with firmware 0.5.0 also takes a server address that starts with `https://`, such as `https://wall.example.com`. You
+A wall with firmware 0.5.0 also takes a server address that starts with `https://`, such as `https://k7m2q9xw4d.example.com`. You
 type it on the setup page or build it in; the wall never finds one by itself. The rules for it:
 
 - **It checks who answers.** The certificate must be for that name and must lead to one of six roots of Let's Encrypt and Google
@@ -313,10 +313,38 @@ About 88 KB are free without a connection, about 45 KB while it streams, and for
 The server does not end TLS itself; a front end in front of the wall port does, and passes the bytes on unchanged. It must not
 add headers or answer by itself, so a web proxy does not work, and the name must be on the server's list of
 [allowed hosts](install.md#a-wall-that-reaches-its-server-over-tls). All walls
-then arrive from the address of that front end. A wall that signs is as safe as at home, but approving a wall "at its
-address" says nothing any more: anybody who can reach the front end could pose as a wall without a key, and take the key
-of a wall that is being paired. Pair walls at home, and do not open such a front end to the internet before pairing has a
-step of its own.
+then arrive from the address of that front end. A wall that signs is as safe as at home, while approving a wall by its
+address says nothing there: anybody who can reach the front end arrives from the same address. Open such a front end to
+the internet only with `--pair-by-number`.
+
+### One home behind a TLS front end
+
+Start Flightdeck in its container with `FLIGHTDECK_PAIR_BY_NUMBER=1` and `FLIGHTDECK_ALLOW_HOSTS=k7m2q9xw4d.example.com`.
+In a container use these two variables, not the flags: the health check of the image reads them, and it cannot see the
+flags of the server. Outside Docker, `--pair-by-number` and `--allow-host k7m2q9xw4d.example.com` do the same. Without a
+name the server does not start. Put a front end that ends TLS and passes the bytes on unchanged (TCP, not an HTTP proxy) in front of
+the wall port: it ends TLS for that name, reaches the wall port from a private address, passes each wall connection
+without buffering, chunking, or changing `Host`, passes the `101` of `Upgrade: flightdeck-wall`, and adds no proxy or
+CORS header. The wall server refuses those headers, and in this mode the wall server answers only to the names you
+configured; an address is not a name.
+
+With `--pair-by-number`, nothing is trusted by address. An unsigned connection gets only the time, a dim light, its
+clock style with the word that it waits to be paired, and one waiting page; it never gets a page of the show, a card, a theme, or firmware, and its reports and button presses are
+dropped. Up to eight unsigned connections wait side by side without replacing one another (the ninth gets `503` and the
+wall retries by itself). Each connection that can take a key gets its own 6-digit number (at most 600 in ten minutes; a
+wall on trial firmware waits until its trial settles and then reconnects for a number). You type the number from the
+panel, and `K` goes down that connection and closes it. The wall saves the key, reconnects within seconds, and counts as
+paired only once it has signed. Pairing a wall that already has a record asks you to confirm first, closes any
+connection on the old key, takes back any pending update offer there, and offers a requested update only after the wall
+signs with the new key.
+
+These rules deliver the key only to the connection whose number was typed, and hold a used or ended number back for ten
+minutes while the server runs. They cannot prove that you typed your own panel's number: a mistyped digit meets at most
+eight live numbers in a million (or at most 600 in a million right after a server restart, when a panel can still show
+its previous number for a moment). If that happens, your wall stays on its waiting page and the entry does not pair your
+wall; remove the entry and type again. Without `--pair-by-number`, a server at home behaves exactly as before. See
+[the proposal for a hosted Flightdeck](hosted.md#part-1-pairing-a-wall-over-the-internet) and
+[docs/install.md](install.md#one-home-behind-a-tls-front-end).
 
 ## Cards
 
@@ -479,7 +507,7 @@ The dashboard can show where people are, so it is locked by default.
 |---|---|---|
 | **A. On a computer at home (recommended)** | Yes | Fast, private, free, and reaches Sonos, TVs, and phones on the network |
 | **B. A, plus Tailscale** | Yes | Adds the dashboard and phone hooks away from home, with nothing public |
-| C. In the cloud, for one home | The server runs in a container, and a wall reaches it [over TLS](#a-server-behind-tls) | Pairing a wall there is not safe yet, so pair it at home first. Things on your home network, such as Sonos and TVs, are out of reach. Presence and calendars leave the house |
+| C. In the cloud, for one home | Yes, with `--pair-by-number` ([One home behind a TLS front end](#one-home-behind-a-tls-front-end)) | Things on your home network, such as Sonos and TVs, are out of reach. Presence and calendars leave the house |
 | D. A service for many homes | No | Needs accounts, isolation for plugins from strangers, pairing over the internet, and support |
 
 Use A, and add B when you want hooks from outside. The design keeps C open: one process, one data folder, all settings
@@ -521,7 +549,8 @@ One command, `pnpm verify`, runs everything that CI runs (its last step needs Ja
 - a browser test of the dashboard against a real server;
 - a model check (`formal/`, TLA+) of the rules for pairing a wall by a typed number, as [the proposal for a hosted
   Flightdeck](hosted.md) states them: every order of connections, typed numbers, failed writes, and stops of the server
-  within small bounds. The server does not have these rules yet.
+  within small bounds, plus a bench test that runs the wall's unchanged main loop through them behind the stand-in for
+  TLS while an intruder connects, drops, and fills the waiting places.
 
 What tests here cannot prove: how colours look on the real panel, flashing on your exact board, and anything that only
 the chip does, such as Wi-Fi and flash storage. The bench copies what the chip's documentation says about its boot

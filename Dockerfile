@@ -37,6 +37,7 @@ COPY packages/canvas/fonts ./packages/canvas/fonts
 COPY packages/sdk/src ./packages/sdk/src
 COPY packages/engine/src ./packages/engine/src
 COPY packages/server/src ./packages/server/src
+COPY scripts/healthcheck.ts ./scripts/healthcheck.ts
 COPY plugins ./plugins
 COPY --from=builder /app/packages/dashboard/dist ./packages/dashboard/dist
 
@@ -55,7 +56,7 @@ VOLUME ["/data"]
 EXPOSE 8770 8771
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:8770/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+  CMD node scripts/healthcheck.ts
 
 ENTRYPOINT ["node", "packages/server/src/cli.ts"]
 CMD ["start"]
