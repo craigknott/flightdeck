@@ -1,4 +1,5 @@
-import { chmodSync, closeSync, constants, openSync } from 'node:fs';
+import { closeSync, constants, fchmodSync, fstatSync, openSync, statSync } from 'node:fs';
+import { basename, dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { drawName } from './names.ts';
 import type { Account, Admission, Directory, Home, Person } from './types.ts';
@@ -41,21 +42,47 @@ const schema = `
   );
 `;
 
+const noFollow = (constants as Partial<typeof constants>).O_NOFOLLOW ?? 0;
+
+function trustFolder(folder: string, user: number): void {
+  const found = statSync(folder);
+  if (!found.isDirectory() || found.uid !== user || (found.mode & 0o022) !== 0) {
+    throw new Error(
+      `The folder ${basename(folder)} must belong to this user, and nobody else may write to it.`,
+    );
+  }
+}
+
+function keepToOwner(path: string, user: number | undefined): void {
+  let handle: number;
+  try {
+    handle = openSync(path, constants.O_RDWR | noFollow);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw new Error(`${basename(path)} must be a plain file that this user can write.`, { cause });
+  }
+  try {
+    const found = fstatSync(handle);
+    if (!found.isFile() || (user !== undefined && found.uid !== user)) {
+      throw new Error(`${basename(path)} must be a plain file of this user.`);
+    }
+    if ((found.mode & 0o777) !== 0o600) fchmodSync(handle, 0o600);
+  } finally {
+    closeSync(handle);
+  }
+}
+
 function ensureFile(file: string): void {
   if (file === ':memory:') return;
+  const user = process.getuid?.();
+  if (user !== undefined) trustFolder(dirname(file), user);
   try {
     const handle = openSync(file, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR, 0o600);
     closeSync(handle);
   } catch (cause) {
     if ((cause as NodeJS.ErrnoException).code !== 'EEXIST') throw cause;
   }
-  for (const path of [file, `${file}-wal`, `${file}-shm`]) {
-    try {
-      chmodSync(path, 0o600);
-    } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause;
-    }
-  }
+  for (const path of [file, `${file}-wal`, `${file}-shm`]) keepToOwner(path, user);
 }
 
 function normalizeEmail(raw: string): string {

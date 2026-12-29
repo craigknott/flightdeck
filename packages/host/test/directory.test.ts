@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -45,28 +45,39 @@ function plant(file: string, table: string): void {
 
 const directorySource = fileURLToPath(new URL('../src/directory.ts', import.meta.url));
 
-function admitElsewhere(file: string, subject: string, at: number): Promise<string> {
+interface Elsewhere {
+  readonly ready: Promise<void>;
+  readonly answer: Promise<string>;
+  readonly go: () => void;
+}
+
+function admitElsewhere(file: string, subject: string): Elsewhere {
   const script = `
     import { openDirectory } from ${JSON.stringify(directorySource)};
-    const [file, subject, at] = process.argv.slice(1);
+    const [file, subject] = process.argv.slice(1);
     const directory = openDirectory(file);
-    while (Date.now() < Number(at));
-    const person = { issuer: 'https://accounts.example.com', subject, email: 'alice@example.com' };
-    const admitted = directory.admit(person, 2000);
-    directory.close();
-    process.stdout.write(admitted === undefined ? 'refused' : 'created');
+    process.once('message', () => {
+      const person = { issuer: 'https://accounts.example.com', subject, email: 'alice@example.com' };
+      const admitted = directory.admit(person, 2000);
+      directory.close();
+      process.send(admitted === undefined ? 'refused' : 'created', () => process.disconnect());
+    });
+    process.send('ready');
   `;
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['--input-type=module', '-e', script, file, subject, String(at)], {
-      stdio: ['ignore', 'pipe', 'inherit'],
-    });
-    let output = '';
-    child.stdout.on('data', (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-    child.on('error', reject);
-    child.on('close', () => resolve(output));
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script, file, subject], {
+    stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
   });
+  const next = () =>
+    new Promise<string>((resolve, reject) => {
+      child.once('message', (message) => resolve(typeof message === 'string' ? message : ''));
+      child.once('error', reject);
+      child.once('exit', () => reject(new Error('The other process ended without an answer.')));
+    });
+  const ready = next().then((message) => {
+    if (message !== 'ready') throw new Error(`The other process said ${message}.`);
+  });
+  const answer = ready.then(next);
+  return { ready, answer, go: () => child.send('go') };
 }
 
 const issuerA = 'https://accounts.example.com';
@@ -326,11 +337,10 @@ describe('the host directory', () => {
       first.invite('alice@example.com', 1_000);
       first.close();
 
-      const at = Date.now() + 400;
-      const answers = await Promise.all([
-        admitElsewhere(file, 'sub-1', at),
-        admitElsewhere(file, 'sub-2', at),
-      ]);
+      const others = [admitElsewhere(file, 'sub-1'), admitElsewhere(file, 'sub-2')];
+      await Promise.all(others.map((other) => other.ready));
+      for (const other of others) other.go();
+      const answers = await Promise.all(others.map((other) => other.answer));
       expect(answers.toSorted()).toEqual(['created', 'refused']);
 
       const after = openDirectory(file);
@@ -338,6 +348,82 @@ describe('the host directory', () => {
       expect(after.invitations()).toEqual([]);
       after.close();
     }
+  });
+
+  it('lets nobody else write while an admission is under way', () => {
+    const file = temporaryFile();
+    const seen = { refusals: 0, other: undefined as DatabaseSync | undefined };
+    const directory = openDirectory(file, {
+      draw: () => {
+        expect(() => seen.other?.exec('BEGIN IMMEDIATE')).toThrow(/locked|busy/i);
+        seen.refusals += 1;
+        return 'k7m2q9xw4d';
+      },
+    });
+    onTestFinished(() => directory.close());
+    const other = new DatabaseSync(file);
+    onTestFinished(() => other.close());
+    other.exec('PRAGMA busy_timeout = 0');
+    seen.other = other;
+    directory.invite('alice@example.com', 1_000);
+    const admitted = directory.admit(
+      { issuer: issuerA, subject: 'sub-1', email: 'alice@example.com' },
+      2_000,
+    );
+    expect(admitted?.created).toBe(true);
+    expect(seen.refusals).toBe(1);
+    other.exec('BEGIN IMMEDIATE');
+    other.exec('ROLLBACK');
+  });
+
+  it('corrects the files next to a database that another connection holds open', () => {
+    const file = temporaryFile();
+    const first = openDirectory(file);
+    onTestFinished(() => first.close());
+    first.invite('alice@example.com', 1_000);
+    for (const path of [file, `${file}-wal`, `${file}-shm`]) chmodSync(path, 0o644);
+
+    const second = openDirectory(file);
+    onTestFinished(() => second.close());
+    for (const path of [file, `${file}-wal`, `${file}-shm`]) {
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+    }
+    expect(second.invitations()).toEqual(['alice@example.com']);
+  });
+
+  it('refuses a database or a file next to it that is a link, and changes no mode', () => {
+    const real = temporaryFile();
+    const first = openDirectory(real);
+    onTestFinished(() => first.close());
+    first.invite('alice@example.com', 1_000);
+    for (const path of [real, `${real}-wal`, `${real}-shm`]) chmodSync(path, 0o644);
+
+    const link = temporaryFile();
+    symlinkSync(real, link);
+    expect(() => openDirectory(link)).toThrow(/plain file/);
+    for (const path of [real, `${real}-wal`, `${real}-shm`]) {
+      expect(statSync(path).mode & 0o777).toBe(0o644);
+    }
+
+    const other = temporaryFile();
+    openDirectory(other).close();
+    symlinkSync(`${real}-wal`, `${other}-wal`);
+    expect(() => openDirectory(other)).toThrow(/plain file/);
+    expect(statSync(`${real}-wal`).mode & 0o777).toBe(0o644);
+  });
+
+  it('refuses a folder in the place of the database and leaves its mode alone', () => {
+    const file = temporaryFile();
+    mkdirSync(file, { mode: 0o700 });
+    expect(() => openDirectory(file)).toThrow(/plain file/);
+    expect(statSync(file).mode & 0o777).toBe(0o700);
+  });
+
+  it('refuses a folder that others may write to', () => {
+    const file = temporaryFile();
+    chmodSync(join(file, '..'), 0o777);
+    expect(() => openDirectory(file)).toThrow(/nobody else may write/);
+    expect(existsSync(file)).toBe(false);
   });
 
   it('matches e-mail addresses without regard to case and outer spaces', () => {

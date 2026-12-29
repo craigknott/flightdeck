@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
@@ -157,6 +157,13 @@ describe('the host command line', () => {
     const badRemoval = invoke(['uninvite', 'not-an-email', '--data', dataDir]);
     expect(badRemoval.code).toBe(1);
     expect(badRemoval.output).toMatch(/e-mail/i);
+
+    const folderData = join(temporaryFolder(), 'host-data');
+    mkdirSync(join(folderData, 'directory.sqlite'), { recursive: true, mode: 0o700 });
+    const folderInPlace = invoke(['homes', '--data', folderData]);
+    expect(folderInPlace.code).toBe(1);
+    expect(folderInPlace.output).toMatch(/plain file/);
+    expect(statSync(join(folderData, 'directory.sqlite')).mode & 0o777).toBe(0o700);
 
     const badFlag = invoke(['--unknown-flag']);
     expect(badFlag.code).toBe(1);
