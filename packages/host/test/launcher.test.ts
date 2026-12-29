@@ -1,6 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { parseArgs } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import { homeCommand, nodeLauncher } from '../src/index.ts';
 import type { Launch } from '../src/types.ts';
@@ -35,26 +36,76 @@ describe('homeCommand and nodeLauncher', () => {
       args: [
         '/opt/flightdeck/cli.ts',
         'start',
-        '--data',
-        '/srv/flightdeck/homes/k7m2q9xw4d',
-        '--port',
-        '29001',
-        '--host',
-        '127.0.0.1',
-        '--wall-port',
-        '29000',
-        '--wall-host',
-        '127.0.0.1',
+        '--data=/srv/flightdeck/homes/k7m2q9xw4d',
+        '--port=29001',
+        '--host=127.0.0.1',
+        '--wall-port=29000',
+        '--wall-host=127.0.0.1',
         '--no-mdns',
         '--hosted',
-        '--origin',
-        'https://k7m2q9xw4d.example.com',
-        '--front-door',
-        'https://app.example.com',
-        '--ticket-key',
-        'ed25519-public-ticket-key',
+        '--origin=https://k7m2q9xw4d.example.com',
+        '--front-door=https://app.example.com',
+        '--ticket-key=ed25519-public-ticket-key',
       ],
     });
+  });
+
+  it('preserves option values that begin with a hyphen when parsed with server parseArgs options', () => {
+    const cases: Launch[] = [
+      {
+        ...sampleLaunch,
+        ticketKey: '-_9A8b7C6d5E4f3G2h1I0jK-LmNoPqRsTuVwXyZ0123',
+      },
+      {
+        ...sampleLaunch,
+        dataDir: '-homes/k7m2q9xw4d',
+        origin: '-https://k7m2q9xw4d.example.com',
+        frontDoor: '-https://app.example.com',
+        ticketKey: '--ticket-key-with-leading-hyphens',
+      },
+    ];
+
+    for (const launch of cases) {
+      const built = homeCommand(launch, '/opt/flightdeck/cli.ts');
+      expect(built.file).toBe(process.execPath);
+      expect(built.args[0]).toBe('/opt/flightdeck/cli.ts');
+
+      const parsed = parseArgs({
+        args: built.args.slice(1),
+        allowPositionals: true,
+        options: {
+          data: { type: 'string' },
+          port: { type: 'string' },
+          host: { type: 'string' },
+          'wall-port': { type: 'string' },
+          'wall-host': { type: 'string' },
+          'no-mdns': { type: 'boolean' },
+          'allow-host': { type: 'string', multiple: true },
+          dashboard: { type: 'string' },
+          plugins: { type: 'string' },
+          'stream-only': { type: 'boolean' },
+          hosted: { type: 'boolean' },
+          origin: { type: 'string' },
+          'front-door': { type: 'string' },
+          'ticket-key': { type: 'string' },
+          help: { type: 'boolean', short: 'h' },
+        },
+      });
+
+      expect(parsed.positionals).toEqual(['start']);
+      expect(parsed.values).toEqual({
+        data: launch.dataDir,
+        port: String(launch.ports.dashboard),
+        host: '127.0.0.1',
+        'wall-port': String(launch.ports.wall),
+        'wall-host': '127.0.0.1',
+        'no-mdns': true,
+        hosted: true,
+        origin: launch.origin,
+        'front-door': launch.frontDoor,
+        'ticket-key': launch.ticketKey,
+      });
+    }
   });
 
   it('passes only PATH, TZ, LANG, and LC_ALL to the child, logs lines, kills after graceMs, and resolves missing commands', async () => {
