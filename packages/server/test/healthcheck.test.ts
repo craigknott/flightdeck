@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import type { Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { type AddressInfo, createServer as createTcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -178,6 +178,49 @@ describe('the Dockerfile HEALTHCHECK command', () => {
         FLIGHTDECK_ALLOW_HOSTS: 'other.example.com',
       }),
     ).toBe(1);
+  });
+
+  it('reads the wall port the way the server does', async () => {
+    const { port } = await startWall({ pairByNumber: false });
+    expect(await runHealthcheck({ FLIGHTDECK_WALL_PORT: `0${String(port)}` })).toBe(0);
+    expect(await runHealthcheck({ FLIGHTDECK_WALL_PORT: ` ${String(port)} ` })).toBe(0);
+    for (const bad of ['0', '', '65536', '-1', '87.5', 'wall']) {
+      expect(await runHealthcheck({ FLIGHTDECK_WALL_PORT: bad })).toBe(1);
+    }
+  });
+
+  it('exits 1 when the answer ends before it is whole', async () => {
+    const answers = [
+      'HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n',
+      'HTTP/1.0 200 OK\r\nContent-Length: 10\r\n\r\nok',
+      'HTTP/1.0 403 Forbidden\r\nContent-Length: 9\r\n\r\n',
+      'HTTP/1.0 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbu',
+      'HTTP/1.0 200 OK\r\nContent-Le',
+    ];
+    for (const answer of answers) {
+      const server = createTcpServer((socket) => {
+        socket.once('data', () => {
+          socket.end(answer);
+        });
+        socket.on('error', () => undefined);
+      });
+      await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+      const { port } = server.address() as AddressInfo;
+      const code = await runHealthcheck({ FLIGHTDECK_WALL_PORT: String(port) });
+      await new Promise<void>((done) => server.close(() => done()));
+      expect(code, answer).toBe(1);
+    }
+    const whole = createTcpServer((socket) => {
+      socket.once('data', () => {
+        socket.end('HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok');
+      });
+      socket.on('error', () => undefined);
+    });
+    await new Promise<void>((done) => whole.listen(0, '127.0.0.1', done));
+    const { port } = whole.address() as AddressInfo;
+    const code = await runHealthcheck({ FLIGHTDECK_WALL_PORT: String(port) });
+    await new Promise<void>((done) => whole.close(() => done()));
+    expect(code).toBe(0);
   });
 
   it('exits 1 when the wall server is down', async () => {

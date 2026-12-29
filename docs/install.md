@@ -256,7 +256,8 @@ How pairing works:
 
 What these rules promise, and what they do not:
 
-- Nothing is trusted by network address. An unsigned connection gets only the time, a dim light, and the waiting page.
+- Nothing is trusted by network address. An unsigned connection gets only the time, a dim light, its clock
+  style with the word that it waits to be paired, and the waiting page.
   It never gets a page of the show, a card, a theme, or firmware, and its reports and button presses are dropped.
 - Up to eight unsigned connections can wait side by side without replacing one another (the ninth gets `503` and the
   wall retries by itself). Numbers are rationed to 600 in ten minutes, and a used or ended number is not given out again
