@@ -153,14 +153,20 @@ export function WallsView({
     setPairError(null);
     try {
       const res = await pairWall(number, name, again);
-      if (res.state === 'confirm') {
+      if (
+        typeof res === 'object' &&
+        res !== null &&
+        res.state === 'confirm' &&
+        typeof res.id === 'string' &&
+        typeof res.name === 'string'
+      ) {
         setConfirmPair({ id: res.id, name: res.name, number, draftName: name });
         return;
       }
       setConfirmPair(null);
       setPairNumber('');
       setPairName('');
-      onWallsChanged(res);
+      onWallsChanged(res as WallsUpdate);
     } catch (cause) {
       setConfirmPair(null);
       if (cause instanceof ApiError) {

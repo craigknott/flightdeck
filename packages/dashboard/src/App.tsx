@@ -10,6 +10,7 @@ import {
   listMedia,
   LiveSocket,
   patchSettings,
+  readWallsUpdate,
   setUnauthorizedHandler,
   signOut,
   uploadMedia,
@@ -77,6 +78,7 @@ const navItems: readonly { readonly id: NavTab; readonly label: string; readonly
 
 const emptyConfigs: Readonly<Record<string, PluginConfigEntry>> = {};
 const maxReloadAttempts = 3;
+const invalidWallsMessage = 'The server sent a list of walls that this page cannot read. Reload the page.';
 
 class RetrySyncSignal extends Error {}
 
@@ -169,18 +171,21 @@ export function App() {
     [sessionToken, reportError],
   );
 
-  const applyWallsList = useCallback((next: WallsUpdate) => {
-    const decision = takeWallsList(
-      wallsOrderRef.current.current,
-      wallsOrderRef.current.seenBoots,
-      next.wallsOrder,
-    );
-    if (!decision.taken) return;
-    wallsOrderRef.current = { current: decision.current, seenBoots: decision.seenBoots };
-    setWalls(next.walls);
-    if (next.pairByNumber !== undefined) setPairByNumber(next.pairByNumber);
-    if (next.waiting !== undefined) setWaitingWalls(next.waiting);
-  }, []);
+  const applyWallsList = useCallback(
+    (raw: unknown, source: 'http' | 'live') => {
+      const next = readWallsUpdate(raw);
+      if (!next) {
+        if (source === 'http') reportError(invalidWallsMessage);
+        return;
+      }
+      if (!takeWallsList(wallsOrderRef.current, next.wallsOrder)) return;
+      wallsOrderRef.current = next.wallsOrder;
+      setWalls(next.walls);
+      setPairByNumber(next.pairByNumber);
+      setWaitingWalls(next.waiting);
+    },
+    [reportError],
+  );
 
   const handleMediaChanged = useCallback(
     (next: readonly MediaInfo[] | ((prev: readonly MediaInfo[]) => readonly MediaInfo[])) => {
@@ -323,16 +328,23 @@ export function App() {
         prev !== null && dashboardRef.current.statusSeq > startedStatusSeq ? prev : stateRes,
       );
       setLogs(logsRes.logs);
-      applyWallsList(stateRes);
-      applyWallsList(wallsRes);
       const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
       firmwareGuardRef.current = firmwareApplied.state;
-      if (firmwareApplied.accepted) setFirmware(wallsRes.firmware);
+      if (
+        firmwareApplied.accepted &&
+        typeof wallsRes === 'object' &&
+        wallsRes !== null &&
+        wallsRes.firmware
+      ) {
+        setFirmware(wallsRes.firmware);
+      }
       const mediaApplied = finishGuardedRead(mediaGuardRef.current, mediaRead.token);
       mediaGuardRef.current = mediaApplied.state;
       if (mediaApplied.accepted) setMedia(mediaRes.media);
       setSnapshotVersion((prev) => prev + 1);
       setBanner(null);
+      applyWallsList(stateRes, 'http');
+      applyWallsList(wallsRes, 'http');
       return { accepted: true, mismatchedPlugins: applied.mismatchedPlugins, cancelled: false };
     },
     [updateDashboard, applyWallsList],
@@ -431,10 +443,12 @@ export function App() {
     try {
       const res = await getWalls();
       if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
-      applyWallsList(res);
+      applyWallsList(res, 'http');
       const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
       firmwareGuardRef.current = firmwareApplied.state;
-      if (firmwareApplied.accepted) setFirmware(res.firmware);
+      if (firmwareApplied.accepted && typeof res === 'object' && res !== null && res.firmware) {
+        setFirmware(res.firmware);
+      }
     } catch (cause) {
       if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
       if (isGuardedReadSuperseded(firmwareGuardRef.current, firmwareRead.token)) {
@@ -448,7 +462,7 @@ export function App() {
   const handleWallsChanged = useCallback(
     (next: WallsUpdate) => {
       if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
-      applyWallsList(next);
+      applyWallsList(next, 'http');
     },
     [sessionToken, applyWallsList],
   );
@@ -486,13 +500,13 @@ export function App() {
     const live = new LiveSocket({
       onState: (nextState, extra) => {
         setEngineState(nextState);
-        if (extra.walls && extra.wallsOrder) {
-          applyWallsList({
-            walls: extra.walls,
-            wallsOrder: extra.wallsOrder,
-            pairByNumber: extra.pairByNumber,
-            waiting: extra.waiting,
-          });
+        if (
+          extra.walls !== undefined ||
+          extra.wallsOrder !== undefined ||
+          extra.waiting !== undefined ||
+          extra.pairByNumber !== undefined
+        ) {
+          applyWallsList(extra, 'live');
         }
         mutateDashboard((prev) =>
           applyServerStateSnapshot(prev, {
@@ -503,12 +517,15 @@ export function App() {
         );
       },
       onWalls: (nextWalls, extra) => {
-        applyWallsList({
-          walls: nextWalls,
-          wallsOrder: extra.wallsOrder,
-          pairByNumber: extra.pairByNumber,
-          waiting: extra.waiting,
-        });
+        applyWallsList(
+          {
+            walls: nextWalls,
+            wallsOrder: extra?.wallsOrder,
+            pairByNumber: extra?.pairByNumber,
+            waiting: extra?.waiting,
+          },
+          'live',
+        );
       },
       onDisplay: (update) => {
         mutateDashboard((prev) => {

@@ -22,6 +22,7 @@ import type {
   WaitingWalls,
   WallInfo,
   WallsOrder,
+  WallsUpdate,
 } from './types.ts';
 
 export class ApiError extends Error {
@@ -242,19 +243,12 @@ export const runPluginAction = (
     body: input,
   });
 
-export interface WallsResponse {
-  readonly walls: readonly WallInfo[];
+export interface WallsResponse extends WallsUpdate {
   readonly firmware: FirmwareStatus;
-  readonly pairByNumber: boolean;
-  readonly waiting: WaitingWalls;
-  readonly wallsOrder: WallsOrder;
 }
 
-export interface WallMutationResponse {
+export interface WallMutationResponse extends WallsUpdate {
   readonly ok: true;
-  readonly walls: readonly WallInfo[];
-  readonly waiting: WaitingWalls;
-  readonly wallsOrder: WallsOrder;
 }
 
 export const getWalls = (): Promise<WallsResponse> => request('/api/walls');
@@ -300,26 +294,52 @@ export const deleteMedia = (id: string): Promise<{ readonly ok: true }> =>
 
 type FrameListener = (frame: Uint8Array) => void;
 
+function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
 function readWaitingWalls(value: unknown): WaitingWalls | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
   const obj = value as Record<string, unknown>;
-  if (typeof obj['total'] !== 'number' || typeof obj['numbered'] !== 'number') return undefined;
-  return { total: obj['total'], numbered: obj['numbered'] };
+  const total = obj['total'];
+  const numbered = obj['numbered'];
+  if (
+    typeof total !== 'number' ||
+    !Number.isSafeInteger(total) ||
+    total < 0 ||
+    typeof numbered !== 'number' ||
+    !Number.isSafeInteger(numbered) ||
+    numbered < 0
+  ) {
+    return undefined;
+  }
+  return { total, numbered };
 }
 
 function readWallsOrder(value: unknown): WallsOrder | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
   const obj = value as Record<string, unknown>;
-  if (
-    typeof obj['boot'] !== 'string' ||
-    obj['boot'].length === 0 ||
-    typeof obj['n'] !== 'number' ||
-    !Number.isInteger(obj['n']) ||
-    obj['n'] <= 0
-  ) {
-    return undefined;
-  }
-  return { boot: obj['boot'], n: obj['n'] };
+  const start = obj['start'];
+  const n = obj['n'];
+  if (!isPositiveSafeInteger(start) || !isPositiveSafeInteger(n)) return undefined;
+  return { start, n };
+}
+
+export function readWallsUpdate(value: unknown): WallsUpdate | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const obj = value as Record<string, unknown>;
+  if (!Array.isArray(obj['walls'])) return undefined;
+  if (typeof obj['pairByNumber'] !== 'boolean') return undefined;
+  const waiting = readWaitingWalls(obj['waiting']);
+  if (!waiting) return undefined;
+  const wallsOrder = readWallsOrder(obj['wallsOrder']);
+  if (!wallsOrder) return undefined;
+  return {
+    walls: obj['walls'] as readonly WallInfo[],
+    wallsOrder,
+    waiting,
+    pairByNumber: obj['pairByNumber'],
+  };
 }
 
 export class LiveSocket {
@@ -371,11 +391,9 @@ export class LiveSocket {
       if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return;
       const msg = parsed as Record<string, unknown>;
       if (msg['type'] === 'state' && msg['state']) {
+        const wallsUpdate = readWallsUpdate(msg);
         this.handlers.onState?.(msg['state'] as EngineState, {
-          walls: Array.isArray(msg['walls']) ? (msg['walls'] as WallInfo[]) : undefined,
-          pairByNumber: typeof msg['pairByNumber'] === 'boolean' ? msg['pairByNumber'] : undefined,
-          waiting: readWaitingWalls(msg['waiting']),
-          wallsOrder: readWallsOrder(msg['wallsOrder']),
+          ...(wallsUpdate ?? {}),
           panel:
             typeof msg['panel'] === 'object' && msg['panel'] !== null
               ? (msg['panel'] as PanelSize)
@@ -384,13 +402,13 @@ export class LiveSocket {
           epoch: typeof msg['epoch'] === 'string' ? msg['epoch'] : undefined,
           version: typeof msg['version'] === 'number' ? msg['version'] : undefined,
         });
-      } else if (msg['type'] === 'walls' && Array.isArray(msg['walls'])) {
-        const wallsOrder = readWallsOrder(msg['wallsOrder']);
-        if (wallsOrder) {
-          this.handlers.onWalls?.(msg['walls'] as WallInfo[], {
-            wallsOrder,
-            pairByNumber: typeof msg['pairByNumber'] === 'boolean' ? msg['pairByNumber'] : undefined,
-            waiting: readWaitingWalls(msg['waiting']),
+      } else if (msg['type'] === 'walls') {
+        const wallsUpdate = readWallsUpdate(msg);
+        if (wallsUpdate) {
+          this.handlers.onWalls?.(wallsUpdate.walls, {
+            wallsOrder: wallsUpdate.wallsOrder,
+            pairByNumber: wallsUpdate.pairByNumber,
+            waiting: wallsUpdate.waiting,
           });
         }
       } else if (
