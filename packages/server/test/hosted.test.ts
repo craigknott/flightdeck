@@ -1490,4 +1490,83 @@ describe('hosted origin, Host header, plugin reach, shipped plugins, and mDNS is
     const server = await startHosted({ discovery: true });
     expect(server.announcing).toBe('off');
   });
+
+  it('sends Strict-Transport-Security on every hosted dashboard response and omits it without --hosted', async () => {
+    const expectedHsts = 'max-age=31536000; includeSubDomains';
+    writeFileSync(join(dashboardDir, 'app.css'), 'body { background: #000; }');
+
+    const server = await startHosted();
+    const signInRes = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost });
+    expect(signInRes.status).toBe(302);
+    expect(signInRes.headers['strict-transport-security']).toBe(expectedHsts);
+
+    const signInCookie = setCookiesOf(signInRes.headers)
+      .map(parseCookieLine)
+      .find((entry) => entry.name === '__Host-fd-signin');
+    if (!signInCookie) throw new Error('Expected sign-in cookie');
+
+    const refusedTicketRes = await sendHttp(server.apiPort, 'GET', '/auth/ticket?t=invalid', {
+      Host: homeHost,
+    });
+    expect(refusedTicketRes.status).toBe(403);
+    expect(refusedTicketRes.headers['strict-transport-security']).toBe(expectedHsts);
+
+    const validTicket = makeTicket(signInCookie.value);
+    const acceptedTicketRes = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(validTicket)}`,
+      {
+        Host: homeHost,
+        Cookie: `__Host-fd-signin=${signInCookie.value}`,
+      },
+    );
+    expect(acceptedTicketRes.status).toBe(200);
+    expect(acceptedTicketRes.headers['strict-transport-security']).toBe(expectedHsts);
+
+    const auth404Res = await sendHttp(server.apiPort, 'GET', '/auth/unknown', { Host: homeHost });
+    expect(auth404Res.status).toBe(404);
+    expect(auth404Res.headers['strict-transport-security']).toBe(expectedHsts);
+
+    const statusRes = await sendHttp(server.apiPort, 'GET', '/api/auth/status', { Host: homeHost });
+    expect(statusRes.status).toBe(200);
+    expect(statusRes.headers['strict-transport-security']).toBe(expectedHsts);
+
+    const api404Res = await sendHttp(server.apiPort, 'GET', '/api/does-not-exist', { Host: homeHost });
+    expect(api404Res.status).toBe(404);
+    expect(api404Res.headers['strict-transport-security']).toBe(expectedHsts);
+
+    const static404Res = await sendHttp(server.apiPort, 'GET', '/missing.css', { Host: homeHost });
+    expect(static404Res.status).toBe(404);
+    expect(static404Res.headers['strict-transport-security']).toBe(expectedHsts);
+
+    const staticCssRes = await sendHttp(server.apiPort, 'GET', '/app.css', { Host: homeHost });
+    expect(staticCssRes.status).toBe(200);
+    expect(staticCssRes.headers['strict-transport-security']).toBe(expectedHsts);
+
+    const badHostRes = await sendHttp(server.apiPort, 'GET', '/api/auth/status', {
+      Host: 'evil.example.com',
+    });
+    expect(badHostRes.status).toBe(403);
+    expect(badHostRes.headers['strict-transport-security']).toBe(expectedHsts);
+
+    await server.close();
+    running = undefined;
+
+    running = await startServer({
+      dataDir: join(rootDir, 'local-no-hsts'),
+      pluginsDir,
+      dashboardDir,
+      apiPort: 0,
+      apiHost: '127.0.0.1',
+      wallPort: 0,
+      wallHost: '127.0.0.1',
+      passwordCost: 1024,
+    });
+
+    for (const path of ['/api/auth/status', '/app.css', '/missing.css', '/api/does-not-exist']) {
+      const localRes = await sendHttp(running.apiPort, 'GET', path, { Host: '127.0.0.1' });
+      expect(localRes.headers['strict-transport-security']).toBeUndefined();
+    }
+  });
 });

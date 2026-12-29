@@ -135,6 +135,8 @@ const dashboardCsp =
 const ticketPageCsp =
   "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'";
 
+const hostedHsts = 'max-age=31536000; includeSubDomains';
+
 const ticketAcceptedHtml = `<!doctype html>
 <html lang="en">
   <head>
@@ -494,9 +496,10 @@ function resolveDashboardFile(rootReal: string, pathname: string): string | unde
   return resolved;
 }
 
-function writeUpgradeError(socket: Duplex, status: number, text: string): void {
+function writeUpgradeError(socket: Duplex, status: number, text: string, hsts = false): void {
+  const extra = hsts ? `Strict-Transport-Security: ${hostedHsts}\r\n` : '';
   socket.write(
-    `HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${text.length}\r\n\r\n${text}`,
+    `HTTP/1.1 ${status} ${text}\r\n${extra}Connection: close\r\nContent-Type: text/plain\r\nContent-Length: ${text.length}\r\n\r\n${text}`,
   );
   socket.destroy();
 }
@@ -595,6 +598,9 @@ export function createApi({
   };
 
   app.use('*', async (c, next) => {
+    if (parsedHosted) {
+      c.header('Strict-Transport-Security', hostedHsts);
+    }
     if (!checkDashboardHost(c.req.header('host'))) {
       return c.json({ error: 'This host name is not allowed.' }, 403);
     }
@@ -607,6 +613,9 @@ export function createApi({
       c.header('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
     }
     await next();
+    if (parsedHosted) {
+      c.res.headers.set('Strict-Transport-Security', hostedHsts);
+    }
   });
 
   app.use('/api/*', async (c, next) => {
@@ -638,6 +647,9 @@ export function createApi({
   });
 
   app.onError((cause, c) => {
+    if (parsedHosted) {
+      c.header('Strict-Transport-Security', hostedHsts);
+    }
     if (cause instanceof ThrottledError) {
       c.header('Retry-After', String(cause.seconds));
       return c.json({ error: cause.message }, 429);
@@ -1242,7 +1254,12 @@ export function createApi({
   let closing = false;
   const server = createServer((req, res) => {
     if (closing) {
-      res.writeHead(503, { Connection: 'close' });
+      res.writeHead(
+        503,
+        parsedHosted
+          ? { Connection: 'close', 'Strict-Transport-Security': hostedHsts }
+          : { Connection: 'close' },
+      );
       res.end();
       return;
     }
@@ -1381,23 +1398,25 @@ export function createApi({
   heartbeat.unref();
 
   server.on('upgrade', (req: IncomingMessage, socket, head) => {
+    const rejectUpgrade = (status: number, text: string) =>
+      writeUpgradeError(socket, status, text, parsedHosted !== undefined);
     let url: URL;
     try {
       url = new URL(req.url ?? '/', 'http://dashboard.local');
     } catch {
-      writeUpgradeError(socket, 400, 'Bad Request');
+      rejectUpgrade(400, 'Bad Request');
       return;
     }
     if (url.pathname !== '/api/live') {
-      writeUpgradeError(socket, 404, 'Not Found');
+      rejectUpgrade(404, 'Not Found');
       return;
     }
     if (!checkDashboardHost(req.headers.host)) {
-      writeUpgradeError(socket, 403, 'Forbidden');
+      rejectUpgrade(403, 'Forbidden');
       return;
     }
     if (url.searchParams.has('token')) {
-      writeUpgradeError(socket, 401, 'Unauthorized');
+      rejectUpgrade(401, 'Unauthorized');
       return;
     }
     let caller: Caller | undefined;
@@ -1405,28 +1424,28 @@ export function createApi({
     const bearer = bearerSecret(authHeader);
     if (authHeader !== undefined) {
       if (!bearer || bearer === malformedBearer) {
-        writeUpgradeError(socket, 401, 'Unauthorized');
+        rejectUpgrade(401, 'Unauthorized');
         return;
       }
       const token = deck.access.token(bearer);
       if (!token) {
-        writeUpgradeError(socket, 401, 'Unauthorized');
+        rejectUpgrade(401, 'Unauthorized');
         return;
       }
       if (token.scope !== 'read' && token.scope !== 'control') {
-        writeUpgradeError(socket, 403, 'Forbidden');
+        rejectUpgrade(403, 'Forbidden');
         return;
       }
       caller = { kind: 'token', token };
     } else {
       const cookie = readCookieValue(req.headers.cookie, activeSessionCookieName);
       if (!cookie) {
-        writeUpgradeError(socket, 401, 'Unauthorized');
+        rejectUpgrade(401, 'Unauthorized');
         return;
       }
       const session = deck.access.session(cookie);
       if (!session) {
-        writeUpgradeError(socket, 401, 'Unauthorized');
+        rejectUpgrade(401, 'Unauthorized');
         return;
       }
       const same = isSameOrigin({
@@ -1437,13 +1456,13 @@ export function createApi({
         expectedOrigin: parsedHosted?.origin,
       });
       if (!same) {
-        writeUpgradeError(socket, 403, 'Forbidden');
+        rejectUpgrade(403, 'Forbidden');
         return;
       }
       caller = { kind: 'owner', session };
     }
     if (clients.size >= maxWsClients) {
-      writeUpgradeError(socket, 503, 'Busy');
+      rejectUpgrade(503, 'Busy');
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
