@@ -425,15 +425,22 @@ function isAbortError(cause: unknown): boolean {
 }
 
 const cleanStopFailureLine = 'Failed to stop Flightdeck host cleanly.\n';
+const stderrFlushTimeoutMs = 2_000;
 
-export async function runMain(
+interface RunMainOutcome {
+  readonly code: number;
+  readonly forceExit: boolean;
+}
+
+async function runMainOutcome(
   argv: readonly string[],
   io: CliIo,
-  writeErr: (text: string) => void = io.out,
-): Promise<number> {
+  writeErr: (text: string) => void,
+  writeStopFailureErr: (text: string) => void | Promise<void> = writeErr,
+): Promise<RunMainOutcome> {
   const prepared = prepareOrRunSync(argv, io, writeErr);
   if (prepared.kind === 'done') {
-    return prepared.code;
+    return { code: prepared.code, forceExit: false };
   }
 
   let announced = false;
@@ -476,23 +483,23 @@ export async function runMain(
       });
     } catch (cause) {
       if (stopping && isAbortError(cause)) {
-        return 0;
+        return { code: 0, forceExit: false };
       }
       if (stopping) {
         writeErr(cleanStopFailureLine);
-        return 1;
+        return { code: 1, forceExit: false };
       }
       writeErr(`${cause instanceof Error ? cause.message : String(cause)}\n`);
-      return 1;
+      return { code: 1, forceExit: false };
     }
 
     if (stopping) {
       try {
         await host.close();
-        return 0;
+        return { code: 0, forceExit: false };
       } catch {
-        writeErr(cleanStopFailureLine);
-        return 1;
+        await writeStopFailureErr(cleanStopFailureLine);
+        return { code: 1, forceExit: true };
       }
     }
 
@@ -512,15 +519,55 @@ export async function runMain(
 
     try {
       await (closePromise ?? host.close());
-      return 0;
+      return { code: 0, forceExit: false };
     } catch {
-      writeErr(cleanStopFailureLine);
-      return 1;
+      await writeStopFailureErr(cleanStopFailureLine);
+      return { code: 1, forceExit: true };
     }
   } finally {
     process.off('SIGTERM', onSignal);
     process.off('SIGINT', onSignal);
   }
+}
+
+export async function runMain(
+  argv: readonly string[],
+  io: CliIo,
+  writeErr: (text: string) => void = io.out,
+): Promise<number> {
+  const outcome = await runMainOutcome(argv, io, writeErr);
+  return outcome.code;
+}
+
+function writeStderrAndWait(text: string): Promise<void> {
+  return new Promise<void>((resolveWrite) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      process.stderr.off('drain', finish);
+      process.stderr.off('error', finish);
+      resolveWrite();
+    };
+    timer = setTimeout(finish, stderrFlushTimeoutMs);
+    timer.unref?.();
+    process.stderr.once('error', finish);
+    try {
+      const accepted = process.stderr.write(text, () => {
+        finish();
+      });
+      if (!accepted && !settled) {
+        process.stderr.once('drain', finish);
+      }
+    } catch {
+      finish();
+    }
+  });
 }
 
 function isEntryPoint(): boolean {
@@ -539,19 +586,24 @@ if (isEntryPoint()) {
     env: process.env,
     now: () => Date.now(),
   };
-  void runMain(process.argv.slice(2), io, (text) => {
-    process.stderr.write(text);
-  }).then(
-    (code) => {
-      if (code !== 0) {
+  void runMainOutcome(
+    process.argv.slice(2),
+    io,
+    (text) => {
+      process.stderr.write(text);
+    },
+    writeStderrAndWait,
+  ).then(
+    ({ code, forceExit }) => {
+      if (forceExit) {
         process.exit(code);
       }
-      process.exitCode = 0;
+      process.exitCode = code;
     },
     (cause: unknown) => {
       const message = cause instanceof Error ? cause.message : String(cause);
       process.stderr.write(`${message}\n`);
-      process.exit(1);
+      process.exitCode = 1;
     },
   );
 }

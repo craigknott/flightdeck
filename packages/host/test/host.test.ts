@@ -1445,7 +1445,7 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
         child.stderr?.on('data', (chunk: Buffer) => {
           stderr += chunk.toString('utf8');
         });
-        child.once('exit', (code, signal) => {
+        child.once('close', (code, signal) => {
           clearTimeout(timer);
           rejectReady(
             new Error(
@@ -1502,7 +1502,7 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
       readonly signal: NodeJS.Signals | null;
     }>((resolveExit, rejectExit) => {
       const timer = setTimeout(() => rejectExit(new Error('Second host did not stop on SIGTERM')), 20_000);
-      secondHost.child.once('exit', (code, signal) => {
+      secondHost.child.once('close', (code, signal) => {
         clearTimeout(timer);
         resolveExit({ code, signal });
       });

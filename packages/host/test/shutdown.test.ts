@@ -1,6 +1,12 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { connect as tcpConnect, Server as NetServer, type Socket } from 'node:net';
+import {
+  type AddressInfo,
+  connect as tcpConnect,
+  createServer,
+  Server as NetServer,
+  type Socket,
+} from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -150,7 +156,7 @@ function runNodeScript(
       clearTimeout(timer);
       rejectRun(cause);
     });
-    child.once('exit', (code, signal) => {
+    child.once('close', (code, signal) => {
       clearTimeout(timer);
       if (timedOut) {
         rejectRun(
@@ -469,7 +475,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         () => rejectExit(new Error(`Idle close child timed out:\nstdout:\n${stdout}\nstderr:\n${stderr}`)),
         15_000,
       );
-      child.once('exit', (code) => {
+      child.once('close', (code) => {
         clearTimeout(timer);
         resolveExit(code);
       });
@@ -803,7 +809,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         () => rejectExit(new Error(`CLI did not exit on SIGTERM:\nstdout:\n${stdout}\nstderr:\n${stderr}`)),
         15_000,
       );
-      child.once('exit', (code, signal) => {
+      child.once('close', (code, signal) => {
         clearTimeout(timer);
         resolveExit({ code, signal });
       });
@@ -1301,5 +1307,268 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     await expectPortRefused(listenPort);
     await expectPortRefused(homeWallPort);
     await expectPortRefused(homeDashboardPort);
+  });
+
+  it('delivers full stderr through a slow backpressured pipe for a long wrong-domain error and for a failed stop', async () => {
+    const root = makeTempDir();
+    const secretFile = join(root, 'secret.txt');
+    writeFileSync(secretFile, 'slow-stderr-secret\n', { mode: 0o600 });
+    chmodSync(secretFile, 0o600);
+
+    const openGate = async (): Promise<{
+      readonly port: number;
+      readonly wait: Promise<void>;
+      readonly close: () => Promise<void>;
+    }> => {
+      let markGate!: () => void;
+      const wait = new Promise<void>((resolve) => {
+        markGate = resolve;
+      });
+      const gate = createServer((sock) => {
+        sock.on('error', () => undefined);
+        sock.once('data', () => {
+          markGate();
+        });
+      });
+      await new Promise<void>((resolveListen) => gate.listen(0, '127.0.0.1', resolveListen));
+      const close = () =>
+        new Promise<void>((resolveClose) => {
+          gate.close(() => resolveClose());
+        });
+      onTestFinished(close);
+      return {
+        port: (gate.address() as AddressInfo).port,
+        wait,
+        close,
+      };
+    };
+
+    const domainGate = await openGate();
+    const domainPreloadPath = join(root, 'domain-stderr-gate.mjs');
+    writeFileSync(
+      domainPreloadPath,
+      [
+        "import { connect } from 'node:net';",
+        'const gatePort = Number(process.env.STDERR_GATE_PORT);',
+        'const origWrite = process.stderr.write.bind(process.stderr);',
+        'let notified = false;',
+        'process.stderr.write = function (chunk, ...rest) {',
+        '  const ok = origWrite(chunk, ...rest);',
+        '  if (!notified) {',
+        '    notified = true;',
+        "    const s = connect(gatePort, '127.0.0.1', () => s.end('1'));",
+        "    s.on('error', () => undefined);",
+        '  }',
+        '  return ok;',
+        '};',
+      ].join('\n'),
+    );
+
+    const longDomain = 'a'.repeat(180_000);
+    const expectedLongDomainError = `Invalid host domain "${longDomain}".\n`;
+    const rangeOne = await reserveFreePortRange(3);
+
+    const domainChild = spawn(
+      process.execPath,
+      [
+        '--import',
+        pathToFileURL(domainPreloadPath).href,
+        hostCliPath,
+        'start',
+        '--data',
+        join(root, 'long-domain-data'),
+        '--domain',
+        longDomain,
+        '--listen',
+        String(rangeOne.first),
+        '--port-first',
+        String(rangeOne.first + 1),
+        '--port-count',
+        '2',
+        '--oidc-issuer',
+        'https://accounts.example.test',
+        '--oidc-client-id',
+        'client-1',
+        '--oidc-client-secret-file',
+        secretFile,
+      ],
+      {
+        env: {
+          PATH: process.env['PATH'] ?? '',
+          HOME: root,
+          STDERR_GATE_PORT: String(domainGate.port),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    onTestFinished(async () => {
+      if (domainChild.exitCode === null && domainChild.signalCode === null) {
+        domainChild.kill('SIGKILL');
+        await new Promise<void>((resolveExit) => domainChild.once('exit', () => resolveExit()));
+      }
+    });
+
+    await Promise.race([
+      domainGate.wait,
+      new Promise<void>((resolveExited) => {
+        if (domainChild.exitCode !== null || domainChild.signalCode !== null) {
+          resolveExited();
+          return;
+        }
+        domainChild.once('exit', () => resolveExited());
+      }),
+    ]);
+
+    const domainErrChunks: Buffer[] = [];
+    domainChild.stderr.on('data', (chunk: Buffer) => {
+      domainErrChunks.push(Buffer.from(chunk));
+    });
+    domainChild.stdout.resume();
+
+    const domainExit = await new Promise<{
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
+    }>((resolveClose, rejectClose) => {
+      const timer = setTimeout(() => rejectClose(new Error('Long domain CLI timed out')), 15_000);
+      domainChild.once('close', (code, signal) => {
+        clearTimeout(timer);
+        resolveClose({ code, signal });
+      });
+    });
+
+    const receivedLongError = Buffer.concat(domainErrChunks).toString('utf8');
+    expect(domainExit).toEqual({ code: 1, signal: null });
+    expect(receivedLongError.length).toBe(expectedLongDomainError.length);
+    expect(receivedLongError).toBe(expectedLongDomainError);
+
+    const stopGate = await openGate();
+    const rangeTwo = await reserveFreePortRange(3);
+    const fillerLength = 262_144;
+    const stopPreloadPath = join(root, 'stop-stderr-backpressure.mjs');
+    writeFileSync(
+      stopPreloadPath,
+      [
+        "import { connect, Server as NetServer } from 'node:net';",
+        'const gatePort = Number(process.env.STDERR_GATE_PORT);',
+        'const routerPort = Number(process.env.ROUTER_LISTEN_PORT);',
+        `const filler = 'x'.repeat(${fillerLength});`,
+        'const origListen = NetServer.prototype.listen;',
+        'const origClose = NetServer.prototype.close;',
+        'const origWrite = process.stderr.write.bind(process.stderr);',
+        'let routerServer;',
+        'let failedOnce = false;',
+        'let notified = false;',
+        'NetServer.prototype.listen = function (...args) {',
+        '  if (args[0] === routerPort) {',
+        '    routerServer = this;',
+        '  }',
+        '  return origListen.apply(this, args);',
+        '};',
+        'NetServer.prototype.close = function (...args) {',
+        '  if (this === routerServer && !failedOnce) {',
+        '    failedOnce = true;',
+        '    origWrite(filler);',
+        "    throw new Error('injected backpressured router close exception');",
+        '  }',
+        '  return origClose.apply(this, args);',
+        '};',
+        'process.stderr.write = function (chunk, ...rest) {',
+        '  const ok = origWrite(chunk, ...rest);',
+        "  if (!notified && String(chunk).includes('Failed to stop Flightdeck host cleanly.')) {",
+        '    notified = true;',
+        "    const s = connect(gatePort, '127.0.0.1', () => s.end('1'));",
+        "    s.on('error', () => undefined);",
+        '  }',
+        '  return ok;',
+        '};',
+      ].join('\n'),
+    );
+
+    const stopChild = spawn(
+      process.execPath,
+      [
+        '--import',
+        pathToFileURL(stopPreloadPath).href,
+        hostCliPath,
+        'start',
+        '--data',
+        join(root, 'stop-backpressure-data'),
+        '--domain',
+        'example.test',
+        '--listen',
+        String(rangeTwo.first),
+        '--port-first',
+        String(rangeTwo.first + 1),
+        '--port-count',
+        '2',
+        '--oidc-issuer',
+        'https://accounts.example.test',
+        '--oidc-client-id',
+        'client-1',
+        '--oidc-client-secret-file',
+        secretFile,
+      ],
+      {
+        env: {
+          PATH: process.env['PATH'] ?? '',
+          HOME: root,
+          STDERR_GATE_PORT: String(stopGate.port),
+          ROUTER_LISTEN_PORT: String(rangeTwo.first),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    onTestFinished(async () => {
+      if (stopChild.exitCode === null && stopChild.signalCode === null) {
+        stopChild.kill('SIGKILL');
+        await new Promise<void>((resolveExit) => stopChild.once('exit', () => resolveExit()));
+      }
+    });
+
+    let stopStdout = '';
+    await new Promise<void>((resolveReady, rejectReady) => {
+      const timer = setTimeout(() => rejectReady(new Error('Stop child did not start')), 15_000);
+      stopChild.stdout.on('data', (chunk: Buffer) => {
+        stopStdout += chunk.toString('utf8');
+        if (stopStdout.includes('Flightdeck host is running.\n')) {
+          clearTimeout(timer);
+          resolveReady();
+        }
+      });
+    });
+
+    stopChild.kill('SIGTERM');
+    await Promise.race([
+      stopGate.wait,
+      new Promise<void>((resolveExited) => {
+        if (stopChild.exitCode !== null || stopChild.signalCode !== null) {
+          resolveExited();
+          return;
+        }
+        stopChild.once('exit', () => resolveExited());
+      }),
+    ]);
+
+    const stopErrChunks: Buffer[] = [];
+    stopChild.stderr.on('data', (chunk: Buffer) => {
+      stopErrChunks.push(Buffer.from(chunk));
+    });
+
+    const stopExit = await new Promise<{
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
+    }>((resolveClose, rejectClose) => {
+      const timer = setTimeout(() => rejectClose(new Error('Stop child did not exit after drain')), 15_000);
+      stopChild.once('close', (code, signal) => {
+        clearTimeout(timer);
+        resolveClose({ code, signal });
+      });
+    });
+
+    const receivedStopErr = Buffer.concat(stopErrChunks).toString('utf8');
+    expect(stopExit).toEqual({ code: 1, signal: null });
+    expect(receivedStopErr.endsWith('Failed to stop Flightdeck host cleanly.\n')).toBe(true);
+    expect(receivedStopErr.length).toBe(fillerLength + 'Failed to stop Flightdeck host cleanly.\n'.length);
+    await expectPortRefused(rangeTwo.first);
   });
 });

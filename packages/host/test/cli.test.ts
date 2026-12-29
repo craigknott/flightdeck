@@ -250,7 +250,7 @@ describe('the host command line', () => {
           clearTimeout(timer);
           rejectRun(cause);
         });
-        proc.once('exit', (code) => {
+        proc.once('close', (code) => {
           clearTimeout(timer);
           if (timedOut) {
             rejectRun(new Error(`Command stayed alive past ${boundMs}ms bound for args: ${args.join(' ')}`));
@@ -429,7 +429,7 @@ describe('the host command line', () => {
           resolveRunning();
         }
       });
-      controlChild.once('exit', (code) => {
+      controlChild.once('close', (code) => {
         if (!controlOut.includes('Flightdeck host is running.\n')) {
           clearTimeout(timer);
           rejectRunning(new Error(`Control start exited early (${String(code)}): ${controlErr}`));
@@ -439,7 +439,7 @@ describe('the host command line', () => {
 
     const controlExit = await new Promise<number | null>((resolveExit, rejectExit) => {
       const timer = setTimeout(() => rejectExit(new Error('Control start did not exit on SIGTERM')), 5_000);
-      controlChild.once('exit', (code) => {
+      controlChild.once('close', (code) => {
         clearTimeout(timer);
         resolveExit(code);
       });
@@ -528,7 +528,7 @@ describe('the host command line', () => {
 
     const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
       const timer = setTimeout(() => rejectExit(new Error('CLI did not exit on SIGTERM')), 20_000);
-      child.once('exit', (code) => {
+      child.once('close', (code) => {
         clearTimeout(timer);
         resolveExit(code);
       });
@@ -699,7 +699,7 @@ describe('the host command line', () => {
           () => rejectExit(new Error('CLI did not exit on SIGTERM during start')),
           20_000,
         );
-        child.once('exit', (code, signal) => {
+        child.once('close', (code, signal) => {
           clearTimeout(timer);
           resolveExit({ code, signal });
         });
