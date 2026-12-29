@@ -1840,6 +1840,41 @@ test('pair by number: confirmed re-pair replaces signed wall state after refresh
     await page.getByRole('button', { name: 'Pair wall' }).click();
     await expect(page.getByText('Office Wall already has an entry. Pair it again?')).toBeVisible();
 
+    const externalRename = await page.context().request.patch(`${baseUrl}/api/walls/${wallId}`, {
+      headers: { Origin: baseUrl },
+      data: { name: 'Study Wall' },
+    });
+    expect(externalRename.status()).toBe(200);
+    await page.getByRole('button', { name: 'Refresh' }).click();
+    await expect(page.getByText('Study Wall already has an entry. Pair it again?')).toBeVisible();
+    await expect(page.getByText('Office Wall already has an entry. Pair it again?')).toHaveCount(0);
+
+    const externalRenameBack = await page.context().request.patch(`${baseUrl}/api/walls/${wallId}`, {
+      headers: { Origin: baseUrl },
+      data: { name: 'Office Wall' },
+    });
+    expect(externalRenameBack.status()).toBe(200);
+    await page.getByRole('button', { name: 'Refresh' }).click();
+    await expect(page.getByText('Office Wall already has an entry. Pair it again?')).toBeVisible();
+
+    second.wall.drop();
+    await expect
+      .poll(async () => {
+        const res = await page.context().request.get(`${baseUrl}/api/walls`);
+        return ((await res.json()) as { readonly waiting: { readonly numbered: number } }).waiting.numbered;
+      })
+      .toBe(0);
+    await page.getByRole('button', { name: 'Refresh' }).click();
+    await expect(page.getByText('No walls waiting to pair.')).toBeVisible();
+    await expect(page.getByText('already has an entry. Pair it again?')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Pair again' })).toHaveCount(0);
+
+    const third = await openWaiting();
+    await page.getByLabel('Pairing number').fill(third.number);
+    await page.getByLabel('Wall name').fill('Office Wall');
+    await page.getByRole('button', { name: 'Pair wall' }).click();
+    await expect(page.getByText('Office Wall already has an entry. Pair it again?')).toBeVisible();
+
     let markRepairReached: () => void = () => undefined;
     const repairReached = new Promise<void>((resolve) => {
       markRepairReached = resolve;

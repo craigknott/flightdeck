@@ -126,7 +126,10 @@ export function App() {
   const fullLoadSeqRef = useRef(0);
   const errorSeqRef = useRef(0);
   const wallsOrderRef = useRef<WallsOrderState>(emptyWallsOrderState());
+  const [wallsStart, setWallsStart] = useState<number | null>(null);
   const [wallsUnsure, setWallsUnsure] = useState(false);
+  const wallsUnsureRef = useRef(false);
+  const pairByNumberRef = useRef(false);
   const [busyWallCounts, setBusyWallCounts] = useState<Readonly<Record<string, number>>>({});
   const [pairBusyCount, setPairBusyCount] = useState(0);
   const unsureMarkRef = useRef(0);
@@ -193,9 +196,14 @@ export function App() {
         if (source === 'refresh' || source === 'change') reportError(invalidWallsMessage);
         return false;
       }
-      if (asked.mark === unsureMarkRef.current) setWallsUnsure(false);
+      if (asked.mark === unsureMarkRef.current) {
+        wallsUnsureRef.current = false;
+        setWallsUnsure(false);
+      }
       if (takeWallsList(wallsOrderRef.current, next.wallsOrder)) {
         wallsOrderRef.current = next.wallsOrder;
+        pairByNumberRef.current = next.pairByNumber;
+        setWallsStart(next.wallsOrder.start);
         setWalls(next.walls);
         setPairByNumber(next.pairByNumber);
         setWaitingWalls(next.waiting);
@@ -229,6 +237,9 @@ export function App() {
     unsureMarkRef.current += 1;
     wallsOrderRef.current = emptyWallsOrderState();
     liveAskedRef.current = { mark: unsureMarkRef.current, order: null };
+    wallsUnsureRef.current = false;
+    pairByNumberRef.current = false;
+    setWallsStart(null);
     setWallsUnsure(false);
     setBusyWallCounts({});
     setPairBusyCount(0);
@@ -546,12 +557,18 @@ export function App() {
   const handleOutcomeUnknown = useCallback(() => {
     if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
     unsureMarkRef.current += 1;
+    wallsUnsureRef.current = true;
     setWallsUnsure(true);
     void refreshWalls(true);
   }, [sessionToken, refreshWalls]);
 
   const readWallsMark = useCallback(
-    (): WallsRequestMark => ({ mark: unsureMarkRef.current, order: wallsOrderRef.current }),
+    (): WallsRequestMark => ({
+      mark: unsureMarkRef.current,
+      order: wallsOrderRef.current,
+      pairByNumber: pairByNumberRef.current,
+      unsure: wallsUnsureRef.current,
+    }),
     [],
   );
 
@@ -1031,6 +1048,7 @@ export function App() {
               <WallsView
                 key={sessionToken}
                 walls={walls}
+                wallsStart={wallsStart}
                 firmware={firmware}
                 pairByNumber={pairByNumber}
                 waiting={waitingWalls}

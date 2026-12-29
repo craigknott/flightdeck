@@ -73,6 +73,7 @@ export interface WallsBusyState {
 
 export interface WallsViewProps {
   readonly walls: readonly WallInfo[];
+  readonly wallsStart?: number | null;
   readonly firmware: FirmwareStatus;
   readonly pairByNumber: boolean;
   readonly waiting: WaitingWalls;
@@ -135,6 +136,7 @@ function WallLocationForm({
 
 export function WallsView({
   walls,
+  wallsStart,
   firmware,
   pairByNumber,
   waiting,
@@ -152,14 +154,18 @@ export function WallsView({
   const [locationId, setLocationId] = useState<string | null>(null);
   const [pairNumber, setPairNumber] = useState('');
   const [pairName, setPairName] = useState('');
-  const [pairError, setPairError] = useState<string | null>(null);
+  const [pairError, setPairError] = useState<{
+    readonly message: string;
+    readonly start: number | null;
+  } | null>(null);
   const [confirmPair, setConfirmPair] = useState<{
     readonly id: string;
-    readonly name: string;
     readonly number: string;
     readonly draftName: string;
+    readonly start: number | null;
   } | null>(null);
   const pairBusy = busy.pair;
+  const currentWallsStart = wallsStart !== undefined ? wallsStart : (wallsMark().order?.start ?? null);
   const sharedCoordinates = coordinatesOf(sharedPlace);
 
   useEffect(() => {
@@ -174,6 +180,7 @@ export function WallsView({
       setConfirmPair(null);
       setPairError(null);
     }
+    setPairError((prev) => (prev !== null && prev.start !== currentWallsStart ? null : prev));
     setLocationId((prev) =>
       prev !== null && walls.some((wall) => wall.id === prev && wall.approved) ? prev : null,
     );
@@ -190,18 +197,36 @@ export function WallsView({
       }
       return changed ? next : prev;
     });
-  }, [unsure, pairByNumber, walls]);
+  }, [unsure, pairByNumber, currentWallsStart, walls]);
 
   useEffect(() => {
     if (confirmPair === null) return;
-    if (unsure || !pairByNumber || !walls.some((wall) => wall.id === confirmPair.id)) {
+    if (
+      unsure ||
+      !pairByNumber ||
+      waiting.numbered === 0 ||
+      confirmPair.start !== currentWallsStart ||
+      !walls.some((wall) => wall.id === confirmPair.id)
+    ) {
       setConfirmPair(null);
     }
-  }, [unsure, pairByNumber, walls, confirmPair]);
+  }, [unsure, pairByNumber, waiting.numbered, currentWallsStart, walls, confirmPair]);
 
+  const confirmWall =
+    !unsure &&
+    pairByNumber &&
+    waiting.numbered > 0 &&
+    confirmPair !== null &&
+    confirmPair.start === currentWallsStart
+      ? walls.find((wall) => wall.id === confirmPair.id)
+      : undefined;
   const visibleConfirmPair =
-    !unsure && pairByNumber && confirmPair !== null && walls.some((wall) => wall.id === confirmPair.id)
-      ? confirmPair
+    confirmPair !== null && confirmWall !== undefined
+      ? { ...confirmPair, name: confirmWall.name ?? 'FlightWall' }
+      : null;
+  const visiblePairError =
+    !unsure && pairByNumber && pairError !== null && pairError.start === currentWallsStart
+      ? pairError.message
       : null;
   const visibleLocationId =
     !unsure && locationId !== null && walls.some((wall) => wall.id === locationId && wall.approved)
@@ -257,8 +282,24 @@ export function WallsView({
       }
       applyChangeList(res, asked);
       if (res.state === 'confirm') {
-        if (!unsure && wallsMark().mark === asked.mark) {
-          setConfirmPair({ id: res.id, name: res.name, number, draftName: name });
+        const current = wallsMark();
+        const stillKnown = !(current.unsure ?? unsure);
+        const stillPairsByNumber = current.pairByNumber ?? pairByNumber;
+        const sameStartAsIssued =
+          asked.order === null || (current.order !== null && current.order.start === asked.order.start);
+        if (
+          stillKnown &&
+          current.mark === asked.mark &&
+          stillPairsByNumber &&
+          sameStartAsIssued &&
+          res.waiting.numbered > 0
+        ) {
+          setConfirmPair({
+            id: res.id,
+            number,
+            draftName: name,
+            start: current.order?.start ?? res.wallsOrder.start,
+          });
         } else {
           setConfirmPair(null);
         }
@@ -270,15 +311,26 @@ export function WallsView({
     } catch (cause) {
       setConfirmPair(null);
       const acceptedFailureList = takeFailure(cause, asked);
+      const current = wallsMark();
+      const stillKnown = !(current.unsure ?? unsure);
+      const stillPairsByNumber = current.pairByNumber ?? pairByNumber;
+      const issuedStart =
+        asked.order?.start ?? (cause instanceof ApiError ? cause.walls?.wallsOrder.start : undefined) ?? null;
+      const sameStartAsIssued =
+        issuedStart === null ? true : current.order !== null && current.order.start === issuedStart;
       if (
         acceptedFailureList &&
-        !unsure &&
-        wallsMark().mark === asked.mark &&
+        stillKnown &&
+        current.mark === asked.mark &&
+        stillPairsByNumber &&
+        sameStartAsIssued &&
         cause instanceof ApiError &&
-        cause.walls?.pairByNumber === true &&
         (cause.status === 400 || cause.status === 404 || cause.status === 429 || cause.status === 503)
       ) {
-        setPairError(cause.message);
+        setPairError({
+          message: cause.message,
+          start: current.order?.start ?? currentWallsStart,
+        });
       } else if (cause instanceof ApiError) {
         onError(cause.message, cause.status);
       } else {
@@ -291,21 +343,22 @@ export function WallsView({
 
   const handlePairSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    const errorStart = wallsMark().order?.start ?? currentWallsStart;
     if (pairNumber.length > maxPairNumberLength) {
       setConfirmPair(null);
-      setPairError('Enter the six-digit number shown on the wall.');
+      setPairError({ message: 'Enter the six-digit number shown on the wall.', start: errorStart });
       return;
     }
     const cleaned = pairNumber.replaceAll(/\s/g, '');
     if (!/^\d{6}$/.test(cleaned)) {
       setConfirmPair(null);
-      setPairError('Enter the six-digit number shown on the wall.');
+      setPairError({ message: 'Enter the six-digit number shown on the wall.', start: errorStart });
       return;
     }
     const trimmedName = pairName.trim();
     if (!trimmedName) {
       setConfirmPair(null);
-      setPairError('Enter a name for the wall.');
+      setPairError({ message: 'Enter a name for the wall.', start: errorStart });
       return;
     }
     void submitPair(pairNumber, trimmedName, false);
@@ -535,9 +588,9 @@ export function WallsView({
                 </div>
               </div>
             )}
-            {pairError && (
+            {visiblePairError && (
               <div className="alert-banner error" role="alert" style={{ marginBottom: 0 }}>
-                <span>{pairError}</span>
+                <span>{visiblePairError}</span>
               </div>
             )}
           </div>

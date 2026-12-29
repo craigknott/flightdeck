@@ -5,6 +5,8 @@ export type WallsOrderState = WallsOrder | null;
 export interface WallsRequestMark {
   readonly mark: number;
   readonly order: WallsOrder | null;
+  readonly pairByNumber?: boolean;
+  readonly unsure?: boolean;
 }
 
 export function emptyWallsOrderState(): WallsOrderState {

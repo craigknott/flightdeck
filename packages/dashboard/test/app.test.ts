@@ -5709,4 +5709,259 @@ describe('App session isolation and full-load failure guards', () => {
 
     expect(findButtonByText(page, 'Pair wall').disabled).toBe(false);
   });
+
+  it('updates the pairing question name live, drops the question when numbered waiting walls reach zero, and routes or drops pairing errors across start and mode changes', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const page = container;
+    state.realWallsView = true;
+
+    const firmware: FirmwareStatus = { available: null, error: null };
+    const paired = makeWall('ab12cd', 'Office Wall');
+    const oneWaiting = { total: 1, numbered: 1 };
+    let seq = 1;
+
+    const setInput = (el: FakeElement, next: string) => {
+      Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    };
+    const submitPairForm = () => {
+      const form = findElements(
+        page,
+        (el) => el.tagName === 'FORM' && (el.getAttribute('class') ?? '').includes('pair-form'),
+      )[0]!;
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    };
+    const pairInputs = () => {
+      const form = findElements(
+        page,
+        (el) => el.tagName === 'FORM' && (el.getAttribute('class') ?? '').includes('pair-form'),
+      )[0]!;
+      return findElements(form, (el) => el.tagName === 'INPUT');
+    };
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [paired],
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 5100, n: ++seq },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [paired],
+      firmware,
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 5100, n: ++seq },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-pair-scope',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+
+    state.pairWall.mockResolvedValueOnce({
+      ok: false,
+      state: 'confirm',
+      id: 'ab12cd',
+      name: 'Office Wall',
+      walls: [paired],
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 5100, n: ++seq },
+    });
+
+    const [num1, name1] = pairInputs();
+    setInput(num1!, '592814');
+    setInput(name1!, 'Office Wall');
+    await flushAll();
+    submitPairForm();
+    await flushAll();
+
+    expect(page.textContent).toContain('Office Wall already has an entry. Pair it again?');
+
+    const socket = state.sockets.at(-1)!;
+    socket.handlers.onWalls?.([{ ...paired, name: 'Study Wall' }], {
+      wallsOrder: { start: 5100, n: ++seq },
+      pairByNumber: true,
+      waiting: oneWaiting,
+    });
+    await flushAll();
+
+    expect(page.textContent).toContain('Study Wall already has an entry. Pair it again?');
+    expect(page.textContent).not.toContain('Office Wall already has an entry. Pair it again?');
+
+    socket.handlers.onWalls?.([{ ...paired, name: 'Study Wall' }], {
+      wallsOrder: { start: 5100, n: ++seq },
+      pairByNumber: true,
+      waiting: { total: 1, numbered: 0 },
+    });
+    await flushAll();
+
+    expect(page.textContent).not.toContain('already has an entry. Pair it again?');
+    expect(
+      findElements(page, (el) => el.tagName === 'BUTTON' && el.textContent === 'Pair again'),
+    ).toHaveLength(0);
+
+    socket.handlers.onWalls?.([{ ...paired, name: 'Study Wall' }], {
+      wallsOrder: { start: 5100, n: ++seq },
+      pairByNumber: true,
+      waiting: oneWaiting,
+    });
+    await flushAll();
+
+    let rejectHeld404!: (err: unknown) => void;
+    state.pairWall.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectHeld404 = reject;
+        }),
+    );
+    const [num2, name2] = pairInputs();
+    setInput(num2!, '000000');
+    setInput(name2!, 'Study Wall');
+    await flushAll();
+    submitPairForm();
+    await flushAll();
+
+    state.getWalls.mockImplementationOnce(async () => ({
+      walls: [{ ...paired, name: 'Study Wall' }],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 5200, n: 1 },
+    }));
+    findButtonByText(page, 'Refresh').click();
+    await flushAll();
+    expect(page.textContent).not.toContain('Pair a wall');
+
+    rejectHeld404(
+      new apiErrorCtor(
+        404,
+        'No waiting wall shows that number. Check the panel and try again.',
+        [],
+        undefined,
+        {
+          walls: [{ ...paired, name: 'Study Wall' }],
+          pairByNumber: true,
+          waiting: oneWaiting,
+          wallsOrder: { start: 5100, n: ++seq },
+        },
+      ),
+    );
+    await flushAll();
+
+    expect(findAlerts(page)).toHaveLength(1);
+    expect(findAlerts(page)[0]?.textContent).toContain(
+      'No waiting wall shows that number. Check the panel and try again.',
+    );
+
+    findButtonByText(page, 'Dismiss').click();
+    await flushAll();
+    expect(findAlerts(page)).toHaveLength(0);
+
+    state.getWalls.mockImplementationOnce(async () => ({
+      walls: [{ ...paired, name: 'Study Wall' }],
+      firmware,
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 5300, n: 1 },
+    }));
+    findButtonByText(page, 'Refresh').click();
+    await flushAll();
+
+    expect(page.textContent).toContain('Pair a wall');
+    expect(findAlerts(page)).toHaveLength(0);
+    expect(page.textContent).not.toContain('No waiting wall shows that number.');
+
+    state.pairWall.mockImplementationOnce(() =>
+      Promise.reject(
+        new apiErrorCtor(
+          404,
+          'No waiting wall shows that number. Check the panel and try again.',
+          [],
+          undefined,
+          {
+            walls: [{ ...paired, name: 'Study Wall' }],
+            pairByNumber: true,
+            waiting: oneWaiting,
+            wallsOrder: { start: 5300, n: 2 },
+          },
+        ),
+      ),
+    );
+    const [num3, name3] = pairInputs();
+    setInput(num3!, '111111');
+    setInput(name3!, 'Study Wall');
+    await flushAll();
+    submitPairForm();
+    await flushAll();
+
+    expect(page.textContent).toContain('No waiting wall shows that number. Check the panel and try again.');
+
+    socket.handlers.onWalls?.([{ ...paired, name: 'Study Wall' }], {
+      wallsOrder: { start: 5400, n: 1 },
+      pairByNumber: true,
+      waiting: oneWaiting,
+    });
+    await flushAll();
+
+    expect(findAlerts(page)).toHaveLength(0);
+    expect(page.textContent).not.toContain('No waiting wall shows that number.');
+
+    let rejectSameModeNewStart404!: (err: unknown) => void;
+    state.pairWall.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectSameModeNewStart404 = reject;
+        }),
+    );
+    const [num4, name4] = pairInputs();
+    setInput(num4!, '222222');
+    setInput(name4!, 'Study Wall');
+    await flushAll();
+    submitPairForm();
+    await flushAll();
+
+    socket.handlers.onWalls?.([{ ...paired, name: 'Study Wall' }], {
+      wallsOrder: { start: 5500, n: 1 },
+      pairByNumber: true,
+      waiting: oneWaiting,
+    });
+    await flushAll();
+
+    rejectSameModeNewStart404(
+      new apiErrorCtor(
+        404,
+        'No waiting wall shows that number. Check the panel and try again.',
+        [],
+        undefined,
+        {
+          walls: [{ ...paired, name: 'Study Wall' }],
+          pairByNumber: true,
+          waiting: oneWaiting,
+          wallsOrder: { start: 5400, n: 2 },
+        },
+      ),
+    );
+    await flushAll();
+
+    const pairSection = findElements(
+      page,
+      (el) => el.tagName === 'SECTION' && (el.textContent ?? '').includes('Pair a wall'),
+    )[0]!;
+    expect(pairSection.textContent).not.toContain('No waiting wall shows that number.');
+    expect(findAlerts(page)).toHaveLength(1);
+    expect(findAlerts(page)[0]?.textContent).toContain(
+      'No waiting wall shows that number. Check the panel and try again.',
+    );
+  });
 });
