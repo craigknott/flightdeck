@@ -82,7 +82,7 @@ export function methodNotAllowedPage(): string {
 export function busyPage(): string {
   return renderPage({
     title: 'Sign in',
-    heading: 'Sign in is busy. Try again shortly.',
-    action: { href: '/sign-in', label: 'Start again' },
+    heading: 'Sign in is busy.',
+    message: 'This page tries again by itself in a few seconds.',
   });
 }

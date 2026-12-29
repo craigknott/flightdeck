@@ -41,6 +41,7 @@ export interface IdpMisbehavior {
   readonly tokenTargetBytes?: number;
   readonly tokenChunked?: boolean;
   readonly tokenRedirectTo?: string;
+  readonly tokenReuseCodes?: boolean;
   readonly tokenSignWithUnpublishedKey?: boolean;
   readonly tokenAlgNone?: boolean;
   readonly tokenHs256WithPublicKey?: 'spki' | 'jwk';
@@ -572,7 +573,9 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
         }
 
         const stored = codes.get(recorded.code);
-        codes.delete(recorded.code);
+        if (!misbehavior.tokenReuseCodes) {
+          codes.delete(recorded.code);
+        }
         if (!stored || stored.redirectUri !== recorded.redirectUri) {
           sendJson(res, 400, { error: 'invalid_grant' });
           return;
