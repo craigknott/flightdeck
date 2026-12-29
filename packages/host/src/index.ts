@@ -1,6 +1,8 @@
 export { run, type CliIo } from './cli.ts';
 export { openDirectory, type DirectoryOptions } from './directory.ts';
 export { drawName, isName } from './names.ts';
+export { homeCommand, type NodeLauncherOptions, nodeLauncher } from './launcher.ts';
+export { createSupervisor, type Supervisor, type SupervisorOptions } from './supervisor.ts';
 export type {
   Account,
   Admission,

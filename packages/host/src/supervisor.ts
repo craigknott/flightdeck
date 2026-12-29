@@ -1,0 +1,513 @@
+import { chmodSync, mkdirSync } from 'node:fs';
+import { connect as tcpConnect } from 'node:net';
+import { join } from 'node:path';
+import type { HomePorts, Launched, Launcher, Lookup, Route } from './types.ts';
+
+const probeIntervalMs = 200;
+const probeTimeoutMs = 2_000;
+const initialBackoffMs = 1_000;
+const maxBackoffMs = 30_000;
+const resetRunningMs = 60_000;
+const maxProbeBytes = 8_192;
+const homeNamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const okStatusPattern = /^HTTP\/1\.[01] 200(?:\s|$)/;
+
+export interface SupervisorOptions {
+  readonly root: string;
+  readonly domain: string;
+  readonly frontDoor: string;
+  readonly ticketKey: string;
+  readonly launcher: Launcher;
+  readonly ports: { readonly first: number; readonly count: number };
+  readonly probe?: (port: number, host: string) => Promise<boolean>;
+  readonly timers?: { set: (run: () => void, ms: number) => unknown; clear: (timer: unknown) => void };
+  readonly now?: () => number;
+  readonly log?: (home: string, line: string) => void;
+}
+
+export interface Supervisor {
+  start(name: string): void;
+  stop(name: string): Promise<void>;
+  remove(name: string): Promise<void>;
+  readonly route: Lookup;
+  close(): Promise<void>;
+}
+
+interface TimerSlot {
+  active: boolean;
+  id: unknown;
+}
+
+interface ActiveRun {
+  readonly ports: HomePorts;
+  readonly launched: Launched;
+  readonly done: Promise<void>;
+  readonly probeTimer: TimerSlot;
+  readonly probeDeadlineTimer: TimerSlot;
+  probeCancelled: boolean;
+  stopRequested: boolean;
+  ended: boolean;
+  runningAt: number | undefined;
+}
+
+interface HomeRecord {
+  readonly name: string;
+  desired: 'running' | 'stopped' | 'removed';
+  ready: boolean;
+  nextWaitMs: number;
+  readonly restartTimer: TimerSlot;
+  active: ActiveRun | undefined;
+}
+
+const defaultTimers = {
+  set: (run: () => void, ms: number): ReturnType<typeof setTimeout> => setTimeout(run, ms),
+  clear: (timer: unknown): void => {
+    clearTimeout(timer as ReturnType<typeof setTimeout>);
+  },
+};
+
+function isHealthzOk(raw: Buffer): boolean {
+  const split = raw.indexOf('\r\n\r\n');
+  if (split < 0) return false;
+  const head = raw.subarray(0, split).toString('latin1');
+  const lines = head.split('\r\n');
+  const statusLine = lines[0] ?? '';
+  if (!okStatusPattern.test(statusLine)) return false;
+  for (const line of lines.slice(1)) {
+    const colon = line.indexOf(':');
+    if (colon < 0) continue;
+    const name = line.slice(0, colon).trim().toLowerCase();
+    const value = line.slice(colon + 1).trim();
+    if (name === 'content-length' && value !== '2') return false;
+    if (name === 'transfer-encoding') return false;
+  }
+  const body = raw.subarray(split + 4);
+  return body.length === 2 && body[0] === 0x6f && body[1] === 0x6b;
+}
+
+function defaultProbe(port: number, host: string): Promise<boolean> {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return Promise.resolve(false);
+  if (host.length === 0 || /[\r\n\0]/.test(host)) return Promise.resolve(false);
+
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let ended = false;
+    let bytes = 0;
+    const chunks: Buffer[] = [];
+    const socket = tcpConnect({ port, host: '127.0.0.1' });
+
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (!socket.destroyed) socket.destroy();
+      resolve(ok);
+    };
+
+    const timer = setTimeout(() => finish(false), probeTimeoutMs);
+
+    socket.on('connect', () => {
+      socket.write(`GET /healthz HTTP/1.0\r\nHost: ${host}\r\n\r\n`);
+    });
+    socket.on('data', (chunk: Buffer) => {
+      bytes += chunk.length;
+      if (bytes > maxProbeBytes) {
+        finish(false);
+        return;
+      }
+      chunks.push(Buffer.from(chunk));
+    });
+    socket.on('end', () => {
+      ended = true;
+      finish(isHealthzOk(Buffer.concat(chunks)));
+    });
+    socket.on('error', () => finish(false));
+    socket.on('close', () => {
+      if (!ended) finish(false);
+    });
+  });
+}
+
+export function createSupervisor(options: SupervisorOptions): Supervisor {
+  const { root, domain, frontDoor, ticketKey, launcher, log } = options;
+  const { first, count } = options.ports;
+  if (
+    !Number.isInteger(first) ||
+    first < 1 ||
+    first > 65535 ||
+    !Number.isInteger(count) ||
+    count < 0 ||
+    (count > 0 && first + count - 1 > 65535)
+  ) {
+    throw new Error('Invalid supervisor port range.');
+  }
+
+  const probe = options.probe ?? defaultProbe;
+  const timers = options.timers ?? defaultTimers;
+  const now = options.now ?? (() => Date.now());
+  const maxPairs = Math.floor(count / 2);
+  const usedPorts = new Set<number>();
+  const homes = new Map<string, HomeRecord>();
+  let cursor = 0;
+  let closed = false;
+
+  function clearTimer(slot: TimerSlot): void {
+    if (!slot.active) return;
+    const id = slot.id;
+    slot.active = false;
+    slot.id = undefined;
+    timers.clear(id);
+  }
+
+  function scheduleTimer(slot: TimerSlot, ms: number, run: () => void): void {
+    clearTimer(slot);
+    let fired = false;
+    slot.active = true;
+    const id = timers.set(() => {
+      fired = true;
+      slot.active = false;
+      slot.id = undefined;
+      run();
+    }, ms);
+    if (!fired && slot.active) {
+      slot.id = id;
+    }
+  }
+
+  function takePort(): number {
+    for (let checked = 0; checked < count; checked += 1) {
+      const offset = (cursor + checked) % count;
+      const candidate = first + offset;
+      if (!usedPorts.has(candidate)) {
+        usedPorts.add(candidate);
+        cursor = (offset + 1) % count;
+        return candidate;
+      }
+    }
+    throw new Error('No free ports in supervisor range.');
+  }
+
+  function allocatePorts(): HomePorts {
+    const wall = takePort();
+    try {
+      const dashboard = takePort();
+      return { wall, dashboard };
+    } catch (cause) {
+      usedPorts.delete(wall);
+      throw cause;
+    }
+  }
+
+  function releasePorts(ports: HomePorts): void {
+    usedPorts.delete(ports.wall);
+    usedPorts.delete(ports.dashboard);
+  }
+
+  function occupiedPairs(): number {
+    let pairs = 0;
+    for (const entry of homes.values()) {
+      if (entry.desired === 'running' || entry.active !== undefined) {
+        pairs += 1;
+      }
+    }
+    return pairs;
+  }
+
+  function cancelProbes(run: ActiveRun): void {
+    run.probeCancelled = true;
+    clearTimer(run.probeTimer);
+    clearTimer(run.probeDeadlineTimer);
+  }
+
+  function stopRun(run: ActiveRun): void {
+    cancelProbes(run);
+    if (run.stopRequested || run.ended) return;
+    run.stopRequested = true;
+    try {
+      void run.launched.stop().catch(() => undefined);
+    } catch {
+      void 0;
+    }
+  }
+
+  function scheduleRestart(home: HomeRecord, runningAt: number | undefined): void {
+    if (runningAt !== undefined && now() - runningAt >= resetRunningMs) {
+      home.nextWaitMs = initialBackoffMs;
+    }
+    const waitMs = home.nextWaitMs;
+    home.nextWaitMs = Math.min(home.nextWaitMs * 2, maxBackoffMs);
+    log?.(home.name, `exited; restarting in ${waitMs}ms`);
+    scheduleTimer(home.restartTimer, waitMs, () => {
+      if (
+        closed ||
+        home.desired !== 'running' ||
+        home.active !== undefined ||
+        homes.get(home.name) !== home
+      ) {
+        return;
+      }
+      try {
+        launchNow(home);
+      } catch (cause) {
+        const message = cause instanceof Error ? cause.message : String(cause);
+        log?.(home.name, `failed to launch: ${message}`);
+        scheduleRestart(home, undefined);
+      }
+    });
+  }
+
+  function scheduleNextProbe(home: HomeRecord, run: ActiveRun): void {
+    if (
+      closed ||
+      run.ended ||
+      run.probeCancelled ||
+      home.active !== run ||
+      home.desired !== 'running' ||
+      home.ready
+    ) {
+      return;
+    }
+    scheduleTimer(run.probeTimer, probeIntervalMs, () => {
+      if (
+        closed ||
+        run.ended ||
+        run.probeCancelled ||
+        home.active !== run ||
+        home.desired !== 'running' ||
+        home.ready
+      ) {
+        return;
+      }
+      let attemptDone = false;
+      const finishAttempt = (ok: boolean) => {
+        if (attemptDone) return;
+        attemptDone = true;
+        clearTimer(run.probeDeadlineTimer);
+        if (
+          closed ||
+          run.ended ||
+          run.probeCancelled ||
+          home.active !== run ||
+          home.desired !== 'running' ||
+          home.ready
+        ) {
+          return;
+        }
+        if (ok) {
+          home.ready = true;
+          run.runningAt = now();
+          log?.(home.name, `running on wall ${run.ports.wall}, dashboard ${run.ports.dashboard}`);
+          return;
+        }
+        scheduleNextProbe(home, run);
+      };
+
+      scheduleTimer(run.probeDeadlineTimer, probeTimeoutMs, () => {
+        finishAttempt(false);
+      });
+
+      const host = `${home.name}.${domain}`;
+      let pending: Promise<boolean>;
+      try {
+        pending = probe(run.ports.wall, host);
+      } catch {
+        finishAttempt(false);
+        return;
+      }
+      pending.then(
+        (result) => finishAttempt(result === true),
+        () => finishAttempt(false),
+      );
+    });
+  }
+
+  function launchNow(home: HomeRecord): void {
+    const ports = allocatePorts();
+    const dataDir = join(root, 'homes', home.name);
+    let launched: Launched;
+    try {
+      mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+      chmodSync(dataDir, 0o700);
+      launched = launcher({
+        name: home.name,
+        dataDir,
+        origin: `https://${home.name}.${domain}`,
+        frontDoor,
+        ticketKey,
+        ports,
+      });
+    } catch (cause) {
+      releasePorts(ports);
+      throw cause;
+    }
+
+    let resolveDone!: () => void;
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+
+    const run: ActiveRun = {
+      ports,
+      launched,
+      done,
+      probeTimer: { active: false, id: undefined },
+      probeDeadlineTimer: { active: false, id: undefined },
+      probeCancelled: false,
+      stopRequested: false,
+      ended: false,
+      runningAt: undefined,
+    };
+
+    home.active = run;
+    home.ready = false;
+    scheduleNextProbe(home, run);
+
+    const onExit = () => {
+      if (run.ended) return;
+      run.ended = true;
+      cancelProbes(run);
+      releasePorts(ports);
+      if (home.active === run) {
+        home.active = undefined;
+      }
+      home.ready = false;
+
+      if (closed) {
+        if (home.desired === 'removed') {
+          homes.delete(home.name);
+        } else {
+          home.desired = 'stopped';
+        }
+        resolveDone();
+        return;
+      }
+
+      if (home.desired === 'removed') {
+        homes.delete(home.name);
+        resolveDone();
+        return;
+      }
+
+      if (home.desired === 'stopped') {
+        resolveDone();
+        return;
+      }
+
+      if (run.stopRequested) {
+        resolveDone();
+        try {
+          launchNow(home);
+        } catch (cause) {
+          const message = cause instanceof Error ? cause.message : String(cause);
+          log?.(home.name, `failed to launch: ${message}`);
+          scheduleRestart(home, undefined);
+        }
+        return;
+      }
+
+      scheduleRestart(home, run.runningAt);
+      resolveDone();
+    };
+
+    launched.exited.then(onExit, onExit);
+  }
+
+  function start(name: string): void {
+    if (closed) return;
+    if (!homeNamePattern.test(name)) {
+      throw new Error(`Invalid home name "${name}".`);
+    }
+    const existing = homes.get(name);
+    if (existing && existing.desired === 'running') {
+      return;
+    }
+    const alreadyOccupiesPair = existing !== undefined && existing.active !== undefined;
+    if (!alreadyOccupiesPair && occupiedPairs() >= maxPairs) {
+      throw new Error(`No free port pair in range ${first}..${first + count - 1} for home "${name}".`);
+    }
+    const home: HomeRecord = existing ?? {
+      name,
+      desired: 'running',
+      ready: false,
+      nextWaitMs: initialBackoffMs,
+      restartTimer: { active: false, id: undefined },
+      active: undefined,
+    };
+    home.desired = 'running';
+    home.ready = false;
+    homes.set(name, home);
+    if (home.active !== undefined) {
+      return;
+    }
+    try {
+      launchNow(home);
+    } catch (cause) {
+      if (!existing) {
+        homes.delete(name);
+      } else {
+        home.desired = 'stopped';
+      }
+      throw cause;
+    }
+  }
+
+  function stop(name: string): Promise<void> {
+    const home = homes.get(name);
+    if (!home) return Promise.resolve();
+    if (home.desired !== 'removed') {
+      home.desired = 'stopped';
+    }
+    home.ready = false;
+    home.nextWaitMs = initialBackoffMs;
+    clearTimer(home.restartTimer);
+    if (!home.active) return Promise.resolve();
+    const active = home.active;
+    stopRun(active);
+    return active.done;
+  }
+
+  function remove(name: string): Promise<void> {
+    const home = homes.get(name);
+    if (!home) return Promise.resolve();
+    home.desired = 'removed';
+    home.ready = false;
+    home.nextWaitMs = initialBackoffMs;
+    clearTimer(home.restartTimer);
+    if (!home.active) {
+      homes.delete(name);
+      return Promise.resolve();
+    }
+    const active = home.active;
+    stopRun(active);
+    return active.done;
+  }
+
+  const route: Lookup = (name: string): Route => {
+    const home = homes.get(name);
+    if (!home) return { state: 'unknown' };
+    if (home.desired !== 'running') return { state: 'stopped' };
+    if (home.ready && home.active && !home.active.ended) {
+      return { state: 'running', ports: home.active.ports };
+    }
+    return { state: 'starting' };
+  };
+
+  async function close(): Promise<void> {
+    closed = true;
+    const waits: Promise<void>[] = [];
+    for (const home of homes.values()) {
+      if (home.desired !== 'removed') {
+        home.desired = 'stopped';
+      }
+      home.ready = false;
+      clearTimer(home.restartTimer);
+      if (home.active) {
+        stopRun(home.active);
+        waits.push(home.active.done);
+      }
+    }
+    await Promise.all(waits);
+  }
+
+  return { start, stop, remove, route, close };
+}
