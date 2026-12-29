@@ -443,6 +443,8 @@ describe('Dashboard hosted sign-in and security screens', () => {
       panel: { width: 128, height: 64 },
       firmware,
       walls: [],
+      pairByNumber: true,
+      waiting: { total: 0, numbered: 0 },
     }));
     state.getLogs.mockImplementation(async () => ({ logs: [] }));
     state.getSettings.mockImplementation(async () => ({
