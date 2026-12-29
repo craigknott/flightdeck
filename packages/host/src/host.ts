@@ -222,6 +222,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
   if (requestedFrontDoorPort > 0 && isHomePort(requestedFrontDoorPort)) {
     throw new Error('The front door listen port must not fall inside the home port range.');
   }
+  if (listenPort > 0 && requestedFrontDoorPort > 0 && listenPort === requestedFrontDoorPort) {
+    throw new Error('The router listen port and the front door listen port must not be the same.');
+  }
 
   const readyTimeoutMs = options.readyTimeoutMs ?? defaultReadyTimeoutMs;
   if (!Number.isFinite(readyTimeoutMs) || readyTimeoutMs <= 0 || readyTimeoutMs > longestTimerMs) {
@@ -417,7 +420,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
           await candidate.close();
           throw makeAbortError();
         }
-        if (!isHomePort(candidate.port)) {
+        if (!isHomePort(candidate.port) && (listenPort === 0 || candidate.port !== listenPort)) {
           frontDoorServer = candidate;
           break;
         }
@@ -480,7 +483,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
           await closeRouter(router);
           throw makeAbortError();
         }
-        if (!isHomePort(candidatePort)) {
+        if (!isHomePort(candidatePort) && candidatePort !== frontDoorServer.port) {
           boundPort = candidatePort;
           break;
         }
