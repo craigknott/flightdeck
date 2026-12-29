@@ -416,6 +416,12 @@ export function run(argv: readonly string[], io: CliIo): number {
   return 1;
 }
 
+function isAbortError(cause: unknown): boolean {
+  return cause instanceof Error && cause.name === 'AbortError';
+}
+
+const cleanStopFailureLine = 'Failed to stop Flightdeck host cleanly.\n';
+
 export async function runMain(argv: readonly string[], io: CliIo): Promise<number> {
   const prepared = prepareOrRunSync(argv, io);
   if (prepared.kind === 'done') {
@@ -433,39 +439,80 @@ export async function runMain(argv: readonly string[], io: CliIo): Promise<numbe
     }
   };
 
-  let host: Host;
+  const abortController = new AbortController();
+  let host: Host | undefined;
+  let stopping = false;
+  let resolveStopSignal: (() => void) | undefined;
+  let closePromise: Promise<void> | undefined;
+
+  const onSignal = () => {
+    if (stopping) return;
+    stopping = true;
+    if (host !== undefined) {
+      closePromise = host.close();
+      resolveStopSignal?.();
+    } else {
+      abortController.abort();
+    }
+  };
+
+  process.on('SIGTERM', onSignal);
+  process.on('SIGINT', onSignal);
+
   try {
-    host = await startHost({
-      ...prepared.options,
-      log: logHome,
-    });
-  } catch (cause) {
-    io.out(`${cause instanceof Error ? cause.message : String(cause)}\n`);
-    return 1;
-  }
-
-  announced = true;
-  io.out('Flightdeck host is running.\n');
-  for (const line of bufferedLines.splice(0)) {
-    io.out(line);
-  }
-
-  await new Promise<void>((resolveStop) => {
-    let stopping = false;
-    const onSignal = () => {
-      if (stopping) return;
-      stopping = true;
-      process.off('SIGTERM', onSignal);
-      process.off('SIGINT', onSignal);
-      void host.close().finally(() => {
-        resolveStop();
+    try {
+      host = await startHost({
+        ...prepared.options,
+        signal: abortController.signal,
+        log: logHome,
       });
-    };
-    process.on('SIGTERM', onSignal);
-    process.on('SIGINT', onSignal);
-  });
+    } catch (cause) {
+      if (stopping && isAbortError(cause)) {
+        return 0;
+      }
+      if (stopping) {
+        io.out(cleanStopFailureLine);
+        return 1;
+      }
+      io.out(`${cause instanceof Error ? cause.message : String(cause)}\n`);
+      return 1;
+    }
 
-  return 0;
+    if (stopping) {
+      try {
+        await host.close();
+        return 0;
+      } catch {
+        io.out(cleanStopFailureLine);
+        return 1;
+      }
+    }
+
+    announced = true;
+    io.out('Flightdeck host is running.\n');
+    for (const line of bufferedLines.splice(0)) {
+      io.out(line);
+    }
+
+    await new Promise<void>((resolveStop) => {
+      if (stopping) {
+        resolveStop();
+        return;
+      }
+      resolveStopSignal = resolveStop;
+    });
+
+    try {
+      await (closePromise ?? host.close());
+      return 0;
+    } catch {
+      io.out(cleanStopFailureLine);
+      return 1;
+    }
+  } finally {
+    process.off('SIGTERM', onSignal);
+    process.off('SIGINT', onSignal);
+  }
 }
 
 function isEntryPoint(): boolean {

@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -9,10 +9,12 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { type AddressInfo, createServer, Server as NetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { describe, expect, it, onTestFinished } from 'vitest';
-import { run } from '../src/cli.ts';
+import { pathToFileURL } from 'node:url';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { run, runMain } from '../src/cli.ts';
 import { openDirectory } from '../src/directory.ts';
 import { assertPortFree, rawHttp10Get, reserveFreePortRange } from './support/harness.ts';
 
@@ -395,5 +397,338 @@ describe('the host command line', () => {
     await assertPortFree(listenPort);
     await assertPortFree(portFirst);
     await assertPortFree(portFirst + 1);
+  });
+
+  it('exits 0 without leaving a home process or printing the running line when SIGTERM arrives during start', async () => {
+    const root = temporaryFolder();
+    const dataDir = join(root, 'host-data');
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    const secretFile = join(root, 'secret.txt');
+    writeFileSync(secretFile, 'cli-abort-secret-value\n', { mode: 0o600 });
+    chmodSync(secretFile, 0o600);
+
+    const seededHome = 'k7m2q9xw4d';
+    const directory = openDirectory(join(dataDir, 'directory.sqlite'), { draw: () => seededHome });
+    try {
+      directory.invite('owner@example.test', 1_000);
+      directory.admit(
+        { issuer: 'https://accounts.example.test', subject: 'sub-cli-abort', email: 'owner@example.test' },
+        1_000,
+      );
+    } finally {
+      directory.close();
+    }
+
+    const range = await reserveFreePortRange(3);
+    const listenPort = range.first;
+    const portFirst = range.first + 1;
+
+    let markRouterHeld!: () => void;
+    const routerHeld = new Promise<void>((resolveHeld) => {
+      markRouterHeld = resolveHeld;
+    });
+
+    const gateServer = createServer((socket) => {
+      socket.on('data', () => {
+        markRouterHeld();
+      });
+    });
+    await new Promise<void>((resolveListen) => gateServer.listen(0, '127.0.0.1', resolveListen));
+    onTestFinished(
+      () =>
+        new Promise<void>((resolveClose) => {
+          gateServer.close(() => resolveClose());
+        }),
+    );
+    const gatePort = (gateServer.address() as AddressInfo).port;
+
+    const preloadPath = join(root, 'hold-router.mjs');
+    writeFileSync(
+      preloadPath,
+      [
+        "import { connect, Server } from 'node:net';",
+        'const targetPort = Number(process.env.HOLD_LISTEN_PORT);',
+        'const gatePort = Number(process.env.HOLD_GATE_PORT);',
+        'const origListen = Server.prototype.listen;',
+        'Server.prototype.listen = function (...args) {',
+        '  if (args[0] === targetPort) {',
+        "    const s = connect(gatePort, '127.0.0.1', () => s.end('1'));",
+        "    s.on('error', () => undefined);",
+        '    return this;',
+        '  }',
+        '  return origListen.apply(this, args);',
+        '};',
+      ].join('\n'),
+    );
+
+    const homeDataDir = join(dataDir, 'homes', seededHome);
+    const findChildHomePids = (): number[] => {
+      try {
+        const raw = execFileSync('pgrep', ['-f', '--', `--data=${homeDataDir}`], { encoding: 'utf8' });
+        return raw
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => /^\d+$/.test(line))
+          .map((line) => Number(line))
+          .filter((pid) => pid !== process.pid);
+      } catch {
+        return [];
+      }
+    };
+
+    const isAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    let observedPids: number[] = [];
+    const child = spawn(
+      process.execPath,
+      [
+        '--import',
+        pathToFileURL(preloadPath).href,
+        cliPath,
+        'start',
+        '--data',
+        dataDir,
+        '--domain',
+        'example.test',
+        '--listen',
+        String(listenPort),
+        '--port-first',
+        String(portFirst),
+        '--port-count',
+        '2',
+        '--oidc-issuer',
+        'https://accounts.example.test',
+        '--oidc-client-id',
+        'client-1',
+        '--oidc-client-secret-file',
+        secretFile,
+      ],
+      {
+        env: {
+          PATH: process.env['PATH'] ?? '',
+          HOME: root,
+          HOLD_LISTEN_PORT: String(listenPort),
+          HOLD_GATE_PORT: String(gatePort),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+
+    onTestFinished(async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+        await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+      }
+      for (const pid of [...observedPids, ...findChildHomePids()]) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          void 0;
+        }
+      }
+    });
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+
+    await routerHeld;
+    observedPids = findChildHomePids();
+    expect(observedPids).toHaveLength(1);
+    expect(stdout).not.toContain('Flightdeck host is running.');
+
+    const exitResult = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolveExit, rejectExit) => {
+        const timer = setTimeout(
+          () => rejectExit(new Error('CLI did not exit on SIGTERM during start')),
+          20_000,
+        );
+        child.once('exit', (code, signal) => {
+          clearTimeout(timer);
+          resolveExit({ code, signal });
+        });
+        child.kill('SIGTERM');
+      },
+    );
+
+    expect(exitResult).toEqual({ code: 0, signal: null });
+    for (const pid of observedPids) {
+      expect(isAlive(pid)).toBe(false);
+    }
+    expect(findChildHomePids()).toEqual([]);
+    expect(stdout).not.toContain('Flightdeck host is running.');
+    expect(stdout).toBe('');
+    expect(stderr).toBe('');
+  });
+
+  it('ignores a second signal during clean-up, removes signal handlers only after clean-up ends, and prints one plain line on close failure', async () => {
+    const root = temporaryFolder();
+    const secretValue = 'close-failure-secret-marker-9a1b';
+    const baseSigtermCount = process.listenerCount('SIGTERM');
+    const baseSigintCount = process.listenerCount('SIGINT');
+
+    const rangeOne = await reserveFreePortRange(3);
+    const dataOne = join(root, 'data-one');
+    let outputOne = '';
+
+    const originalClose: (this: NetServer, cb?: (err?: Error) => void) => NetServer = Reflect.get(
+      NetServer.prototype,
+      'close',
+    );
+    let releaseHeldClose: (() => void) | undefined;
+    let enteredClose!: () => void;
+    const closeEntered = new Promise<void>((resolveEntered) => {
+      enteredClose = resolveEntered;
+    });
+    let closeIntercepted = false;
+
+    const closeSpy = vi.spyOn(NetServer.prototype, 'close').mockImplementation(function (
+      this: NetServer,
+      cb?: (err?: Error) => void,
+    ) {
+      if (!closeIntercepted) {
+        closeIntercepted = true;
+        releaseHeldClose = () => {
+          releaseHeldClose = undefined;
+          originalClose.call(this, cb);
+        };
+        enteredClose();
+        return this;
+      }
+      return originalClose.call(this, cb);
+    });
+    onTestFinished(() => {
+      closeSpy.mockRestore();
+      releaseHeldClose?.();
+    });
+
+    const runOne = runMain(
+      [
+        'start',
+        '--data',
+        dataOne,
+        '--domain',
+        'example.test',
+        '--listen',
+        String(rangeOne.first),
+        '--port-first',
+        String(rangeOne.first + 1),
+        '--port-count',
+        '2',
+        '--oidc-issuer',
+        'https://accounts.example.test',
+        '--oidc-client-id',
+        'client-1',
+      ],
+      {
+        out: (text) => {
+          outputOne += text;
+        },
+        env: { FLIGHTDECK_HOST_OIDC_CLIENT_SECRET: secretValue },
+        now: () => Date.now(),
+      },
+    );
+
+    await vi.waitFor(() => expect(outputOne).toContain('Flightdeck host is running.\n'));
+    expect(process.listenerCount('SIGTERM')).toBe(baseSigtermCount + 1);
+    expect(process.listenerCount('SIGINT')).toBe(baseSigintCount + 1);
+
+    const addedSigterm = process.listeners('SIGTERM').at(-1);
+    const addedSigint = process.listeners('SIGINT').at(-1);
+    addedSigterm?.('SIGTERM');
+    await closeEntered;
+
+    expect(process.listenerCount('SIGTERM')).toBe(baseSigtermCount + 1);
+    expect(process.listenerCount('SIGINT')).toBe(baseSigintCount + 1);
+    addedSigint?.('SIGINT');
+    addedSigterm?.('SIGTERM');
+
+    releaseHeldClose?.();
+    expect(await runOne).toBe(0);
+    expect(process.listenerCount('SIGTERM')).toBe(baseSigtermCount);
+    expect(process.listenerCount('SIGINT')).toBe(baseSigintCount);
+    closeSpy.mockRestore();
+
+    const rangeTwo = await reserveFreePortRange(3);
+    const dataTwo = join(root, 'data-two');
+    let outputTwo = '';
+    const activeServers: NetServer[] = [];
+    let throwOnNextClose = false;
+
+    const failCloseSpy = vi.spyOn(NetServer.prototype, 'close').mockImplementation(function (
+      this: NetServer,
+      cb?: (err?: Error) => void,
+    ) {
+      activeServers.push(this);
+      const res = originalClose.call(this, cb);
+      if (throwOnNextClose) {
+        throwOnNextClose = false;
+        throw new Error(`internal failure with ${secretValue}`);
+      }
+      return res;
+    });
+    onTestFinished(() => {
+      failCloseSpy.mockRestore();
+      for (const srv of activeServers) {
+        try {
+          originalClose.call(srv);
+        } catch {
+          void 0;
+        }
+      }
+    });
+
+    const runTwo = runMain(
+      [
+        'start',
+        '--data',
+        dataTwo,
+        '--domain',
+        'example.test',
+        '--listen',
+        String(rangeTwo.first),
+        '--port-first',
+        String(rangeTwo.first + 1),
+        '--port-count',
+        '2',
+        '--oidc-issuer',
+        'https://accounts.example.test',
+        '--oidc-client-id',
+        'client-1',
+      ],
+      {
+        out: (text) => {
+          outputTwo += text;
+        },
+        env: { FLIGHTDECK_HOST_OIDC_CLIENT_SECRET: secretValue },
+        now: () => Date.now(),
+      },
+    );
+
+    await vi.waitFor(() => expect(outputTwo).toContain('Flightdeck host is running.\n'));
+    outputTwo = '';
+    throwOnNextClose = true;
+    const secondSigterm = process.listeners('SIGTERM').at(-1);
+    secondSigterm?.('SIGTERM');
+
+    expect(await runTwo).toBe(1);
+    expect(outputTwo.trim().split('\n')).toHaveLength(1);
+    expect(outputTwo).not.toContain(secretValue);
+    expect(outputTwo).not.toContain(' at ');
+    expect(process.listenerCount('SIGTERM')).toBe(baseSigtermCount);
+    expect(process.listenerCount('SIGINT')).toBe(baseSigintCount);
+    failCloseSpy.mockRestore();
   });
 });

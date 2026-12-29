@@ -1,12 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
-import { connect as tcpConnect } from 'node:net';
+import { type AddressInfo, connect as tcpConnect, Server as NetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ticketKeyFrom } from '@flightdeck/server';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import { run, startHost } from '../src/index.ts';
+import { openDirectory, run, startHost } from '../src/index.ts';
 import { assertPortFree, reserveFreePortRange } from './support/harness.ts';
 import { type StandInIdp, startStandInIdp } from './support/idp.ts';
 
@@ -890,5 +890,156 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     }
 
     await host.close();
+  });
+
+  it('stops started homes, closes listeners and directory, and rejects with AbortError when aborted during or before start', async () => {
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const untouchedDataDir = join(rootDir, 'pre-aborted-data');
+    const preRange = await reserveFreePortRange(3);
+
+    await expect(
+      startHost({
+        dataDir: untouchedDataDir,
+        domain,
+        listen: preRange.first,
+        ports: { first: preRange.first + 1, count: 2 },
+        oidc: {
+          issuer: idp.issuer,
+          clientId: idp.clientId,
+          clientSecret: idp.clientSecret,
+        },
+        allowLoopbackHttp: true,
+        signal: preAborted.signal,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(existsSync(untouchedDataDir)).toBe(false);
+    await expectPortRefused(preRange.first);
+
+    const seededHome = 'k7m2q9xw4d';
+    const range = await reserveFreePortRange(3);
+    const listenPort = range.first;
+    const homePorts = { first: range.first + 1, count: 2 };
+
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    const seededDir = openDirectory(join(dataDir, 'directory.sqlite'), { draw: () => seededHome });
+    try {
+      seededDir.invite('alice@example.test', 1_000);
+      seededDir.admit({ issuer: idp.issuer, subject: 'sub-alice', email: 'alice@example.test' }, 1_000);
+    } finally {
+      seededDir.close();
+    }
+
+    const originalListen = Reflect.get(NetServer.prototype, 'listen') as (
+      this: NetServer,
+      ...args: unknown[]
+    ) => NetServer;
+    let capturedFrontDoorPort = 0;
+    let releaseRouterListen: (() => void) | undefined;
+    let routerListenEntered!: () => void;
+    const waitForRouterListen = new Promise<void>((resolve) => {
+      routerListenEntered = resolve;
+    });
+
+    const listenSpy = vi.spyOn(NetServer.prototype, 'listen').mockImplementation(function (
+      this: NetServer,
+      ...args: unknown[]
+    ) {
+      const firstArg = args[0];
+      if (firstArg === 0) {
+        this.once('listening', () => {
+          const addr = this.address() as AddressInfo | null;
+          if (addr) {
+            capturedFrontDoorPort = addr.port;
+          }
+        });
+        return originalListen.apply(this, args);
+      }
+      if (firstArg === listenPort) {
+        releaseRouterListen = () => {
+          releaseRouterListen = undefined;
+          originalListen.apply(this, args);
+        };
+        routerListenEntered();
+        return this;
+      }
+      return originalListen.apply(this, args);
+    });
+
+    const homeDataDir = join(dataDir, 'homes', seededHome);
+    let sawFirstHomeLog!: () => void;
+    const firstHomeLogged = new Promise<void>((resolve) => {
+      sawFirstHomeLog = resolve;
+    });
+
+    const controller = new AbortController();
+    const startPromise = startHost({
+      dataDir,
+      domain,
+      listen: listenPort,
+      ports: homePorts,
+      oidc: {
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+      },
+      allowLoopbackHttp: true,
+      signal: controller.signal,
+      log: (home) => {
+        if (home === seededHome) {
+          sawFirstHomeLog();
+        }
+      },
+    });
+
+    onTestFinished(async () => {
+      listenSpy.mockRestore();
+      releaseRouterListen?.();
+      const maybeHost = await startPromise.catch(() => undefined);
+      await maybeHost?.close();
+      for (const pid of findHomePids(homeDataDir)) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          void 0;
+        }
+      }
+    });
+
+    await waitForRouterListen;
+    await firstHomeLogged;
+
+    const pidsWhileStarting = findHomePids(homeDataDir);
+    expect(pidsWhileStarting).toHaveLength(1);
+    expect(capturedFrontDoorPort).toBeGreaterThan(0);
+
+    const doorWhileHeld = await routerHttp(capturedFrontDoorPort, {
+      host: frontDoorHost,
+      path: '/',
+    });
+    expect(doorWhileHeld.status).toBe(200);
+
+    controller.abort();
+    try {
+      await expect(startPromise).rejects.toMatchObject({ name: 'AbortError' });
+    } finally {
+      listenSpy.mockRestore();
+    }
+
+    for (const pid of pidsWhileStarting) {
+      expect(isPidAlive(pid)).toBe(false);
+    }
+    expect(findHomePids(homeDataDir)).toEqual([]);
+    await expectPortRefused(listenPort);
+    await expectPortRefused(capturedFrontDoorPort);
+
+    const reopened = openDirectory(join(dataDir, 'directory.sqlite'));
+    try {
+      expect(reopened.homes().map((home) => home.name)).toEqual([seededHome]);
+      reopened.invite('bob@example.test', 2_000);
+      expect(reopened.invitations()).toEqual(['bob@example.test']);
+    } finally {
+      reopened.close();
+    }
   });
 });

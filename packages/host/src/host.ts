@@ -27,6 +27,7 @@ export interface HostOptions {
   readonly readyTimeoutMs?: number;
   readonly startupTimeoutMs?: number;
   readonly allowLoopbackHttp?: boolean;
+  readonly signal?: AbortSignal;
   readonly log?: (home: string, line: string) => void;
 }
 
@@ -68,17 +69,99 @@ function resolveServerCliPath(): string {
   return resolve(dirname(serverIndexPath), 'cli.ts');
 }
 
-function listenNetServer(server: NetServer, port: number, host: string): Promise<number> {
+function makeAbortError(): Error {
+  const error = new Error('Host startup was aborted.');
+  error.name = 'AbortError';
+  return error;
+}
+
+function isAbortError(cause: unknown): boolean {
+  return cause instanceof Error && cause.name === 'AbortError';
+}
+
+function raceAbort<T>(
+  work: Promise<T>,
+  signal: AbortSignal | undefined,
+  onLateResolve: (value: T) => void,
+): Promise<T> {
+  if (!signal) return work;
+  if (signal.aborted) {
+    void work.then(onLateResolve, () => undefined);
+    return Promise.reject(makeAbortError());
+  }
+  return new Promise<T>((resolveWork, rejectWork) => {
+    let aborted = false;
+    const onAbort = () => {
+      aborted = true;
+      rejectWork(makeAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        if (aborted || signal.aborted) {
+          onLateResolve(value);
+          if (!aborted) {
+            rejectWork(makeAbortError());
+          }
+          return;
+        }
+        resolveWork(value);
+      },
+      (cause: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        if (!aborted) {
+          rejectWork(cause instanceof Error ? cause : new Error(String(cause), { cause }));
+        }
+      },
+    );
+  });
+}
+
+function listenNetServer(
+  server: NetServer,
+  port: number,
+  host: string,
+  signal?: AbortSignal,
+): Promise<number> {
+  if (signal?.aborted) {
+    return Promise.reject(makeAbortError());
+  }
   return new Promise((resolveListen, rejectListen) => {
-    const onError = (cause: Error) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      server.off('error', onError);
       server.off('listening', onListening);
+      server.once('listening', () => {
+        server.close();
+      });
+      if (server.listening) {
+        server.close();
+      }
+      rejectListen(makeAbortError());
+    };
+    const onError = (cause: Error) => {
+      if (settled) return;
+      settled = true;
+      server.off('listening', onListening);
+      signal?.removeEventListener('abort', onAbort);
       rejectListen(cause);
     };
     const onListening = () => {
+      if (settled) return;
+      settled = true;
       server.off('error', onError);
+      signal?.removeEventListener('abort', onAbort);
+      if (signal?.aborted) {
+        server.close(() => rejectListen(makeAbortError()));
+        return;
+      }
       const address = server.address() as AddressInfo | null;
       resolveListen(address?.port ?? port);
     };
+    signal?.addEventListener('abort', onAbort, { once: true });
     server.once('error', onError);
     server.once('listening', onListening);
     server.listen(port, host);
@@ -86,6 +169,13 @@ function listenNetServer(server: NetServer, port: number, host: string): Promise
 }
 
 export async function startHost(options: HostOptions): Promise<Host> {
+  const throwIfAborted = (): void => {
+    if (options.signal?.aborted) {
+      throw makeAbortError();
+    }
+  };
+  throwIfAborted();
+
   if (typeof options.dataDir !== 'string' || options.dataDir.trim().length === 0) {
     throw new Error('Data folder cannot be empty.');
   }
@@ -180,6 +270,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
   };
 
   try {
+    throwIfAborted();
     directory = openDirectory(join(resolvedDataDir, 'directory.sqlite'));
     const activeDirectory = directory;
 
@@ -218,7 +309,11 @@ export async function startHost(options: HostOptions): Promise<Host> {
       },
     });
 
-    frontDoorServer = await serveFrontDoor(frontDoor, 0);
+    throwIfAborted();
+    frontDoorServer = await raceAbort(serveFrontDoor(frontDoor, 0), options.signal, (started) => {
+      void started.close().catch(() => undefined);
+    });
+    throwIfAborted();
 
     router = createRouter({
       domain,
@@ -233,10 +328,13 @@ export async function startHost(options: HostOptions): Promise<Host> {
     });
 
     for (const home of activeDirectory.homes()) {
+      throwIfAborted();
       activeSupervisor.start(home.name);
     }
 
-    const boundPort = await listenNetServer(router, listenPort, listenHost);
+    throwIfAborted();
+    const boundPort = await listenNetServer(router, listenPort, listenHost, options.signal);
+    throwIfAborted();
 
     return {
       port: boundPort,
@@ -244,7 +342,13 @@ export async function startHost(options: HostOptions): Promise<Host> {
       close,
     };
   } catch (cause) {
-    await close().catch(() => undefined);
+    try {
+      await close();
+    } catch (closeCause) {
+      if (isAbortError(cause)) {
+        throw closeCause;
+      }
+    }
     throw cause;
   }
 }
