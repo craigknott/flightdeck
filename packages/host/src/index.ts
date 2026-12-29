@@ -17,7 +17,13 @@ export {
   type Supervisor,
   type SupervisorOptions,
 } from './supervisor.ts';
-export { closeRouter, createRouter, routerOpenConnections, type RouterOptions } from './router.ts';
+export {
+  closeRouter,
+  type CloseRouterOptions,
+  createRouter,
+  routerOpenConnections,
+  type RouterOptions,
+} from './router.ts';
 export {
   createFrontDoor,
   createFrontDoorServer,

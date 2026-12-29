@@ -27,6 +27,7 @@ const CLIENT_KEEP_ALIVE_MS = 60_000;
 const MAX_LINGER_BYTES = 16_384;
 const LONGEST_TIMER_MS = 2_147_483_647;
 const DEFAULT_UPSTREAM_HOST = '127.0.0.1';
+export const defaultRouterCloseTimeoutMs = 2_000;
 
 interface ShareState {
   undecided: number;
@@ -48,9 +49,13 @@ type TargetShare =
   | { readonly kind: 'home'; readonly name: string }
   | { readonly kind: 'untargeted' };
 
+interface DestroyAttempt {
+  readonly waits: readonly Promise<void>[];
+  readonly errors: readonly unknown[];
+}
+
 interface TrackedConnection {
-  readonly destroy: () => void;
-  readonly closed: Promise<void>;
+  readonly destroy: () => DestroyAttempt;
 }
 
 const activeConnectionsByRouter = new WeakMap<net.Server, Set<TrackedConnection>>();
@@ -310,28 +315,55 @@ function handleConnection(
   };
 
   let clientClosed = false;
-  let upstreamClosed = true;
-  let resolveConnectionClosed!: () => void;
-  const connectionClosed = new Promise<void>((resolve) => {
-    resolveConnectionClosed = resolve;
+  let clientDestroyFailed = false;
+  let resolveClientClosed!: () => void;
+  const clientClosedPromise = new Promise<void>((resolve) => {
+    resolveClientClosed = resolve;
   });
+  let upstreamClosed = true;
+  let upstreamDestroyFailed = false;
+  let upstreamClosedPromise: Promise<void> | undefined;
+
   const trackedEntry: TrackedConnection = {
     destroy: () => {
       clearTimers();
-      if (upstream && !upstream.destroyed) {
-        upstream.destroy();
+      const waits: Promise<void>[] = [];
+      const errors: unknown[] = [];
+      if (upstream !== undefined && !upstreamClosed && !upstreamDestroyFailed) {
+        if (!upstream.destroyed) {
+          try {
+            upstream.destroy();
+            if (upstreamClosedPromise !== undefined) {
+              waits.push(upstreamClosedPromise);
+            }
+          } catch (cause) {
+            upstreamDestroyFailed = true;
+            errors.push(cause);
+          }
+        } else if (upstreamClosedPromise !== undefined) {
+          waits.push(upstreamClosedPromise);
+        }
       }
-      if (!client.destroyed) {
-        client.destroy();
+      if (!clientClosed && !clientDestroyFailed) {
+        if (!client.destroyed) {
+          try {
+            client.destroy();
+            waits.push(clientClosedPromise);
+          } catch (cause) {
+            clientDestroyFailed = true;
+            errors.push(cause);
+          }
+        } else {
+          waits.push(clientClosedPromise);
+        }
       }
+      return { waits, errors };
     },
-    closed: connectionClosed,
   };
   trackedConnections.add(trackedEntry);
   const finishTrackedConnection = () => {
     if (clientClosed && upstreamClosed) {
       trackedConnections.delete(trackedEntry);
-      resolveConnectionClosed();
     }
   };
 
@@ -435,6 +467,7 @@ function handleConnection(
     } finally {
       clientClosed = true;
       finishTrackedConnection();
+      resolveClientClosed();
     }
   });
 
@@ -523,9 +556,12 @@ function handleConnection(
     });
     upstream = target;
     upstreamClosed = false;
-    target.once('close', () => {
-      upstreamClosed = true;
-      finishTrackedConnection();
+    upstreamClosedPromise = new Promise<void>((resolveUpstream) => {
+      target.once('close', () => {
+        upstreamClosed = true;
+        finishTrackedConnection();
+        resolveUpstream();
+      });
     });
 
     target.on('error', () => {
@@ -680,8 +716,7 @@ export function createRouter(options: RouterOptions): net.Server {
           resolveDestroyed = resolve;
         });
         const entry: TrackedConnection = {
-          destroy: () => undefined,
-          closed,
+          destroy: () => ({ waits: [closed], errors: [] }),
         };
         trackedConnections.add(entry);
         client.once('close', () => {
@@ -692,25 +727,41 @@ export function createRouter(options: RouterOptions): net.Server {
       return;
     }
     if (shares.undecided >= shares.maxUndecided) {
+      let refusedClosed = false;
+      let refusedDestroyFailed = false;
       let resolveRefused!: () => void;
       const closed = new Promise<void>((resolve) => {
         resolveRefused = resolve;
       });
       const entry: TrackedConnection = {
         destroy: () => {
-          if (!client.destroyed) {
-            client.destroy();
+          if (refusedClosed || refusedDestroyFailed) {
+            return { waits: [], errors: [] };
           }
+          if (!client.destroyed) {
+            try {
+              client.destroy();
+              return { waits: [closed], errors: [] };
+            } catch (cause) {
+              refusedDestroyFailed = true;
+              return { waits: [], errors: [cause] };
+            }
+          }
+          return { waits: [closed], errors: [] };
         },
-        closed,
       };
       trackedConnections.add(entry);
       client.once('close', () => {
+        refusedClosed = true;
         trackedConnections.delete(entry);
         resolveRefused();
       });
       client.on('error', () => {});
-      client.destroy();
+      try {
+        client.destroy();
+      } catch {
+        refusedDestroyFailed = true;
+      }
       return;
     }
     handleConnection(
@@ -733,56 +784,103 @@ export function createRouter(options: RouterOptions): net.Server {
   return server;
 }
 
+export function isTrackedRouter(server: net.Server): boolean {
+  return activeConnectionsByRouter.has(server);
+}
+
 export function routerOpenConnections(server: net.Server): number {
   return activeConnectionsByRouter.get(server)?.size ?? 0;
 }
 
-export async function closeRouter(server: net.Server): Promise<void> {
+export interface CloseRouterOptions {
+  readonly timeoutMs?: number;
+}
+
+export async function closeRouter(server: net.Server, options?: CloseRouterOptions): Promise<void> {
+  const timeoutMs = options?.timeoutMs ?? defaultRouterCloseTimeoutMs;
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > LONGEST_TIMER_MS) {
+    throw new Error('Invalid router close timeout.');
+  }
+
   const tracked = activeConnectionsByRouter.get(server);
-  let closeFailure: unknown;
-  let hasFailure = false;
+  const failures: unknown[] = [];
+  let timedOut = false;
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  const deadlinePromise = new Promise<void>((resolveDeadline) => {
+    deadlineTimer = setTimeout(() => {
+      deadlineTimer = undefined;
+      timedOut = true;
+      resolveDeadline();
+    }, timeoutMs);
+  });
 
-  const serverClosed = server.listening
-    ? new Promise<void>((resolveClose) => {
-        try {
-          server.close((err) => {
-            if (err !== undefined && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING') {
-              hasFailure = true;
-              closeFailure = err;
-            }
+  try {
+    let serverCloseDone = !server.listening;
+    const serverClosed = server.listening
+      ? new Promise<void>((resolveClose) => {
+          try {
+            server.close((err) => {
+              serverCloseDone = true;
+              if (err !== undefined && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING') {
+                failures.push(err);
+              }
+              resolveClose();
+            });
+          } catch (cause) {
+            serverCloseDone = true;
+            failures.push(cause);
             resolveClose();
-          });
-        } catch (cause) {
-          hasFailure = true;
-          closeFailure = cause;
-          resolveClose();
-        }
-      })
-    : Promise.resolve();
+          }
+        })
+      : Promise.resolve();
 
-  const drainTracked = async (): Promise<void> => {
-    if (!tracked) return;
-    while (tracked.size > 0) {
-      const snapshot = [...tracked];
-      for (const entry of snapshot) {
-        try {
-          entry.destroy();
-        } catch (cause) {
-          if (!hasFailure) {
-            hasFailure = true;
-            closeFailure = cause;
+    const drainTracked = async (): Promise<void> => {
+      if (!tracked) return;
+      while (!timedOut && tracked.size > 0) {
+        const snapshot = [...tracked];
+        const waits: Promise<void>[] = [];
+        for (const entry of snapshot) {
+          const attempt = entry.destroy();
+          for (const err of attempt.errors) {
+            failures.push(err);
+          }
+          for (const wait of attempt.waits) {
+            waits.push(wait);
           }
         }
+        if (waits.length === 0) {
+          break;
+        }
+        await Promise.race([Promise.allSettled(waits), deadlinePromise]);
       }
-      await Promise.allSettled(snapshot.map((entry) => entry.closed));
+    };
+
+    await drainTracked();
+    if (!timedOut && !serverCloseDone) {
+      await Promise.race([serverClosed, deadlinePromise]);
     }
-  };
+    if (!timedOut) {
+      await drainTracked();
+    }
 
-  await drainTracked();
-  await serverClosed;
-  await drainTracked();
+    if (timedOut) {
+      const unclosed = Math.max(tracked?.size ?? 0, serverCloseDone ? 0 : 1);
+      failures.push(
+        new Error(
+          `Router close timed out after ${timeoutMs}ms with ${unclosed} unclosed connection${unclosed === 1 ? '' : 's'}.`,
+        ),
+      );
+    }
+  } finally {
+    if (deadlineTimer !== undefined) {
+      clearTimeout(deadlineTimer);
+    }
+  }
 
-  if (hasFailure) {
-    throw closeFailure;
+  if (failures.length === 1) {
+    throw failures[0];
+  }
+  if (failures.length > 1) {
+    throw new AggregateError(failures, 'Failed to close router cleanly.', { cause: failures[0] });
   }
 }

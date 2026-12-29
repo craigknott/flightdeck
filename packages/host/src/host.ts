@@ -12,7 +12,7 @@ import {
   serveFrontDoor,
 } from './front-door.ts';
 import { nodeLauncher } from './launcher.ts';
-import { closeRouter, createRouter } from './router.ts';
+import { closeRouter, createRouter, defaultRouterCloseTimeoutMs, isTrackedRouter } from './router.ts';
 import { createSupervisor, type HomeSupervisor, NoFreePortsError } from './supervisor.ts';
 import type { Directory, Sealer } from './types.ts';
 
@@ -40,6 +40,7 @@ export interface HostOptions {
   readonly listen?: number;
   readonly listenHost?: string;
   readonly frontDoorPort?: number;
+  readonly closeTimeoutMs?: number;
   readonly readyTimeoutMs?: number;
   readonly startupTimeoutMs?: number;
   readonly allowLoopbackHttp?: boolean;
@@ -227,6 +228,11 @@ export async function startHost(options: HostOptions): Promise<Host> {
     throw new Error('Invalid host readyTimeoutMs.');
   }
 
+  const closeTimeoutMs = options.closeTimeoutMs ?? defaultRouterCloseTimeoutMs;
+  if (!Number.isFinite(closeTimeoutMs) || closeTimeoutMs <= 0 || closeTimeoutMs > longestTimerMs) {
+    throw new Error('Invalid host closeTimeoutMs.');
+  }
+
   const resolvedDataDir = resolve(options.dataDir);
   if (!existsSync(resolvedDataDir)) {
     mkdirSync(resolvedDataDir, { recursive: true, mode: 0o700 });
@@ -258,28 +264,67 @@ export async function startHost(options: HostOptions): Promise<Host> {
     closePromise = (async () => {
       const failures: unknown[] = [];
 
-      const socketCloses = [...routerSockets].map((socket) => {
-        const closed = socket.closed
-          ? Promise.resolve()
-          : new Promise<void>((resolveSocket) => {
-              socket.once('close', () => resolveSocket());
-            });
-        try {
-          socket.destroy();
-        } catch (cause) {
-          failures.push(cause);
-        }
-        return closed;
-      });
+      const closeDeadlineAt = Date.now() + closeTimeoutMs;
+      const remainingCloseMs = (): number => Math.max(0, closeDeadlineAt - Date.now());
+
       if (router !== undefined) {
         try {
-          await closeRouter(router);
+          await closeRouter(router, { timeoutMs: remainingCloseMs() });
         } catch (cause) {
-          failures.push(cause);
+          if (cause instanceof AggregateError) {
+            for (const item of cause.errors as unknown[]) {
+              failures.push(item);
+            }
+          } else {
+            failures.push(cause);
+          }
         }
       }
-      if (socketCloses.length > 0) {
-        await Promise.allSettled(socketCloses);
+
+      if (routerSockets.size > 0) {
+        const socketWaits: Promise<void>[] = [];
+        for (const socket of [...routerSockets]) {
+          if (socket.closed) continue;
+          const closed = new Promise<void>((resolveSocket) => {
+            socket.once('close', () => resolveSocket());
+          });
+          if (!socket.destroyed) {
+            try {
+              socket.destroy();
+              socketWaits.push(closed);
+            } catch (cause) {
+              failures.push(cause);
+            }
+          } else {
+            socketWaits.push(closed);
+          }
+        }
+        if (socketWaits.length > 0) {
+          let fallbackTimedOut = false;
+          let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+          const fallbackDeadline = new Promise<void>((resolveFallback) => {
+            fallbackTimer = setTimeout(() => {
+              fallbackTimer = undefined;
+              fallbackTimedOut = true;
+              resolveFallback();
+            }, remainingCloseMs());
+          });
+          try {
+            await Promise.race([Promise.allSettled(socketWaits), fallbackDeadline]);
+          } finally {
+            if (fallbackTimer !== undefined) {
+              clearTimeout(fallbackTimer);
+            }
+          }
+          if (fallbackTimedOut && routerSockets.size > 0) {
+            const unclosed = routerSockets.size;
+            failures.push(
+              new Error(
+                `Host router socket close timed out with ${unclosed} unclosed connection${unclosed === 1 ? '' : 's'}.`,
+              ),
+            );
+          }
+        }
       }
 
       const runStep = async (step: () => Promise<void> | undefined): Promise<void> => {
@@ -393,13 +438,19 @@ export async function startHost(options: HostOptions): Promise<Host> {
     });
     router.on('connection', (socket) => {
       if (closing) {
-        socket.destroy();
+        try {
+          socket.destroy();
+        } catch {
+          void 0;
+        }
         return;
       }
-      routerSockets.add(socket);
-      socket.on('close', () => {
-        routerSockets.delete(socket);
-      });
+      if (router !== undefined && !isTrackedRouter(router)) {
+        routerSockets.add(socket);
+        socket.on('close', () => {
+          routerSockets.delete(socket);
+        });
+      }
     });
 
     for (const home of activeDirectory.homes()) {
