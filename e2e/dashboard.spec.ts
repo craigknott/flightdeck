@@ -2078,7 +2078,11 @@ test('pair by number: a second pairing whose answer is lost shows no state of th
     const signed = await first.wall.open(caps);
     await signed.until(() => signed.heard.length >= 3);
 
+    const isWallsGetResponse = (res: { url(): string; request(): { method(): string } }) =>
+      new URL(res.url()).pathname === '/api/walls' && res.request().method() === 'GET';
+    const initialPairedList = page.waitForResponse(isWallsGetResponse);
     await page.getByRole('button', { name: 'Refresh' }).click();
+    const olderPairedWallsBody = (await (await initialPairedList).json()) as Record<string, unknown>;
     await expect(row.locator('[data-wall-pairing="paired"]')).toHaveText('Paired');
     await expect(row).toContainText('Connected');
 
@@ -2220,14 +2224,38 @@ test('pair by number: a second pairing whose answer is lost shows no state of th
         markLost();
       });
 
+      const replayStaleRecovery = loss.name === 'connection reset';
       let listReads = 0;
       let markRecovery: () => void = () => undefined;
       const recoveryDone = new Promise<void>((resolve) => {
         markRecovery = resolve;
       });
+      let markEqualRecovery: () => void = () => undefined;
+      const equalRecoveryDone = new Promise<void>((resolve) => {
+        markEqualRecovery = resolve;
+      });
       await page.route(listRoute, async (route) => {
         if (route.request().method() === 'GET') {
           listReads += 1;
+          if (replayStaleRecovery && listReads === 1) {
+            await route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify(olderPairedWallsBody),
+            });
+            markRecovery();
+            return;
+          }
+          if (replayStaleRecovery && listReads === 2) {
+            const pageOrder = (lastConfirmBody as { readonly wallsOrder: unknown }).wallsOrder;
+            await route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({ ...olderPairedWallsBody, wallsOrder: pageOrder }),
+            });
+            markEqualRecovery();
+            return;
+          }
           await route.fulfill({
             status: 503,
             contentType: 'application/json',
@@ -2258,18 +2286,29 @@ test('pair by number: a second pairing whose answer is lost shows no state of th
         waiting: { total: 0, numbered: 0 },
       });
 
-      await expect(page.locator('[data-walls-unsure]')).toBeVisible();
+      const assertUnsureWithoutAffirmativeState = async () => {
+        await expect(page.locator('[data-walls-unsure]')).toBeVisible();
+        await expect(row).toHaveCount(0);
+        await expect(page.locator('[data-wall-pairing]')).toHaveCount(0);
+        await expect(page.locator('.view-wrap')).not.toContainText('Paired');
+        await expect(page.locator('.view-wrap')).not.toContainText('Connected');
+        await expect(nav.locator('.nav-badge')).toHaveCount(0);
+        await expect(page.locator('.nav-badge')).toHaveCount(0);
+        await expect(page.getByText('1 wall waiting to pair.')).toHaveCount(0);
+        await expect(page.getByLabel('Pairing number')).toHaveCount(0);
+      };
+
+      await assertUnsureWithoutAffirmativeState();
       await expect(page.getByRole('alert')).toContainText(loss.expectedError);
       await expect(page.getByText('The list could not be read again.')).toHaveCount(0);
-      await expect(row).toHaveCount(0);
-      await expect(page.locator('[data-wall-pairing]')).toHaveCount(0);
-      await expect(page.locator('.view-wrap')).not.toContainText('Paired');
-      await expect(page.locator('.view-wrap')).not.toContainText('Connected');
-      await expect(nav.locator('.nav-badge')).toHaveCount(0);
-      await expect(page.locator('.nav-badge')).toHaveCount(0);
-      await expect(page.getByText('1 wall waiting to pair.')).toHaveCount(0);
-      await expect(page.getByLabel('Pairing number')).toHaveCount(0);
       expect(listReads, loss.name).toBe(1);
+
+      if (replayStaleRecovery) {
+        await page.getByRole('button', { name: 'Refresh' }).click();
+        await equalRecoveryDone;
+        expect(listReads, loss.name).toBe(2);
+        await assertUnsureWithoutAffirmativeState();
+      }
 
       await page.unroute(listRoute);
       await page.unroute(pairRoute);

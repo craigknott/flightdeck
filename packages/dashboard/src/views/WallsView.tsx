@@ -72,7 +72,7 @@ export interface WallsViewProps {
   readonly unsure: boolean;
   readonly sharedPlace: LocationDraft;
   readonly wallsMark: () => WallsRequestMark;
-  readonly onWallsChanged: (update: WallsUpdate, asked?: number) => void;
+  readonly onWallsChanged: (update: WallsUpdate, asked: WallsRequestMark) => void;
   readonly onOutcomeUnknown: () => void;
   readonly onRefresh: () => void;
   readonly onOpenSharedPlace: () => void;
@@ -215,14 +215,14 @@ export function WallsView({
     if (!checked || !isFreshWallChangeList(asked, checked.wallsOrder)) {
       throw new ApiError(200, unreadableAnswerMessage);
     }
-    onWallsChanged(checked, asked.mark);
+    onWallsChanged(checked, asked);
     return checked;
   };
 
   const takeFailure = (cause: unknown, asked: WallsRequestMark): boolean => {
     const checked = cause instanceof ApiError && cause.walls ? readWallsUpdate(cause.walls) : undefined;
     if (checked && isFreshWallChangeList(asked, checked.wallsOrder)) {
-      onWallsChanged(checked, asked.mark);
+      onWallsChanged(checked, asked);
       return true;
     }
     setConfirmPair(null);
