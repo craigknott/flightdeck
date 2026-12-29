@@ -174,7 +174,9 @@ The variables that only record history, for the properties: `hot` and `reused` (
 - A write that is in the file but whose folder could not be synced ends the pairing without `K` (`SaveKeyLanded`,
   `SaveRecLanded`). The memory of the server then holds what the file holds: the new waiting key, or the new record.
   For the key this does not depend on reading the file again: once the rename was done, the file holds the new entry
-  (`replaceFile` tells `Vault` that the rename was done).
+  (`replaceFile` tells `Vault` that the rename was done). That holds for every write of the key file but one: a key
+  in use that no waiting key came before, which is the key that a server without the switch gives a wall. That write
+  is read again, as it always was, so such a server sends no key that it could not read back.
   The owner types the number again; for a record that is there, that is "pair again", and it writes a new key.
 - A record write that fails is looked at again before the key is taken out (`Access.recordWall`, used by the pairing
   only; every other write of `access.json` reports a failure as before). The key is taken out only when the file was

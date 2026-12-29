@@ -18,8 +18,21 @@ import {
   LocationPicker,
   type LocationDraft,
 } from '../components/LocationPicker.tsx';
-import { isFreshWallChangeList, type WallsRequestMark } from '../revision.ts';
-import type { Coordinates, FirmwareStatus, WaitingWalls, WallInfo, WallsUpdate } from '../types.ts';
+import {
+  canAcceptPairConfirm,
+  isCurrentPairFeedbackStart,
+  isFreshWallChangeList,
+  pairFeedbackStart,
+  type WallsRequestMark,
+} from '../revision.ts';
+import type {
+  Coordinates,
+  FirmwareStatus,
+  WaitingWalls,
+  WallInfo,
+  WallsOrder,
+  WallsUpdate,
+} from '../types.ts';
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -74,11 +87,12 @@ export interface PairConfirmPrompt {
   readonly number: string;
   readonly draftName: string;
   readonly start: number | null;
+  readonly order?: WallsOrder;
 }
 
 export interface PairRequestHandle {
   readonly end: () => void;
-  readonly setConfirm: (prompt: PairConfirmPrompt | null) => void;
+  readonly setConfirm: (prompt: PairConfirmPrompt | null, start?: number | null) => void;
   readonly setError: (message: string, start: number | null) => void;
   readonly setBannerError: (message: string, status: number | undefined, start: number | null) => void;
 }
@@ -208,13 +222,25 @@ export function WallsView({
       setNameDrafts({});
       if (unsure) return;
     }
-    if (!pairByNumber || startChanged) {
+    if (!pairByNumber) {
       setConfirmPair(null);
       setPairError(null);
       setPairNumber('');
       setPairName('');
-    } else if (pairError !== null && pairError.start !== currentWallsStart) {
-      setPairError(null);
+    } else {
+      if (confirmPair !== null && confirmPair.start !== currentWallsStart) {
+        setConfirmPair(null);
+      }
+      if (pairError !== null && pairError.start !== currentWallsStart) {
+        setPairError(null);
+      }
+      const hasCurrentFeedback =
+        (confirmPair !== null && confirmPair.start === currentWallsStart) ||
+        (pairError !== null && pairError.start === currentWallsStart);
+      if (startChanged && !hasCurrentFeedback) {
+        setPairNumber('');
+        setPairName('');
+      }
     }
     setLocationId((prev) =>
       prev !== null && walls.some((wall) => wall.id === prev && wall.approved) ? prev : null,
@@ -232,7 +258,7 @@ export function WallsView({
       }
       return changed ? next : prev;
     });
-  }, [unsure, currentUnsureMark, pairByNumber, currentWallsStart, walls]);
+  }, [unsure, currentUnsureMark, pairByNumber, currentWallsStart, walls, confirmPair, pairError]);
 
   useEffect(() => {
     if (confirmPair === null) return;
@@ -287,11 +313,11 @@ export function WallsView({
     return checked;
   };
 
-  const takeFailure = (cause: unknown, asked: WallsRequestMark): boolean => {
+  const takeFailure = (cause: unknown, asked: WallsRequestMark): WallsUpdate | undefined => {
     const checked = cause instanceof ApiError && cause.walls ? readWallsUpdate(cause.walls) : undefined;
     if (checked && isFreshWallChangeList(asked, checked.wallsOrder)) {
       onWallsChanged(checked, asked);
-      return true;
+      return checked;
     }
     setConfirmPair(null);
     setPairError(null);
@@ -300,7 +326,7 @@ export function WallsView({
     setLocationId(null);
     setNameDrafts({});
     onOutcomeUnknown();
-    return false;
+    return undefined;
   };
 
   const reportFailure = (cause: unknown, fallback: string, asked: WallsRequestMark) => {
@@ -312,55 +338,66 @@ export function WallsView({
   const submitPair = async (number: string, name: string, again: boolean) => {
     const pairHandle = busy.beginPair(again);
     const asked = wallsMark();
+    const issuedStart = asked.order?.start ?? currentWallsStart;
     try {
       const res = await pairWall(number, name, again);
       if (!isConsistentPairWallAnswer({ again }, res)) {
         throw new ApiError(200, unreadableAnswerMessage);
       }
-      applyChangeList(res, asked);
+      const checked = applyChangeList(res, asked);
+      const feedbackStart = pairFeedbackStart(checked.wallsOrder, asked.order, issuedStart);
       const current = wallsMark();
-      const sameStartAsIssued =
-        asked.order === null || (current.order !== null && current.order.start === asked.order.start);
+      const sameStartAsFeedback = isCurrentPairFeedbackStart(feedbackStart, current.order);
       if (res.state === 'confirm') {
         const stillKnown = !(current.unsure ?? unsure);
         const stillPairsByNumber = current.pairByNumber ?? pairByNumber;
+        const currentWaitingNumbered = current.waiting?.numbered ?? res.waiting.numbered;
+        const currentHasWall = current.wallIds
+          ? current.wallIds.has(res.id)
+          : res.walls.some((wall) => wall.id === res.id);
         if (
           stillKnown &&
           current.mark === asked.mark &&
           stillPairsByNumber &&
-          sameStartAsIssued &&
-          res.waiting.numbered > 0
+          sameStartAsFeedback &&
+          res.waiting.numbered > 0 &&
+          canAcceptPairConfirm({
+            wallId: res.id,
+            answerOrder: checked.wallsOrder,
+            currentOrder: current.order,
+            currentWaitingNumbered,
+            currentHasWall,
+            lastZeroNumberedOrder: current.lastZeroNumberedOrder ?? null,
+            lastWallLeftOrder: current.lastWallLeftOrders?.get(res.id),
+          })
         ) {
           pairHandle.setConfirm({
             id: res.id,
             number,
             draftName: name,
-            start: current.order?.start ?? res.wallsOrder.start,
+            start: feedbackStart,
+            order: checked.wallsOrder,
           });
-        } else {
-          pairHandle.setConfirm(null);
+        } else if (sameStartAsFeedback) {
+          pairHandle.setConfirm(null, feedbackStart);
         }
         return;
       }
-      pairHandle.setConfirm(null);
-      if (sameStartAsIssued) {
+      if (sameStartAsFeedback) {
+        pairHandle.setConfirm(null, feedbackStart);
         setPairNumber('');
         setPairName('');
       }
     } catch (cause) {
-      pairHandle.setConfirm(null);
-      const acceptedFailureList = takeFailure(cause, asked);
+      const acceptedFailure = takeFailure(cause, asked);
+      const feedbackStart = pairFeedbackStart(acceptedFailure?.wallsOrder, asked.order, issuedStart);
       const current = wallsMark();
       const stillKnown = !(current.unsure ?? unsure);
       const stillPairsByNumber = current.pairByNumber ?? pairByNumber;
-      const issuedStart =
-        asked.order?.start ?? (cause instanceof ApiError ? cause.walls?.wallsOrder.start : undefined) ?? null;
-      const replacedByNewerStart =
-        issuedStart !== null && current.order !== null && current.order.start !== issuedStart;
-      if (!replacedByNewerStart) {
-        const feedbackStart = current.order?.start ?? issuedStart ?? currentWallsStart;
+      if (isCurrentPairFeedbackStart(feedbackStart, current.order)) {
+        pairHandle.setConfirm(null, feedbackStart);
         if (
-          acceptedFailureList &&
+          acceptedFailure !== undefined &&
           stillKnown &&
           current.mark === asked.mark &&
           stillPairsByNumber &&

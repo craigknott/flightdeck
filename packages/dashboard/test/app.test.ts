@@ -18,7 +18,13 @@ import {
   type WallMutationResponse,
   type WallsResponse,
 } from '../src/api.ts';
-import { isFreshWallChangeList, takeWallsList } from '../src/revision.ts';
+import {
+  canAcceptPairConfirm,
+  isCurrentPairFeedbackStart,
+  isFreshWallChangeList,
+  pairFeedbackStart,
+  takeWallsList,
+} from '../src/revision.ts';
 import type {
   AuthStatus,
   Coordinates,
@@ -695,6 +701,85 @@ describe('takeWallsList', () => {
     expect(isFreshWallChangeList({ mark: 0, order: { start: 200, n: 2 } }, { start: 100, n: 99 })).toBe(
       false,
     );
+  });
+
+  it('scopes pairing feedback to the validated answer start with the issue-time start as fallback', () => {
+    expect(pairFeedbackStart({ start: 200, n: 1 }, { start: 100, n: 3 }, 100)).toBe(200);
+    expect(pairFeedbackStart(undefined, { start: 100, n: 3 }, 99)).toBe(100);
+    expect(pairFeedbackStart(null, null, 99)).toBe(99);
+    expect(pairFeedbackStart(undefined, null, null)).toBeNull();
+    expect(isCurrentPairFeedbackStart(200, { start: 200, n: 1 })).toBe(true);
+    expect(isCurrentPairFeedbackStart(100, { start: 200, n: 1 })).toBe(false);
+    expect(isCurrentPairFeedbackStart(200, null)).toBe(true);
+    expect(isCurrentPairFeedbackStart(null, { start: 200, n: 1 })).toBe(true);
+  });
+
+  it('takes a confirmation that the server gave after the list without a numbered wall, though that list came late', () => {
+    expect(
+      canAcceptPairConfirm({
+        wallId: 'ab12cd',
+        answerOrder: { start: 100, n: 12 },
+        currentOrder: { start: 100, n: 12 },
+        currentWaitingNumbered: 1,
+        currentHasWall: true,
+        lastZeroNumberedOrder: { start: 100, n: 10 },
+        lastWallLeftOrder: { start: 100, n: 10 },
+      }),
+    ).toBe(true);
+  });
+
+  it('refuses confirmations whose request is older than the latest zero-numbered order or whose wall left the newest list', () => {
+    expect(
+      canAcceptPairConfirm({
+        wallId: 'ab12cd',
+        answerOrder: { start: 100, n: 3 },
+        currentOrder: { start: 100, n: 5 },
+        currentWaitingNumbered: 1,
+        currentHasWall: true,
+        lastZeroNumberedOrder: { start: 100, n: 4 },
+      }),
+    ).toBe(false);
+    expect(
+      canAcceptPairConfirm({
+        wallId: 'ab12cd',
+        answerOrder: { start: 100, n: 3 },
+        currentOrder: { start: 100, n: 3 },
+        currentWaitingNumbered: 1,
+        currentHasWall: true,
+        lastZeroNumberedOrder: { start: 100, n: 2 },
+      }),
+    ).toBe(true);
+    expect(
+      canAcceptPairConfirm({
+        wallId: 'ab12cd',
+        answerOrder: { start: 200, n: 1 },
+        currentOrder: { start: 200, n: 1 },
+        currentWaitingNumbered: 1,
+        currentHasWall: true,
+        lastZeroNumberedOrder: { start: 100, n: 3 },
+      }),
+    ).toBe(true);
+    expect(
+      canAcceptPairConfirm({
+        wallId: 'ab12cd',
+        answerOrder: { start: 100, n: 3 },
+        currentOrder: { start: 100, n: 4 },
+        currentWaitingNumbered: 1,
+        currentHasWall: false,
+        lastZeroNumberedOrder: null,
+      }),
+    ).toBe(false);
+    expect(
+      canAcceptPairConfirm({
+        wallId: 'ab12cd',
+        answerOrder: { start: 100, n: 3 },
+        currentOrder: { start: 100, n: 5 },
+        currentWaitingNumbered: 1,
+        currentHasWall: true,
+        lastZeroNumberedOrder: null,
+        lastWallLeftOrder: { start: 100, n: 4 },
+      }),
+    ).toBe(false);
   });
 });
 
@@ -6364,5 +6449,411 @@ describe('App session isolation and full-load failure guards', () => {
     });
     await flushAll();
     expect(findAlerts(page).map((el) => el.textContent)).toEqual([]);
+  });
+
+  it('keeps 404, confirm, 503, and 409 feedback and form drafts when POST /api/walls/pair answers with a new server start before any GET or live message', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const page = container;
+    state.realWallsView = true;
+
+    const firmware: FirmwareStatus = { available: null, error: null };
+    const paired = makeWall('ab12cd', 'Office Wall');
+    const oneWaiting = { total: 1, numbered: 1 };
+    let seq = 0;
+
+    const setInput = (el: FakeElement, next: string) => {
+      Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    };
+    const pairForm = () =>
+      findElements(
+        page,
+        (el) => el.tagName === 'FORM' && (el.getAttribute('class') ?? '').includes('pair-form'),
+      )[0]!;
+    const pairInputs = () => findElements(pairForm(), (el) => el.tagName === 'INPUT');
+
+    state.getState.mockImplementationOnce(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [paired],
+      pairByNumber: true,
+      waiting: noWaiting,
+      wallsOrder: { start: 8100, n: ++seq },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [paired],
+      firmware,
+      pairByNumber: true,
+      waiting: noWaiting,
+      wallsOrder: { start: 8100, n: ++seq },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-restart-before-post',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+
+    state.pairWall.mockImplementationOnce(() =>
+      Promise.reject(
+        new apiErrorCtor(
+          404,
+          'No waiting wall shows that number. Check the panel and try again.',
+          [],
+          undefined,
+          {
+            walls: [paired],
+            pairByNumber: true,
+            waiting: oneWaiting,
+            wallsOrder: { start: 8200, n: 1 },
+          },
+        ),
+      ),
+    );
+    setInput(pairInputs()[0]!, '000000');
+    setInput(pairInputs()[1]!, 'Wrong Number Wall');
+    await flushAll();
+    pairForm().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushAll();
+
+    expect(findAlerts(page).map((el) => el.textContent)).toEqual([
+      'No waiting wall shows that number. Check the panel and try again.',
+    ]);
+    expect(pairInputs()[0]?.value).toBe('000000');
+    expect(pairInputs()[1]?.value).toBe('Wrong Number Wall');
+
+    state.pairWall.mockResolvedValueOnce({
+      ok: false,
+      state: 'confirm',
+      id: 'ab12cd',
+      name: 'Office Wall',
+      walls: [paired],
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 8300, n: 1 },
+    });
+    setInput(pairInputs()[0]!, '483291');
+    setInput(pairInputs()[1]!, 'Office Wall');
+    await flushAll();
+    pairForm().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushAll();
+
+    expect(findAlerts(page)).toHaveLength(0);
+    expect(page.textContent).toContain('Office Wall already has an entry. Pair it again?');
+    expect(pairInputs()[0]?.value).toBe('483291');
+    expect(pairInputs()[1]?.value).toBe('Office Wall');
+
+    state.pairWall.mockImplementationOnce(() =>
+      Promise.reject(
+        new apiErrorCtor(
+          503,
+          'The pairing could not be saved. The number on the wall is still good—try again.',
+          [],
+          undefined,
+          {
+            walls: [paired],
+            pairByNumber: true,
+            waiting: oneWaiting,
+            wallsOrder: { start: 8400, n: 1 },
+          },
+        ),
+      ),
+    );
+    setInput(pairInputs()[0]!, '592814');
+    setInput(pairInputs()[1]!, 'Hall Wall');
+    await flushAll();
+    pairForm().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushAll();
+
+    expect(page.textContent).not.toContain('already has an entry. Pair it again?');
+    expect(findAlerts(page).map((el) => el.textContent)).toEqual([
+      'The pairing could not be saved. The number on the wall is still good—try again.',
+    ]);
+    expect(pairInputs()[0]?.value).toBe('592814');
+    expect(pairInputs()[1]?.value).toBe('Hall Wall');
+
+    state.pairWall.mockImplementationOnce(() =>
+      Promise.reject(
+        new apiErrorCtor(409, 'This server does not pair walls by number.', [], undefined, {
+          walls: [paired],
+          pairByNumber: false,
+          waiting: noWaiting,
+          wallsOrder: { start: 8500, n: 1 },
+        }),
+      ),
+    );
+    setInput(pairInputs()[0]!, '123456');
+    setInput(pairInputs()[1]!, 'Porch Wall');
+    await flushAll();
+    pairForm().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushAll();
+
+    expect(page.textContent).not.toContain('Pair a wall');
+    expect(findAlerts(page)).toHaveLength(1);
+    expect(findAlerts(page)[0]?.textContent).toContain('This server does not pair walls by number.');
+  });
+
+  it('shows the pairing question when a list without a numbered wall arrives late, after the request and before its answer', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const page = container;
+    state.realWallsView = true;
+
+    const firmware: FirmwareStatus = { available: null, error: null };
+    const office = makeWall('ab12cd', 'Office Wall');
+    const oneWaiting = { total: 1, numbered: 1 };
+    let seq = 0;
+
+    const setInput = (el: FakeElement, next: string) => {
+      Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    };
+    const pairForm = () =>
+      findElements(
+        page,
+        (el) => el.tagName === 'FORM' && (el.getAttribute('class') ?? '').includes('pair-form'),
+      )[0]!;
+    const pairInputs = () => findElements(pairForm(), (el) => el.tagName === 'INPUT');
+
+    state.getState.mockImplementationOnce(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [office],
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 9200, n: ++seq },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [office],
+      firmware,
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 9200, n: ++seq },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-late-zero-list',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+
+    let resolveHeldConfirm!: (res: PairWallResponse) => void;
+    state.pairWall.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveHeldConfirm = resolve;
+        }),
+    );
+    setInput(pairInputs()[0]!, '483291');
+    setInput(pairInputs()[1]!, 'Office Wall');
+    await flushAll();
+    pairForm().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushAll();
+    expect(findButtonByText(page, 'Pairing…').disabled).toBe(true);
+
+    const socket = state.sockets.at(-1)!;
+    socket.handlers.onWalls?.([office], {
+      wallsOrder: { start: 9200, n: ++seq },
+      pairByNumber: true,
+      waiting: noWaiting,
+    });
+    await flushAll();
+
+    resolveHeldConfirm({
+      ok: false,
+      state: 'confirm',
+      id: 'ab12cd',
+      name: 'Office Wall',
+      walls: [office],
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 9200, n: ++seq },
+    });
+    await flushAll();
+
+    expect(page.textContent).toContain('already has an entry. Pair it again?');
+    expect(
+      findElements(page, (el) => el.tagName === 'BUTTON' && el.textContent === 'Pair again'),
+    ).toHaveLength(1);
+  });
+
+  it('refuses a held pairing confirmation after numbered waiting walls go 1 to 0 to 1 or after the named wall leaves the list', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const page = container;
+    state.realWallsView = true;
+
+    const firmware: FirmwareStatus = { available: null, error: null };
+    const office = makeWall('ab12cd', 'Office Wall');
+    const oneWaiting = { total: 1, numbered: 1 };
+    let seq = 0;
+
+    const setInput = (el: FakeElement, next: string) => {
+      Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    };
+    const pairForm = () =>
+      findElements(
+        page,
+        (el) => el.tagName === 'FORM' && (el.getAttribute('class') ?? '').includes('pair-form'),
+      )[0]!;
+    const pairInputs = () => findElements(pairForm(), (el) => el.tagName === 'INPUT');
+
+    state.getState.mockImplementationOnce(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [office],
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 9100, n: ++seq },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [office],
+      firmware,
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 9100, n: ++seq },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-held-confirm-zero',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+
+    let resolveHeldConfirm1!: (res: PairWallResponse) => void;
+    state.pairWall.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveHeldConfirm1 = resolve;
+        }),
+    );
+    const heldOrder1 = { start: 9100, n: ++seq };
+    setInput(pairInputs()[0]!, '483291');
+    setInput(pairInputs()[1]!, 'Office Wall');
+    await flushAll();
+    pairForm().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushAll();
+    expect(findButtonByText(page, 'Pairing…').disabled).toBe(true);
+
+    const socket = state.sockets.at(-1)!;
+    socket.handlers.onWalls?.([office], {
+      wallsOrder: { start: 9100, n: ++seq },
+      pairByNumber: true,
+      waiting: noWaiting,
+    });
+    await flushAll();
+
+    socket.handlers.onWalls?.([office], {
+      wallsOrder: { start: 9100, n: ++seq },
+      pairByNumber: true,
+      waiting: oneWaiting,
+    });
+    await flushAll();
+
+    resolveHeldConfirm1({
+      ok: false,
+      state: 'confirm',
+      id: 'ab12cd',
+      name: 'Office Wall',
+      walls: [office],
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: heldOrder1,
+    });
+    await flushAll();
+
+    expect(findButtonByText(page, 'Pair wall').disabled).toBe(false);
+    expect(page.textContent).not.toContain('already has an entry. Pair it again?');
+    expect(
+      findElements(page, (el) => el.tagName === 'BUTTON' && el.textContent === 'Pair again'),
+    ).toHaveLength(0);
+
+    const twoWaiting = { total: 2, numbered: 2 };
+    socket.handlers.onWalls?.([office], {
+      wallsOrder: { start: 9100, n: ++seq },
+      pairByNumber: true,
+      waiting: twoWaiting,
+    });
+    await flushAll();
+
+    let resolveHeldConfirm2!: (res: PairWallResponse) => void;
+    state.pairWall.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveHeldConfirm2 = resolve;
+        }),
+    );
+    const heldOrder2 = { start: 9100, n: ++seq };
+    setInput(pairInputs()[0]!, '592814');
+    setInput(pairInputs()[1]!, 'Office Wall');
+    await flushAll();
+    pairForm().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushAll();
+
+    findButtonByText(page, 'Live').click();
+    await flushAll();
+
+    socket.handlers.onWalls?.([], {
+      wallsOrder: { start: 9100, n: ++seq },
+      pairByNumber: true,
+      waiting: oneWaiting,
+    });
+    await flushAll();
+
+    socket.handlers.onWalls?.([office], {
+      wallsOrder: { start: 9100, n: ++seq },
+      pairByNumber: true,
+      waiting: oneWaiting,
+    });
+    await flushAll();
+
+    resolveHeldConfirm2({
+      ok: false,
+      state: 'confirm',
+      id: 'ab12cd',
+      name: 'Office Wall',
+      walls: [office],
+      pairByNumber: true,
+      waiting: twoWaiting,
+      wallsOrder: heldOrder2,
+    });
+    await flushAll();
+
+    expect(state.wallsProps?.busy.confirmPair).toBeNull();
+
+    state.getWalls.mockImplementationOnce(async () => ({
+      walls: [office],
+      firmware,
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 9100, n: ++seq },
+    }));
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+
+    expect(page.textContent).not.toContain('already has an entry. Pair it again?');
+    expect(
+      findElements(page, (el) => el.tagName === 'BUTTON' && el.textContent === 'Pair again'),
+    ).toHaveLength(0);
   });
 });
