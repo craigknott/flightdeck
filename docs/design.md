@@ -319,16 +319,17 @@ the internet only with `--pair-by-number`.
 
 ### One home behind a TLS front end
 
-Start Flightdeck in its container with `FLIGHTDECK_PAIR_BY_NUMBER=1` and `FLIGHTDECK_ALLOW_HOSTS=k7m2q9xw4d.example.com`
-(or `--pair-by-number` and `--allow-host k7m2q9xw4d.example.com`; without `--allow-host` or `FLIGHTDECK_ALLOW_HOSTS` it
-does not start). Put a front end that ends TLS and passes the bytes on unchanged (TCP, not an HTTP proxy) in front of
+Start Flightdeck in its container with `FLIGHTDECK_PAIR_BY_NUMBER=1` and `FLIGHTDECK_ALLOW_HOSTS=k7m2q9xw4d.example.com`.
+In a container use these two variables, not the flags: the health check of the image reads them, and it cannot see the
+flags of the server. Outside Docker, `--pair-by-number` and `--allow-host k7m2q9xw4d.example.com` do the same. Without a
+name the server does not start. Put a front end that ends TLS and passes the bytes on unchanged (TCP, not an HTTP proxy) in front of
 the wall port: it ends TLS for that name, reaches the wall port from a private address, passes each wall connection
 without buffering, chunking, or changing `Host`, passes the `101` of `Upgrade: flightdeck-wall`, and adds no proxy or
 CORS header. The wall server refuses those headers, and in this mode the wall server answers only to the names you
 configured; an address is not a name.
 
-With `--pair-by-number`, nothing is trusted by address. An unsigned connection gets only the time, a dim light, and one
-waiting page; it never gets a page of the show, a card, a theme, or firmware, and its reports and button presses are
+With `--pair-by-number`, nothing is trusted by address. An unsigned connection gets only the time, a dim light, its
+clock style with the word that it waits to be paired, and one waiting page; it never gets a page of the show, a card, a theme, or firmware, and its reports and button presses are
 dropped. Up to eight unsigned connections wait side by side without replacing one another (the ninth gets `503` and the
 wall retries by itself). Each connection that can take a key gets its own 6-digit number (at most 600 in ten minutes; a
 wall on trial firmware waits until its trial settles and then reconnects for a number). You type the number from the

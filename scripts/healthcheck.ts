@@ -30,9 +30,10 @@ function configuredHost(env: NodeJS.ProcessEnv): string | undefined {
   return undefined;
 }
 
-const rawPort = process.env['FLIGHTDECK_WALL_PORT'] ?? '8770';
-const port = Number(rawPort);
-if (!portPattern.test(rawPort) || !Number.isInteger(port) || port < 1 || port > 65535) {
+process.exitCode = 1;
+
+const port = Number(process.env['FLIGHTDECK_WALL_PORT'] ?? '8770');
+if (!Number.isInteger(port) || port < 1 || port > 65535) {
   process.exit(1);
 }
 
@@ -52,8 +53,11 @@ const request = get(
     response.on('data', (chunk: string) => {
       body += chunk;
     });
+    response.on('error', () => {
+      process.exit(1);
+    });
     response.on('end', () => {
-      process.exit(response.statusCode === 200 && body === 'ok' ? 0 : 1);
+      process.exit(response.complete && response.statusCode === 200 && body === 'ok' ? 0 : 1);
     });
   },
 );
