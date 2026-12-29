@@ -1554,6 +1554,12 @@ describe('App session isolation and full-load failure guards', () => {
       id: 'ab12cd',
       walls: [{ ...makeWall('ab12cd', 'Office Wall'), connected: false, secured: false, pairing: 'waiting' }],
     });
+    state.pairWall.mockResolvedValueOnce({
+      ok: true,
+      state: 'sent',
+      id: 'ab12cd',
+      walls: [{ ...makeWall('ab12cd', 'Office Wall'), connected: false, secured: false, pairing: 'waiting' }],
+    });
 
     root.render(createElement(appComponent));
     await flushAll();
@@ -1565,7 +1571,7 @@ describe('App session isolation and full-load failure guards', () => {
     const numberInput = inputs[0];
     const nameInput = inputs[1];
     if (!numberInput || !nameInput) throw new Error('Expected pairing inputs');
-    expect(numberInput.getAttribute('maxlength') ?? numberInput.getAttribute('maxLength')).toBe('256');
+    expect(numberInput.getAttribute('maxlength') ?? numberInput.getAttribute('maxLength')).toBe('257');
 
     const setInput = (el: FakeElement, next: string) => {
       Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
@@ -1588,6 +1594,15 @@ describe('App session isolation and full-load failure guards', () => {
     form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     await flushAll();
     expect(state.pairWall).toHaveBeenCalledWith(padded, 'Office Wall', false);
+
+    const maxPadded = `${' '.repeat(249)}483 291`;
+    expect(maxPadded).toHaveLength(256);
+    setInput(nameInput, 'Office Wall');
+    setInput(numberInput, maxPadded);
+    await flushAll();
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushAll();
+    expect(state.pairWall).toHaveBeenLastCalledWith(maxPadded, 'Office Wall', false);
   });
 
   it('refreshes walls once after a mutation answer is dropped by an intervening refresh', async () => {

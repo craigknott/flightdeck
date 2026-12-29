@@ -1497,3 +1497,67 @@ test('pair by number: clears waiting wall count after pairing without live socke
     await server.close();
   }
 });
+
+test('pair by number: refuses a 257-character pasted input instead of truncating it to a valid number', async ({
+  page,
+}, testInfo) => {
+  const wallHost = 'k7m2q9xw4d.example.com';
+  const wallId = 'ab12cd';
+  const caps = 'state,btn,hmac';
+  const server = await startFlightdeck(['--pair-by-number', '--allow-host', wallHost]);
+  const walls: SimWall[] = [];
+  const pageErrors: string[] = [];
+  let pairRequests = 0;
+
+  page.on('pageerror', (error) => {
+    pageErrors.push(error.message);
+  });
+  page.on('request', (req) => {
+    if (req.url().endsWith('/api/walls/pair')) pairRequests += 1;
+  });
+
+  try {
+    const wall = new SimWall(server.wallPort, wallId, '0.6.0');
+    wall.host = wallHost;
+    walls.push(wall);
+    const waitingFeed = await wall.open(caps);
+    await waitingFeed.until(() => waitingFeed.of('F').length >= 1);
+    const number = readWaitingNumber(pictureFromFrames(waitingFeed.of('F')));
+    if (!number) throw new Error('Could not read the pairing number from the waiting picture.');
+
+    const baseUrl = `http://127.0.0.1:${server.apiPort}`;
+    const isMobile = testInfo.project.name === 'mobile';
+    const nav = page.locator(
+      isMobile ? 'nav[aria-label="Mobile navigation"]' : 'aside[aria-label="Main navigation"]',
+    );
+
+    await page.goto(baseUrl);
+    await page.getByLabel('Setup code').fill(server.setupCode);
+    await page.getByLabel('New password').fill('flightdeck-test-pass-123');
+    await page.getByLabel('Confirm password').fill('flightdeck-test-pass-123');
+    await page.getByRole('button', { name: 'Finish setup' }).click();
+    await expect(page.getByRole('heading', { name: 'Live console' })).toBeVisible();
+
+    await nav.getByRole('button', { name: 'Walls' }).click();
+    await expect(page.getByRole('heading', { name: 'Walls', exact: true })).toBeVisible();
+    await expect(page.getByText('1 wall waiting to pair.')).toBeVisible();
+
+    const tooLong = `${' '.repeat(250)}${number}7`;
+    expect(tooLong).toHaveLength(257);
+
+    const numberField = page.getByLabel('Pairing number');
+    await numberField.focus();
+    await page.keyboard.insertText(tooLong);
+    await page.getByLabel('Wall name').fill('Office Wall');
+    await page.getByRole('button', { name: 'Pair wall' }).click();
+
+    await expect(page.getByRole('alert')).toHaveText('Enter the six-digit number shown on the wall.');
+    expect(pairRequests).toBe(0);
+    expect(waitingFeed.of('K')).toEqual([]);
+    await expect(page.locator(`[data-wall-id="${wallId}"]`)).toHaveCount(0);
+    expect(pageErrors).toEqual([]);
+  } finally {
+    for (const wall of walls) wall.drop();
+    await server.close();
+  }
+});
