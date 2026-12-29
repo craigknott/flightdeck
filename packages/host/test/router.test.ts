@@ -3244,45 +3244,45 @@ describe('host TCP router', () => {
     );
     expect(await getServerConnectionCount(routerServer)).toBe(0);
 
-    const { server: restartedRouter, port: restartedPort } = await startTestRouter(routerOptions);
+    const reopenedPort = await listenServer(routerServer);
     await expectSameAnswerAndClose(
-      restartedPort,
-      restartedRouter,
+      reopenedPort,
+      routerServer,
       'GET / HTTP/1.0\r\nHost: app.example.com\r\n\r\n',
       expectedDoorOk,
     );
     await expectSameAnswerAndClose(
-      restartedPort,
-      restartedRouter,
+      reopenedPort,
+      routerServer,
       'GET / HTTP/1.0\r\nHost: homea.example.com\r\n\r\n',
       expectedHomeOk,
     );
     await expectSameAnswerAndClose(
-      restartedPort,
-      restartedRouter,
+      reopenedPort,
+      routerServer,
       'GET / HTTP/1.0\r\nHost: homeb.example.com\r\n\r\n',
       expectedHomeBOk,
     );
     await expectSameAnswerAndClose(
-      restartedPort,
-      restartedRouter,
+      reopenedPort,
+      routerServer,
       'GET / HTTP/1.0\r\nHost: stopped.example.com\r\n\r\n',
       expected503,
     );
     await expectSameAnswerAndClose(
-      restartedPort,
-      restartedRouter,
+      reopenedPort,
+      routerServer,
       'GET / HTTP/1.0\r\nHost: starting.example.com\r\n\r\n',
       expected503,
     );
     await expectSameAnswerAndClose(
-      restartedPort,
-      restartedRouter,
+      reopenedPort,
+      routerServer,
       'GET / HTTP/1.0\r\nHost: deadport.example.com\r\n\r\n',
       expected503,
     );
-    await expectUndecidedShareFree(restartedPort, restartedRouter);
-    await closeNetServer(restartedRouter);
+    await expectUndecidedShareFree(reopenedPort, routerServer);
+    await closeNetServer(routerServer);
   });
 
   it('validates maxUndecided, maxFrontDoor, maxPerHome, and their sum against maxConnections', () => {
