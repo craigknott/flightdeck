@@ -301,9 +301,17 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
     const abortPromise = new Promise<undefined>((resolve) => {
       resolveAborted = resolve;
     });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const clearRequestTimer = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
     const onExternalAbort = () => {
       if (aborted) return;
       aborted = true;
+      clearRequestTimer();
       controller.abort();
       resolveAborted(undefined);
     };
@@ -311,15 +319,33 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
     if (signal && signal !== clientSignal) {
       signal.addEventListener('abort', onExternalAbort, { once: true });
     }
-    let timer: ReturnType<typeof setTimeout> | undefined;
     const timeoutPromise = new Promise<undefined>((resolve) => {
       timer = setTimeout(() => {
+        timer = undefined;
         timedOut = true;
         controller.abort();
         resolve(undefined);
       }, timeoutMs);
       timer.unref?.();
     });
+
+    const cancelStream = async (target: { cancel(): Promise<unknown> } | null | undefined): Promise<void> => {
+      if (!target) return;
+      let cancelPromise: Promise<unknown>;
+      try {
+        cancelPromise = target.cancel();
+      } catch {
+        return;
+      }
+      const safeCancel = Promise.resolve(cancelPromise).then(
+        () => undefined,
+        () => undefined,
+      );
+      if (aborted || timedOut || isAborted(signal)) {
+        return;
+      }
+      await Promise.race([safeCancel, timeoutPromise, abortPromise]);
+    };
 
     try {
       const responsePromise = fetchImpl(url, {
@@ -330,17 +356,20 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
 
       const response = await Promise.race([responsePromise, timeoutPromise, abortPromise]);
       if (!response || timedOut || aborted || isAborted(signal)) {
+        if (response?.body) {
+          void cancelStream(response.body);
+        }
         return undefined;
       }
       if (response.status !== 200) {
-        await response.body?.cancel().catch(() => undefined);
+        await cancelStream(response.body);
         return undefined;
       }
       const rawLength = response.headers.get('content-length');
       if (rawLength !== null) {
         const declared = Number(rawLength);
         if (!Number.isFinite(declared) || declared < 0 || declared > maxResponseBytes) {
-          await response.body?.cancel().catch(() => undefined);
+          await cancelStream(response.body);
           return undefined;
         }
       }
@@ -353,7 +382,7 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
       while (true) {
         const next = await Promise.race([reader.read().catch(() => undefined), timeoutPromise, abortPromise]);
         if (!next || timedOut || aborted || isAborted(signal)) {
-          await reader.cancel().catch(() => undefined);
+          await cancelStream(reader);
           return undefined;
         }
         if (next.done) {
@@ -361,7 +390,7 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
         }
         total += next.value.byteLength;
         if (total > maxResponseBytes) {
-          await reader.cancel().catch(() => undefined);
+          await cancelStream(reader);
           return undefined;
         }
         chunks.push(next.value);
@@ -369,9 +398,7 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
       const text = Buffer.concat(chunks).toString('utf8');
       return parseJsonText(text);
     } finally {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-      }
+      clearRequestTimer();
       clientSignal?.removeEventListener('abort', onExternalAbort);
       if (signal && signal !== clientSignal) {
         signal.removeEventListener('abort', onExternalAbort);

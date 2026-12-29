@@ -1,7 +1,9 @@
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { createFrontDoor } from '../src/front-door.ts';
 import { createOidcClient, isAllowedOidcUrl, OidcError, pkceChallenge } from '../src/oidc.ts';
 import { startStandInIdp } from './support/idp.ts';
+import { MemoryDirectory } from './support/memory-directory.ts';
 
 describe('oidc client', () => {
   it('enforces https endpoints by default and permits http://127.0.0.1 only when allowLoopbackHttp is enabled', async () => {
@@ -871,6 +873,123 @@ describe('oidc client', () => {
       expect(idp.counts.jwks).toBe(3);
     } finally {
       await idp.close();
+    }
+  });
+
+  it('detaches held response stream cancel promises, swallows late cancel rejections, and clears request timers at once when stopped', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const cases = ['reading', 'non-200', 'oversize-header', 'oversize-chunks'] as const;
+
+    for (const kind of cases) {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        let markEntered!: () => void;
+        const entered = new Promise<void>((resolve) => {
+          markEntered = resolve;
+        });
+        let rejectHeldCancel!: (reason: Error) => void;
+        const heldCancel = new Promise<void>((_resolve, reject) => {
+          rejectHeldCancel = reject;
+        });
+        let cancelCalls = 0;
+        let cancelSettled = false;
+        void heldCancel.then(
+          () => {
+            cancelSettled = true;
+          },
+          () => {
+            cancelSettled = true;
+          },
+        );
+
+        const customFetch: typeof fetch = () => {
+          const stream = new ReadableStream<Uint8Array>(
+            {
+              start(controller) {
+                if (kind === 'reading') {
+                  controller.enqueue(new Uint8Array([0x7b]));
+                }
+              },
+              pull(controller) {
+                if (kind === 'oversize-chunks') {
+                  controller.enqueue(new Uint8Array(1_048_577));
+                  return;
+                }
+                if (kind === 'reading') {
+                  markEntered();
+                }
+                return new Promise<void>(() => undefined);
+              },
+              cancel() {
+                cancelCalls += 1;
+                if (kind !== 'reading') {
+                  markEntered();
+                }
+                return heldCancel;
+              },
+            },
+            new CountQueuingStrategy({ highWaterMark: 1 }),
+          );
+
+          if (kind === 'non-200') {
+            return Promise.resolve(new Response(stream, { status: 503 }));
+          }
+          if (kind === 'oversize-header') {
+            return Promise.resolve(
+              new Response(stream, {
+                status: 200,
+                headers: { 'content-length': '2000000' },
+              }),
+            );
+          }
+          return Promise.resolve(new Response(stream, { status: 200 }));
+        };
+
+        const door = createFrontDoor({
+          origin: 'https://app.example.test',
+          domain: 'example.test',
+          issuer: 'https://accounts.example.test',
+          clientId: 'client-1',
+          clientSecret: 'secret-1',
+          directory: new MemoryDirectory(),
+          seal: () => 'ticket',
+          fetch: customFetch,
+        });
+
+        const signInPromise = door.handle(new Request('https://app.example.test/sign-in'));
+        await entered;
+        expect(vi.getTimerCount(), kind).toBe(1);
+
+        let stopSettled = false;
+        const stopPromise = door.stop().then(() => {
+          stopSettled = true;
+        });
+
+        await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+
+        expect(stopSettled, kind).toBe(true);
+        await stopPromise;
+        const response = await signInPromise;
+        expect(response.status, kind).toBe(503);
+        expect(cancelCalls, kind).toBe(1);
+        expect(cancelSettled, kind).toBe(false);
+        expect(vi.getTimerCount(), kind).toBe(0);
+
+        rejectHeldCancel(new Error(`cancel-failed-${kind}`));
+        await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+        expect(cancelSettled, kind).toBe(true);
+        expect(unhandled, kind).toEqual([]);
+      } finally {
+        vi.useRealTimers();
+      }
     }
   });
 });
