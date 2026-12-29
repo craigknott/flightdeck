@@ -1386,20 +1386,17 @@ describe('front door', () => {
       directory.invite('three@example.com', clock);
       const { seal } = makeTestSealer();
 
-      let tokenCallIndex = 0;
-      let markSecondTokenEntered!: () => void;
-      const secondTokenEntered = new Promise<void>((resolve) => {
-        markSecondTokenEntered = resolve;
-      });
+      let delayedCode = '';
+      let firstTokenHeld: Promise<unknown> = Promise.resolve();
 
       const orderedFetch: typeof fetch = async (input, init) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-        if (reverseArrivalOrder && url.endsWith('/token')) {
-          tokenCallIndex += 1;
-          if (tokenCallIndex === 1) {
-            await secondTokenEntered;
-          } else if (tokenCallIndex === 2) {
-            markSecondTokenEntered();
+        if (url.endsWith('/token')) {
+          const requestCode = new URLSearchParams(typeof init?.body === 'string' ? init.body : '').get(
+            'code',
+          );
+          if (requestCode !== null && requestCode === delayedCode) {
+            await firstTokenHeld;
           }
         }
         return await fetch(input, init);
@@ -1440,16 +1437,16 @@ describe('front door', () => {
       const tokenCountBefore = idp.counts.token;
       const held1Promise = idp.holdNextToken();
       const held2Promise = idp.holdNextToken();
+      delayedCode = reverseArrivalOrder ? code1 : code2;
+      firstTokenHeld = held1Promise;
 
       const pending1 = browser1.get(door, cb1);
       const pending2 = browser2.get(door, cb2);
 
       await idp.waitForTokenRequest(tokenCountBefore + 2);
       const [heldFirst, heldSecond] = await Promise.all([held1Promise, held2Promise]);
-      expect(new Set([heldFirst.code, heldSecond.code])).toEqual(new Set([code1, code2]));
-      if (reverseArrivalOrder) {
-        expect(heldFirst.code).toBe(code2);
-      }
+      expect(heldFirst.code).toBe(reverseArrivalOrder ? code2 : code1);
+      expect(heldSecond.code).toBe(reverseArrivalOrder ? code1 : code2);
 
       const cookie3Before = browser3.cookieValue;
       const busy3 = await browser3.get(door, cb3);
