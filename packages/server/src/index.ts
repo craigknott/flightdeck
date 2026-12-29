@@ -39,7 +39,7 @@ export type {
   WallKeys,
   WallReport,
 } from './hub.ts';
-export { AlreadyRunningError, lockFolder } from './lock.ts';
+export { AlreadyRunningError, claimFolder, lockFolder } from './lock.ts';
 export { flightdeckServiceType, MdnsAdvertiser } from './mdns.ts';
 export type { MdnsAdvertiserOptions, MdnsInterface, MdnsService } from './mdns.ts';
 export { ConflictError, SecretUseError, Vault, VaultError } from './vault.ts';
@@ -137,7 +137,7 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
     }
   };
   try {
-    await deck.start();
+    await deck.boot();
     const boundWallPort = await listen(wallServer, wallPort, wallHost);
     const boundApiPort = await listen(api.server, apiPort, apiHost);
     if (discovery) {

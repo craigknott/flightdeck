@@ -3,8 +3,10 @@ import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
-import { AlreadyRunningError, lockFolder } from '../src/lock.ts';
+import { claimFolder as exportedClaimFolder } from '../src/index.ts';
+import { AlreadyRunningError, claimFolder, lockFolder } from '../src/lock.ts';
 
 let folder = '';
 const file = () => join(folder, 'lock.db');
@@ -41,5 +43,128 @@ describe('the lock of a data folder', () => {
     other.kill('SIGKILL');
     await once(other, 'exit');
     lockFolder(folder, file())();
+  });
+});
+
+describe('claimFolder start numbering', () => {
+  it('exports claimFolder from index.ts and floors the clock on first claim, at least 1', () => {
+    expect(exportedClaimFolder).toBe(claimFolder);
+
+    const first = claimFolder(folder, file(), () => 1_700_000_123.89);
+    expect(first.start).toBe(1_700_000_123);
+    first.release();
+
+    const otherFolder = mkdtempSync(join(tmpdir(), 'flightdeck-lock-zero-'));
+    onTestFinished(() => rmSync(otherFolder, { recursive: true, force: true }));
+    const atZero = claimFolder(otherFolder, join(otherFolder, 'lock.db'), () => -42.5);
+    expect(atZero.start).toBe(1);
+    atZero.release();
+  });
+
+  it('raises start on every claim with a standing, backward-by-a-day, or forward clock, and uses clock after deleting lock.db', () => {
+    const dayMs = 86_400_000;
+
+    const c1 = claimFolder(folder, file(), () => 10_000_000_000);
+    expect(c1.start).toBe(10_000_000_000);
+    c1.release();
+
+    const c2 = claimFolder(folder, file(), () => 10_000_000_000);
+    expect(c2.start).toBe(10_000_000_001);
+    expect(c2.start).toBeGreaterThan(c1.start);
+    c2.release();
+
+    const c3 = claimFolder(folder, file(), () => 10_000_000_000 - dayMs);
+    expect(c3.start).toBe(10_000_000_002);
+    expect(c3.start).toBeGreaterThan(c2.start);
+    c3.release();
+
+    const c4 = claimFolder(folder, file(), () => 10_005_000_000.7);
+    expect(c4.start).toBe(10_005_000_000);
+    expect(c4.start).toBeGreaterThan(c3.start);
+    c4.release();
+
+    rmSync(file(), { force: true });
+    const c5 = claimFolder(folder, file(), () => 20_000_000_000.4);
+    expect(c5.start).toBe(20_000_000_000);
+    expect(c5.start).toBeGreaterThan(c4.start);
+    c5.release();
+  });
+
+  it('recovers when the stored start value is not a safe non-negative integer', () => {
+    const initial = claimFolder(folder, file(), () => 5000);
+    expect(initial.start).toBe(5000);
+    initial.release();
+
+    for (const bad of ['not-a-number', null, -9, 12.75, '9007199254740999']) {
+      const raw = new DatabaseSync(file());
+      const tables = raw
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .all() as { readonly name: string }[];
+      expect(tables.length).toBe(1);
+      const table = tables[0]!.name;
+      const cols = raw.prepare(`PRAGMA table_info(${table})`).all() as { readonly name: string }[];
+      const valueCol = cols.find((col) => col.name !== 'id')?.name ?? cols[0]!.name;
+      raw.prepare(`UPDATE ${table} SET ${valueCol} = ?`).run(bad);
+      raw.close();
+
+      const recovered = claimFolder(folder, file(), () => 777);
+      expect(recovered.start).toBe(777);
+      recovered.release();
+    }
+
+    const rawBig = new DatabaseSync(file());
+    const tableInfo = rawBig
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+      .get() as { readonly name: string };
+    const cols = rawBig.prepare(`PRAGMA table_info(${tableInfo.name})`).all() as { readonly name: string }[];
+    const valueCol = cols.find((col) => col.name !== 'id')?.name ?? cols[0]!.name;
+    rawBig.exec(`UPDATE ${tableInfo.name} SET ${valueCol} = 9007199254740999`);
+    rawBig.close();
+
+    const afterUnsafeInt = claimFolder(folder, file(), () => 888);
+    expect(afterUnsafeInt.start).toBe(888);
+    afterUnsafeInt.release();
+  });
+
+  it('throws AlreadyRunningError on an overlapping claim and hands out a larger start after release', () => {
+    const first = claimFolder(folder, file(), () => 1000);
+    first.release();
+
+    const second = claimFolder(folder, file(), () => 2000);
+    expect(second.start).toBe(2000);
+    expect(() => claimFolder(folder, file(), () => 1500)).toThrow(AlreadyRunningError);
+    second.release();
+
+    const third = claimFolder(folder, file(), () => 500);
+    expect(third.start).toBeGreaterThan(first.start);
+    expect(third.start).toBeGreaterThan(second.start);
+    expect(third.start).toBe(2001);
+    third.release();
+  });
+
+  it('hands out a start larger than a killed child process that held the folder', async () => {
+    const module = new URL('../src/lock.ts', import.meta.url).href;
+    const script = `
+      const { claimFolder } = await import(${JSON.stringify(module)});
+      const claimed = claimFolder(${JSON.stringify(folder)}, ${JSON.stringify(file())}, () => 9_000_000);
+      console.log(String(claimed.start));
+      setInterval(() => undefined, 1000);
+    `;
+    const other = spawn(process.execPath, ['--input-type=module', '-e', script], {
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    onTestFinished(() => void other.kill('SIGKILL'));
+    const [chunk] = (await once(other.stdout, 'data')) as [Buffer];
+    const killedStart = Number(chunk.toString('utf8').trim());
+    expect(killedStart).toBe(9_000_000);
+    expect(() => claimFolder(folder, file(), () => 100)).toThrow(AlreadyRunningError);
+
+    other.kill('SIGKILL');
+    await once(other, 'exit');
+
+    const next = claimFolder(folder, file(), () => 100);
+    expect(next.start).toBeGreaterThan(killedStart);
+    expect(next.start).toBe(9_000_001);
+    next.release();
   });
 });

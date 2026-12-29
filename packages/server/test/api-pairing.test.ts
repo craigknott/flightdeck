@@ -193,8 +193,8 @@ const strictWaiting = z
 
 const strictWallsOrder = z
   .object({
-    boot: z.string().regex(/^[0-9a-f]{16}$/),
-    n: z.number().int().positive(),
+    start: z.number().int().positive().refine(Number.isSafeInteger),
+    n: z.number().int().positive().refine(Number.isSafeInteger),
   })
   .strict();
 
@@ -245,6 +245,38 @@ const strictLiveStateSnapshot = z
     revision: z.string(),
     epoch: z.string(),
     version: z.number(),
+  })
+  .strict();
+
+const strictLiveWallsMessage = z
+  .object({
+    type: z.literal('walls'),
+    walls: z.array(z.unknown()),
+    pairByNumber: z.boolean(),
+    waiting: strictWaiting,
+    wallsOrder: strictWallsOrder,
+  })
+  .strict();
+
+const strictPairSentResponse = z
+  .object({
+    ok: z.literal(true),
+    state: z.literal('sent'),
+    id: z.string(),
+    walls: z.array(z.unknown()),
+    pairByNumber: z.boolean(),
+    waiting: strictWaiting,
+    wallsOrder: strictWallsOrder,
+  })
+  .strict();
+
+const strictWallMutationResponse = z
+  .object({
+    ok: z.literal(true),
+    walls: z.array(z.unknown()),
+    pairByNumber: z.boolean(),
+    waiting: strictWaiting,
+    wallsOrder: strictWallsOrder,
   })
   .strict();
 
@@ -579,7 +611,7 @@ describe('POST /api/walls/pair authorization and mode guard', () => {
       pairByNumber: false,
       waiting: { total: 0, numbered: 0 },
     });
-    expect(parsedWalls.wallsOrder.boot).toBe(parsedState.wallsOrder.boot);
+    expect(parsedWalls.wallsOrder.start).toBe(parsedState.wallsOrder.start);
     expect(parsedWalls.wallsOrder.n).toBeGreaterThan(parsedState.wallsOrder.n);
     expect(() => strictWallsResponse.parse({ ...wallsBody, extra: true })).toThrow();
 
@@ -609,7 +641,7 @@ describe('POST /api/walls/pair authorization and mode guard', () => {
         epoch: server.deck.vault.epoch,
         version: server.deck.vault.version,
       });
-      expect(parsedSnapshot.wallsOrder.boot).toBe(parsedState.wallsOrder.boot);
+      expect(parsedSnapshot.wallsOrder.start).toBe(parsedState.wallsOrder.start);
       expect(parsedSnapshot.wallsOrder.n).toBeGreaterThan(parsedWalls.wallsOrder.n);
       expect(() => strictLiveStateSnapshot.parse({ ...firstSnapshot, extra: true })).toThrow();
     } finally {
@@ -790,11 +822,9 @@ describe('dashboard payloads and live socket in pair mode', () => {
     }
   });
 
-  it('numbers wall lists with rising n per server boot, returns waiting on pairing, and keeps narrow tokens scoped', async () => {
+  it('numbers wall lists with constant start and rising n per server, raises start across restarts even when the clock goes back, and keeps narrow tokens scoped', async () => {
     const server = await boot(true);
-    const secondRoot = mkdtempSync(join(tmpdir(), 'flightdeck-api-pair-second-'));
-    const secondData = join(secondRoot, 'data');
-    let secondServer: RunningServer | undefined;
+    let restarted: RunningServer | undefined;
 
     const ws = new WebSocket(`ws://${hostHeader}/api/live`, {
       headers: { Host: hostHeader, Origin: baseUrl, Cookie: cookieHeader },
@@ -811,9 +841,12 @@ describe('dashboard payloads and live socket in pair mode', () => {
 
     try {
       await vi.waitFor(() => expect(wsMessages.some((msg) => msg['type'] === 'state')).toBe(true));
-      const initialWs = wsMessages.find((msg) => msg['type'] === 'state') ?? {};
-      const wsInitOrder = strictWallsOrder.parse(initialWs['wallsOrder']);
-      const serverBoot = wsInitOrder.boot;
+      const initialWs = strictLiveStateSnapshot.parse(
+        wsMessages.find((msg) => msg['type'] === 'state') ?? {},
+      );
+      const firstStart = initialWs.wallsOrder.start;
+      expect(firstStart).toBe(server.deck.start);
+      const firstStartsSeen: number[] = [firstStart];
 
       const firstWaiting = await connectWaitingWall(server.wallPort, id);
       const secondWaiting = await connectWaitingWall(server.wallPort, 'cd34ef');
@@ -831,21 +864,32 @@ describe('dashboard payloads and live socket in pair mode', () => {
         ).toBeGreaterThanOrEqual(1),
       );
 
-      const stateOne = JSON.parse(
-        (await customRequest(server.apiPort, 'GET', '/api/state', sameOriginHeaders())).body.toString('utf8'),
-      ) as Record<string, unknown>;
-      const stateOrder = strictWallsOrder.parse(stateOne['wallsOrder']);
-      expect(stateOrder.boot).toBe(serverBoot);
-      expect(stateOrder.n).toBeGreaterThan(wsInitOrder.n);
+      now += 10_000;
+      const stateOne = strictStateResponse.parse(
+        JSON.parse(
+          (await customRequest(server.apiPort, 'GET', '/api/state', sameOriginHeaders())).body.toString(
+            'utf8',
+          ),
+        ),
+      );
+      expect(stateOne.wallsOrder.start).toBe(firstStart);
+      expect(stateOne.wallsOrder.n).toBeGreaterThan(initialWs.wallsOrder.n);
+      firstStartsSeen.push(stateOne.wallsOrder.start);
 
-      const wallsOne = JSON.parse(
-        (await customRequest(server.apiPort, 'GET', '/api/walls', sameOriginHeaders())).body.toString('utf8'),
-      ) as Record<string, unknown>;
-      const wallsOneOrder = strictWallsOrder.parse(wallsOne['wallsOrder']);
-      expect(wallsOneOrder.boot).toBe(serverBoot);
-      expect(wallsOneOrder.n).toBeGreaterThan(stateOrder.n);
-      expect(strictWaiting.parse(wallsOne['waiting'])).toEqual({ total: 2, numbered: 2 });
+      now += 10_000;
+      const wallsOne = strictWallsResponse.parse(
+        JSON.parse(
+          (await customRequest(server.apiPort, 'GET', '/api/walls', sameOriginHeaders())).body.toString(
+            'utf8',
+          ),
+        ),
+      );
+      expect(wallsOne.wallsOrder.start).toBe(firstStart);
+      expect(wallsOne.wallsOrder.n).toBeGreaterThan(stateOne.wallsOrder.n);
+      expect(wallsOne.waiting).toEqual({ total: 2, numbered: 2 });
+      firstStartsSeen.push(wallsOne.wallsOrder.start);
 
+      now += 10_000;
       const wsWallsBeforePair = wsMessages.filter((msg) => msg['type'] === 'walls').length;
       const pairRes = await customRequest(
         server.apiPort,
@@ -855,30 +899,37 @@ describe('dashboard payloads and live socket in pair mode', () => {
         JSON.stringify({ number: firstNumber, name: 'Hall' }),
       );
       expect(pairRes.status).toBe(200);
-      const pairBody = JSON.parse(pairRes.body.toString('utf8')) as Record<string, unknown>;
-      const pairOrder = strictWallsOrder.parse(pairBody['wallsOrder']);
-      const pairWaiting = strictWaiting.parse(pairBody['waiting']);
-      expect(pairOrder.boot).toBe(serverBoot);
-      expect(pairOrder.n).toBeGreaterThan(wallsOneOrder.n);
-      expect(pairWaiting).toEqual({ total: 1, numbered: 1 });
+      const pairBody = strictPairSentResponse.parse(JSON.parse(pairRes.body.toString('utf8')));
+      expect(pairBody.pairByNumber).toBe(true);
+      expect(pairBody.wallsOrder.start).toBe(firstStart);
+      expect(pairBody.wallsOrder.n).toBeGreaterThan(wallsOne.wallsOrder.n);
+      expect(pairBody.waiting).toEqual({ total: 1, numbered: 1 });
+      firstStartsSeen.push(pairBody.wallsOrder.start);
 
       await vi.waitFor(() =>
         expect(wsMessages.filter((msg) => msg['type'] === 'walls').length).toBeGreaterThan(wsWallsBeforePair),
       );
-      const pairBroadcastOrder = strictWallsOrder.parse(
-        wsMessages.filter((msg) => msg['type'] === 'walls').at(-1)?.['wallsOrder'],
+      const pairBroadcast = strictLiveWallsMessage.parse(
+        wsMessages.filter((msg) => msg['type'] === 'walls').at(-1),
       );
-      expect(pairBroadcastOrder.boot).toBe(serverBoot);
-      expect(pairOrder.n).toBeGreaterThan(pairBroadcastOrder.n);
+      expect(pairBroadcast.wallsOrder.start).toBe(firstStart);
+      expect(pairBody.wallsOrder.n).toBeGreaterThan(pairBroadcast.wallsOrder.n);
+      firstStartsSeen.push(pairBroadcast.wallsOrder.start);
 
-      const wallsAfterPair = JSON.parse(
-        (await customRequest(server.apiPort, 'GET', '/api/walls', sameOriginHeaders())).body.toString('utf8'),
-      ) as Record<string, unknown>;
-      expect(strictWaiting.parse(wallsAfterPair['waiting'])).toEqual(pairWaiting);
-      const wallsAfterPairOrder = strictWallsOrder.parse(wallsAfterPair['wallsOrder']);
-      expect(wallsAfterPairOrder.boot).toBe(serverBoot);
-      expect(wallsAfterPairOrder.n).toBeGreaterThan(pairOrder.n);
+      now += 10_000;
+      const wallsAfterPair = strictWallsResponse.parse(
+        JSON.parse(
+          (await customRequest(server.apiPort, 'GET', '/api/walls', sameOriginHeaders())).body.toString(
+            'utf8',
+          ),
+        ),
+      );
+      expect(wallsAfterPair.waiting).toEqual(pairBody.waiting);
+      expect(wallsAfterPair.wallsOrder.start).toBe(firstStart);
+      expect(wallsAfterPair.wallsOrder.n).toBeGreaterThan(pairBody.wallsOrder.n);
+      firstStartsSeen.push(wallsAfterPair.wallsOrder.start);
 
+      now += 10_000;
       const wsWallsBeforeConnect = wsMessages.filter((msg) => msg['type'] === 'walls').length;
       const thirdWaiting = await connectWaitingWall(server.wallPort, 'fe98dc');
       const thirdNumber = thirdWaiting.number ?? '';
@@ -888,26 +939,38 @@ describe('dashboard payloads and live socket in pair mode', () => {
           wsWallsBeforeConnect,
         ),
       );
-      const connectBroadcast = wsMessages.filter((msg) => msg['type'] === 'walls').at(-1) ?? {};
-      const connectOrder = strictWallsOrder.parse(connectBroadcast['wallsOrder']);
-      expect(connectOrder.boot).toBe(serverBoot);
-      expect(connectOrder.n).toBeGreaterThan(wallsAfterPairOrder.n);
+      const connectBroadcast = strictLiveWallsMessage.parse(
+        wsMessages.filter((msg) => msg['type'] === 'walls').at(-1),
+      );
+      expect(connectBroadcast.wallsOrder.start).toBe(firstStart);
+      expect(connectBroadcast.wallsOrder.n).toBeGreaterThan(wallsAfterPair.wallsOrder.n);
+      firstStartsSeen.push(connectBroadcast.wallsOrder.start);
 
-      const wallsTwo = JSON.parse(
-        (await customRequest(server.apiPort, 'GET', '/api/walls', sameOriginHeaders())).body.toString('utf8'),
-      ) as Record<string, unknown>;
-      const wallsTwoOrder = strictWallsOrder.parse(wallsTwo['wallsOrder']);
-      expect(wallsTwoOrder.boot).toBe(serverBoot);
-      expect(wallsTwoOrder.n).toBeGreaterThan(connectOrder.n);
+      now += 10_000;
+      const wallsTwo = strictWallsResponse.parse(
+        JSON.parse(
+          (await customRequest(server.apiPort, 'GET', '/api/walls', sameOriginHeaders())).body.toString(
+            'utf8',
+          ),
+        ),
+      );
+      expect(wallsTwo.wallsOrder.start).toBe(firstStart);
+      expect(wallsTwo.wallsOrder.n).toBeGreaterThan(connectBroadcast.wallsOrder.n);
+      firstStartsSeen.push(wallsTwo.wallsOrder.start);
 
-      const patchPin = await customRequest(
+      now += 10_000;
+      const patchPinRes = await customRequest(
         server.apiPort,
         'PATCH',
         `/api/walls/${id}`,
         sameOriginHeaders(),
         JSON.stringify({ location: { latitude: 30.27, longitude: -97.74 } }),
       );
-      expect(patchPin.status).toBe(200);
+      expect(patchPinRes.status).toBe(200);
+      const patchPinBody = strictWallMutationResponse.parse(JSON.parse(patchPinRes.body.toString('utf8')));
+      expect(patchPinBody.pairByNumber).toBe(true);
+      expect(patchPinBody.wallsOrder.start).toBe(firstStart);
+      firstStartsSeen.push(patchPinBody.wallsOrder.start);
 
       for (const scope of ['read', 'control'] as const) {
         const { secret } = server.deck.access.createToken({
@@ -918,18 +981,22 @@ describe('dashboard payloads and live socket in pair mode', () => {
           expires: null,
         });
         const tokenHeaders = { Host: hostHeader, Authorization: `Bearer ${secret}` };
-        const narrowState = JSON.parse(
-          (await customRequest(server.apiPort, 'GET', '/api/state', tokenHeaders)).body.toString('utf8'),
-        ) as Record<string, unknown>;
-        const narrowWalls = JSON.parse(
-          (await customRequest(server.apiPort, 'GET', '/api/walls', tokenHeaders)).body.toString('utf8'),
-        ) as Record<string, unknown>;
-        expect(strictWallsOrder.parse(narrowState['wallsOrder']).boot).toBe(serverBoot);
-        expect(strictWallsOrder.parse(narrowWalls['wallsOrder']).boot).toBe(serverBoot);
-        expect(strictWaiting.parse(narrowState['waiting'])).toEqual({ total: 2, numbered: 2 });
-        expect(strictWaiting.parse(narrowWalls['waiting'])).toEqual({ total: 2, numbered: 2 });
-        expect(narrowState['walls']).toMatchObject([{ id, location: null }]);
-        expect(narrowWalls['walls']).toMatchObject([{ id, location: null }]);
+        const narrowState = strictStateResponse.parse(
+          JSON.parse(
+            (await customRequest(server.apiPort, 'GET', '/api/state', tokenHeaders)).body.toString('utf8'),
+          ),
+        );
+        const narrowWalls = strictWallsResponse.parse(
+          JSON.parse(
+            (await customRequest(server.apiPort, 'GET', '/api/walls', tokenHeaders)).body.toString('utf8'),
+          ),
+        );
+        expect(narrowState.wallsOrder.start).toBe(firstStart);
+        expect(narrowWalls.wallsOrder.start).toBe(firstStart);
+        expect(narrowState.waiting).toEqual({ total: 2, numbered: 2 });
+        expect(narrowWalls.waiting).toEqual({ total: 2, numbered: 2 });
+        expect(narrowState.walls).toMatchObject([{ id, location: null }]);
+        expect(narrowWalls.walls).toMatchObject([{ id, location: null }]);
         const forbidden = [
           'cd34ef',
           'fe98dc',
@@ -966,14 +1033,18 @@ describe('dashboard payloads and live socket in pair mode', () => {
         await vi.waitFor(() => expect(narrowWsMsgs.some((msg) => msg['type'] === 'state')).toBe(true));
         thirdWaiting.wall.drop();
         await vi.waitFor(() => expect(narrowWsMsgs.some((msg) => msg['type'] === 'walls')).toBe(true));
-        const narrowWsState = narrowWsMsgs.find((msg) => msg['type'] === 'state') ?? {};
-        const narrowWsWalls = narrowWsMsgs.findLast((msg) => msg['type'] === 'walls') ?? {};
-        expect(strictWallsOrder.parse(narrowWsState['wallsOrder']).boot).toBe(serverBoot);
-        expect(strictWallsOrder.parse(narrowWsWalls['wallsOrder']).boot).toBe(serverBoot);
-        expect(strictWaiting.parse(narrowWsState['waiting'])).toEqual({ total: 2, numbered: 2 });
-        expect(strictWaiting.parse(narrowWsWalls['waiting'])).toEqual({ total: 1, numbered: 1 });
-        expect(narrowWsState['walls']).toMatchObject([{ id, location: null }]);
-        expect(narrowWsWalls['walls']).toMatchObject([{ id, location: null }]);
+        const narrowWsState = strictLiveStateSnapshot.parse(
+          narrowWsMsgs.find((msg) => msg['type'] === 'state'),
+        );
+        const narrowWsWalls = strictLiveWallsMessage.parse(
+          narrowWsMsgs.findLast((msg) => msg['type'] === 'walls'),
+        );
+        expect(narrowWsState.wallsOrder.start).toBe(firstStart);
+        expect(narrowWsWalls.wallsOrder.start).toBe(firstStart);
+        expect(narrowWsState.waiting).toEqual({ total: 2, numbered: 2 });
+        expect(narrowWsWalls.waiting).toEqual({ total: 1, numbered: 1 });
+        expect(narrowWsState.walls).toMatchObject([{ id, location: null }]);
+        expect(narrowWsWalls.walls).toMatchObject([{ id, location: null }]);
         const wsForbidden = [
           'cd34ef',
           'fe98dc',
@@ -989,8 +1060,14 @@ describe('dashboard payloads and live socket in pair mode', () => {
         narrowWs.terminate();
       }
 
-      secondServer = await startServer({
-        dataDir: secondData,
+      ws.terminate();
+      for (const wall of openWalls.splice(0)) wall.drop();
+      await server.close();
+      running = undefined;
+
+      now -= 86_400_000;
+      restarted = await startServer({
+        dataDir,
         pluginsDir,
         apiPort: 0,
         apiHost: '127.0.0.1',
@@ -1001,31 +1078,91 @@ describe('dashboard payloads and live socket in pair mode', () => {
         passwordCost: 1024,
         now: () => now,
       });
-      const secondHost = `127.0.0.1:${secondServer.apiPort}`;
+      running = restarted;
+      const secondHost = `127.0.0.1:${restarted.apiPort}`;
       const secondOrigin = `http://${secondHost}`;
-      const secondSetup = await customRequest(
-        secondServer.apiPort,
-        'POST',
-        '/api/auth/setup',
-        { Host: secondHost, Origin: secondOrigin, 'Content-Type': 'application/json' },
-        JSON.stringify({ code: secondServer.setupCode, password, label: 'Second browser' }),
-      );
-      expect(secondSetup.status).toBe(200);
-      const secondCookie = firstCookie(secondSetup.headers['set-cookie']);
-      const secondWalls = JSON.parse(
-        (
-          await customRequest(secondServer.apiPort, 'GET', '/api/walls', {
-            Host: secondHost,
-            Cookie: secondCookie,
-          })
-        ).body.toString('utf8'),
-      ) as Record<string, unknown>;
-      const secondOrder = strictWallsOrder.parse(secondWalls['wallsOrder']);
-      expect(secondOrder.boot).not.toBe(serverBoot);
+      const secondHeaders = {
+        Host: secondHost,
+        Origin: secondOrigin,
+        Cookie: cookieHeader,
+        'Content-Type': 'application/json',
+      };
+
+      const secondWs = new WebSocket(`ws://${secondHost}/api/live`, {
+        headers: { Host: secondHost, Origin: secondOrigin, Cookie: cookieHeader },
+      });
+      const secondWsMsgs: Record<string, unknown>[] = [];
+      secondWs.on('message', (data, isBinary) => {
+        if (isBinary || !Buffer.isBuffer(data)) return;
+        secondWsMsgs.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+      });
+      await new Promise<void>((resolve, reject) => {
+        secondWs.once('open', resolve);
+        secondWs.once('error', reject);
+      });
+      try {
+        await vi.waitFor(() => expect(secondWsMsgs.some((msg) => msg['type'] === 'state')).toBe(true));
+        const secondInitWs = strictLiveStateSnapshot.parse(
+          secondWsMsgs.find((msg) => msg['type'] === 'state'),
+        );
+        const secondStart = secondInitWs.wallsOrder.start;
+        expect(secondStart).toBe(restarted.deck.start);
+        for (const prevStart of firstStartsSeen) {
+          expect(secondStart).toBeGreaterThan(prevStart);
+        }
+
+        now += 5000;
+        const secondState = strictStateResponse.parse(
+          JSON.parse(
+            (await customRequest(restarted.apiPort, 'GET', '/api/state', secondHeaders)).body.toString(
+              'utf8',
+            ),
+          ),
+        );
+        now += 5000;
+        const secondWalls = strictWallsResponse.parse(
+          JSON.parse(
+            (await customRequest(restarted.apiPort, 'GET', '/api/walls', secondHeaders)).body.toString(
+              'utf8',
+            ),
+          ),
+        );
+        const nextWaiting = await connectWaitingWall(restarted.wallPort, 'ab99cd');
+        await vi.waitFor(() => expect(secondWsMsgs.some((msg) => msg['type'] === 'walls')).toBe(true));
+        const secondLiveWalls = strictLiveWallsMessage.parse(
+          secondWsMsgs.findLast((msg) => msg['type'] === 'walls'),
+        );
+        now += 5000;
+        const secondPairRes = await customRequest(
+          restarted.apiPort,
+          'POST',
+          '/api/walls/pair',
+          secondHeaders,
+          JSON.stringify({ number: nextWaiting.number ?? '', name: 'Restarted Wall' }),
+        );
+        expect(secondPairRes.status).toBe(200);
+        const secondPair = strictPairSentResponse.parse(JSON.parse(secondPairRes.body.toString('utf8')));
+
+        for (const itemStart of [
+          secondState.wallsOrder.start,
+          secondWalls.wallsOrder.start,
+          secondLiveWalls.wallsOrder.start,
+          secondPair.wallsOrder.start,
+        ]) {
+          expect(itemStart).toBe(secondStart);
+          for (const prevStart of firstStartsSeen) {
+            expect(itemStart).toBeGreaterThan(prevStart);
+          }
+        }
+        expect(secondState.wallsOrder.n).toBeGreaterThan(secondInitWs.wallsOrder.n);
+        expect(secondWalls.wallsOrder.n).toBeGreaterThan(secondState.wallsOrder.n);
+        expect(secondLiveWalls.wallsOrder.n).toBeGreaterThan(secondWalls.wallsOrder.n);
+        expect(secondPair.wallsOrder.n).toBeGreaterThan(secondLiveWalls.wallsOrder.n);
+      } finally {
+        secondWs.terminate();
+      }
     } finally {
       ws.terminate();
-      await secondServer?.close();
-      rmSync(secondRoot, { recursive: true, force: true });
     }
   });
 });

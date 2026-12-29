@@ -1,4 +1,3 @@
-import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { extname, join, sep } from 'node:path';
@@ -424,17 +423,18 @@ function writeUpgradeError(socket: Duplex, status: number, text: string): void {
 
 export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): ApiHandle {
   const app = new Hono<{ Bindings: HttpBindings }>();
-  const boot = randomBytes(8).toString('hex');
+  const start = deck.start;
   let wallsSeq = 0;
   const nextWallsOrder = () => {
     wallsSeq += 1;
-    return { boot, n: wallsSeq };
+    return { start, n: wallsSeq };
   };
   const orderedWalls = (caller?: Caller) => {
     const raw = deck.hub.list();
     const wallsOrder = nextWallsOrder();
     return {
       walls: caller ? wallsFor(caller, raw) : raw,
+      pairByNumber: deck.hub.pairsByNumber,
       waiting: deck.hub.waiting,
       wallsOrder,
     };
@@ -665,16 +665,12 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
 
   app.get('/api/state', (c) => {
     const caller = requireCaller(c, 'read');
-    const { walls, waiting, wallsOrder } = orderedWalls(caller);
     return c.json({
       ...deck.state(),
       revision: deck.vault.revision,
       panel: deck.vault.settings.panel,
       firmware: deck.firmware.status(),
-      walls,
-      pairByNumber: deck.hub.pairsByNumber,
-      waiting,
-      wallsOrder,
+      ...orderedWalls(caller),
     });
   });
 
@@ -935,13 +931,9 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
 
   app.get('/api/walls', (c) => {
     const caller = requireCaller(c, 'read');
-    const { walls, waiting, wallsOrder } = orderedWalls(caller);
     return c.json({
-      walls,
+      ...orderedWalls(caller),
       firmware: deck.firmware.status(),
-      pairByNumber: deck.hub.pairsByNumber,
-      waiting,
-      wallsOrder,
     });
   });
 
@@ -1310,14 +1302,10 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
         clients.delete(ws);
         ws.terminate();
       });
-      const { walls, waiting, wallsOrder } = orderedWalls(caller);
       sendJson(ws, {
         type: 'state',
         state: deck.state(),
-        walls,
-        pairByNumber: deck.hub.pairsByNumber,
-        waiting,
-        wallsOrder,
+        ...orderedWalls(caller),
         panel: deck.vault.settings.panel,
         revision: deck.vault.revision,
         epoch: deck.vault.epoch,

@@ -8,6 +8,7 @@ import { RestartError } from '@flightdeck/engine';
 import sharp from 'sharp';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
+import { z } from 'zod';
 import { minFirmwareOfferBytes } from '../src/firmware.ts';
 import { type RunningServer, startServer } from '../src/index.ts';
 import { openStream } from './support/stream.ts';
@@ -1286,7 +1287,33 @@ describe('live WebSocket', () => {
     }
   });
 
-  it('includes post-mutation wallsOrder and matching waiting counts on approve, rename, place, update, dismiss, and remove', async () => {
+  it('includes post-mutation wallsOrder, pairByNumber, and matching waiting counts on approve, rename, place, update, dismiss, and remove', async () => {
+    const strictOrder = z
+      .object({
+        start: z.number().int().positive().refine(Number.isSafeInteger),
+        n: z.number().int().positive().refine(Number.isSafeInteger),
+      })
+      .strict();
+    const strictWaiting = z.object({ total: z.number().int(), numbered: z.number().int() }).strict();
+    const strictMutation = z
+      .object({
+        ok: z.literal(true),
+        walls: z.array(z.unknown()),
+        pairByNumber: z.boolean(),
+        waiting: strictWaiting,
+        wallsOrder: strictOrder,
+      })
+      .strict();
+    const strictLiveWalls = z
+      .object({
+        type: z.literal('walls'),
+        walls: z.array(z.unknown()),
+        pairByNumber: z.boolean(),
+        waiting: strictWaiting,
+        wallsOrder: strictOrder,
+      })
+      .strict();
+
     const fwImage = Buffer.alloc(minFirmwareOfferBytes, 0x42);
     fwImage[0] = 0xe9;
     writeFileSync(join(running.deck.folder.firmware, 'VERSION'), '0.6.1\n');
@@ -1298,26 +1325,18 @@ describe('live WebSocket', () => {
     const ws = new WebSocket(`ws://${hostHeader}/api/live`, {
       headers: { Host: hostHeader, Origin: baseUrl, Cookie: cookieHeader },
     });
-    const wsWalls: Array<{
-      readonly wallsOrder: { readonly boot: string; readonly n: number };
-      readonly waiting: { readonly total: number; readonly numbered: number };
-    }> = [];
-    let initialBoot = '';
+    const wsWalls: z.infer<typeof strictLiveWalls>[] = [];
+    let initialStart = 0;
     let lastN = 0;
     ws.on('message', (data, isBinary) => {
       if (isBinary || !Buffer.isBuffer(data)) return;
       const parsed = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
       if (parsed['type'] === 'state' && parsed['wallsOrder']) {
-        const order = parsed['wallsOrder'] as { readonly boot: string; readonly n: number };
-        initialBoot = order.boot;
+        const order = strictOrder.parse(parsed['wallsOrder']);
+        initialStart = order.start;
         lastN = order.n;
       } else if (parsed['type'] === 'walls') {
-        wsWalls.push(
-          parsed as unknown as {
-            readonly wallsOrder: { readonly boot: string; readonly n: number };
-            readonly waiting: { readonly total: number; readonly numbered: number };
-          },
-        );
+        wsWalls.push(strictLiveWalls.parse(parsed));
       }
     });
     await new Promise<void>((resolve, reject) => {
@@ -1327,7 +1346,8 @@ describe('live WebSocket', () => {
 
     try {
       await vi.waitFor(() => {
-        expect(initialBoot).toMatch(/^[0-9a-f]{16}$/);
+        expect(initialStart).toBe(running.deck.start);
+        expect(initialStart).toBeGreaterThan(0);
         expect(running.deck.hub.list()).toHaveLength(2);
       });
       if (wsWalls.length > 0) {
@@ -1338,7 +1358,7 @@ describe('live WebSocket', () => {
         method: string,
         path: string,
         body?: Record<string, unknown>,
-      ): Promise<Record<string, unknown>> => {
+      ): Promise<z.infer<typeof strictMutation>> => {
         const wsCountBefore = wsWalls.length;
         const res = await customRequest(
           running.apiPort,
@@ -1348,25 +1368,28 @@ describe('live WebSocket', () => {
           body ? JSON.stringify(body) : undefined,
         );
         expect(res.status).toBe(200);
-        const json = JSON.parse(res.body.toString('utf8')) as Record<string, unknown>;
-        const order = json['wallsOrder'] as { readonly boot?: unknown; readonly n?: unknown } | undefined;
-        expect(order?.boot).toBe(initialBoot);
-        expect(typeof order?.n).toBe('number');
-        const orderN = order?.n as number;
-        expect(orderN).toBeGreaterThan(lastN);
+        const json = strictMutation.parse(JSON.parse(res.body.toString('utf8')));
+        expect(json.pairByNumber).toBe(false);
+        expect(json.wallsOrder.start).toBe(initialStart);
+        expect(json.wallsOrder.n).toBeGreaterThan(lastN);
         await vi.waitFor(() => expect(wsWalls.length).toBeGreaterThan(wsCountBefore));
-        const broadcastOrder = wsWalls.at(-1)!.wallsOrder;
-        expect(broadcastOrder.boot).toBe(initialBoot);
-        expect(orderN).toBeGreaterThan(broadcastOrder.n);
+        const broadcast = wsWalls.at(-1)!;
+        expect(broadcast.pairByNumber).toBe(false);
+        expect(broadcast.wallsOrder.start).toBe(initialStart);
+        expect(json.wallsOrder.n).toBeGreaterThan(broadcast.wallsOrder.n);
 
         const afterRes = await customRequest(running.apiPort, 'GET', '/api/walls', sameOriginHeaders());
         expect(afterRes.status).toBe(200);
-        const afterJson = JSON.parse(afterRes.body.toString('utf8')) as Record<string, unknown>;
-        expect(json['waiting']).toEqual(afterJson['waiting']);
-        const afterOrder = afterJson['wallsOrder'] as { readonly boot: string; readonly n: number };
-        expect(afterOrder.boot).toBe(initialBoot);
-        expect(afterOrder.n).toBeGreaterThan(orderN);
-        lastN = afterOrder.n;
+        const afterJson = JSON.parse(afterRes.body.toString('utf8')) as {
+          readonly pairByNumber: boolean;
+          readonly waiting: unknown;
+          readonly wallsOrder: { readonly start: number; readonly n: number };
+        };
+        expect(json.waiting).toEqual(afterJson.waiting);
+        expect(afterJson.pairByNumber).toBe(false);
+        expect(afterJson.wallsOrder.start).toBe(initialStart);
+        expect(afterJson.wallsOrder.n).toBeGreaterThan(json.wallsOrder.n);
+        lastN = afterJson.wallsOrder.n;
         return json;
       };
 
@@ -1396,19 +1419,17 @@ describe('live WebSocket', () => {
       await configuring.promise;
       const midWallsRes = await customRequest(running.apiPort, 'GET', '/api/walls', sameOriginHeaders());
       const midWallsJson = JSON.parse(midWallsRes.body.toString('utf8')) as {
-        readonly wallsOrder: { readonly boot: string; readonly n: number };
+        readonly wallsOrder: { readonly start: number; readonly n: number };
       };
-      expect(midWallsJson.wallsOrder.boot).toBe(initialBoot);
+      expect(midWallsJson.wallsOrder.start).toBe(initialStart);
       expect(midWallsJson.wallsOrder.n).toBeGreaterThan(lastN);
       resumeConfigure.resolve();
 
       const placeRes = await placePromise;
       expect(placeRes.status).toBe(200);
-      const placeJson = JSON.parse(placeRes.body.toString('utf8')) as {
-        readonly waiting: unknown;
-        readonly wallsOrder: { readonly boot: string; readonly n: number };
-      };
-      expect(placeJson.wallsOrder.boot).toBe(initialBoot);
+      const placeJson = strictMutation.parse(JSON.parse(placeRes.body.toString('utf8')));
+      expect(placeJson.pairByNumber).toBe(false);
+      expect(placeJson.wallsOrder.start).toBe(initialStart);
       expect(placeJson.wallsOrder.n).toBeGreaterThan(midWallsJson.wallsOrder.n);
       const afterPlaceJson = JSON.parse(
         (await customRequest(running.apiPort, 'GET', '/api/walls', sameOriginHeaders())).body.toString(
@@ -1416,7 +1437,7 @@ describe('live WebSocket', () => {
         ),
       ) as {
         readonly waiting: unknown;
-        readonly wallsOrder: { readonly boot: string; readonly n: number };
+        readonly wallsOrder: { readonly start: number; readonly n: number };
       };
       expect(placeJson.waiting).toEqual(afterPlaceJson.waiting);
       lastN = afterPlaceJson.wallsOrder.n;
