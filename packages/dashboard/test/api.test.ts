@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, pairWall, readWallsUpdate, removeWall } from '../src/api.ts';
+import {
+  ApiError,
+  approveWall,
+  dismissWall,
+  pairWall,
+  readWallsUpdate,
+  removeWall,
+  updateWall,
+} from '../src/api.ts';
 import type { WallInfo } from '../src/types.ts';
 
 const wall: WallInfo = {
@@ -42,15 +50,15 @@ const list = {
   wallsOrder: { start: 9, n: 4 },
 };
 
-function answerWith(status: number, body: unknown): void {
+function answerWithText(status: number, text: string, contentType = 'text/plain'): void {
   vi.stubGlobal(
     'fetch',
-    vi.fn(() =>
-      Promise.resolve(
-        new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } }),
-      ),
-    ),
+    vi.fn(() => Promise.resolve(new Response(text, { status, headers: { 'Content-Type': contentType } }))),
   );
+}
+
+function answerWith(status: number, body: unknown): void {
+  answerWithText(status, JSON.stringify(body), 'application/json');
 }
 
 async function failureOf(call: () => Promise<unknown>): Promise<ApiError> {
@@ -170,5 +178,87 @@ describe('the check of a list of walls', () => {
     ]) {
       expect(read([{ ...wall, ...changed }]), JSON.stringify(changed)).toBeUndefined();
     }
+  });
+});
+
+describe('the check of a successful wall change answer', () => {
+  const calls: readonly { readonly name: string; readonly run: () => Promise<unknown> }[] = [
+    { name: 'pairWall', run: () => pairWall('592814', 'Office Wall') },
+    { name: 'pairWall again', run: () => pairWall('592814', 'Office Wall', true) },
+    { name: 'approveWall', run: () => approveWall('ab12cd', 'Office Wall', '192.168.1.50') },
+    { name: 'updateWall name', run: () => updateWall('ab12cd', { name: 'Hall Wall' }) },
+    {
+      name: 'updateWall location',
+      run: () => updateWall('ab12cd', { location: { latitude: 52.1, longitude: 4.3 } }),
+    },
+    { name: 'updateWall firmware', run: () => updateWall('ab12cd', { update: '0.6.1' }) },
+    { name: 'dismissWall', run: () => dismissWall('ab12cd') },
+    { name: 'removeWall', run: () => removeWall('ab12cd') },
+  ];
+
+  it.each(calls)(
+    '$name throws an ApiError without a list when status 200 cannot be read',
+    async ({ run }) => {
+      for (const give of [
+        () => answerWithText(200, ''),
+        () => answerWithText(200, 'not json'),
+        () =>
+          answerWith(200, {
+            ok: true,
+            state: 'sent',
+            id: 'ab12cd',
+            ...list,
+            walls: [null],
+          }),
+        () => answerWith(200, 'ok'),
+        () => answerWith(200, []),
+      ]) {
+        give();
+        const failure = await failureOf(run);
+        expect(failure.status).toBe(200);
+        expect(failure.message).toBe("The server's answer could not be read.");
+        expect(failure.walls).toBeUndefined();
+      }
+    },
+  );
+
+  it('accepts valid wall change answers and rejects unknown pairing states without keeping the list', async () => {
+    const validWalls = { ...list, walls: [wall] };
+
+    answerWith(200, { ok: true, state: 'sent', id: 'ab12cd', ...validWalls });
+    expect(await pairWall('592814', 'Office Wall')).toEqual({
+      ok: true,
+      state: 'sent',
+      id: 'ab12cd',
+      ...validWalls,
+    });
+
+    answerWith(200, { ok: false, state: 'confirm', id: 'ab12cd', name: 'Office Wall', ...validWalls });
+    expect(await pairWall('592814', 'Office Wall')).toEqual({
+      ok: false,
+      state: 'confirm',
+      id: 'ab12cd',
+      name: 'Office Wall',
+      ...validWalls,
+    });
+
+    for (const badPair of [
+      { ok: true, ...validWalls },
+      { ok: true, state: 'unknown', id: 'ab12cd', ...validWalls },
+      { ok: true, state: 'failed', id: 'ab12cd', ...validWalls },
+      { ok: true, state: 'sent', id: '', ...validWalls },
+      { ok: false, state: 'confirm', id: 'ab12cd', ...validWalls },
+    ]) {
+      answerWith(200, badPair);
+      const failure = await failureOf(() => pairWall('592814', 'Office Wall'));
+      expect(failure.message).toBe("The server's answer could not be read.");
+      expect(failure.walls).toBeUndefined();
+    }
+
+    answerWith(200, { ok: true, ...validWalls });
+    expect(await approveWall('ab12cd', 'Office Wall')).toEqual({ ok: true, ...validWalls });
+    expect(await updateWall('ab12cd', { name: 'Office Wall' })).toEqual({ ok: true, ...validWalls });
+    expect(await dismissWall('ab12cd')).toEqual({ ok: true, ...validWalls });
+    expect(await removeWall('ab12cd')).toEqual({ ok: true, ...validWalls });
   });
 });

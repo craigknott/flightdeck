@@ -60,12 +60,15 @@ const skipUnauthorizedPaths = new Set([
   '/api/auth/password',
 ]);
 
+const unreadableAnswerMessage = "The server's answer could not be read.";
+
 async function request<T>(
   path: string,
   init: {
     readonly method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
     readonly body?: unknown;
     readonly formData?: FormData;
+    readonly parse?: (value: unknown) => T | undefined;
   } = {},
 ): Promise<T> {
   const headers: Record<string, string> = {};
@@ -107,6 +110,13 @@ async function request<T>(
     const retryRaw = response.headers.get('retry-after');
     const retryAfter = retryRaw && /^\d+$/.test(retryRaw) ? Number(retryRaw) : undefined;
     throw new ApiError(response.status, message, issues, retryAfter, readWallsUpdate(parsed));
+  }
+  if (init.parse) {
+    const checked = init.parse(parsed);
+    if (checked === undefined) {
+      throw new ApiError(response.status, unreadableAnswerMessage);
+    }
+    return checked;
   }
   return parsed as T;
 }
@@ -265,6 +275,7 @@ export const pairWall = (number: string, name: string, again = false): Promise<P
   request('/api/walls/pair', {
     method: 'POST',
     body: again ? { number, name, again: true } : { number, name },
+    parse: readPairWallResponse,
   });
 
 export const approveWall = (
@@ -275,19 +286,30 @@ export const approveWall = (
   request(`/api/walls/${encodeURIComponent(id)}/approve`, {
     method: 'POST',
     body: address === undefined ? { name } : { name, address },
+    parse: readWallMutationResponse,
   });
 
 export const updateWall = (
   id: string,
   change: Partial<Pick<WallInfo, 'name' | 'update' | 'location'>>,
 ): Promise<WallMutationResponse> =>
-  request(`/api/walls/${encodeURIComponent(id)}`, { method: 'PATCH', body: change });
+  request(`/api/walls/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: change,
+    parse: readWallMutationResponse,
+  });
 
 export const dismissWall = (id: string): Promise<WallMutationResponse> =>
-  request(`/api/walls/${encodeURIComponent(id)}/dismiss`, { method: 'POST' });
+  request(`/api/walls/${encodeURIComponent(id)}/dismiss`, {
+    method: 'POST',
+    parse: readWallMutationResponse,
+  });
 
 export const removeWall = (id: string): Promise<WallMutationResponse> =>
-  request(`/api/walls/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  request(`/api/walls/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    parse: readWallMutationResponse,
+  });
 
 export const listMedia = (): Promise<{ readonly media: readonly MediaInfo[] }> => request('/api/media');
 
@@ -388,6 +410,32 @@ export function readWallsUpdate(value: unknown): WallsUpdate | undefined {
     waiting,
     pairByNumber: obj['pairByNumber'],
   };
+}
+
+function readWallMutationResponse(value: unknown): WallMutationResponse | undefined {
+  const walls = readWallsUpdate(value);
+  if (!walls) return undefined;
+  const obj = value as Record<string, unknown>;
+  if (obj['ok'] !== undefined && obj['ok'] !== true) return undefined;
+  return { ok: true, ...walls };
+}
+
+function readPairWallResponse(value: unknown): PairWallResponse | undefined {
+  const walls = readWallsUpdate(value);
+  if (!walls) return undefined;
+  const obj = value as Record<string, unknown>;
+  const id = obj['id'];
+  if (typeof id !== 'string' || id.length === 0) return undefined;
+  if (obj['state'] === 'sent') {
+    if (obj['ok'] !== undefined && obj['ok'] !== true) return undefined;
+    return { ok: true, state: 'sent', id, ...walls };
+  }
+  if (obj['state'] === 'confirm') {
+    if (obj['ok'] !== undefined && obj['ok'] !== false) return undefined;
+    if (typeof obj['name'] !== 'string') return undefined;
+    return { ok: false, state: 'confirm', id, name: obj['name'], ...walls };
+  }
+  return undefined;
 }
 
 export class LiveSocket {
