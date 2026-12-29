@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { hostname } from 'node:os';
 import { createApi } from './api.ts';
 import { Deck } from './deck.ts';
-import { normalizeAllowedHosts } from './hosts.ts';
+import { namedHosts } from './hosts.ts';
 import { discoveryState, interfacesFor, MdnsAdvertiser, mdnsHostLabel, privateInterfaces } from './mdns.ts';
 import { createWallServer } from './wall-server.ts';
 
@@ -116,7 +116,7 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
     discovery = false,
     pairByNumber = false,
   } = options;
-  if (pairByNumber && normalizeAllowedHosts(allowedHosts).size === 0) {
+  if (pairByNumber && namedHosts(allowedHosts).size === 0) {
     throw new Error('Pairing by number needs the name of this server: give it with --allow-host.');
   }
   const deck = new Deck({ dataDir, pluginsDir, streamOnly, passwordCost, now, pairByNumber });

@@ -131,7 +131,7 @@ export function parseHostHeader(raw: string | undefined): ParsedHost | undefined
   return { host: hostPart, port };
 }
 
-export function normalizeAllowedHosts(extra?: readonly string[]): ReadonlySet<string> {
+function normalizeAllowedHosts(extra?: readonly string[]): ReadonlySet<string> {
   const allowed = new Set<string>();
   for (const entry of extra ?? []) {
     const parsed = parseHostHeader(entry.trim());
@@ -164,9 +164,18 @@ export function isAllowedWallHost(rawHost: string | undefined, extra?: readonly 
   return normalizeAllowedHosts(extra).has(parsed.host);
 }
 
+export function namedHosts(entries?: readonly string[]): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const entry of entries ?? []) {
+    const parsed = parseHostHeader(entry.trim());
+    if (parsed && isIP(parsed.host) === 0) names.add(parsed.host);
+  }
+  return names;
+}
+
 export function isNamedHost(rawHost: string | undefined, names?: readonly string[]): boolean {
   const parsed = parseHostHeader(rawHost);
-  return !!parsed && normalizeAllowedHosts(names).has(parsed.host);
+  return !!parsed && namedHosts(names).has(parsed.host);
 }
 
 export function isAllowedDashboardHost(rawHost: string | undefined, extra?: readonly string[]): boolean {

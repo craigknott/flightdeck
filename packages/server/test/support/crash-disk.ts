@@ -15,11 +15,20 @@ export class CrashDisk implements Disk {
   private durable = new Map<string, File>();
   private steps = 0;
   private limit = Number.POSITIVE_INFINITY;
+  private cutsPower = false;
+  private dark = false;
   readonly log: string[] = [];
 
   crashAfter(steps: number): void {
     this.steps = 0;
     this.limit = steps;
+    this.cutsPower = false;
+    this.dark = false;
+  }
+
+  cutPowerAfter(steps: number): void {
+    this.crashAfter(steps);
+    this.cutsPower = true;
   }
 
   get stepsTaken(): number {
@@ -27,6 +36,7 @@ export class CrashDisk implements Disk {
   }
 
   read(path: string): string | undefined {
+    if (this.dark) throw new Crash('The power is out.');
     return this.names.get(path)?.text;
   }
 
@@ -72,7 +82,10 @@ export class CrashDisk implements Disk {
   }
 
   private step(name: string): void {
-    if (this.steps >= this.limit) throw new Crash(`The power went out before "${name}".`);
+    if (this.steps >= this.limit) {
+      this.dark = this.cutsPower;
+      throw new Crash(`The power went out before "${name}".`);
+    }
     this.steps += 1;
     this.log.push(name);
   }

@@ -2,7 +2,7 @@ import { randomInt } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import type { Audience, Film, PlainPage, Turn, WallCard, Wears } from '@flightdeck/engine';
 import { Canvas, header, toRgb565 } from '@flightdeck/sdk';
-import type { Access, Wall } from './access.ts';
+import type { Access, Wall, WallSaved } from './access.ts';
 import { PictureLink, taggedPipe, type Pipe } from './link.ts';
 import { NumberBook, spoken } from './numbers.ts';
 import {
@@ -207,11 +207,13 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (options.pairByNumber === true && !(options.keys?.waiting && options.keys.hold)) {
       throw new Error('Pairing by number needs a place for waiting keys.');
     }
-    options.access.on('revoked', ({ kind, id }) => {
-      if (kind !== 'wall') return;
+    options.access.on('revoked', (revoked) => {
+      if (revoked.kind !== 'wall') return;
+      const { id } = revoked;
       const link = this.known.get(id)?.link;
-      if (this.forget(id)) link?.finish();
+      if (revoked.saved && this.forget(id)) link?.finish();
       else link?.close();
+      this.sessions.delete(id);
       this.known.delete(id);
       this.keySent.delete(id);
       this.changed();
@@ -229,7 +231,10 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   stop(): void {
     clearInterval(this.ticker);
     for (const { link } of this.known.values()) link?.close();
-    for (const { link } of [...this.guests]) link.close();
+    for (const { link } of [...this.guests]) {
+      link.close();
+      this.leave(link);
+    }
   }
 
   get pairsByNumber(): boolean {
@@ -283,7 +288,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     const { access, note } = this.options;
     if (this.pairsByNumber && hello.keys === undefined) return this.wait(hello, pipe);
     const verified = hello.keys !== undefined && access.wall(hello.id) !== undefined;
-    if (verified && !this.settle(hello.id)) return undefined;
+    if (this.pairsByNumber && !verified) return undefined;
     if (verified) {
       this.securing = true;
       try {
@@ -295,6 +300,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
         this.securing = false;
       }
     }
+    if (verified && !this.settle(hello.id)) return undefined;
     const approved = verified || this.trusts(hello, false);
     const before = this.known.get(hello.id);
     if (!approved && ((before?.link && before.approved) || !this.admits(hello.id))) return undefined;
@@ -372,15 +378,16 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
 
   private record(id: string, name: string): boolean {
     const { access, keys, note } = this.options;
+    let saved: WallSaved;
     this.securing = true;
     try {
-      access.approveWall(id, name, null, true);
-      return true;
-    } catch {
-      note?.('A wall was not paired: its record could not be saved in access.json.');
+      saved = access.recordWall(id, name);
     } finally {
       this.securing = false;
     }
+    if (saved === 'saved') return true;
+    note?.('A wall was not paired: its record could not be saved in access.json.');
+    if (saved === 'unknown') return false;
     try {
       keys?.set(id, undefined);
     } catch {
@@ -824,6 +831,11 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
       if (time) guest.link.tell('time', this.time());
       this.restyle(guest, true);
       guest.link.check();
+    }
+    for (const [id, sent] of this.keySent) {
+      if (now - sent < stallAfter) continue;
+      this.keySent.delete(id);
+      isChanged = true;
     }
     if (this.allot() || isChanged) this.changed();
   }

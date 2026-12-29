@@ -217,9 +217,20 @@ describe('a server that pairs by number', () => {
   it('does not start without its name', async () => {
     await expect(start()).rejects.toThrow(/--allow-host/);
     await expect(start([' '])).rejects.toThrow(/--allow-host/);
+    await expect(start(['10.1.2.3', '203.0.113.10', '[fd00::1]'])).rejects.toThrow(/--allow-host/);
+    await expect(start([`https://${name}`])).rejects.toThrow(/--allow-host/);
+  });
+
+  it('answers a wall under its name only, also when an address is among the allowed hosts', async () => {
+    running = await start([name, '127.0.0.1']);
+    const { wallPort } = running;
+    expect((await rawGet(wallPort, '/healthz', [], name)).status).toBe(200);
+    expect((await rawGet(wallPort, '/healthz', [], '127.0.0.1')).status).toBe(403);
+    expect((await rawGet(wallPort, '/healthz', [], `127.0.0.1:${wallPort}`)).status).toBe(403);
   });
 
   it('has no approval by id, and pairs by a number with or without the space', async () => {
+    const issue = vi.spyOn(NumberBook.prototype, 'issue');
     running = await start([name]);
     const { deck, wallPort } = running;
     expect(() => deck.approveWall(id, 'Hall')).toThrow(/number/);
@@ -228,8 +239,15 @@ describe('a server that pairs by number', () => {
     const feed = await wall.open(caps);
     await feed.until(() => deck.hub.waiting.numbered === 1);
     const pair = vi.spyOn(deck.hub, 'pair');
-    deck.pairWall(' 483 291 ', 'Hall', false);
-    expect(pair).toHaveBeenCalledWith('483291', 'Hall', false);
+    expect(deck.pairWall(' 483 291 ', 'Hall', false)).toEqual({ state: 'unknown' });
+    expect(pair).toHaveBeenLastCalledWith('483291', 'Hall', false);
+    const number = issue.mock.results.map(({ value }) => String(value)).at(-1) ?? '';
+    expect(number).toMatch(/^\d{6}$/);
+    const spaced = ` ${number.slice(0, 3)} ${number.slice(3)} `;
+    expect(deck.pairWall(spaced, 'Hall', false)).toEqual({ state: 'sent', id });
+    expect(pair).toHaveBeenLastCalledWith(number, 'Hall', false);
+    expect(deck.hub.list()[0]).toMatchObject({ id, name: 'Hall', pairing: 'waiting' });
+    issue.mockRestore();
     wall.drop();
   });
 });

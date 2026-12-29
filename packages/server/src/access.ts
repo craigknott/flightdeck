@@ -63,10 +63,11 @@ export type WallChange = Partial<Pick<Wall, 'name' | 'update' | 'location'>>;
 export type Caller =
   { readonly kind: 'owner'; readonly session: Session } | { readonly kind: 'token'; readonly token: Token };
 
-export interface Revocation {
-  readonly kind: 'session' | 'token' | 'wall';
-  readonly id: string;
-}
+export type Revocation =
+  | { readonly kind: 'session' | 'token'; readonly id: string }
+  | { readonly kind: 'wall'; readonly id: string; readonly saved: boolean };
+
+export type WallSaved = 'saved' | 'absent' | 'unknown';
 
 export class AccessError extends Error {
   override readonly name = 'AccessError';
@@ -101,6 +102,7 @@ const tokenStart = 'fd_';
 const everyone = 'everyone';
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+const textOf = (file: AccessFile) => `${JSON.stringify(file, null, 2)}\n`;
 
 const newCode = () => {
   const letters = Array.from({ length: 8 }, () => codeLetters[randomInt(codeLetters.length)]).join('');
@@ -270,6 +272,33 @@ export class Access extends EventEmitter<{ revoked: [Revocation]; changed: [] }>
     this.emit('changed');
   }
 
+  recordWall(id: string, name: string): WallSaved {
+    const { disk, file } = this.options;
+    const location = this.wall(id)?.location ?? null;
+    const wall: Wall = {
+      id,
+      name,
+      approved: this.now(),
+      address: null,
+      update: null,
+      secured: true,
+      location,
+    };
+    const next = { ...this.file, walls: [...this.file.walls.filter((other) => other.id !== id), wall] };
+    try {
+      this.write(next);
+    } catch {
+      try {
+        if (disk.read(file) !== textOf(next)) return 'absent';
+      } catch {
+        return 'unknown';
+      }
+      this.file = next;
+    }
+    this.emit('changed');
+    return 'saved';
+  }
+
   trustsWall(id: string, address: string): boolean {
     const wall = this.wall(id);
     return wall !== undefined && (wall.address === null || wall.address === address);
@@ -295,7 +324,16 @@ export class Access extends EventEmitter<{ revoked: [Revocation]; changed: [] }>
   }
 
   removeWall(id: string): void {
-    this.revoke('wall', id, { ...this.file, walls: this.file.walls.filter((wall) => wall.id !== id) });
+    const next = { ...this.file, walls: this.file.walls.filter((wall) => wall.id !== id) };
+    let saved = false;
+    this.file = next;
+    try {
+      this.write(next);
+      saved = true;
+    } finally {
+      this.emit('revoked', { kind: 'wall', id, saved });
+      this.emit('changed');
+    }
   }
 
   forgetPassword(): void {
@@ -363,7 +401,7 @@ export class Access extends EventEmitter<{ revoked: [Revocation]; changed: [] }>
     return secret;
   }
 
-  private revoke(kind: Revocation['kind'], id: string, next: AccessFile): void {
+  private revoke(kind: 'session' | 'token', id: string, next: AccessFile): void {
     this.file = next;
     this.emit('revoked', { kind, id });
     this.emit('changed');
@@ -371,13 +409,7 @@ export class Access extends EventEmitter<{ revoked: [Revocation]; changed: [] }>
   }
 
   private write(next: AccessFile): void {
-    const { disk, file } = this.options;
-    const text = `${JSON.stringify(next, null, 2)}\n`;
-    try {
-      replaceFile(disk, file, text);
-    } catch (cause) {
-      if (disk.read(file) !== text) throw cause;
-    }
+    replaceFile(this.options.disk, this.options.file, textOf(next));
     this.file = next;
   }
 
