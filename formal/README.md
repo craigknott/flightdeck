@@ -184,7 +184,13 @@ The variables that only record history, for the properties: `hot` and `reused` (
 - What the model cannot see is whether a write lasts through a power cut. `packages/server/test/hub-pairing.test.ts`
   ("a disk that fails once in each of two tries") covers that: it makes each disk step of a pairing fail, before or
   after the step, makes a second try fail the same way, loses what was not synced, and then requires that every record
-  has a key and that a key that reached a wall is the waiting key in the file.
+  has a key and that a key that reached a wall is the waiting key in the file. A second test ("a long run of pairings
+  and removals on a disk that fails now and then") draws pairings, removals, waits, and restarts from a fixed seed,
+  with a fault at a drawn disk step, and requires the same after every one of them.
+- One case stays as it was before this change. When the write of the key file fails and the file can then not be
+  read either, the server cannot tell what the file holds. The pairing has failed and no `K` went out. If the new key
+  did reach the file, the vault refuses every later write of that file (`ConflictError`) until the server starts
+  again and reads it.
 
 ### Results
 
