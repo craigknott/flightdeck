@@ -29,6 +29,7 @@ import {
   wallLocation,
 } from './access.ts';
 import { ConfigValidationError, type Deck, maxMediaBytes, rgb565ToPng, type SettingsPatch } from './deck.ts';
+import { type Disk, realDisk } from './disk.ts';
 import {
   isAllowedDashboardHost,
   isHostedDashboardHost,
@@ -85,6 +86,7 @@ export interface ApiOptions {
   readonly hosted?: HostedOptions;
   readonly startedAt?: number;
   readonly now?: () => number;
+  readonly disk?: Disk;
 }
 
 export interface ApiHandle {
@@ -506,6 +508,7 @@ export function createApi({
   hosted,
   startedAt,
   now,
+  disk = realDisk,
 }: ApiOptions): ApiHandle {
   const parsedHosted = hosted ? validateHostedOptions(hosted) : undefined;
   const clock = now ?? Date.now;
@@ -516,6 +519,8 @@ export function createApi({
         home: parsedHosted.host,
         startedAt: startedAt ?? clock(),
         now: clock,
+        file: join(deck.folder.path, 'tickets.json'),
+        disk,
       })
     : undefined;
   const checkDashboardHost = (rawHost: string | undefined): boolean =>

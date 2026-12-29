@@ -12,6 +12,7 @@ import WebSocket from 'ws';
 import {
   bindOf,
   type HostedOptions,
+  realDisk,
   type RunningServer,
   sealTicket,
   startServer,
@@ -921,6 +922,149 @@ describe('hosted passwordless authentication and ticket hand-over', () => {
     );
     expect(goodAfterBadSig.status).toBe(200);
     expect(server.deck.access.sessions).toHaveLength(1);
+  });
+
+  it('persists used ticket ids in tickets.json across hosted server restarts, refuses on write failure or corrupt file, and writes no tickets.json without --hosted', async () => {
+    let server = await startHosted();
+
+    const signInRes = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost });
+    const signInCookie = setCookiesOf(signInRes.headers)
+      .map(parseCookieLine)
+      .find((entry) => entry.name === '__Host-fd-signin');
+    if (!signInCookie) throw new Error('Expected sign-in cookie');
+
+    const skewedTicket = makeTicket(signInCookie.value, { at: currentNow + 5000 });
+    const firstAccept = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(skewedTicket)}`,
+      {
+        Host: homeHost,
+        Cookie: `__Host-fd-signin=${signInCookie.value}`,
+      },
+    );
+    expect(firstAccept.status).toBe(200);
+    expect(existsSync(join(dataDir, 'tickets.json'))).toBe(true);
+
+    const createdSessionId = server.deck.access.sessions[0]?.id ?? '';
+    server.deck.access.signOut(createdSessionId);
+    expect(server.deck.access.sessions).toHaveLength(0);
+
+    await server.close();
+    running = undefined;
+
+    currentNow += 1000;
+    server = await startHosted();
+
+    const replayAfterRestart = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(skewedTicket)}`,
+      {
+        Host: homeHost,
+        Cookie: `__Host-fd-signin=${signInCookie.value}`,
+      },
+    );
+    expect(replayAfterRestart.status).toBe(403);
+    expect(
+      setCookiesOf(replayAfterRestart.headers)
+        .map(parseCookieLine)
+        .find((entry) => entry.name === '__Host-fd-session'),
+    ).toBeUndefined();
+    expect(server.deck.access.sessions).toHaveLength(0);
+
+    await server.close();
+    running = undefined;
+
+    let failTicketWrites = true;
+    const flakyDisk = {
+      ...realDisk,
+      create: (path: string, text: string) => {
+        if (failTicketWrites && path.includes('tickets.json')) {
+          throw new Error('Simulated disk full on tickets.json');
+        }
+        realDisk.create(path, text);
+      },
+    };
+    server = await startHosted({ disk: flakyDisk });
+
+    const signInRes2 = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost });
+    const signInCookie2 = setCookiesOf(signInRes2.headers)
+      .map(parseCookieLine)
+      .find((entry) => entry.name === '__Host-fd-signin');
+    if (!signInCookie2) throw new Error('Expected sign-in cookie');
+    const unwritableTicket = makeTicket(signInCookie2.value);
+
+    const failedWriteRes = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(unwritableTicket)}`,
+      {
+        Host: homeHost,
+        Cookie: `__Host-fd-signin=${signInCookie2.value}`,
+      },
+    );
+    expect(failedWriteRes.status).toBe(403);
+    expect(
+      setCookiesOf(failedWriteRes.headers)
+        .map(parseCookieLine)
+        .find((entry) => entry.name === '__Host-fd-session'),
+    ).toBeUndefined();
+    expect(server.deck.access.sessions).toHaveLength(0);
+
+    failTicketWrites = false;
+    const retrySameTicketRes = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(unwritableTicket)}`,
+      {
+        Host: homeHost,
+        Cookie: `__Host-fd-signin=${signInCookie2.value}`,
+      },
+    );
+    expect(retrySameTicketRes.status).toBe(403);
+    expect(server.deck.access.sessions).toHaveLength(0);
+
+    await server.close();
+    running = undefined;
+
+    const marker = 'CORRUPT_TICKETS_SECRET_MARKER';
+    writeFileSync(join(dataDir, 'tickets.json'), `{not-json:${marker}}`, { mode: 0o600 });
+    let startError: unknown;
+    try {
+      await startHosted();
+    } catch (cause) {
+      startError = cause;
+    }
+    expect(startError).toBeInstanceOf(Error);
+    expect((startError as Error).message).toContain('tickets.json');
+    expect((startError as Error).message).not.toContain(marker);
+
+    const localDataDir = join(rootDir, 'local-no-hosted');
+    running = await startServer({
+      dataDir: localDataDir,
+      pluginsDir,
+      dashboardDir,
+      apiPort: 0,
+      apiHost: '127.0.0.1',
+      wallPort: 0,
+      wallHost: '127.0.0.1',
+      passwordCost: 1024,
+    });
+    const code = running.setupCode ?? '';
+    const setupRes = await sendHttp(
+      running.apiPort,
+      'POST',
+      '/api/auth/setup',
+      {
+        Host: '127.0.0.1',
+        Origin: 'http://127.0.0.1',
+        'Content-Type': 'application/json',
+      },
+      JSON.stringify({ code, password: 'correct horse battery' }),
+    );
+    expect(setupRes.status).toBe(200);
+    expect(existsSync(join(localDataDir, 'tickets.json'))).toBe(false);
   });
 });
 

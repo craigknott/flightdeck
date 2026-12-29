@@ -1,5 +1,8 @@
 import { generateKeyPairSync, type KeyObject, randomBytes, sign } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import {
   bindOf,
   sealTicket,
@@ -8,6 +11,7 @@ import {
   ticketKeyFrom,
   ticketKeyText,
 } from '../src/index.ts';
+import { CrashDisk } from './support/crash-disk.ts';
 
 const home = 'k7m2q9xw4d.example.com';
 const cookieValue = 'browser-signin-cookie-value';
@@ -307,9 +311,165 @@ describe('tickets and TicketGate', () => {
     const overflow = makeClaims({ id: ticketIdFor(10_000) }, now);
     expect(gate.accept(sealTicket(overflow, privateKey), bind)).toBeUndefined();
 
-    now += 60_001;
-    const afterExpiry = makeClaims({ id: ticketIdFor(10_001) }, now);
+    now += 65_000;
+    const stillFull = makeClaims({ id: ticketIdFor(10_001) }, now);
+    expect(gate.accept(sealTicket(stillFull, privateKey), bind)).toBeUndefined();
+
+    now += 1;
+    const afterExpiry = makeClaims({ id: ticketIdFor(10_002) }, now);
     expect(gate.accept(sealTicket(afterExpiry, privateKey), bind)).toEqual(afterExpiry);
+  });
+
+  it('persists used ticket ids in tickets.json across gate restarts within the clock-skew window and still accepts new tickets', () => {
+    const folder = mkdtempSync(join(tmpdir(), 'flightdeck-tickets-'));
+    onTestFinished(() => rmSync(folder, { recursive: true, force: true }));
+    const file = join(folder, 'tickets.json');
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+
+    let now = startedAt + 10_000;
+    const firstNow = now;
+    const gate1 = new TicketGate({ key: publicKey, home, startedAt, now: () => now, file });
+    const skewedClaims = makeClaims({ at: firstNow + 5000 });
+    const skewedTicket = sealTicket(skewedClaims, privateKey);
+    expect(gate1.accept(skewedTicket, bind)).toEqual(skewedClaims);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+
+    for (const restartAt of [firstNow + 1, firstNow + 5000, firstNow + 5001]) {
+      now = restartAt;
+      const restarted = new TicketGate({
+        key: publicKey,
+        home,
+        startedAt: restartAt,
+        now: () => now,
+        file,
+      });
+      expect(restarted.accept(skewedTicket, bind)).toBeUndefined();
+
+      const freshClaims = makeClaims({}, restartAt);
+      expect(restarted.accept(sealTicket(freshClaims, privateKey), bind)).toEqual(freshClaims);
+    }
+  });
+
+  it('refuses a ticket when writing tickets.json fails and keeps the id remembered in memory', () => {
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const now = startedAt + 10_000;
+    const file = '/data/tickets.json';
+
+    for (const failStep of [0, 1, 2, 3]) {
+      const disk = new CrashDisk();
+      const gate = new TicketGate({ key: publicKey, home, startedAt, now: () => now, file, disk });
+      const claims = makeClaims({}, now);
+      const ticket = sealTicket(claims, privateKey);
+
+      disk.failOnce(failStep, 'before');
+      expect(gate.accept(ticket, bind)).toBeUndefined();
+      expect(gate.accept(ticket, bind)).toBeUndefined();
+
+      const nextClaims = makeClaims({}, now);
+      expect(gate.accept(sealTicket(nextClaims, privateKey), bind)).toEqual(nextClaims);
+    }
+  });
+
+  it('refuses to start when tickets.json cannot be read or parsed without leaking its contents', () => {
+    const folder = mkdtempSync(join(tmpdir(), 'flightdeck-tickets-bad-'));
+    onTestFinished(() => rmSync(folder, { recursive: true, force: true }));
+    const { publicKey } = generateKeyPairSync('ed25519');
+    const now = startedAt + 10_000;
+
+    const dirAsFile = join(folder, 'dir-tickets.json');
+    mkdirSync(dirAsFile);
+    expect(
+      () => new TicketGate({ key: publicKey, home, startedAt, now: () => now, file: dirAsFile }),
+    ).toThrow(dirAsFile);
+
+    const disk = new CrashDisk();
+    disk.blind = '/data/tickets.json';
+    expect(
+      () =>
+        new TicketGate({
+          key: publicKey,
+          home,
+          startedAt,
+          now: () => now,
+          file: '/data/tickets.json',
+          disk,
+        }),
+    ).toThrow('/data/tickets.json');
+
+    const secretMarker = 'PRIVATE_TICKET_FILE_MARKER_987';
+    const malformedBodies = [
+      '',
+      secretMarker,
+      `{"bad": "${secretMarker}"}`,
+      '[]',
+      'null',
+      JSON.stringify({ version: 2, tickets: {} }),
+      JSON.stringify({ version: 1, tickets: { [secretMarker]: now } }),
+      JSON.stringify({ version: 1, tickets: { [ticketIdFor(1)]: secretMarker } }),
+      JSON.stringify({ version: 1, tickets: {}, extra: secretMarker }),
+    ];
+
+    for (const body of malformedBodies) {
+      const badFile = join(folder, 'tickets.json');
+      writeFileSync(badFile, body, { mode: 0o600 });
+      let caught: unknown;
+      try {
+        new TicketGate({ key: publicKey, home, startedAt, now: () => now, file: badFile });
+      } catch (cause) {
+        caught = cause;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      const message = (caught as Error).message;
+      expect(message).toContain(badFile);
+      expect(message).not.toContain(secretMarker);
+    }
+  });
+
+  it('drops entries more than 65 seconds past their at from tickets.json at the next write and drops nothing when the clock goes backwards', () => {
+    const folder = mkdtempSync(join(tmpdir(), 'flightdeck-tickets-evict-'));
+    onTestFinished(() => rmSync(folder, { recursive: true, force: true }));
+    const file = join(folder, 'tickets.json');
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+
+    let now = startedAt + 100_000;
+    const t0 = now;
+    const gate = new TicketGate({ key: publicKey, home, startedAt, now: () => now, file });
+
+    const first = makeClaims({ id: ticketIdFor(1) }, t0);
+    expect(gate.accept(sealTicket(first, privateKey), bind)).toEqual(first);
+    expect(readFileSync(file, 'utf8')).toContain(first.id);
+
+    now = t0 + 65_000;
+    const atBoundary = makeClaims({ id: ticketIdFor(2) }, now);
+    expect(gate.accept(sealTicket(atBoundary, privateKey), bind)).toEqual(atBoundary);
+    const textAtBoundary = readFileSync(file, 'utf8');
+    expect(textAtBoundary).toContain(first.id);
+    expect(textAtBoundary).toContain(atBoundary.id);
+
+    const steppedBackClock = t0 - 20_000;
+    const restartedBehind = new TicketGate({
+      key: publicKey,
+      home,
+      startedAt,
+      now: () => steppedBackClock,
+      file,
+    });
+    const whileBehind = makeClaims({ id: ticketIdFor(3) }, steppedBackClock);
+    expect(restartedBehind.accept(sealTicket(whileBehind, privateKey), bind)).toEqual(whileBehind);
+    const textWhileBehind = readFileSync(file, 'utf8');
+    expect(textWhileBehind).toContain(first.id);
+    expect(textWhileBehind).toContain(atBoundary.id);
+    expect(textWhileBehind).toContain(whileBehind.id);
+
+    now = t0 + 65_001;
+    const afterBoundaryGate = new TicketGate({ key: publicKey, home, startedAt, now: () => now, file });
+    const after65s = makeClaims({ id: ticketIdFor(4) }, now);
+    expect(afterBoundaryGate.accept(sealTicket(after65s, privateKey), bind)).toEqual(after65s);
+    const textAfter65s = readFileSync(file, 'utf8');
+    expect(textAfter65s).not.toContain(first.id);
+    expect(textAfter65s).not.toContain(whileBehind.id);
+    expect(textAfter65s).toContain(atBoundary.id);
+    expect(textAfter65s).toContain(after65s.id);
   });
 
   it('accepts only canonical 16-byte base64url ticket ids and uses up nothing on malformed ids', () => {

@@ -1,4 +1,5 @@
 import { createHash, createPublicKey, type KeyObject, sign, timingSafeEqual, verify } from 'node:crypto';
+import { type Disk, realDisk, replaceFile } from './disk.ts';
 
 export interface TicketClaims {
   readonly v: 1;
@@ -16,6 +17,8 @@ export interface TicketGateOptions {
   readonly home: string;
   readonly startedAt: number;
   readonly now: () => number;
+  readonly file?: string;
+  readonly disk?: Disk;
 }
 
 const ed25519SpkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
@@ -25,6 +28,7 @@ const ticketIdBytes = 16;
 const maxTicketLength = 2048;
 const maxFutureSkewMs = 5000;
 const maxTicketAgeMs = 60_000;
+const maxRememberedAgeMs = maxTicketAgeMs + maxFutureSkewMs;
 const maxRememberedIds = 10_000;
 const base64UrlPattern = /^[A-Za-z0-9_-]+$/;
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
@@ -126,11 +130,49 @@ export function bindOf(cookieValue: string): string {
   return createHash('sha256').update(cookieValue, 'utf8').digest('base64url');
 }
 
+function parseTicketsFile(path: string, text: string): readonly (readonly [string, number])[] {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text) as unknown;
+  } catch (cause) {
+    throw new Error(`Could not parse ${path}.`, { cause });
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error(`Could not parse ${path}.`);
+  }
+  const keys = Object.keys(raw);
+  if (keys.length !== 2 || !Object.hasOwn(raw, 'version') || !Object.hasOwn(raw, 'tickets')) {
+    throw new Error(`Could not parse ${path}.`);
+  }
+  const record = raw as Record<string, unknown>;
+  if (record['version'] !== 1) {
+    throw new Error(`Could not parse ${path}.`);
+  }
+  const tickets = record['tickets'];
+  if (typeof tickets !== 'object' || tickets === null || Array.isArray(tickets)) {
+    throw new Error(`Could not parse ${path}.`);
+  }
+  const entries = Object.entries(tickets);
+  if (entries.length > maxRememberedIds) {
+    throw new Error(`Could not parse ${path}.`);
+  }
+  const parsed: [string, number][] = [];
+  for (const [id, at] of entries) {
+    if (!isCanonicalTicketId(id) || typeof at !== 'number' || !Number.isFinite(at)) {
+      throw new Error(`Could not parse ${path}.`);
+    }
+    parsed.push([id, at]);
+  }
+  return parsed;
+}
+
 export class TicketGate {
   private readonly key: KeyObject;
   private readonly home: string;
   private readonly startedAt: number;
   private readonly now: () => number;
+  private readonly file: string | undefined;
+  private readonly disk: Disk;
   private readonly seen = new Map<string, number>();
 
   constructor(options: TicketGateOptions) {
@@ -141,6 +183,21 @@ export class TicketGate {
     this.home = options.home;
     this.startedAt = options.startedAt;
     this.now = options.now;
+    this.file = options.file;
+    this.disk = options.disk ?? realDisk;
+    if (this.file !== undefined) {
+      let text: string | undefined;
+      try {
+        text = this.disk.read(this.file);
+      } catch (cause) {
+        throw new Error(`Could not read ${this.file}.`, { cause });
+      }
+      if (text !== undefined) {
+        for (const [id, at] of parseTicketsFile(this.file, text)) {
+          this.seen.set(id, at);
+        }
+      }
+    }
   }
 
   accept(ticket: string, bind?: string): TicketClaims | undefined {
@@ -183,13 +240,21 @@ export class TicketGate {
     if (currentNow - claims.at > maxTicketAgeMs) return undefined;
     if (claims.at < this.startedAt) return undefined;
     for (const [seenId, seenAt] of this.seen) {
-      if (currentNow - seenAt > maxTicketAgeMs) {
+      if (currentNow - seenAt > maxRememberedAgeMs) {
         this.seen.delete(seenId);
       }
     }
     if (this.seen.has(claims.id)) return undefined;
     if (this.seen.size >= maxRememberedIds) return undefined;
     this.seen.set(claims.id, claims.at);
+    if (this.file !== undefined) {
+      const payload = `${JSON.stringify({ version: 1, tickets: Object.fromEntries(this.seen) }, null, 2)}\n`;
+      try {
+        replaceFile(this.disk, this.file, payload);
+      } catch {
+        return undefined;
+      }
+    }
     if (typeof bind !== 'string' || bind.length === 0 || !constantTimeSame(claims.bind, bind)) {
       return undefined;
     }

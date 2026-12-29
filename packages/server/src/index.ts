@@ -3,6 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { hostname } from 'node:os';
 import { createApi, type HostedOptions, validateHostedOptions } from './api.ts';
 import { Deck } from './deck.ts';
+import type { Disk } from './disk.ts';
 import { namedHosts } from './hosts.ts';
 import { discoveryState, interfacesFor, MdnsAdvertiser, mdnsHostLabel, privateInterfaces } from './mdns.ts';
 import { createWallServer } from './wall-server.ts';
@@ -66,6 +67,7 @@ export interface StartServerOptions {
   readonly discovery?: boolean;
   readonly pairByNumber?: boolean;
   readonly hosted?: HostedOptions;
+  readonly disk?: Disk;
 }
 
 export interface RunningServer {
@@ -122,6 +124,7 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
     discovery = false,
     pairByNumber: asked = false,
     hosted,
+    disk,
   } = options;
   const home = hosted === undefined ? undefined : validateHostedOptions(hosted);
   const pairByNumber = asked || home !== undefined;
@@ -141,7 +144,13 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
     hosted: home !== undefined,
   });
   const wallServer = createWallServer({ hub: deck.hub, firmware: deck.firmware, allowedHosts: wallNames });
-  const api = createApi({ deck, allowedHosts, dashboardDir, hosted, startedAt, now });
+  let api: ReturnType<typeof createApi>;
+  try {
+    api = createApi({ deck, allowedHosts, dashboardDir, hosted, startedAt, now, disk });
+  } catch (cause) {
+    await deck.stop();
+    throw cause;
+  }
   let advertiser: MdnsAdvertiser | undefined;
   const close = async () => {
     const wallClosed = closeServer(wallServer);
