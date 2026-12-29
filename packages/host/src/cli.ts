@@ -683,6 +683,7 @@ export interface ExitDeps {
   readonly stderr?: ExitStreamLike;
   readonly setTimer?: (run: () => void, ms: number) => ExitTimerHandle;
   readonly clearTimer?: (handle: ExitTimerHandle) => void;
+  readonly now?: () => number;
   readonly flushTimeoutMs?: number;
   readonly killUnreaped?: () => void;
   readonly hasUnconfirmed?: () => boolean;
@@ -794,31 +795,6 @@ function trackOutputStream(stream: ExitStreamLike): OutputStreamTracker {
   };
 }
 
-async function flushTrackedStreams(
-  streams: readonly OutputStreamTracker[],
-  timeoutMs: number,
-  setTimer: (run: () => void, ms: number) => ExitTimerHandle,
-  clearTimer: (handle: ExitTimerHandle) => void,
-): Promise<boolean> {
-  let timedOut = false;
-  let timer: ExitTimerHandle | undefined;
-  const deadline = new Promise<void>((resolveDeadline) => {
-    timer = setTimer(() => {
-      timer = undefined;
-      timedOut = true;
-      resolveDeadline();
-    }, timeoutMs);
-  });
-  try {
-    await Promise.race([Promise.all(streams.map((item) => item.waitFlushed())), deadline]);
-  } finally {
-    if (timer !== undefined) {
-      clearTimer(timer);
-    }
-  }
-  return !timedOut;
-}
-
 const maxFatalTextLength = 500;
 
 function normalizeFatalText(raw: string): string {
@@ -876,6 +852,7 @@ export function createExit(deps?: ExitDeps): ExitController {
     ((handle: ExitTimerHandle): void => {
       clearTimeout(handle as ReturnType<typeof setTimeout>);
     });
+  const now = deps?.now ?? Date.now;
   const flushTimeoutMs = deps?.flushTimeoutMs ?? defaultFlushTimeoutMs;
   const killUnreaped = deps?.killUnreaped ?? killUnreapedChildren;
   const hasUnconfirmed = deps?.hasUnconfirmed ?? hasUnconfirmedChildren;
@@ -888,8 +865,6 @@ export function createExit(deps?: ExitDeps): ExitController {
   let fatalActive = false;
   let watchdogActive = false;
   let processExited = false;
-  let fatalDuringFlush = false;
-  let inFinalFlush = false;
   let postExitIdle = false;
   let diagnosticClaimed = false;
   let signalReceived = false;
@@ -898,8 +873,56 @@ export function createExit(deps?: ExitDeps): ExitController {
   let stopTrigger: (() => void) | undefined;
   let stopInvoked = false;
   let watchdogTimer: ExitTimerHandle | undefined;
+  let remainingFlushMs = flushTimeoutMs;
+  let activeDrain: Promise<boolean> | undefined;
 
   const allStreamsFlushed = (): boolean => stdoutTracker.isFlushed() && stderrTracker.isFlushed();
+
+  const drainStreams = (): Promise<boolean> => {
+    if (allStreamsFlushed()) {
+      return Promise.resolve(true);
+    }
+    if (remainingFlushMs <= 0) {
+      return Promise.resolve(false);
+    }
+    if (activeDrain !== undefined) {
+      return activeDrain;
+    }
+    const startedAt = now();
+    const budgetMs = remainingFlushMs;
+    const currentDrain = (async () => {
+      let timedOut = false;
+      let timer: ExitTimerHandle | undefined;
+      const deadline = new Promise<void>((resolveDeadline) => {
+        timer = setTimer(() => {
+          timer = undefined;
+          timedOut = true;
+          remainingFlushMs = 0;
+          resolveDeadline();
+        }, budgetMs);
+      });
+      try {
+        while (!allStreamsFlushed() && !timedOut) {
+          await Promise.race([
+            Promise.all([stdoutTracker.waitFlushed(), stderrTracker.waitFlushed()]),
+            deadline,
+          ]);
+        }
+      } finally {
+        if (timer !== undefined) {
+          clearTimer(timer);
+        }
+        if (!timedOut) {
+          const elapsed = Math.max(0, now() - startedAt);
+          remainingFlushMs = Math.max(0, budgetMs - elapsed);
+        }
+        activeDrain = undefined;
+      }
+      return allStreamsFlushed();
+    })();
+    activeDrain = currentDrain;
+    return currentDrain;
+  };
 
   const exitProcess = (code: number): void => {
     if (processExited) return;
@@ -935,12 +958,12 @@ export function createExit(deps?: ExitDeps): ExitController {
       if (claimDiagnostic()) {
         stderrTracker.write(`Flightdeck host did not stop within ${limitMs} ms.\n`);
       }
-      if (allStreamsFlushed()) {
+      if (allStreamsFlushed() && activeDrain === undefined) {
         exitProcess(1);
         return;
       }
       void (async () => {
-        await flushTrackedStreams([stdoutTracker, stderrTracker], flushTimeoutMs, setTimer, clearTimer);
+        await drainStreams();
         killUnreaped();
         exitProcess(1);
       })();
@@ -975,9 +998,6 @@ export function createExit(deps?: ExitDeps): ExitController {
   const onFatal = (cause: unknown) => {
     if (fatalActive) return;
     fatalActive = true;
-    if (inFinalFlush) {
-      fatalDuringFlush = true;
-    }
     proc.exitCode = 1;
     beginStop();
     const line = formatUnexpectedErrorLine(cause);
@@ -987,7 +1007,7 @@ export function createExit(deps?: ExitDeps): ExitController {
     invokeStopTrigger();
     if (postExitIdle && !watchdogActive) {
       void (async () => {
-        await flushTrackedStreams([stdoutTracker, stderrTracker], flushTimeoutMs, setTimer, clearTimer);
+        await drainStreams();
         if (isStartCommand) {
           killUnreaped();
         }
@@ -1043,33 +1063,13 @@ export function createExit(deps?: ExitDeps): ExitController {
         stderrTracker.write(cleanStopFailureLine);
       }
       proc.exitCode = fatalActive || watchdogActive || unconfirmedFailure ? 1 : code;
-      inFinalFlush = true;
-      let flushed = await flushTrackedStreams(
-        [stdoutTracker, stderrTracker],
-        flushTimeoutMs,
-        setTimer,
-        clearTimer,
-      );
-      inFinalFlush = false;
-      if (flushed && fatalDuringFlush) {
-        flushed = await flushTrackedStreams(
-          [stdoutTracker, stderrTracker],
-          flushTimeoutMs,
-          setTimer,
-          clearTimer,
-        );
-      }
+      let flushed = await drainStreams();
       if (!unconfirmedFailure && isStartCommand && hasUnconfirmed()) {
         unconfirmedFailure = true;
         if (claimDiagnostic()) {
           stderrTracker.write(cleanStopFailureLine);
           if (flushed) {
-            flushed = await flushTrackedStreams(
-              [stdoutTracker, stderrTracker],
-              flushTimeoutMs,
-              setTimer,
-              clearTimer,
-            );
+            flushed = await drainStreams();
           }
         }
       }

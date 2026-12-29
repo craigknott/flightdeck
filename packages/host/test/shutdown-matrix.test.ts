@@ -1711,6 +1711,54 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
       };
     },
   },
+  {
+    id: 'r6-finding-7-single-absolute-flush-deadline',
+    seedHome: false,
+    expectHomeHealthyBeforeTrigger: false,
+    waitEvent: 'running-and-home',
+    signal: 'SIGTERM',
+    fullPipe: 'stderr-unread',
+    expectedStatus: 1,
+    expectedStderr: '',
+    minElapsedMs: 1_500,
+    maxElapsedMs: 8_000,
+    setup: (ctx) => {
+      const fatalAtFile = join(ctx.root, 'f7-fatal-at.txt');
+      return {
+        preloadLines: [
+          "import { writeFileSync } from 'node:fs';",
+          `const fatalAtFile = ${JSON.stringify(fatalAtFile)};`,
+          "process.prependOnceListener('SIGTERM', () => {",
+          '  process.stdout.cork();',
+          "  process.stdout.write('corked-pending-chunk\\n');",
+          '});',
+          'const origStdoutWrite = process.stdout.write.bind(process.stdout);',
+          'let armed = false;',
+          'process.stdout.write = function (chunk, ...rest) {',
+          '  const res = origStdoutWrite(chunk, ...rest);',
+          "  if (!armed && chunk === '') {",
+          '    armed = true;',
+          '    setTimeout(() => {',
+          '      writeFileSync(fatalAtFile, String(Date.now()));',
+          "      throw new Error('r6-f7-overlap-boom');",
+          '    }, 120);',
+          '    setTimeout(() => {',
+          '      process.stdout.uncork();',
+          '    }, 1_600);',
+          '  }',
+          '  return res;',
+          '};',
+        ],
+        afterExit: async () => {
+          const exitAt = Date.now();
+          expect(existsSync(fatalAtFile)).toBe(true);
+          const fatalAt = Number(readFileSync(fatalAtFile, 'utf8'));
+          const fatalToExitMs = exitAt - fatalAt;
+          expect(fatalToExitMs).toBeLessThan(2_600);
+        },
+      };
+    },
+  },
 ];
 
 async function runMatrixRow(row: MatrixRow): Promise<void> {

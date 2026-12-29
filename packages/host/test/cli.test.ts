@@ -2179,4 +2179,91 @@ describe('the host command line', () => {
     expect(outText).toBe('');
     expect(errText).toBe(`listen EADDRINUSE: address already in use 127.0.0.1:${listenPort}\n`);
   });
+
+  it('rule D5 stand-in: enforces one absolute flush deadline across overlapping stdout and fatal stderr writes', async () => {
+    class FakeOverlapStream extends EventEmitter implements ExitStreamLike {
+      writableLength = 0;
+      holdFlush = false;
+      readonly written: string[] = [];
+      readonly callbacks: Array<(error?: Error | null) => void> = [];
+      write(chunk: string, cb?: (error?: Error | null) => void): boolean {
+        this.written.push(chunk);
+        if (this.holdFlush) {
+          this.writableLength += Math.max(1, chunk.length);
+          if (cb !== undefined) {
+            this.callbacks.push(cb);
+          }
+          return false;
+        }
+        cb?.(null);
+        return true;
+      }
+      drainAll(): void {
+        this.holdFlush = false;
+        this.writableLength = 0;
+        for (const cb of this.callbacks.splice(0)) {
+          cb(null);
+        }
+      }
+    }
+
+    const procEmitter = new EventEmitter();
+    const exitedCodes: number[] = [];
+    const fakeProc: ExitProcessLike = {
+      exitCode: undefined,
+      on: (ev, listener) => procEmitter.on(ev, listener),
+      exit: (code) => {
+        exitedCodes.push(code);
+      },
+    };
+    const stdout = new FakeOverlapStream();
+    const stderr = new FakeOverlapStream();
+    const timers: Array<{ readonly ms: number; readonly run: () => void; cleared: boolean }> = [];
+    const exit = createExit({
+      proc: fakeProc,
+      stdout,
+      stderr,
+      setTimer: (runTimer, ms) => {
+        const entry = { ms, run: runTimer, cleared: false };
+        timers.push(entry);
+        return entry as unknown as ExitTimerHandle;
+      },
+      clearTimer: (handle) => {
+        const entry = handle as unknown as { cleared: boolean };
+        entry.cleared = true;
+      },
+      flushTimeoutMs: 2_000,
+      killUnreaped: () => undefined,
+      hasUnconfirmed: () => false,
+    });
+    exit.markStartCommand();
+
+    stdout.holdFlush = true;
+    stderr.holdFlush = true;
+    exit.writeOut('corked-stdout-chunk\n');
+
+    const runPromise = exit.run(async () => ({ code: 0, forceExit: false }));
+    await Promise.resolve();
+
+    const initialFlushTimers = timers.filter((t) => t.ms === 2_000);
+    expect(initialFlushTimers).toHaveLength(1);
+
+    procEmitter.emit('uncaughtException', new Error('overlap-fatal-boom'));
+    expect(stderr.written).toEqual([
+      'Flightdeck host stopped after an unexpected error: overlap-fatal-boom\n',
+    ]);
+
+    stdout.drainAll();
+    await new Promise<void>((resolveImmediate) => setImmediate(resolveImmediate));
+
+    const allFlushTimers = timers.filter((t) => t.ms === 2_000);
+    expect(allFlushTimers).toHaveLength(1);
+    expect(exitedCodes).toEqual([]);
+
+    initialFlushTimers[0]!.run();
+    await runPromise;
+    await new Promise<void>((resolveImmediate) => setImmediate(resolveImmediate));
+    expect(fakeProc.exitCode).toBe(1);
+    expect(exitedCodes).toEqual([1]);
+  });
 });
