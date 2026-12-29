@@ -4864,4 +4864,96 @@ describe('App session isolation and full-load failure guards', () => {
       ),
     ).toEqual([]);
   });
+
+  it('keeps a later change error banner when an earlier full load finishes afterwards', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const page = container;
+    state.realWallsView = true;
+
+    const firmware: FirmwareStatus = { available: null, error: null };
+    const existingWall = makeWall('ab12cd', 'Office Wall');
+    let n = 0;
+    const nextWallsOrder = (): WallsOrder => {
+      n += 1;
+      return { start: 2400, n };
+    };
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [existingWall],
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: nextWallsOrder(),
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [existingWall],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: nextWallsOrder(),
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-held-load-banner',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+
+    state.wallsProps?.onError('Settings changed elsewhere.', 409);
+    await flushAll();
+    expect(findAlerts(page)[0]?.textContent).toContain('Settings changed elsewhere.');
+
+    let resolveHeldLogs!: (res: { readonly logs: readonly LogEntry[] }) => void;
+    state.getLogs.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveHeldLogs = resolve;
+        }),
+    );
+
+    findButtonByText(page, 'Reload latest').click();
+    await flushAll();
+
+    state.updateWall.mockImplementationOnce(() =>
+      Promise.reject(new apiErrorCtor(502, 'New change failed.')),
+    );
+    state.getWalls.mockImplementationOnce(() => Promise.reject(new apiErrorCtor(503, 'Recovery failed.')));
+
+    const row = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')[0]!;
+    const input = findElements(row, (el) => el.tagName === 'INPUT')[0]!;
+    Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(input, 'Updated Name');
+    input.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    await flushAll();
+    findButtonByText(row, 'Rename').click();
+    await flushAll();
+
+    expect(state.wallsProps?.unsure).toBe(true);
+    expect(findElements(page, (el) => el.getAttribute('data-walls-unsure') === 'true')).toHaveLength(1);
+    expect(findAlerts(page).map((el) => el.textContent)).toHaveLength(1);
+    expect(findAlerts(page)[0]?.textContent).toContain('New change failed.');
+
+    resolveHeldLogs({ logs: [] });
+    await flushAll();
+
+    expect(state.wallsProps?.unsure).toBe(true);
+    expect(findElements(page, (el) => el.getAttribute('data-walls-unsure') === 'true')).toHaveLength(1);
+    expect(findAlerts(page).map((el) => el.textContent)).toHaveLength(1);
+    expect(findAlerts(page)[0]?.textContent).toContain('New change failed.');
+
+    state.wallsProps?.onError('Second conflict.', 409);
+    await flushAll();
+    expect(findAlerts(page)[0]?.textContent).toContain('Second conflict.');
+    findButtonByText(page, 'Reload latest').click();
+    await flushAll();
+    expect(state.wallsProps?.unsure).toBe(false);
+    expect(findAlerts(page).map((el) => el.textContent)).toEqual([]);
+  });
 });

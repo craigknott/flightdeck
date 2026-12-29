@@ -123,6 +123,7 @@ export function App() {
   const syncRunnerRef = useRef<SyncRunner | null>(null);
   const authCheckRunnerRef = useRef<AuthCheckRunner | null>(null);
   const fullLoadSeqRef = useRef(0);
+  const errorSeqRef = useRef(0);
   const wallsOrderRef = useRef<WallsOrderState>(emptyWallsOrderState());
   const [wallsUnsure, setWallsUnsure] = useState(false);
   const unsureMarkRef = useRef(0);
@@ -166,6 +167,7 @@ export function App() {
   );
 
   const reportError = useCallback((message: string, status?: number) => {
+    errorSeqRef.current += 1;
     setBanner({ message, conflict: status === 409 });
   }, []);
 
@@ -228,6 +230,7 @@ export function App() {
     setPairByNumber(false);
     setWaitingWalls({ total: 0, numbered: 0 });
     setFirmware({ available: null, error: null });
+    errorSeqRef.current += 1;
     setBanner(null);
     mutateDashboard(resetDashboardState);
   }, [mutateDashboard]);
@@ -271,6 +274,7 @@ export function App() {
       const startedEpochSeq = dashboardRef.current.snapshot.epochSeq;
       const startedStatusSeq = dashboardRef.current.statusSeq;
       const startedAuthSession = authSessionRef.current;
+      const startedErrorSeq = errorSeqRef.current;
       const askedWalls = unsureMarkRef.current;
       const myLoadSeq = assignedLoadSeq ?? fullLoadSeqRef.current + 1;
       if (assignedLoadSeq === undefined) {
@@ -361,7 +365,9 @@ export function App() {
       mediaGuardRef.current = mediaApplied.state;
       if (mediaApplied.accepted) setMedia(mediaRes.media);
       setSnapshotVersion((prev) => prev + 1);
-      setBanner(null);
+      if (errorSeqRef.current === startedErrorSeq) {
+        setBanner(null);
+      }
       const wallsReadable = Boolean(readWallsUpdate(stateRes) && readWallsUpdate(wallsRes));
       const wallsFirmware =
         typeof wallsRes === 'object' && wallsRes !== null
