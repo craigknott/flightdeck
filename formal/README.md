@@ -138,8 +138,8 @@ the list of waiting connections, oldest first.
 | `ServeUnsigned`, `TrustsUnsigned` | 1 | The server decides what a connection without a signature gets: nothing of the show | `Hub.connect` keeps such a connection out of the walls it knows, so `/alive`, `/button`, `/film`, and `/firmware.bin` find no wall |
 | `Submit` | 5, 6, 10 | An owner types a number; for a wall that has a record, the owner confirmed "pair again" | `Deck.pairWall`, `Hub.pair` |
 | `Revoke` | 10 | The server closes the connection signed with the old key, forgets its session, and takes back its offer | `Hub.revoke` |
-| `SaveKeyOk`, `SaveKeyFail` | 6, 10 | One write puts the new key, marked _waiting_, in the place of any older key; or the write fails and nothing changed | `keys.hold` in `Hub.pair`, which is `Vault.setWallKey` with `waiting` set |
-| `SaveRecOk`, `SaveRecLanded`, `SaveRecFail` | 6 | The record of a new wall is written; or the write reports a failure after it reached the disk; or it fails | `Hub.record`, `Access.recordWall`, which answers `saved`, `absent`, or `unknown` |
+| `SaveKeyOk`, `SaveKeyLanded`, `SaveKeyFail` | 6, 10 | One write puts the new key, marked _waiting_, in the place of any older key; or the key is in the file but the write reports a failure, and the pairing ends without `K`; or the write fails and nothing changed | `keys.hold` in `Hub.pair`, which is `Vault.setWallKey` with `waiting` set |
+| `SaveRecOk`, `SaveRecLanded`, `SaveRecFail` | 6 | The record of a new wall is written; or the record is in the file but the write reports a failure, and the pairing ends without `K`; or it fails | `Hub.record`, `Access.recordWall`, which answers `saved`, `landed`, `absent`, or `unknown` |
 | `UndoKeyOk`, `UndoKeyFail` | 6 | After a failed record write the waiting key is taken out again; that write can fail too | `keys.set` in `Hub.record`, only after `Access.recordWall` answered `absent` |
 | `SendK` | 6, 8 | `K` goes down the connection whose number was typed, that connection is closed, and the number is used up; the wall keeps the key or not | the end of `Hub.pair` |
 | `WallSigns`, `IntruderSigns` | 7, 8 | A connection signs with the key in the file; a _waiting_ key becomes _in use_ in the same step | `Hub.challenge`, `Hub.enter`, `Hub.keyOf`, `Access.secureWall`, `Hub.settle` |
@@ -166,17 +166,25 @@ The variables that only record history, for the properties: `hot` and `reused` (
   the socket later.
 - A signature is checked against the key that is in the file at that moment.
 - The key and its state (_waiting_ or _in use_) are one entry, written in one step.
+- `K` goes out only after writes that last: the key, and for a new wall the record, were written and their folder was
+  synced in this pairing (`Vault.setWallKey` with `waiting` set throws otherwise; `Access.recordWall` answers `saved`
+  only then). Both files are in one folder, so the sync after a later write also covers an earlier one.
+- A write that is in the file but whose folder could not be synced ends the pairing without `K` (`SaveKeyLanded`,
+  `SaveRecLanded`). The memory of the server then holds what the file holds: the new waiting key, or the new record.
+  The owner types the number again; for a record that is there, that is "pair again", and it writes a new key.
 - A record write that fails is looked at again before the key is taken out (`Access.recordWall`, used by the pairing
-  only; every other write of `access.json` reports a failure as before). When the record reads back from the disk,
-  the pairing goes on (`SaveRecLanded`). When the file reads back without it, the key is taken out (`SaveRecFail`).
-  When the file cannot be read, the key stays, no `K` is sent, and the pairing has failed: with or without the record,
-  that is a state the model also reaches, by `SaveRecLanded` and a stop of the server, or by `UndoKeyFail`.
-- The model takes a record that reads back as saved for good. On a real disk a failed sync of the folder followed by a
-  power cut can still lose it, after `K` went out. The wall then holds a key that the server knows only as _waiting_
-  and without a record, so the owner pairs it again after the wall forgot its key. The model has no such step.
+  only; every other write of `access.json` reports a failure as before). The key is taken out only when the file was
+  read and holds no record of that wall (`SaveRecFail`). When the file cannot be read, or holds another record of
+  that wall, the key stays and the pairing has failed; that needs two things to go wrong, which is outside the bound
+  of one failed write.
 - The model has no step that removes a wall. The code writes the removal of the record first and takes the key out
   after it (`Access.removeWall` tells its listeners whether the write was saved, and the hub deletes the key only
-  then), so a stop between the two leaves a key without a record, never a record without its key.
+  then), so a stop between the two leaves a key without a record, never a record without its key. A key that such a
+  removal left behind is replaced by the next pairing, and at home it is deleted before the wall is approved afresh.
+- What the model cannot see is whether a write lasts through a power cut. `packages/server/test/hub-pairing.test.ts`
+  ("a disk that fails once in each of two tries") covers that: it makes each disk step of a pairing fail, before or
+  after the step, makes a second try fail the same way, loses what was not synced, and then requires that every record
+  has a key and that a key that reached a wall is the waiting key in the file.
 
 ### Results
 
