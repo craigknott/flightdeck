@@ -69,8 +69,16 @@ export interface PairFormError {
   readonly start: number | null;
 }
 
+export interface PairConfirmPrompt {
+  readonly id: string;
+  readonly number: string;
+  readonly draftName: string;
+  readonly start: number | null;
+}
+
 export interface PairRequestHandle {
   readonly end: () => void;
+  readonly setConfirm: (prompt: PairConfirmPrompt | null) => void;
   readonly setError: (message: string, start: number | null) => void;
   readonly setBannerError: (message: string, status: number | undefined, start: number | null) => void;
 }
@@ -80,8 +88,10 @@ export interface WallsBusyState {
   readonly pair: boolean;
   readonly pairError: PairFormError | null;
   readonly setPairError: (error: PairFormError | null) => void;
+  readonly confirmPair: PairConfirmPrompt | null;
+  readonly setConfirmPair: (prompt: PairConfirmPrompt | null) => void;
   readonly beginWall: (id: string) => () => void;
-  readonly beginPair: () => PairRequestHandle;
+  readonly beginPair: (again?: boolean) => PairRequestHandle;
 }
 
 export interface WallsViewProps {
@@ -167,15 +177,11 @@ export function WallsView({
   const [locationId, setLocationId] = useState<string | null>(null);
   const [pairNumber, setPairNumber] = useState('');
   const [pairName, setPairName] = useState('');
-  const [confirmPair, setConfirmPair] = useState<{
-    readonly id: string;
-    readonly number: string;
-    readonly draftName: string;
-    readonly start: number | null;
-  } | null>(null);
   const pairBusy = busy.pair;
   const pairError = busy.pairError;
   const setPairError = busy.setPairError;
+  const confirmPair = busy.confirmPair;
+  const setConfirmPair = busy.setConfirmPair;
   const currentMark = wallsMark();
   const currentUnsureMark = currentMark.mark;
   const currentWallsStart = wallsStart !== undefined ? wallsStart : (currentMark.order?.start ?? null);
@@ -304,7 +310,7 @@ export function WallsView({
   };
 
   const submitPair = async (number: string, name: string, again: boolean) => {
-    const pairHandle = busy.beginPair();
+    const pairHandle = busy.beginPair(again);
     const asked = wallsMark();
     try {
       const res = await pairWall(number, name, again);
@@ -312,12 +318,12 @@ export function WallsView({
         throw new ApiError(200, unreadableAnswerMessage);
       }
       applyChangeList(res, asked);
+      const current = wallsMark();
+      const sameStartAsIssued =
+        asked.order === null || (current.order !== null && current.order.start === asked.order.start);
       if (res.state === 'confirm') {
-        const current = wallsMark();
         const stillKnown = !(current.unsure ?? unsure);
         const stillPairsByNumber = current.pairByNumber ?? pairByNumber;
-        const sameStartAsIssued =
-          asked.order === null || (current.order !== null && current.order.start === asked.order.start);
         if (
           stillKnown &&
           current.mark === asked.mark &&
@@ -325,22 +331,24 @@ export function WallsView({
           sameStartAsIssued &&
           res.waiting.numbered > 0
         ) {
-          setConfirmPair({
+          pairHandle.setConfirm({
             id: res.id,
             number,
             draftName: name,
             start: current.order?.start ?? res.wallsOrder.start,
           });
         } else {
-          setConfirmPair(null);
+          pairHandle.setConfirm(null);
         }
         return;
       }
-      setConfirmPair(null);
-      setPairNumber('');
-      setPairName('');
+      pairHandle.setConfirm(null);
+      if (sameStartAsIssued) {
+        setPairNumber('');
+        setPairName('');
+      }
     } catch (cause) {
-      setConfirmPair(null);
+      pairHandle.setConfirm(null);
       const acceptedFailureList = takeFailure(cause, asked);
       const current = wallsMark();
       const stillKnown = !(current.unsure ?? unsure);

@@ -6291,5 +6291,78 @@ describe('App session isolation and full-load failure guards', () => {
     expect(alerts[0]?.textContent).toContain(
       'No waiting wall shows that number. Check the panel and try again.',
     );
+
+    const paired = makeWall('ab12cd', 'Office Wall');
+    const socket = state.sockets.at(-1)!;
+    socket.handlers.onWalls?.([paired], {
+      wallsOrder: { start: 7100, n: ++seq },
+      pairByNumber: true,
+      waiting: oneWaiting,
+    });
+    await flushAll();
+
+    let resolvePairConfirm!: (res: PairWallResponse) => void;
+    state.pairWall.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePairConfirm = resolve;
+        }),
+    );
+    const [confirmNum, confirmName] = pairInputs();
+    setInput(confirmNum!, '592814');
+    setInput(confirmName!, 'Office Wall');
+    await flushAll();
+    pairForm().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushAll();
+    expect(findButtonByText(page, 'Pairing…').disabled).toBe(true);
+
+    findButtonByText(page, 'Live').click();
+    await flushAll();
+    state.getWalls.mockImplementationOnce(async () => ({
+      walls: [paired],
+      firmware,
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 7100, n: ++seq },
+    }));
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+
+    resolvePairConfirm({
+      ok: false,
+      state: 'confirm',
+      id: 'ab12cd',
+      name: 'Office Wall',
+      walls: [paired],
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 7100, n: ++seq },
+    });
+    await flushAll();
+
+    expect(page.textContent).toContain('Office Wall already has an entry. Pair it again?');
+    expect(findButtonByText(page, 'Pair again').disabled).toBe(false);
+
+    state.pairWall.mockImplementationOnce(() =>
+      Promise.reject(
+        new apiErrorCtor(500, 'Pairing failed on server.', [], undefined, {
+          walls: [paired],
+          pairByNumber: true,
+          waiting: oneWaiting,
+          wallsOrder: { start: 7100, n: ++seq },
+        }),
+      ),
+    );
+    findButtonByText(page, 'Pair again').click();
+    await flushAll();
+    expect(findAlerts(page).map((el) => el.textContent)).toEqual(['Pairing failed on server.Dismiss']);
+
+    socket.handlers.onWalls?.([paired], {
+      wallsOrder: { start: 7100, n: ++seq },
+      pairByNumber: false,
+      waiting: noWaiting,
+    });
+    await flushAll();
+    expect(findAlerts(page).map((el) => el.textContent)).toEqual([]);
   });
 });

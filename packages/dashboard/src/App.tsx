@@ -70,7 +70,12 @@ import { LiveView } from './views/LiveView.tsx';
 import { PlaylistView } from './views/PlaylistView.tsx';
 import { PluginsView } from './views/PluginsView.tsx';
 import { SettingsView } from './views/SettingsView.tsx';
-import { type PairFormError, type PairRequestHandle, WallsView } from './views/WallsView.tsx';
+import {
+  type PairConfirmPrompt,
+  type PairFormError,
+  type PairRequestHandle,
+  WallsView,
+} from './views/WallsView.tsx';
 
 const navItems: readonly { readonly id: NavTab; readonly label: string; readonly icon: IconName }[] = [
   { id: 'live', label: 'Live', icon: 'live' },
@@ -139,6 +144,7 @@ export function App() {
   const [busyWallCounts, setBusyWallCounts] = useState<Readonly<Record<string, number>>>({});
   const [pairBusyCount, setPairBusyCount] = useState(0);
   const [pairFormError, setPairFormError] = useState<PairFormError | null>(null);
+  const [pairConfirm, setPairConfirm] = useState<PairConfirmPrompt | null>(null);
   const unsureMarkRef = useRef(0);
   const liveAskedRef = useRef<WallsRequestMark>({ mark: 0, order: null });
   const firmwareGuardRef = useRef(createStaleGuard());
@@ -208,6 +214,7 @@ export function App() {
         setWallsUnsure(false);
       }
       if (takeWallsList(wallsOrderRef.current, next.wallsOrder)) {
+        const wasPairByNumber = pairByNumberRef.current;
         wallsOrderRef.current = next.wallsOrder;
         pairByNumberRef.current = next.pairByNumber;
         setWallsStart(next.wallsOrder.start);
@@ -216,10 +223,24 @@ export function App() {
         setWaitingWalls(next.waiting);
         if (!next.pairByNumber) {
           setPairFormError(null);
+          setPairConfirm(null);
         } else {
           setPairFormError((prev) => (prev !== null && prev.start !== next.wallsOrder.start ? null : prev));
+          setPairConfirm((prev) =>
+            prev !== null &&
+            (prev.start !== next.wallsOrder.start ||
+              next.waiting.numbered === 0 ||
+              !next.walls.some((wall) => wall.id === prev.id))
+              ? null
+              : prev,
+          );
         }
-        setBanner((prev) => (prev?.fromPairing && prev.pairingStart !== next.wallsOrder.start ? null : prev));
+        setBanner((prev) =>
+          prev?.fromPairing &&
+          ((wasPairByNumber && !next.pairByNumber) || prev.pairingStart !== next.wallsOrder.start)
+            ? null
+            : prev,
+        );
       }
       return true;
     },
@@ -257,6 +278,7 @@ export function App() {
     setBusyWallCounts({});
     setPairBusyCount(0);
     setPairFormError(null);
+    setPairConfirm(null);
     firmwareGuardRef.current = recordGuardedWrite(firmwareGuardRef.current);
     mediaGuardRef.current = recordGuardedWrite(mediaGuardRef.current);
     setEngineState(null);
@@ -576,6 +598,7 @@ export function App() {
     wallsUnsureRef.current = true;
     setWallsUnsure(true);
     setPairFormError(null);
+    setPairConfirm(null);
     setBanner((prev) => (prev?.fromPairing ? null : prev));
     void refreshWalls(true);
   }, [sessionToken, refreshWalls]);
@@ -619,42 +642,72 @@ export function App() {
     (next: PairFormError | null) => {
       if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
       setPairFormError(next);
+      if (next !== null) {
+        setBanner((prev) => (prev?.fromPairing ? null : prev));
+      }
     },
     [sessionToken],
   );
 
-  const beginPairBusy = useCallback((): PairRequestHandle => {
-    if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) {
-      return { end: () => undefined, setError: () => undefined, setBannerError: () => undefined };
-    }
-    const startedAuthSession = authSessionRef.current;
-    let finished = false;
-    setPairFormError(null);
-    setBanner((prev) => (prev?.fromPairing ? null : prev));
-    setPairBusyCount((prev) => prev + 1);
-    return {
-      end: () => {
-        if (finished) return;
-        finished = true;
-        if (authSessionRef.current !== startedAuthSession) return;
-        setPairBusyCount((prev) => (prev > 1 ? prev - 1 : 0));
-      },
-      setError: (message: string, start: number | null) => {
-        if (!authRef.current || authSessionRef.current !== startedAuthSession) return;
-        if (wallsUnsureRef.current || !pairByNumberRef.current) return;
-        if (wallsOrderRef.current !== null && wallsOrderRef.current.start !== start) return;
-        setPairFormError({ message, start });
-      },
-      setBannerError: (message: string, status: number | undefined, start: number | null) => {
-        if (!authRef.current || authSessionRef.current !== startedAuthSession) return;
-        if (start !== null && wallsOrderRef.current !== null && wallsOrderRef.current.start !== start) {
-          return;
-        }
-        errorSeqRef.current += 1;
-        setBanner({ message, conflict: status === 409, fromPairing: true, pairingStart: start });
-      },
-    };
-  }, [sessionToken]);
+  const handleSetPairConfirm = useCallback(
+    (next: PairConfirmPrompt | null) => {
+      if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
+      setPairConfirm(next);
+    },
+    [sessionToken],
+  );
+
+  const beginPairBusy = useCallback(
+    (again = false): PairRequestHandle => {
+      if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) {
+        return {
+          end: () => undefined,
+          setConfirm: () => undefined,
+          setError: () => undefined,
+          setBannerError: () => undefined,
+        };
+      }
+      const startedAuthSession = authSessionRef.current;
+      let finished = false;
+      setPairFormError(null);
+      if (!again) setPairConfirm(null);
+      setBanner((prev) => (prev?.fromPairing ? null : prev));
+      setPairBusyCount((prev) => prev + 1);
+      return {
+        end: () => {
+          if (finished) return;
+          finished = true;
+          if (authSessionRef.current !== startedAuthSession) return;
+          setPairBusyCount((prev) => (prev > 1 ? prev - 1 : 0));
+        },
+        setConfirm: (prompt: PairConfirmPrompt | null) => {
+          if (!authRef.current || authSessionRef.current !== startedAuthSession) return;
+          if (prompt === null) {
+            setPairConfirm(null);
+            return;
+          }
+          if (wallsUnsureRef.current || !pairByNumberRef.current) return;
+          if (wallsOrderRef.current !== null && wallsOrderRef.current.start !== prompt.start) return;
+          setPairConfirm(prompt);
+        },
+        setError: (message: string, start: number | null) => {
+          if (!authRef.current || authSessionRef.current !== startedAuthSession) return;
+          if (wallsUnsureRef.current || !pairByNumberRef.current) return;
+          if (wallsOrderRef.current !== null && wallsOrderRef.current.start !== start) return;
+          setPairFormError({ message, start });
+        },
+        setBannerError: (message: string, status: number | undefined, start: number | null) => {
+          if (!authRef.current || authSessionRef.current !== startedAuthSession) return;
+          if (start !== null && wallsOrderRef.current !== null && wallsOrderRef.current.start !== start) {
+            return;
+          }
+          errorSeqRef.current += 1;
+          setBanner({ message, conflict: status === 409, fromPairing: true, pairingStart: start });
+        },
+      };
+    },
+    [sessionToken],
+  );
 
   const checkAuth = useCallback(async () => {
     await authCheckRunnerRef.current?.run();
@@ -1102,6 +1155,8 @@ export function App() {
                   pair: pairBusyCount > 0,
                   pairError: pairFormError,
                   setPairError: handleSetPairFormError,
+                  confirmPair: pairConfirm,
+                  setConfirmPair: handleSetPairConfirm,
                   beginWall: beginWallBusy,
                   beginPair: beginPairBusy,
                 }}
