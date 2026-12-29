@@ -110,7 +110,13 @@ async function request<T>(
     const issues = Array.isArray(obj['issues']) ? (obj['issues'] as ConfigIssue[]) : [];
     const retryRaw = response.headers.get('retry-after');
     const retryAfter = retryRaw && /^\d+$/.test(retryRaw) ? Number(retryRaw) : undefined;
-    throw new ApiError(response.status, message, issues, retryAfter, readWallsUpdate(parsed));
+    throw new ApiError(
+      response.status,
+      message,
+      issues,
+      retryAfter,
+      readErrorWallsUpdate(parsed, { path, status: response.status }),
+    );
   }
   if (init.parse) {
     const checked = init.parse(parsed);
@@ -340,7 +346,8 @@ function readWaitingWalls(value: unknown): WaitingWalls | undefined {
     total < 0 ||
     typeof numbered !== 'number' ||
     !Number.isSafeInteger(numbered) ||
-    numbered < 0
+    numbered < 0 ||
+    numbered > total
   ) {
     return undefined;
   }
@@ -435,6 +442,11 @@ export function readWallsUpdate(value: unknown): WallsUpdate | undefined {
   const obj = value as Record<string, unknown>;
   const walls: unknown = obj['walls'];
   if (!Array.isArray(walls) || !walls.every(isWallInfo)) return undefined;
+  const seenIds = new Set<string>();
+  for (const wall of walls) {
+    if (seenIds.has(wall.id)) return undefined;
+    seenIds.add(wall.id);
+  }
   if (typeof obj['pairByNumber'] !== 'boolean') return undefined;
   const waiting = readWaitingWalls(obj['waiting']);
   if (!waiting) return undefined;
@@ -446,6 +458,27 @@ export function readWallsUpdate(value: unknown): WallsUpdate | undefined {
     waiting,
     pairByNumber: obj['pairByNumber'],
   };
+}
+
+export function readErrorWallsUpdate(
+  value: unknown,
+  options: { readonly path?: string; readonly status?: number } = {},
+): WallsUpdate | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const obj = value as Record<string, unknown>;
+  if (typeof obj['error'] !== 'string' || obj['error'].length === 0) return undefined;
+  if ('ok' in obj) return undefined;
+  const walls = readWallsUpdate(value);
+  if (!walls) return undefined;
+  if ('state' in obj) {
+    const validPairErrorState =
+      options.path === '/api/walls/pair' &&
+      walls.pairByNumber &&
+      ((obj['state'] === 'failed' && options.status === 503) ||
+        (obj['state'] === 'unknown' && options.status === 404));
+    if (!validPairErrorState) return undefined;
+  }
+  return walls;
 }
 
 function readWallMutationResponse(value: unknown): WallMutationResponse | undefined {
@@ -460,6 +493,7 @@ export function isConsistentPairWallAnswer(
   request: { readonly again: boolean },
   answer: PairWallResponse,
 ): boolean {
+  if (!answer.pairByNumber) return false;
   const entry = answer.walls.find((wall) => wall.id === answer.id);
   if (!entry) return false;
   if (answer.state === 'sent') return entry.pairing !== null;

@@ -79,15 +79,47 @@ afterEach(() => {
 });
 
 describe('the error of a failed request', () => {
-  it('carries the wall list of the answer, with its message and status', async () => {
+  it('carries the wall list of the answer, with its message and status, for every server error shape and drops it when error is missing or ok or an invalid state is present', async () => {
     answerWith(503, { error: 'The pairing could not be saved.', state: 'failed', ...list });
     const failure = await failureOf(() => pairWall('592814', 'Office Wall', true));
     expect(failure.status).toBe(503);
     expect(failure.message).toBe('The pairing could not be saved.');
     expect(failure.walls).toEqual(list);
 
+    answerWith(404, { error: 'No waiting wall shows that number.', state: 'unknown', ...list });
+    expect((await failureOf(() => pairWall('592814', 'Office Wall'))).walls).toEqual(list);
+
+    const nonPairList = { ...list, pairByNumber: false, waiting: { total: 0, numbered: 0 } };
+    answerWith(409, { error: 'This server does not pair walls by number.', ...nonPairList });
+    expect((await failureOf(() => pairWall('592814', 'Office Wall'))).walls).toEqual(nonPairList);
+
     answerWith(500, { error: 'Something went wrong.', ...list });
     expect((await failureOf(() => removeWall('ab12cd'))).walls).toEqual(list);
+
+    for (const badPairError of [
+      { status: 503, body: { ok: true, state: 'sent', id: 'ab12cd', ...list, walls: [wall] } },
+      { status: 503, body: { error: 'Bad.', ok: true, ...list } },
+      { status: 503, body: { error: 'Bad.', ok: false, ...list } },
+      { status: 503, body: { error: '', ...list } },
+      { status: 503, body: { ...list } },
+      { status: 503, body: { error: 'Bad.', state: 'sent', ...list } },
+      { status: 503, body: { error: 'Bad.', state: 'confirm', ...list } },
+      { status: 404, body: { error: 'Bad.', state: 'failed', ...list } },
+      { status: 503, body: { error: 'Bad.', state: 'unknown', ...list } },
+      { status: 503, body: { error: 'Bad.', state: 'failed', ...nonPairList } },
+      { status: 404, body: { error: 'Bad.', state: 'unknown', ...nonPairList } },
+    ]) {
+      answerWith(badPairError.status, badPairError.body);
+      expect(
+        (await failureOf(() => pairWall('592814', 'Office Wall', true))).walls,
+        JSON.stringify(badPairError),
+      ).toBeUndefined();
+    }
+
+    for (const nonPairState of ['sent', 'confirm', 'failed', 'unknown']) {
+      answerWith(503, { error: 'Something went wrong.', state: nonPairState, ...list });
+      expect((await failureOf(() => removeWall('ab12cd'))).walls, nonPairState).toBeUndefined();
+    }
   });
 
   it('carries no list when the answer has none, or one that cannot be read', async () => {
@@ -129,6 +161,7 @@ describe('the check of a list of walls', () => {
   it('takes whole walls, with and without the values that may be null', () => {
     const bare: WallInfo = {
       ...wall,
+      id: 'ef34ab',
       name: null,
       location: null,
       number: '123 456',
@@ -181,6 +214,17 @@ describe('the check of a list of walls', () => {
     ]) {
       expect(read([{ ...wall, ...changed }]), JSON.stringify(changed)).toBeUndefined();
     }
+  });
+
+  it('refuses a list with duplicate wall ids or waiting.numbered above waiting.total', () => {
+    const waitingCopy: WallInfo = { ...wall, connected: false, pairing: 'waiting' };
+    expect(read([wall, waitingCopy])).toBeUndefined();
+    expect(read([wall, { ...wall, id: 'ef34ab' }])).toBeDefined();
+
+    expect(readWallsUpdate({ ...list, waiting: { total: 2, numbered: 2 } })).toBeDefined();
+    expect(readWallsUpdate({ ...list, waiting: { total: 2, numbered: 0 } })).toBeDefined();
+    expect(readWallsUpdate({ ...list, waiting: { total: 2, numbered: 3 } })).toBeUndefined();
+    expect(readWallsUpdate({ ...list, waiting: { total: 0, numbered: 1 } })).toBeUndefined();
   });
 });
 
@@ -341,10 +385,19 @@ describe('the check of a successful wall change answer', () => {
     expect(isConsistentPairWallAnswer({ again: false }, confirmPresent)).toBe(true);
     expect(isConsistentPairWallAnswer({ again: true }, confirmPresent)).toBe(false);
     expect(isConsistentPairWallAnswer({ again: false }, confirmMissingWall)).toBe(false);
+    expect(isConsistentPairWallAnswer({ again: false }, { ...sentWaiting, pairByNumber: false })).toBe(false);
+    expect(isConsistentPairWallAnswer({ again: true }, { ...sentWaiting, pairByNumber: false })).toBe(false);
+    expect(isConsistentPairWallAnswer({ again: false }, { ...confirmPresent, pairByNumber: false })).toBe(
+      false,
+    );
 
     expect(readPairWallResponse(sentWaiting, { again: true })).toEqual(sentWaiting);
+    expect(readPairWallResponse({ ...sentWaiting, pairByNumber: false }, { again: true })).toBeUndefined();
     expect(readPairWallResponse(sentNullPairing, { again: true })).toBeUndefined();
     expect(readPairWallResponse(confirmPresent, { again: false })).toEqual(confirmPresent);
+    expect(
+      readPairWallResponse({ ...confirmPresent, pairByNumber: false }, { again: false }),
+    ).toBeUndefined();
     expect(readPairWallResponse(confirmPresent, { again: true })).toBeUndefined();
     expect(readPairWallResponse(confirmMissingWall, { again: false })).toBeUndefined();
   });

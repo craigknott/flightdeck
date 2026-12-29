@@ -2193,6 +2193,58 @@ test('pair by number: a second pairing whose answer is lost shows no state of th
           });
         },
       },
+      {
+        name: '200 with duplicate wall id from old signed entry',
+        expectedError: "The server's answer could not be read.",
+        deliver: async (route, response) => {
+          const realBody = (await response.json()) as { readonly walls: readonly unknown[] };
+          const oldSignedEntry = (
+            (olderPairedWallsBody['walls'] as readonly Record<string, unknown>[]) ?? []
+          ).find((entry) => entry['id'] === wallId);
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ...realBody,
+              walls: [...realBody.walls, oldSignedEntry],
+            }),
+          });
+        },
+      },
+      {
+        name: '200 with pairByNumber changed to false',
+        expectedError: "The server's answer could not be read.",
+        deliver: async (route, response) => {
+          const realBody = (await response.json()) as Record<string, unknown>;
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ...realBody,
+              pairByNumber: false,
+            }),
+          });
+        },
+      },
+      {
+        name: '503 with sent body and wall pairing changed to null',
+        expectedError: 'Request failed (503).',
+        deliver: async (route, response) => {
+          const realBody = (await response.json()) as {
+            readonly walls: readonly Record<string, unknown>[];
+          };
+          await route.fulfill({
+            status: 503,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ...realBody,
+              walls: realBody.walls.map((entry) =>
+                entry['id'] === wallId ? { ...entry, pairing: null } : entry,
+              ),
+            }),
+          });
+        },
+      },
     ];
 
     let currentSigned = signed;
@@ -2292,6 +2344,7 @@ test('pair by number: a second pairing whose answer is lost shows no state of th
         await expect(page.locator('[data-wall-pairing]')).toHaveCount(0);
         await expect(page.locator('.view-wrap')).not.toContainText('Paired');
         await expect(page.locator('.view-wrap')).not.toContainText('Connected');
+        await expect(page.locator('.view-wrap')).not.toContainText('Signed');
         await expect(nav.locator('.nav-badge')).toHaveCount(0);
         await expect(page.locator('.nav-badge')).toHaveCount(0);
         await expect(page.getByText('1 wall waiting to pair.')).toHaveCount(0);
