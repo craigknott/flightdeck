@@ -29,6 +29,12 @@ export interface HostOidcOptions {
   readonly clientSecret: string;
 }
 
+const signalCleanupListeners = new WeakMap<AbortSignal, () => void>();
+
+export function registerSignalCleanupStart(signal: AbortSignal, onCleanupStart: () => void): void {
+  signalCleanupListeners.set(signal, onCleanupStart);
+}
+
 export class ListenerPortRangeError extends Error {
   override readonly name = 'ListenerPortRangeError';
   readonly listener: 'router' | 'frontDoor';
@@ -267,6 +273,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
     if (completedCleanClose !== undefined) return completedCleanClose;
     if (inFlightClose !== undefined) return inFlightClose;
     closing = true;
+    if (options.signal !== undefined) {
+      signalCleanupListeners.get(options.signal)?.();
+    }
     const currentClose = (async () => {
       const failures: Error[] = [];
       const seenFailures = new Set<Error>();

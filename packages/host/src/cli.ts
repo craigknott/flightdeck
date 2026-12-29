@@ -16,7 +16,14 @@ import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { openDirectory } from './directory.ts';
-import { hasHostCleanupFailed, type Host, type HostOptions, startHost, validateHostDomain } from './host.ts';
+import {
+  hasHostCleanupFailed,
+  type Host,
+  type HostOptions,
+  registerSignalCleanupStart,
+  startHost,
+  validateHostDomain,
+} from './host.ts';
 import { defaultGraceMs, defaultPostKillTimeoutMs } from './launcher.ts';
 import { isAllowedOidcUrl } from './oidc.ts';
 import { defaultRouterCloseTimeoutMs } from './router.ts';
@@ -481,6 +488,9 @@ async function runMainOutcome(
   };
 
   const abortController = new AbortController();
+  if (hooks !== undefined) {
+    registerSignalCleanupStart(abortController.signal, hooks.onStopBegin);
+  }
   let host: Host | undefined;
   let stopping = false;
   let resolveStopSignal: (() => void) | undefined;
@@ -499,6 +509,9 @@ async function runMainOutcome(
     }
   };
   hooks?.registerFatalStop(triggerStop);
+  if (hooks?.isFatalActive()) {
+    triggerStop();
+  }
 
   const onSignal = () => {
     if (hooks?.isFatalActive()) return;
@@ -739,16 +752,11 @@ if (isEntryPoint()) {
     fatalActive = true;
     process.exitCode = 1;
     startWatchdog();
+    stderrTracker.write(formatUnexpectedErrorLine(cause));
+    fatalStopTrigger?.();
     void (async () => {
-      stderrTracker.write(formatUnexpectedErrorLine(cause));
-      const stderrFlushed = await flushTrackedStreams([stderrTracker], defaultFlushTimeoutMs);
-      fatalStopTrigger?.();
       await mainSettled;
-      if (stderrFlushed) {
-        await flushTrackedStreams([stdoutTracker, stderrTracker], defaultFlushTimeoutMs);
-      } else {
-        await flushTrackedStreams([stdoutTracker], 0);
-      }
+      await flushTrackedStreams([stdoutTracker, stderrTracker], defaultFlushTimeoutMs);
       process.exit(1);
     })();
   };
@@ -789,11 +797,11 @@ if (isEntryPoint()) {
     () => undefined,
   );
   void mainPromise.then(async ({ code, forceExit }) => {
-    if (fatalActive) return;
-    process.exitCode = code;
+    if (!fatalActive) {
+      process.exitCode = code;
+    }
     const flushed = await flushTrackedStreams([stdoutTracker, stderrTracker], defaultFlushTimeoutMs);
-    if (fatalActive) return;
-    if (forceExit || !flushed) {
+    if (!fatalActive && (forceExit || !flushed)) {
       process.exit(code);
     }
   });

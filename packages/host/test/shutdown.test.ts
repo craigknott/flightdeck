@@ -31,6 +31,7 @@ import {
   openDirectory,
   routerOpenConnections,
   startHost,
+  stopWatchdogMs,
 } from '../src/index.ts';
 import { rawHttp10Get, reserveFreePortRange } from './support/harness.ts';
 
@@ -5099,5 +5100,192 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     expect(drainedStderr.stdout).toBe('');
     expect(drainedStderr.drainedStderr).toMatch(/^[^\n]*EADDRINUSE[^\n]*\n$/);
     expect(drainedStderr.elapsedMs).toBeLessThan(1_800);
+  });
+
+  it('catches Node internal child.stdin.destroy and child.stdout.destroy throws on home stop via C1 with one plain line, no stack, bounded exit, and no surviving home', async () => {
+    const root = makeTempDir();
+    const secretFile = join(root, 'secret.txt');
+    writeFileSync(secretFile, 'child-pipe-destroy-secret\n', { mode: 0o600 });
+    chmodSync(secretFile, 0o600);
+
+    const preloadPath = join(root, 'inject-child-pipe-destroy.mjs');
+    writeFileSync(
+      preloadPath,
+      [
+        "import { ChildProcess } from 'node:child_process';",
+        "import { writeFileSync } from 'node:fs';",
+        "import { Server as NetServer } from 'node:net';",
+        'const targetPipe = process.env.TARGET_CHILD_PIPE;',
+        'const frontDoorPortFile = process.env.FRONT_DOOR_PORT_FILE;',
+        'const origListen = NetServer.prototype.listen;',
+        'NetServer.prototype.listen = function (...args) {',
+        '  if (args[0] === 0) {',
+        "    this.once('listening', () => {",
+        '      const addr = this.address();',
+        "      if (addr && typeof addr === 'object' && frontDoorPortFile) {",
+        '        writeFileSync(frontDoorPortFile, String(addr.port));',
+        '      }',
+        '    });',
+        '  }',
+        '  return origListen.apply(this, args);',
+        '};',
+        'const origKill = ChildProcess.prototype.kill;',
+        'ChildProcess.prototype.kill = function (signal) {',
+        "  if ((signal === 'SIGTERM' || signal === undefined) && this.stdin && this.stdout) {",
+        "    const stream = targetPipe === 'stdin' ? this.stdin : this.stdout;",
+        '    stream.destroy = () => {',
+        '      throw new Error(`injected ${targetPipe} destroy boom`);',
+        '    };',
+        '  }',
+        '  return origKill.call(this, signal);',
+        '};',
+      ].join('\n'),
+    );
+
+    for (const targetPipe of ['stdin', 'stdout'] as const) {
+      const dataDir = join(root, `data-${targetPipe}`);
+      mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+      const seededHome = 'k7m2q9xw4d';
+      const directory = openDirectory(join(dataDir, 'directory.sqlite'), { draw: () => seededHome });
+      try {
+        directory.invite('owner@example.test', 1_000);
+        directory.admit(
+          {
+            issuer: 'https://accounts.example.test',
+            subject: `sub-pipe-${targetPipe}`,
+            email: 'owner@example.test',
+          },
+          1_000,
+        );
+      } finally {
+        directory.close();
+      }
+
+      const range = await reserveFreePortRange(3);
+      const listenPort = range.first;
+      const portFirst = range.first + 1;
+      const frontDoorPortFile = join(root, `front-door-${targetPipe}.port`);
+      const homeDataDir = join(dataDir, 'homes', seededHome);
+
+      const child = spawn(
+        process.execPath,
+        [
+          '--import',
+          pathToFileURL(preloadPath).href,
+          hostCliPath,
+          'start',
+          '--data',
+          dataDir,
+          '--domain',
+          'example.test',
+          '--listen',
+          String(listenPort),
+          '--port-first',
+          String(portFirst),
+          '--port-count',
+          '2',
+          '--oidc-issuer',
+          'https://accounts.example.test',
+          '--oidc-client-id',
+          'client-1',
+          '--oidc-client-secret-file',
+          secretFile,
+        ],
+        {
+          env: {
+            PATH: process.env['PATH'] ?? '',
+            HOME: root,
+            TARGET_CHILD_PIPE: targetPipe,
+            FRONT_DOOR_PORT_FILE: frontDoorPortFile,
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+
+      const trackedHomePids = new Set<number>();
+      onTestFinished(async () => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+          await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+        }
+        for (const pid of [...trackedHomePids, ...findHomePids(homeDataDir)]) {
+          try {
+            process.kill(pid, 'SIGKILL');
+          } catch {
+            void 0;
+          }
+        }
+      });
+
+      let stdout = '';
+      let stderr = '';
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+      await new Promise<void>((resolveRunning, rejectRunning) => {
+        const timer = setTimeout(
+          () => rejectRunning(new Error(`CLI (${targetPipe}) did not announce running`)),
+          15_000,
+        );
+        child.stdout.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString('utf8');
+          if (stdout.includes('Flightdeck host is running.\n')) {
+            clearTimeout(timer);
+            resolveRunning();
+          }
+        });
+      });
+
+      let homePid = 0;
+      await vi.waitFor(
+        async () => {
+          const pids = findHomePids(homeDataDir);
+          expect(pids.length).toBe(1);
+          homePid = pids[0]!;
+          trackedHomePids.add(homePid);
+          const reply = await rawHttp10Get(listenPort, '/healthz', `${seededHome}.example.test`);
+          expect(reply.statusLine).toContain('200');
+        },
+        { timeout: 15_000 },
+      );
+      const frontDoorPort = Number(readFileSync(frontDoorPortFile, 'utf8').trim());
+      expect(frontDoorPort).toBeGreaterThan(0);
+
+      const stopStartedAt = Date.now();
+      const exitOutcome = await new Promise<{
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+      }>((resolveClose, rejectClose) => {
+        const timer = setTimeout(
+          () => rejectClose(new Error(`CLI (${targetPipe}) exceeded watchdog bound`)),
+          stopWatchdogMs(),
+        );
+        child.once('close', (code, signal) => {
+          clearTimeout(timer);
+          resolveClose({ code, signal });
+        });
+        child.kill('SIGTERM');
+      });
+      const elapsedMs = Date.now() - stopStartedAt;
+
+      expect(exitOutcome).toEqual({ code: 1, signal: null });
+      expect(stderr).toBe(
+        `Flightdeck host stopped after an unexpected error: injected ${targetPipe} destroy boom\n`,
+      );
+      expect(stderr).not.toMatch(/^ {4}at /m);
+      expect(elapsedMs).toBeLessThan(stopWatchdogMs());
+
+      await vi.waitFor(
+        () => {
+          expect(isPidAlive(homePid)).toBe(false);
+          expect(findHomePids(homeDataDir)).toEqual([]);
+        },
+        { timeout: 10_000 },
+      );
+      await expectPortRefused(listenPort);
+      await expectPortRefused(frontDoorPort);
+      await expectPortRefused(portFirst);
+      await expectPortRefused(portFirst + 1);
+    }
   });
 });
