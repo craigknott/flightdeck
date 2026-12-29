@@ -242,14 +242,17 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
   const rememberedStates = new Map<string, number>();
   const inFlightStates = new Set<string>();
 
-  const pruneRememberedStates = (currentTime: number): void => {
-    const monotonic = currentTime >= lastRememberedAt;
+  const pruneRememberedStates = (currentTime: number, scanAll = false): void => {
+    const monotonic = !scanAll && currentTime >= lastRememberedAt;
     for (const [stateKey, recordedAt] of rememberedStates) {
       if (currentTime - recordedAt >= signInLifetimeMs) {
         rememberedStates.delete(stateKey);
       } else if (monotonic) {
         break;
       }
+    }
+    if (rememberedStates.size === 0) {
+      lastRememberedAt = Number.NEGATIVE_INFINITY;
     }
   };
 
@@ -444,8 +447,14 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
       return failAfterStateMatch();
     }
 
-    if (activeExchanges >= maxExchanges || rememberedStates.size + activeExchanges >= maxRememberedStates) {
+    if (activeExchanges >= maxExchanges) {
       return busyResponse();
+    }
+    if (rememberedStates.size + activeExchanges >= maxRememberedStates) {
+      pruneRememberedStates(currentTime, true);
+      if (rememberedStates.size + activeExchanges >= maxRememberedStates) {
+        return busyResponse();
+      }
     }
 
     try {

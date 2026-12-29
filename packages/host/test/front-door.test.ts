@@ -2253,6 +2253,105 @@ describe('front door', () => {
     expect(tokenCalls).toBe(callsBeforeSecondReplay);
   });
 
+  it('scans all remembered states before answering 503 after the clock went back while keeping live entries', async () => {
+    idp.setMisbehavior({ tokenReuseCodes: true });
+
+    const runOffsets = async (
+      baseTime: number,
+      thirdOffsetMs: number,
+    ): Promise<{
+      readonly statuses: readonly [number, number, number];
+      readonly door: FrontDoor;
+      readonly firstCallbackPath: string;
+      readonly firstCookie: string;
+      readonly thirdBrowser: BrowserSession;
+      readonly thirdCallbackPath: string;
+    }> => {
+      const directory = new MemoryDirectory({
+        homeNames: [fixtureHomes.first, fixtureHomes.second, fixtureHomes.primary],
+      });
+      directory.invite('first@example.com', baseTime);
+      directory.invite('second@example.com', baseTime);
+      directory.invite('third@example.com', baseTime);
+      const { seal } = makeTestSealer();
+      const door = createFrontDoor({
+        origin,
+        domain,
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        directory,
+        seal,
+        maxRememberedStates: 2,
+        now: () => clock,
+        allowLoopbackHttp: true,
+      });
+
+      idp.enqueueAccount({ sub: 'sub-rb-1', email: 'first@example.com', emailVerified: true });
+      idp.enqueueAccount({ sub: 'sub-rb-2', email: 'second@example.com', emailVerified: true });
+      idp.enqueueAccount({ sub: 'sub-rb-3', email: 'third@example.com', emailVerified: true });
+
+      clock = baseTime;
+      const browser1 = new BrowserSession();
+      const start1 = await browser1.get(door, `/sign-in?home=${fixtureHomes.first}&bind=${sampleBind}`);
+      const firstCookie = browser1.cookieValue ?? '';
+      const firstCallbackPath = callbackPathFromUrl(
+        await authorizeAtIdp(start1.headers.get('location') ?? ''),
+      );
+      const finish1 = await browser1.get(door, firstCallbackPath);
+
+      clock = baseTime - 60_000;
+      const browser2 = new BrowserSession();
+      const start2 = await browser2.get(door, `/sign-in?home=${fixtureHomes.second}&bind=${secondBind}`);
+      const secondCallbackPath = callbackPathFromUrl(
+        await authorizeAtIdp(start2.headers.get('location') ?? ''),
+      );
+      const finish2 = await browser2.get(door, secondCallbackPath);
+
+      clock = baseTime + thirdOffsetMs;
+      const thirdBrowser = new BrowserSession();
+      const start3 = await thirdBrowser.get(door, `/sign-in?home=${fixtureHomes.primary}&bind=${sampleBind}`);
+      const thirdCallbackPath = callbackPathFromUrl(
+        await authorizeAtIdp(start3.headers.get('location') ?? ''),
+      );
+      const finish3 = await thirdBrowser.get(door, thirdCallbackPath);
+
+      return {
+        statuses: [finish1.status, finish2.status, finish3.status],
+        door,
+        firstCallbackPath,
+        firstCookie,
+        thirdBrowser,
+        thirdCallbackPath,
+      };
+    };
+
+    const baseOne = clock;
+    const expiredBehindLive = await runOffsets(baseOne, 540_000);
+    expect(expiredBehindLive.statuses).toEqual([302, 302, 302]);
+
+    const tokensBeforeReplay = idp.counts.token;
+    const replayLiveFirst = await expiredBehindLive.door.handle(
+      new Request(`${origin}${expiredBehindLive.firstCallbackPath}`, {
+        method: 'GET',
+        headers: { cookie: `__Host-fd-door=${expiredBehindLive.firstCookie}` },
+      }),
+    );
+    expect(replayLiveFirst.status).toBe(400);
+    expect(idp.counts.token).toBe(tokensBeforeReplay);
+
+    const baseTwo = baseOne + 10_000_000;
+    const stillLiveControl = await runOffsets(baseTwo, 539_999);
+    expect(stillLiveControl.statuses).toEqual([302, 302, 503]);
+
+    clock = baseTwo + 540_000;
+    const retryAfterExpiry = await stillLiveControl.thirdBrowser.get(
+      stillLiveControl.door,
+      stillLiveControl.thirdCallbackPath,
+    );
+    expect(retryAfterExpiry.status).toBe(302);
+  });
+
   it('ignores a Cookie header with a leading 0xA0 latin1 byte while accepting spaces and tabs over a raw socket', async () => {
     const plannedHome = fixtureHomes.primary;
     const directory = new MemoryDirectory({ homeNames: [plannedHome] });
