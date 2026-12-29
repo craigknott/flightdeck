@@ -45,7 +45,6 @@ export function isCurrentPairFeedbackStart(
 export function canAcceptPairConfirm(input: {
   readonly wallId: string;
   readonly answerOrder: WallsOrder;
-  readonly requestOrder: WallsOrder | null;
   readonly currentOrder: WallsOrder | null;
   readonly currentWaitingNumbered: number;
   readonly currentHasWall: boolean;
@@ -58,20 +57,17 @@ export function canAcceptPairConfirm(input: {
   if (input.currentWaitingNumbered <= 0 || !input.currentHasWall) {
     return false;
   }
-  const originOrder = input.requestOrder ?? input.answerOrder;
   if (
     input.lastZeroNumberedOrder !== null &&
     input.lastZeroNumberedOrder.start >= input.answerOrder.start &&
-    (takeWallsList(originOrder, input.lastZeroNumberedOrder) ||
-      takeWallsList(input.answerOrder, input.lastZeroNumberedOrder))
+    takeWallsList(input.answerOrder, input.lastZeroNumberedOrder)
   ) {
     return false;
   }
   if (
     input.lastWallLeftOrder !== undefined &&
     input.lastWallLeftOrder.start >= input.answerOrder.start &&
-    (takeWallsList(originOrder, input.lastWallLeftOrder) ||
-      takeWallsList(input.answerOrder, input.lastWallLeftOrder))
+    takeWallsList(input.answerOrder, input.lastWallLeftOrder)
   ) {
     return false;
   }

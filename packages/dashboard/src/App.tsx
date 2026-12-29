@@ -746,7 +746,6 @@ export function App() {
               !canAcceptPairConfirm({
                 wallId: prompt.id,
                 answerOrder,
-                requestOrder,
                 currentOrder: wallsOrderRef.current,
                 currentWaitingNumbered: waitingWallsRef.current.numbered,
                 currentHasWall: wallsRef.current.some((wall) => wall.id === prompt.id),

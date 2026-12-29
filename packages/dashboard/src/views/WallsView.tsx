@@ -364,7 +364,6 @@ export function WallsView({
           canAcceptPairConfirm({
             wallId: res.id,
             answerOrder: checked.wallsOrder,
-            requestOrder: asked.order,
             currentOrder: current.order,
             currentWaitingNumbered,
             currentHasWall,

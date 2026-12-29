@@ -714,12 +714,25 @@ describe('takeWallsList', () => {
     expect(isCurrentPairFeedbackStart(null, { start: 200, n: 1 })).toBe(true);
   });
 
+  it('takes a confirmation that the server gave after the list without a numbered wall, though that list came late', () => {
+    expect(
+      canAcceptPairConfirm({
+        wallId: 'ab12cd',
+        answerOrder: { start: 100, n: 12 },
+        currentOrder: { start: 100, n: 12 },
+        currentWaitingNumbered: 1,
+        currentHasWall: true,
+        lastZeroNumberedOrder: { start: 100, n: 10 },
+        lastWallLeftOrder: { start: 100, n: 10 },
+      }),
+    ).toBe(true);
+  });
+
   it('refuses confirmations whose request is older than the latest zero-numbered order or whose wall left the newest list', () => {
     expect(
       canAcceptPairConfirm({
         wallId: 'ab12cd',
         answerOrder: { start: 100, n: 3 },
-        requestOrder: { start: 100, n: 2 },
         currentOrder: { start: 100, n: 5 },
         currentWaitingNumbered: 1,
         currentHasWall: true,
@@ -730,7 +743,6 @@ describe('takeWallsList', () => {
       canAcceptPairConfirm({
         wallId: 'ab12cd',
         answerOrder: { start: 100, n: 3 },
-        requestOrder: { start: 100, n: 2 },
         currentOrder: { start: 100, n: 3 },
         currentWaitingNumbered: 1,
         currentHasWall: true,
@@ -741,7 +753,6 @@ describe('takeWallsList', () => {
       canAcceptPairConfirm({
         wallId: 'ab12cd',
         answerOrder: { start: 200, n: 1 },
-        requestOrder: { start: 100, n: 3 },
         currentOrder: { start: 200, n: 1 },
         currentWaitingNumbered: 1,
         currentHasWall: true,
@@ -752,7 +763,6 @@ describe('takeWallsList', () => {
       canAcceptPairConfirm({
         wallId: 'ab12cd',
         answerOrder: { start: 100, n: 3 },
-        requestOrder: { start: 100, n: 2 },
         currentOrder: { start: 100, n: 4 },
         currentWaitingNumbered: 1,
         currentHasWall: false,
@@ -763,7 +773,6 @@ describe('takeWallsList', () => {
       canAcceptPairConfirm({
         wallId: 'ab12cd',
         answerOrder: { start: 100, n: 3 },
-        requestOrder: { start: 100, n: 2 },
         currentOrder: { start: 100, n: 5 },
         currentWaitingNumbered: 1,
         currentHasWall: true,
@@ -6591,6 +6600,96 @@ describe('App session isolation and full-load failure guards', () => {
     expect(findAlerts(page)[0]?.textContent).toContain('This server does not pair walls by number.');
   });
 
+  it('shows the pairing question when a list without a numbered wall arrives late, after the request and before its answer', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const page = container;
+    state.realWallsView = true;
+
+    const firmware: FirmwareStatus = { available: null, error: null };
+    const office = makeWall('ab12cd', 'Office Wall');
+    const oneWaiting = { total: 1, numbered: 1 };
+    let seq = 0;
+
+    const setInput = (el: FakeElement, next: string) => {
+      Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    };
+    const pairForm = () =>
+      findElements(
+        page,
+        (el) => el.tagName === 'FORM' && (el.getAttribute('class') ?? '').includes('pair-form'),
+      )[0]!;
+    const pairInputs = () => findElements(pairForm(), (el) => el.tagName === 'INPUT');
+
+    state.getState.mockImplementationOnce(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [office],
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 9200, n: ++seq },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [office],
+      firmware,
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 9200, n: ++seq },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-late-zero-list',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+
+    let resolveHeldConfirm!: (res: PairWallResponse) => void;
+    state.pairWall.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveHeldConfirm = resolve;
+        }),
+    );
+    setInput(pairInputs()[0]!, '483291');
+    setInput(pairInputs()[1]!, 'Office Wall');
+    await flushAll();
+    pairForm().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushAll();
+    expect(findButtonByText(page, 'Pairing…').disabled).toBe(true);
+
+    const socket = state.sockets.at(-1)!;
+    socket.handlers.onWalls?.([office], {
+      wallsOrder: { start: 9200, n: ++seq },
+      pairByNumber: true,
+      waiting: noWaiting,
+    });
+    await flushAll();
+
+    resolveHeldConfirm({
+      ok: false,
+      state: 'confirm',
+      id: 'ab12cd',
+      name: 'Office Wall',
+      walls: [office],
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 9200, n: ++seq },
+    });
+    await flushAll();
+
+    expect(page.textContent).toContain('already has an entry. Pair it again?');
+    expect(
+      findElements(page, (el) => el.tagName === 'BUTTON' && el.textContent === 'Pair again'),
+    ).toHaveLength(1);
+  });
+
   it('refuses a held pairing confirmation after numbered waiting walls go 1 to 0 to 1 or after the named wall leaves the list', async () => {
     if (!root || !container) throw new Error('Test root not initialized');
     const page = container;
@@ -6721,6 +6820,13 @@ describe('App session isolation and full-load failure guards', () => {
     });
     await flushAll();
 
+    socket.handlers.onWalls?.([office], {
+      wallsOrder: { start: 9100, n: ++seq },
+      pairByNumber: true,
+      waiting: oneWaiting,
+    });
+    await flushAll();
+
     resolveHeldConfirm2({
       ok: false,
       state: 'confirm',
@@ -6734,13 +6840,6 @@ describe('App session isolation and full-load failure guards', () => {
     await flushAll();
 
     expect(state.wallsProps?.busy.confirmPair).toBeNull();
-
-    socket.handlers.onWalls?.([office], {
-      wallsOrder: { start: 9100, n: ++seq },
-      pairByNumber: true,
-      waiting: oneWaiting,
-    });
-    await flushAll();
 
     state.getWalls.mockImplementationOnce(async () => ({
       walls: [office],
