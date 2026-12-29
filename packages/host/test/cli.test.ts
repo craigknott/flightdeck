@@ -154,6 +154,10 @@ describe('the host command line', () => {
     expect(badEmail.code).toBe(1);
     expect(badEmail.output).toMatch(/e-mail/i);
 
+    const badRemoval = invoke(['uninvite', 'not-an-email', '--data', dataDir]);
+    expect(badRemoval.code).toBe(1);
+    expect(badRemoval.output).toMatch(/e-mail/i);
+
     const badFlag = invoke(['--unknown-flag']);
     expect(badFlag.code).toBe(1);
     expect(badFlag.output.length).toBeGreaterThan(0);

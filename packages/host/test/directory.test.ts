@@ -1,6 +1,8 @@
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { openDirectory } from '../src/directory.ts';
@@ -33,6 +35,38 @@ function sequence(names: readonly string[]): () => string {
     if (value === undefined) throw new Error('Ran out of test names.');
     return value;
   };
+}
+
+function plant(file: string, table: string): void {
+  const other = new DatabaseSync(file);
+  other.exec(`CREATE TRIGGER planted BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT, 'planted'); END;`);
+  other.close();
+}
+
+const directorySource = fileURLToPath(new URL('../src/directory.ts', import.meta.url));
+
+function admitElsewhere(file: string, subject: string, at: number): Promise<string> {
+  const script = `
+    import { openDirectory } from ${JSON.stringify(directorySource)};
+    const [file, subject, at] = process.argv.slice(1);
+    const directory = openDirectory(file);
+    while (Date.now() < Number(at));
+    const person = { issuer: 'https://accounts.example.com', subject, email: 'alice@example.com' };
+    const admitted = directory.admit(person, 2000);
+    directory.close();
+    process.stdout.write(admitted === undefined ? 'refused' : 'created');
+  `;
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, file, subject, String(at)], {
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    let output = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      output += chunk.toString();
+    });
+    child.on('error', reject);
+    child.on('close', () => resolve(output));
+  });
 }
 
 const issuerA = 'https://accounts.example.com';
@@ -110,6 +144,20 @@ describe('the host directory', () => {
     });
     expect(directory.account(issuerA, 'sub-1')).toEqual(again?.account);
     expect(directory.invitations()).toEqual(['alice.new@example.com']);
+  });
+
+  it('admits a known account again without any invitation', () => {
+    const { directory } = openTemp(sequence(['k7m2q9xw4d']));
+    directory.invite('alice@example.com', 1_000);
+    const first = directory.admit({ issuer: issuerA, subject: 'sub-1', email: 'alice@example.com' }, 2_000);
+    expect(directory.invitations()).toEqual([]);
+
+    const again = directory.admit({ issuer: issuerA, subject: 'sub-1', email: 'alice@example.com' }, 3_000);
+    expect(again?.created).toBe(false);
+    expect(again?.account.id).toBe(first?.account.id);
+    expect(again?.home).toEqual(first?.home);
+    expect(directory.invitations()).toEqual([]);
+    expect(directory.homes()).toHaveLength(1);
   });
 
   it('treats the same subject under another issuer as a separate account', () => {
@@ -225,6 +273,73 @@ describe('the host directory', () => {
     expect(statSync(file).mode & 0o777).toBe(0o600);
   });
 
+  it('takes a file that others could read back to its owner, with the files next to it', () => {
+    const file = temporaryFile();
+    const first = openDirectory(file);
+    first.invite('alice@example.com', 1_000);
+    first.close();
+    chmodSync(file, 0o644);
+
+    const second = openDirectory(file);
+    onTestFinished(() => second.close());
+    second.invite('bob@example.com', 2_000);
+    for (const path of [file, `${file}-wal`, `${file}-shm`]) {
+      expect(existsSync(path)).toBe(true);
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+    }
+    expect(second.invitations()).toEqual(['alice@example.com', 'bob@example.com']);
+  });
+
+  it('leaves nothing of an admission whose last write fails', () => {
+    const { file, directory } = openTemp(sequence(['k7m2q9xw4d']));
+    directory.invite('alice@example.com', 1_000);
+    plant(file, 'memberships');
+
+    expect(() =>
+      directory.admit({ issuer: issuerA, subject: 'sub-1', email: 'alice@example.com' }, 2_000),
+    ).toThrow(/planted/);
+    expect(directory.invitations()).toEqual(['alice@example.com']);
+    expect(directory.account(issuerA, 'sub-1')).toBeUndefined();
+    expect(directory.homes()).toEqual([]);
+  });
+
+  it('leaves a home whole when the last write of its removal fails', () => {
+    const { file, directory } = openTemp(sequence(['k7m2q9xw4d']));
+    directory.invite('alice@example.com', 1_000);
+    const admitted = directory.admit(
+      { issuer: issuerA, subject: 'sub-1', email: 'alice@example.com' },
+      2_000,
+    );
+    plant(file, 'retired_homes');
+
+    expect(() => directory.removeHome('k7m2q9xw4d', 3_000)).toThrow(/planted/);
+    expect(directory.home('k7m2q9xw4d')).toEqual({ name: 'k7m2q9xw4d', createdAt: 2_000 });
+    expect(directory.membersOf('k7m2q9xw4d')).toEqual([admitted?.account]);
+    expect(directory.account(issuerA, 'sub-1')).toEqual(admitted?.account);
+    expect(directory.retired('k7m2q9xw4d')).toBe(false);
+  });
+
+  it('gives one invitation to one of two processes that ask at once', async () => {
+    for (let round = 0; round < 5; round += 1) {
+      const file = temporaryFile();
+      const first = openDirectory(file);
+      first.invite('alice@example.com', 1_000);
+      first.close();
+
+      const at = Date.now() + 400;
+      const answers = await Promise.all([
+        admitElsewhere(file, 'sub-1', at),
+        admitElsewhere(file, 'sub-2', at),
+      ]);
+      expect(answers.toSorted()).toEqual(['created', 'refused']);
+
+      const after = openDirectory(file);
+      expect(after.homes()).toHaveLength(1);
+      expect(after.invitations()).toEqual([]);
+      after.close();
+    }
+  });
+
   it('matches e-mail addresses without regard to case and outer spaces', () => {
     const { directory } = openTemp(sequence(['k7m2q9xw4d']));
     expect(directory.invite('  Alice@Example.COM  ', 1_000)).toBe(true);
@@ -242,14 +357,37 @@ describe('the host directory', () => {
     expect(admitted?.account.email).toBe('bob@example.com');
   });
 
-  it('validates e-mail addresses on invite', () => {
+  it('validates e-mail addresses on invite and on uninvite', () => {
     const { directory } = openTemp();
     const longLocal = 'a'.repeat(242);
     expect(directory.invite(`${longLocal}@example.com`, 1_000)).toBe(true);
     expect(() => directory.invite(`${longLocal}a@example.com`, 1_000)).toThrow(/e-mail/i);
-    for (const bad of ['', '   ', 'no-at', '@example.com', 'user@', 'a@b@example.com', 'a b@example.com']) {
-      expect(() => directory.invite(bad, 1_000)).toThrow(/e-mail/i);
+    const bad = ['', '   ', 'no-at', '@example.com', 'user@', 'a@b@example.com', 'a b@example.com'];
+    for (const address of [...bad, 'zo\u00eb@example.com', '\u212aate@example.com']) {
+      expect(() => directory.invite(address, 1_000)).toThrow(/e-mail/i);
+      expect(() => directory.uninvite(address)).toThrow(/e-mail/i);
     }
+  });
+
+  it('matches an invitation only with the same plain letters, whatever lower case does to other signs', () => {
+    const { directory } = openTemp(sequence(['k7m2q9xw4d']));
+    directory.invite('kate@example.com', 1_000);
+    const kelvin = directory.admit(
+      { issuer: issuerA, subject: 'sub-k', email: '\u212aate@example.com' },
+      2_000,
+    );
+    expect(kelvin).toBeUndefined();
+    expect(directory.invitations()).toEqual(['kate@example.com']);
+    const plain = directory.admit({ issuer: issuerA, subject: 'sub-1', email: 'Kate@Example.com' }, 3_000);
+    expect(plain?.created).toBe(true);
+  });
+
+  it('says so when an invitation cannot be saved, and does not call it a second one', () => {
+    const { directory } = openTemp();
+    expect(() => directory.invite('alice@example.com', Number.NaN)).toThrow();
+    expect(directory.invitations()).toEqual([]);
+    expect(directory.invite('alice@example.com', 1_000)).toBe(true);
+    expect(directory.invite('alice@example.com', 2_000)).toBe(false);
   });
 
   it('sorts homes by date then name, invitations by address, and members by account id', () => {

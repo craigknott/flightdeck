@@ -1,4 +1,4 @@
-import { closeSync, constants, openSync } from 'node:fs';
+import { chmodSync, closeSync, constants, openSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { drawName } from './names.ts';
 import type { Account, Admission, Directory, Home, Person } from './types.ts';
@@ -49,18 +49,24 @@ function ensureFile(file: string): void {
   } catch (cause) {
     if ((cause as NodeJS.ErrnoException).code !== 'EEXIST') throw cause;
   }
+  for (const path of [file, `${file}-wal`, `${file}-shm`]) {
+    try {
+      chmodSync(path, 0o600);
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause;
+    }
+  }
 }
 
 function normalizeEmail(raw: string): string {
-  return raw.trim().toLowerCase();
+  return raw.trim().replace(/[A-Z]/g, (letter) => letter.toLowerCase());
 }
 
 function isValidEmail(email: string): boolean {
   if (email.length === 0 || email.length > maxEmailLength) return false;
-  if (/\s/.test(email)) return false;
   for (let index = 0; index < email.length; index += 1) {
     const code = email.charCodeAt(index);
-    if (code < 32 || code === 127) return false;
+    if (code <= 32 || code >= 127) return false;
   }
   const at = email.indexOf('@');
   if (at <= 0 || at >= email.length - 1) return false;
@@ -126,7 +132,9 @@ export function openDirectory(file: string, options?: DirectoryOptions): Directo
   }
 
   const statements = {
-    addInvite: database.prepare('INSERT OR IGNORE INTO invitations (email, created_at) VALUES (?, ?)'),
+    addInvite: database.prepare(
+      'INSERT INTO invitations (email, created_at) VALUES (?, ?) ON CONFLICT (email) DO NOTHING',
+    ),
     removeInvite: database.prepare('DELETE FROM invitations WHERE email = ?'),
     hasInvite: database.prepare('SELECT 1 FROM invitations WHERE email = ?'),
     listInvites: database.prepare('SELECT email FROM invitations ORDER BY email ASC'),
@@ -189,7 +197,11 @@ export function openDirectory(file: string, options?: DirectoryOptions): Directo
     },
 
     uninvite: (email) => {
-      const result = statements.removeInvite.run(normalizeEmail(email));
+      const clean = normalizeEmail(email);
+      if (!isValidEmail(clean)) {
+        throw new Error('Invalid e-mail address.');
+      }
+      const result = statements.removeInvite.run(clean);
       return Number(result.changes) > 0;
     },
 
