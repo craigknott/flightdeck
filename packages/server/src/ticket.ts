@@ -143,9 +143,10 @@ export class TicketGate {
     this.now = options.now;
   }
 
-  accept(ticket: string, bind: string): TicketClaims | undefined {
-    if (typeof ticket !== 'string' || typeof bind !== 'string') return undefined;
-    if (bind.length === 0 || ticket.length === 0 || ticket.length > maxTicketLength) return undefined;
+  accept(ticket: string, bind?: string): TicketClaims | undefined {
+    if (typeof ticket !== 'string' || ticket.length === 0 || ticket.length > maxTicketLength) {
+      return undefined;
+    }
     const dot = ticket.indexOf('.');
     if (dot <= 0 || ticket.indexOf('.', dot + 1) !== -1) return undefined;
     const payloadPart = ticket.slice(0, dot);
@@ -177,7 +178,6 @@ export class TicketGate {
     const claims = parseClaims(parsedJson);
     if (!claims) return undefined;
     if (claims.home !== this.home) return undefined;
-    if (!constantTimeSame(claims.bind, bind)) return undefined;
     const currentNow = this.now();
     if (claims.at > currentNow + maxFutureSkewMs) return undefined;
     if (currentNow - claims.at > maxTicketAgeMs) return undefined;
@@ -190,6 +190,9 @@ export class TicketGate {
     if (this.seen.has(claims.id)) return undefined;
     if (this.seen.size >= maxRememberedIds) return undefined;
     this.seen.set(claims.id, claims.at);
+    if (typeof bind !== 'string' || bind.length === 0 || !constantTimeSame(claims.bind, bind)) {
+      return undefined;
+    }
     return claims;
   }
 }

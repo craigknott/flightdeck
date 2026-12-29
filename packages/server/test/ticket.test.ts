@@ -154,6 +154,60 @@ describe('tickets and TicketGate', () => {
     expect(gate.accept(ticket, bind)).toBeUndefined();
   });
 
+  it('uses up an eligible ticket on its first presentation even with missing or wrong binding, while ineligible tickets record nothing', () => {
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const otherKey = generateKeyPairSync('ed25519');
+    let now = startedAt + 70_000;
+    const gate = new TicketGate({ key: publicKey, home, startedAt, now: () => now });
+
+    const wrongBindClaims = makeClaims({}, now);
+    const wrongBindTicket = sealTicket(wrongBindClaims, privateKey);
+    expect(gate.accept(wrongBindTicket, bindOf('wrong-browser-cookie'))).toBeUndefined();
+
+    const emptyBindClaims = makeClaims({}, now);
+    const emptyBindTicket = sealTicket(emptyBindClaims, privateKey);
+    expect(gate.accept(emptyBindTicket, '')).toBeUndefined();
+
+    const missingBindClaims = makeClaims({}, now);
+    const missingBindTicket = sealTicket(missingBindClaims, privateKey);
+    expect(gate.accept(missingBindTicket, undefined)).toBeUndefined();
+
+    for (const offset of [0, 30_000, 60_000, 60_001]) {
+      now = startedAt + 70_000 + offset;
+      expect(gate.accept(wrongBindTicket, bind)).toBeUndefined();
+      expect(gate.accept(emptyBindTicket, bind)).toBeUndefined();
+      expect(gate.accept(missingBindTicket, bind)).toBeUndefined();
+    }
+
+    now = startedAt + 70_000;
+    const goodClaims = makeClaims({}, now);
+    const goodTicket = sealTicket(goodClaims, privateKey);
+    const [goodPayload = '', goodSig = ''] = goodTicket.split('.');
+    const badSigBytes = Buffer.from(goodSig, 'base64url');
+    badSigBytes[0] = (badSigBytes[0] ?? 0) ^ 0xff;
+
+    expect(gate.accept(`${goodPayload}.${badSigBytes.toString('base64url')}`, bind)).toBeUndefined();
+    expect(gate.accept(sealTicket(goodClaims, otherKey.privateKey), bind)).toBeUndefined();
+    expect(
+      gate.accept(
+        sealTicket(makeClaims({ id: goodClaims.id, home: 'other.example.com' }, now), privateKey),
+        bind,
+      ),
+    ).toBeUndefined();
+    expect(
+      gate.accept(sealTicket(makeClaims({ id: goodClaims.id }, now - 60_001), privateKey), bind),
+    ).toBeUndefined();
+    expect(
+      gate.accept(sealTicket(makeClaims({ id: goodClaims.id }, now + 5001), privateKey), bind),
+    ).toBeUndefined();
+    expect(
+      gate.accept(sealTicket(makeClaims({ id: goodClaims.id }, startedAt - 1), privateKey), bind),
+    ).toBeUndefined();
+    expect(gate.accept(sealRawJson({ ...goodClaims, extra: true }, privateKey), bind)).toBeUndefined();
+
+    expect(gate.accept(goodTicket, bind)).toEqual(goodClaims);
+  });
+
   it('refuses a ticket with three parts', () => {
     const { publicKey, privateKey } = generateKeyPairSync('ed25519');
     const now = startedAt + 1000;

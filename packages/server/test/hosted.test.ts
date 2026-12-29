@@ -812,6 +812,116 @@ describe('hosted passwordless authentication and ticket hand-over', () => {
     );
     assertRefused(preRestartRes, preRestartTicket, 0);
   });
+
+  it('burns an eligible ticket presented without a cookie or with a wrong cookie so the right cookie cannot use it afterwards', async () => {
+    const server = await startHosted();
+
+    const getSignInCookie = async (): Promise<string> => {
+      const res = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost });
+      const found = setCookiesOf(res.headers)
+        .map(parseCookieLine)
+        .find((entry) => entry.name === '__Host-fd-signin');
+      if (!found) throw new Error('Expected sign-in cookie');
+      return found.value;
+    };
+
+    const rightCookie0 = await getSignInCookie();
+    const ticketDirectNoCookieFirst = makeTicket(rightCookie0);
+    const directNoCookie = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(ticketDirectNoCookieFirst)}`,
+      { Host: homeHost },
+    );
+    expect(directNoCookie.status).toBe(403);
+
+    const directRightAfterNoCookie = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(ticketDirectNoCookieFirst)}`,
+      { Host: homeHost, Cookie: `__Host-fd-signin=${rightCookie0}` },
+    );
+    expect(directRightAfterNoCookie.status).toBe(403);
+    expect(server.deck.access.sessions).toHaveLength(0);
+
+    const rightCookie1 = await getSignInCookie();
+    const wrongCookie1 = await getSignInCookie();
+    const ticketNoCookieFirst = makeTicket(rightCookie1);
+
+    const firstNoCookie = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(ticketNoCookieFirst)}`,
+      { Host: homeHost },
+    );
+    expect(firstNoCookie.status).toBe(403);
+
+    const secondWrongCookie = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(ticketNoCookieFirst)}`,
+      { Host: homeHost, Cookie: `__Host-fd-signin=${wrongCookie1}` },
+    );
+    expect(secondWrongCookie.status).toBe(403);
+
+    const thirdRightCookie = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(ticketNoCookieFirst)}`,
+      { Host: homeHost, Cookie: `__Host-fd-signin=${rightCookie1}` },
+    );
+    expect(thirdRightCookie.status).toBe(403);
+    expect(
+      setCookiesOf(thirdRightCookie.headers)
+        .map(parseCookieLine)
+        .find((entry) => entry.name === '__Host-fd-session'),
+    ).toBeUndefined();
+    expect(server.deck.access.sessions).toHaveLength(0);
+
+    const rightCookie2 = await getSignInCookie();
+    const wrongCookie2 = await getSignInCookie();
+    const ticketWrongCookieFirst = makeTicket(rightCookie2);
+
+    const wrongFirst = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(ticketWrongCookieFirst)}`,
+      { Host: homeHost, Cookie: `__Host-fd-signin=${wrongCookie2}` },
+    );
+    expect(wrongFirst.status).toBe(403);
+
+    const rightAfterWrong = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(ticketWrongCookieFirst)}`,
+      { Host: homeHost, Cookie: `__Host-fd-signin=${rightCookie2}` },
+    );
+    expect(rightAfterWrong.status).toBe(403);
+    expect(server.deck.access.sessions).toHaveLength(0);
+
+    const otherKey = generateKeyPairSync('ed25519');
+    const rightCookie3 = await getSignInCookie();
+    const sharedId = randomBytes(16).toString('base64url');
+    const badSigSameId = makeTicket(rightCookie3, { id: sharedId }, otherKey.privateKey);
+    const goodSameId = makeTicket(rightCookie3, { id: sharedId });
+
+    const badSigRes = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(badSigSameId)}`,
+      { Host: homeHost, Cookie: `__Host-fd-signin=${rightCookie3}` },
+    );
+    expect(badSigRes.status).toBe(403);
+
+    const goodAfterBadSig = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(goodSameId)}`,
+      { Host: homeHost, Cookie: `__Host-fd-signin=${rightCookie3}` },
+    );
+    expect(goodAfterBadSig.status).toBe(200);
+    expect(server.deck.access.sessions).toHaveLength(1);
+  });
 });
 
 describe('hosted origin, Host header, plugin reach, shipped plugins, and mDNS isolation', () => {

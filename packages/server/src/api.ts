@@ -701,10 +701,9 @@ export function createApi({
       c.header('Content-Security-Policy', ticketPageCsp);
       const tickets = c.req.queries('t');
       const rawTicket = tickets?.length === 1 ? tickets[0] : undefined;
+      const bind = signInValue !== undefined && signInValue.length > 0 ? bindOf(signInValue) : undefined;
       const claims =
-        signInValue !== undefined && signInValue.length > 0 && rawTicket !== undefined && rawTicket.length > 0
-          ? ticketGate.accept(rawTicket, bindOf(signInValue))
-          : undefined;
+        rawTicket !== undefined && rawTicket.length > 0 ? ticketGate.accept(rawTicket, bind) : undefined;
       if (!claims) {
         return c.html(ticketRefusedHtml, 403);
       }
