@@ -464,14 +464,13 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
       return cachedDiscovery.value;
     }
     if (!pendingDiscovery) {
-      const fetchSignal = clientSignal ?? signal;
-      const current = loadDiscovery(fetchSignal).finally(() => {
+      const current = loadDiscovery(clientSignal).finally(() => {
         if (pendingDiscovery === current) {
           pendingDiscovery = undefined;
         }
       });
+      void current.catch(() => undefined);
       pendingDiscovery = current;
-      return current;
     }
     return raceCallSignal(pendingDiscovery, signal);
   };
@@ -490,7 +489,6 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
       throw new OidcError('OIDC JWKS refresh cooldown active');
     }
     const startEpoch = jwksUriEpoch;
-    const fetchSignal = clientSignal ?? signal;
     const current = (async () => {
       const raw = await fetchJson(
         jwksUri,
@@ -498,9 +496,9 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
           method: 'GET',
           headers: { accept: 'application/json, application/jwk-set+json' },
         },
-        fetchSignal,
+        clientSignal,
       );
-      if (isAborted(fetchSignal)) {
+      if (isAborted(clientSignal)) {
         throw new OidcError('OIDC request aborted');
       }
       const localSet = buildLocalJwkSet(raw);
@@ -520,10 +518,11 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
         pendingJwks.delete(jwksUri);
       }
     });
+    void current.catch(() => undefined);
     if (activeJwksUri === jwksUri) {
       pendingJwks.set(jwksUri, current);
     }
-    return current;
+    return raceCallSignal(current, signal);
   };
 
   const tryVerifyJwt = async (

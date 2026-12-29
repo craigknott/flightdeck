@@ -992,4 +992,206 @@ describe('oidc client', () => {
       }
     }
   });
+
+  it('races every discovery and JWKS caller against its own call signal while stopping shared work only on the client signal', async () => {
+    const clock = 1_700_000_000_000;
+    const idp = await startStandInIdp({ now: () => clock });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    try {
+      for (const withClientSignal of [true, false] as const) {
+        const clientController = new AbortController();
+        const clientOne = createOidcClient({
+          issuer: idp.issuer,
+          clientId: idp.clientId,
+          clientSecret: idp.clientSecret,
+          now: () => clock,
+          allowLoopbackHttp: true,
+          ...(withClientSignal ? { signal: clientController.signal } : {}),
+        });
+
+        const discoveryBeforeOne = idp.counts.discovery;
+        const heldOnePromise = idp.holdNextDiscovery();
+        const callOneA = new AbortController();
+        const callOneB = new AbortController();
+        const firstDiscover = clientOne.discover({ signal: callOneA.signal });
+        const secondDiscover = clientOne.discover({ signal: callOneB.signal });
+        void secondDiscover.catch(() => undefined);
+        const heldOne = await heldOnePromise;
+        try {
+          callOneA.abort();
+          let firstSettled = false;
+          void firstDiscover.then(
+            () => {
+              firstSettled = true;
+            },
+            () => {
+              firstSettled = true;
+            },
+          );
+          await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+          expect(firstSettled).toBe(true);
+          await expect(firstDiscover).rejects.toThrow(OidcError);
+          expect(heldOne.wasAborted()).toBe(false);
+        } finally {
+          heldOne.release();
+        }
+        const resolvedSecond = await secondDiscover;
+        expect(resolvedSecond.issuer).toBe(idp.issuer);
+        expect(idp.counts.discovery - discoveryBeforeOne).toBe(1);
+
+        const clientTwoController = new AbortController();
+        const clientTwo = createOidcClient({
+          issuer: idp.issuer,
+          clientId: idp.clientId,
+          clientSecret: idp.clientSecret,
+          now: () => clock,
+          allowLoopbackHttp: true,
+          ...(withClientSignal ? { signal: clientTwoController.signal } : {}),
+        });
+
+        const discoveryBeforeTwo = idp.counts.discovery;
+        const heldTwoPromise = idp.holdNextDiscovery();
+        const callTwoA = new AbortController();
+        const callTwoB = new AbortController();
+        const bothA = clientTwo.discover({ signal: callTwoA.signal });
+        const bothB = clientTwo.discover({ signal: callTwoB.signal });
+        void bothB.catch(() => undefined);
+        const heldTwo = await heldTwoPromise;
+
+        try {
+          callTwoA.abort();
+          callTwoB.abort();
+          let bothASettled = false;
+          void bothA.then(
+            () => {
+              bothASettled = true;
+            },
+            () => {
+              bothASettled = true;
+            },
+          );
+          await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+          expect(bothASettled).toBe(true);
+          await expect(bothA).rejects.toThrow(OidcError);
+          await expect(bothB).rejects.toThrow(OidcError);
+          expect(heldTwo.wasAborted()).toBe(false);
+          expect(idp.counts.discovery - discoveryBeforeTwo).toBe(1);
+        } finally {
+          heldTwo.release();
+        }
+        await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+      }
+
+      const stopClientController = new AbortController();
+      const stopClient = createOidcClient({
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        now: () => clock,
+        allowLoopbackHttp: true,
+        signal: stopClientController.signal,
+      });
+      const heldStopPromise = idp.holdNextDiscovery();
+      const stopCallA = new AbortController();
+      const stopCallB = new AbortController();
+      const pendingStopA = stopClient.discover({ signal: stopCallA.signal });
+      const pendingStopB = stopClient.discover({ signal: stopCallB.signal });
+      const heldStop = await heldStopPromise;
+
+      stopClientController.abort();
+      await expect(pendingStopA).rejects.toThrow(OidcError);
+      await expect(pendingStopB).rejects.toThrow(OidcError);
+      await heldStop.aborted;
+      expect(heldStop.wasAborted()).toBe(true);
+      heldStop.release();
+
+      const nowSeconds = Math.floor(clock / 1000);
+      const tokenA = await idp.mintCustomToken({
+        iss: idp.issuer,
+        aud: idp.clientId,
+        sub: 'person-1',
+        email: 'someone@example.com',
+        email_verified: true,
+        nonce: 'n-jwks-a',
+        iat: nowSeconds,
+        exp: nowSeconds + 300,
+      });
+      const tokenB = await idp.mintCustomToken({
+        iss: idp.issuer,
+        aud: idp.clientId,
+        sub: 'person-2',
+        email: 'two@example.com',
+        email_verified: true,
+        nonce: 'n-jwks-b',
+        iat: nowSeconds,
+        exp: nowSeconds + 300,
+      });
+
+      const jwksClientCtrl = new AbortController();
+      const jwksClient = createOidcClient({
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        now: () => clock,
+        allowLoopbackHttp: true,
+        signal: jwksClientCtrl.signal,
+      });
+      await jwksClient.discover();
+
+      const jwksBefore = idp.counts.jwks;
+      const heldJwksPromise = idp.holdNextJwks();
+      const jwksSigA = new AbortController();
+      const jwksSigB = new AbortController();
+      const verifyA = jwksClient.verifyIdToken(tokenA, 'n-jwks-a', { signal: jwksSigA.signal });
+      const verifyB = jwksClient.verifyIdToken(tokenB, 'n-jwks-b', { signal: jwksSigB.signal });
+      const heldJwks = await heldJwksPromise;
+
+      jwksSigA.abort();
+      await expect(verifyA).rejects.toThrow(OidcError);
+      expect(heldJwks.wasAborted()).toBe(false);
+
+      heldJwks.release();
+      expect((await verifyB).subject).toBe('person-2');
+      expect(idp.counts.jwks - jwksBefore).toBe(1);
+
+      const jwksBothCtrl = new AbortController();
+      const jwksBothClient = createOidcClient({
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        now: () => clock,
+        allowLoopbackHttp: true,
+        signal: jwksBothCtrl.signal,
+      });
+      await jwksBothClient.discover();
+
+      const jwksBothBefore = idp.counts.jwks;
+      const heldJwksBothPromise = idp.holdNextJwks();
+      const bothJwksA = new AbortController();
+      const bothJwksB = new AbortController();
+      const verifyBothA = jwksBothClient.verifyIdToken(tokenA, 'n-jwks-a', { signal: bothJwksA.signal });
+      const verifyBothB = jwksBothClient.verifyIdToken(tokenB, 'n-jwks-b', { signal: bothJwksB.signal });
+      const heldJwksBoth = await heldJwksBothPromise;
+
+      bothJwksA.abort();
+      bothJwksB.abort();
+      await expect(verifyBothA).rejects.toThrow(OidcError);
+      await expect(verifyBothB).rejects.toThrow(OidcError);
+      expect(idp.counts.jwks - jwksBothBefore).toBe(1);
+      heldJwksBoth.release();
+      await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+
+      expect(unhandled).toEqual([]);
+    } finally {
+      await idp.close();
+    }
+  });
 });
