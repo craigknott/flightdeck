@@ -4691,4 +4691,177 @@ describe('App session isolation and full-load failure guards', () => {
       await flushAll();
     }
   });
+
+  it('drops a late pairing confirmation and stale per-wall view state after the wall is removed or the outcome becomes unknown', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const page = container;
+    state.realWallsView = true;
+
+    const firmware: FirmwareStatus = { available: null, error: null };
+    const paired: WallInfo = {
+      ...makeWall('ab12cd', 'Office Wall'),
+      location: { latitude: 30.27, longitude: -97.74 },
+    };
+    const oneWaiting: WaitingWalls = { total: 1, numbered: 1 };
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [paired],
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 2200, n: 1 },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [paired],
+      firmware,
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 2200, n: 2 },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-late-confirm',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+
+    const setInput = (el: FakeElement, next: string) => {
+      Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    };
+
+    const row = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')[0]!;
+    const renameInput = findElements(row, (el) => el.tagName === 'INPUT')[0]!;
+    setInput(renameInput, 'Unsaved Draft');
+    findButtonByText(row, 'Edit location').click();
+    await flushAll();
+    expect(
+      findElements(
+        page,
+        (el) => el.tagName === 'FORM' && (el.getAttribute('class') ?? '').includes('wall-location-form'),
+      ),
+    ).toHaveLength(1);
+
+    let deliverHeldConfirm!: (res: PairWallResponse) => void;
+    state.pairWall.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          deliverHeldConfirm = resolve;
+        }),
+    );
+
+    const pairForm = findElements(
+      page,
+      (el) => el.tagName === 'FORM' && (el.getAttribute('class') ?? '').includes('pair-form'),
+    )[0]!;
+    const pairInputs = findElements(pairForm, (el) => el.tagName === 'INPUT');
+    setInput(pairInputs[0]!, '592 814');
+    setInput(pairInputs[1]!, 'Office Wall');
+    await flushAll();
+    pairForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushMicrotasks();
+
+    state.removeWall.mockImplementationOnce(() => Promise.reject(new TypeError('Failed to fetch')));
+    state.getWalls.mockImplementationOnce(() => Promise.reject(new apiErrorCtor(503, 'Recovery failed.')));
+    findButtonByText(row, 'Remove').click();
+    await flushAll();
+
+    expect(state.wallsProps?.unsure).toBe(true);
+
+    deliverHeldConfirm({
+      ok: false,
+      state: 'confirm',
+      id: 'ab12cd',
+      name: 'Office Wall',
+      walls: [paired],
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 2200, n: 3 },
+    });
+    await flushAll();
+    expect(state.wallsProps?.unsure).toBe(true);
+
+    state.getWalls.mockImplementationOnce(async () => ({
+      walls: [],
+      firmware,
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 2200, n: 4 },
+    }));
+    findButtonByText(page, 'Refresh').click();
+    await flushAll();
+
+    expect(state.wallsProps?.unsure).toBe(false);
+    expect(page.textContent).toContain('No walls yet.');
+    expect(page.textContent).not.toContain('already has an entry. Pair it again?');
+    expect(
+      findElements(page, (el) => el.tagName === 'BUTTON' && el.textContent.includes('Pair again')).map(
+        (el) => el.textContent,
+      ),
+    ).toEqual([]);
+
+    state.getWalls.mockImplementationOnce(async () => ({
+      walls: [paired],
+      firmware,
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 2200, n: 5 },
+    }));
+    findButtonByText(page, 'Refresh').click();
+    await flushAll();
+
+    const restoredRow = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')[0]!;
+    const restoredInput = findElements(restoredRow, (el) => el.tagName === 'INPUT')[0]!;
+    expect(restoredInput.value).toBe('Office Wall');
+    expect(
+      findElements(
+        page,
+        (el) => el.tagName === 'FORM' && (el.getAttribute('class') ?? '').includes('wall-location-form'),
+      ),
+    ).toHaveLength(0);
+
+    state.pairWall.mockImplementationOnce(async () => ({
+      ok: false,
+      state: 'confirm',
+      id: 'ab12cd',
+      name: 'Office Wall',
+      walls: [paired],
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 2200, n: 6 },
+    }));
+    const pairFormAgain = findElements(
+      page,
+      (el) => el.tagName === 'FORM' && (el.getAttribute('class') ?? '').includes('pair-form'),
+    )[0]!;
+    const pairInputsAgain = findElements(pairFormAgain, (el) => el.tagName === 'INPUT');
+    setInput(pairInputsAgain[0]!, '592 814');
+    setInput(pairInputsAgain[1]!, 'Office Wall');
+    await flushAll();
+    pairFormAgain.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushAll();
+    expect(page.textContent).toContain('Office Wall already has an entry. Pair it again?');
+
+    state.sockets.at(-1)?.handlers.onWalls?.([], {
+      wallsOrder: { start: 2200, n: 7 },
+      pairByNumber: true,
+      waiting: oneWaiting,
+    });
+    await flushAll();
+    expect(page.textContent).toContain('No walls yet.');
+    expect(page.textContent).not.toContain('already has an entry. Pair it again?');
+    expect(
+      findElements(page, (el) => el.tagName === 'BUTTON' && el.textContent.includes('Pair again')).map(
+        (el) => el.textContent,
+      ),
+    ).toEqual([]);
+  });
 });

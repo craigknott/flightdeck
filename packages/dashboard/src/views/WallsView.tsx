@@ -1,4 +1,4 @@
-import { type FormEvent, useState } from 'react';
+import { type FormEvent, useEffect, useState } from 'react';
 import {
   ApiError,
   approveWall,
@@ -155,6 +155,52 @@ export function WallsView({
   } | null>(null);
   const sharedCoordinates = coordinatesOf(sharedPlace);
 
+  useEffect(() => {
+    if (unsure) {
+      setConfirmPair(null);
+      setPairError(null);
+      setLocationId(null);
+      setNameDrafts({});
+      return;
+    }
+    if (!pairByNumber) {
+      setConfirmPair(null);
+      setPairError(null);
+    }
+    setLocationId((prev) =>
+      prev !== null && walls.some((wall) => wall.id === prev && wall.approved) ? prev : null,
+    );
+    setNameDrafts((prev) => {
+      const ids = new Map(walls.map((wall) => [wall.id, wall.name]));
+      let changed = false;
+      const next: Record<string, string> = {};
+      for (const [id, draft] of Object.entries(prev)) {
+        if (!ids.has(id) || ids.get(id) === draft) {
+          changed = true;
+        } else {
+          next[id] = draft;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [unsure, pairByNumber, walls]);
+
+  useEffect(() => {
+    if (confirmPair === null) return;
+    if (unsure || !pairByNumber || !walls.some((wall) => wall.id === confirmPair.id)) {
+      setConfirmPair(null);
+    }
+  }, [unsure, pairByNumber, walls, confirmPair]);
+
+  const visibleConfirmPair =
+    !unsure && pairByNumber && confirmPair !== null && walls.some((wall) => wall.id === confirmPair.id)
+      ? confirmPair
+      : null;
+  const visibleLocationId =
+    !unsure && locationId !== null && walls.some((wall) => wall.id === locationId && wall.approved)
+      ? locationId
+      : null;
+
   const pending = pairByNumber ? [] : walls.filter((wall) => !wall.approved);
   const approved = walls.filter((wall) => wall.approved);
   const unnumbered = Math.max(0, waiting.total - waiting.numbered);
@@ -207,8 +253,12 @@ export function WallsView({
         throw new ApiError(200, unreadableAnswerMessage);
       }
       if (res.state === 'confirm') {
-        setConfirmPair({ id: res.id, name: res.name, number, draftName: name });
         onWallsChanged(checked, asked.mark);
+        if (!unsure && wallsMark().mark === asked.mark) {
+          setConfirmPair({ id: res.id, name: res.name, number, draftName: name });
+        } else {
+          setConfirmPair(null);
+        }
         return;
       }
       setConfirmPair(null);
@@ -454,17 +504,19 @@ export function WallsView({
                 {pairBusy ? 'Pairing…' : 'Pair wall'}
               </button>
             </form>
-            {confirmPair && (
+            {visibleConfirmPair && (
               <div className="alert-banner warn pair-confirm" role="status" style={{ marginBottom: 0 }}>
                 <span className="pair-confirm-text">
-                  <strong>{confirmPair.name}</strong> already has an entry. Pair it again?
+                  <strong>{visibleConfirmPair.name}</strong> already has an entry. Pair it again?
                 </span>
                 <div className="row-controls">
                   <button
                     type="button"
                     className="btn btn-sm btn-primary"
                     disabled={pairBusy}
-                    onClick={() => void submitPair(confirmPair.number, confirmPair.draftName, true)}
+                    onClick={() =>
+                      void submitPair(visibleConfirmPair.number, visibleConfirmPair.draftName, true)
+                    }
                   >
                     {pairBusy ? 'Pairing…' : 'Pair again'}
                   </button>
@@ -702,9 +754,9 @@ export function WallsView({
                     <button
                       type="button"
                       className="btn btn-sm"
-                      aria-expanded={locationId === wall.id}
+                      aria-expanded={visibleLocationId === wall.id}
                       disabled={locationBusy}
-                      onClick={() => setLocationId(locationId === wall.id ? null : wall.id)}
+                      onClick={() => setLocationId(visibleLocationId === wall.id ? null : wall.id)}
                     >
                       {wall.location ? 'Edit location' : 'Set location'}
                     </button>
@@ -714,7 +766,7 @@ export function WallsView({
                         : 'No location set'}
                     </span>
                   </div>
-                  {locationId === wall.id && (
+                  {visibleLocationId === wall.id && (
                     <WallLocationForm
                       location={wall.location}
                       near={sharedCoordinates}
