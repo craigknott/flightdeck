@@ -149,7 +149,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
   }
 
   const startupTimeoutMs = options.startupTimeoutMs ?? defaultStartupTimeoutMs;
-  if (!Number.isFinite(startupTimeoutMs) || startupTimeoutMs < 0) {
+  if (!Number.isFinite(startupTimeoutMs) || startupTimeoutMs <= 0) {
     throw new Error('Invalid supervisor startup timeout.');
   }
 

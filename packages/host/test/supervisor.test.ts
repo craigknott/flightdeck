@@ -964,6 +964,24 @@ describe('createSupervisor', () => {
     expect(clock.pendingCount()).toBe(0);
   });
 
+  it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])(
+    'refuses a start-up deadline of %s',
+    (startupTimeoutMs) => {
+      const fake = createFakeLauncher({ autoReady: false, autoExitOnStop: true });
+      expect(() =>
+        createSupervisor({
+          root: rootDir,
+          domain: 'example.com',
+          frontDoor: 'https://app.example.com',
+          ticketKey: 'ed25519-public-key',
+          launcher: fake.launcher,
+          ports: { first: 35_000, count: 6 },
+          startupTimeoutMs,
+        }),
+      ).toThrow('Invalid supervisor startup timeout.');
+    },
+  );
+
   it('treats a rejected ready promise and custom startupTimeoutMs as startup failures with backoff and recovery', async () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => {
