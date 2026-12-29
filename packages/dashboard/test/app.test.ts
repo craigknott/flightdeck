@@ -6139,4 +6139,99 @@ describe('App session isolation and full-load failure guards', () => {
     expect(rowAfterInFlightEdit.textContent).toContain('Porch');
     expect(rowInput().value).toBe('Garden');
   });
+
+  it('shows a late pairing failure after leaving Walls to Live and coming back while the request runs', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const page = container;
+    state.realWallsView = true;
+
+    const firmware: FirmwareStatus = { available: null, error: null };
+    const oneWaiting = { total: 1, numbered: 1 };
+    let seq = 1;
+
+    const setInput = (el: FakeElement, next: string) => {
+      Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    };
+    const pairForm = () =>
+      findElements(
+        page,
+        (el) => el.tagName === 'FORM' && (el.getAttribute('class') ?? '').includes('pair-form'),
+      )[0]!;
+    const pairInputs = () => findElements(pairForm(), (el) => el.tagName === 'INPUT');
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [],
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 7100, n: ++seq },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [],
+      firmware,
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 7100, n: ++seq },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-late-pair-error',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+
+    let rejectPair404!: (err: unknown) => void;
+    state.pairWall.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectPair404 = reject;
+        }),
+    );
+
+    const [numInput, nameInput] = pairInputs();
+    setInput(numInput!, '000000');
+    setInput(nameInput!, 'Office Wall');
+    await flushAll();
+    pairForm().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushAll();
+    expect(findButtonByText(page, 'Pairing…').disabled).toBe(true);
+
+    findButtonByText(page, 'Live').click();
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+    expect(findButtonByText(page, 'Pairing…').disabled).toBe(true);
+
+    rejectPair404(
+      new apiErrorCtor(
+        404,
+        'No waiting wall shows that number. Check the panel and try again.',
+        [],
+        undefined,
+        {
+          walls: [],
+          pairByNumber: true,
+          waiting: oneWaiting,
+          wallsOrder: { start: 7100, n: ++seq },
+        },
+      ),
+    );
+    await flushAll();
+
+    expect(findButtonByText(page, 'Pair wall').disabled).toBe(false);
+    const alerts = findAlerts(page);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]?.textContent).toContain(
+      'No waiting wall shows that number. Check the panel and try again.',
+    );
+  });
 });

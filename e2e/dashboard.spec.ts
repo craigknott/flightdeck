@@ -3478,3 +3478,98 @@ test('pair by number: a second pairing whose key landed without a folder sync an
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('pair by number: shows a held wrong-number failure once when returning to Walls from Live', async ({
+  page,
+}, testInfo) => {
+  const wallHost = 'k7m2q9xw4d.example.com';
+  const server = await startFlightdeck(['--pair-by-number', '--allow-host', wallHost]);
+  const walls: SimWall[] = [];
+  const pageErrors: string[] = [];
+
+  page.on('pageerror', (error) => {
+    pageErrors.push(error.message);
+  });
+
+  try {
+    const waitingWall = new SimWall(server.wallPort, 'ab12cd', '0.6.0');
+    waitingWall.host = wallHost;
+    walls.push(waitingWall);
+    const feed = await waitingWall.open('state,btn,hmac');
+    await feed.until(() => feed.of('F').length >= 1);
+    const number = readWaitingNumber(pictureFromFrames(feed.of('F')));
+    if (!number) throw new Error('Could not read the pairing number from the waiting picture.');
+
+    const baseUrl = `http://127.0.0.1:${server.apiPort}`;
+    const isMobile = testInfo.project.name === 'mobile';
+    const nav = page.locator(
+      isMobile ? 'nav[aria-label="Mobile navigation"]' : 'aside[aria-label="Main navigation"]',
+    );
+
+    await page.goto(baseUrl);
+    await page.getByLabel('Setup code').fill(server.setupCode);
+    await page.getByLabel('New password').fill('flightdeck-test-pass-123');
+    await page.getByLabel('Confirm password').fill('flightdeck-test-pass-123');
+    await page.getByRole('button', { name: 'Finish setup' }).click();
+    await expect(page.getByRole('heading', { name: 'Live console' })).toBeVisible();
+
+    await nav.getByRole('button', { name: 'Walls' }).click();
+    await expect(page.getByRole('heading', { name: 'Walls', exact: true })).toBeVisible();
+    await expect(page.getByText('1 wall waiting to pair.')).toBeVisible();
+
+    let markPairFetched: () => void = () => undefined;
+    const pairFetched = new Promise<void>((resolve) => {
+      markPairFetched = resolve;
+    });
+    let releasePair: () => void = () => undefined;
+    const pairGate = new Promise<void>((resolve) => {
+      releasePair = resolve;
+    });
+    let markPairDelivered: () => void = () => undefined;
+    const pairDelivered = new Promise<void>((resolve) => {
+      markPairDelivered = resolve;
+    });
+    let pairStatus = 0;
+    const pairRoute = '**/api/walls/pair';
+    await page.route(pairRoute, async (route) => {
+      const response = await route.fetch();
+      pairStatus = response.status();
+      markPairFetched();
+      await pairGate;
+      await route.fulfill({ response });
+      markPairDelivered();
+    });
+
+    const wrongNumber = number === '000000' ? '111111' : '000000';
+    await page.getByLabel('Pairing number').fill(wrongNumber);
+    await page.getByLabel('Wall name').fill('Office Wall');
+    await page.getByRole('button', { name: 'Pair wall' }).click();
+    await pairFetched;
+    expect(pairStatus).toBe(404);
+    await expect(page.getByRole('button', { name: 'Pairing…' })).toBeDisabled();
+
+    await nav.getByRole('button', { name: 'Live' }).click();
+    await expect(page.getByRole('heading', { name: 'Live console' })).toBeVisible();
+    const returnWallsDone = page.waitForResponse(
+      (res) => new URL(res.url()).pathname === '/api/walls' && res.request().method() === 'GET',
+    );
+    await nav.getByRole('button', { name: 'Walls' }).click();
+    await (await returnWallsDone).finished();
+    await expect(page.getByRole('heading', { name: 'Walls', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Pairing…' })).toBeDisabled();
+
+    releasePair();
+    await pairDelivered;
+    await page.unroute(pairRoute);
+
+    await expect(page.getByRole('button', { name: 'Pair wall' })).toBeEnabled();
+    await expect(page.getByRole('alert')).toHaveCount(1);
+    await expect(page.getByRole('alert')).toContainText(
+      'No waiting wall shows that number. Check the panel and try again.',
+    );
+    expect(pageErrors).toEqual([]);
+  } finally {
+    for (const wall of walls) wall.drop();
+    await server.close();
+  }
+});

@@ -64,11 +64,23 @@ function linkLabel(wall: WallInfo): { readonly text: string; readonly tone: stri
   };
 }
 
+export interface PairFormError {
+  readonly message: string;
+  readonly start: number | null;
+}
+
+export interface PairRequestHandle {
+  readonly end: () => void;
+  readonly setError: (message: string, start: number | null) => void;
+}
+
 export interface WallsBusyState {
   readonly walls: Readonly<Record<string, number>>;
   readonly pair: boolean;
+  readonly pairError: PairFormError | null;
+  readonly setPairError: (error: PairFormError | null) => void;
   readonly beginWall: (id: string) => () => void;
-  readonly beginPair: () => () => void;
+  readonly beginPair: () => PairRequestHandle;
 }
 
 export interface WallsViewProps {
@@ -154,10 +166,6 @@ export function WallsView({
   const [locationId, setLocationId] = useState<string | null>(null);
   const [pairNumber, setPairNumber] = useState('');
   const [pairName, setPairName] = useState('');
-  const [pairError, setPairError] = useState<{
-    readonly message: string;
-    readonly start: number | null;
-  } | null>(null);
   const [confirmPair, setConfirmPair] = useState<{
     readonly id: string;
     readonly number: string;
@@ -165,6 +173,8 @@ export function WallsView({
     readonly start: number | null;
   } | null>(null);
   const pairBusy = busy.pair;
+  const pairError = busy.pairError;
+  const setPairError = busy.setPairError;
   const currentMark = wallsMark();
   const currentUnsureMark = currentMark.mark;
   const currentWallsStart = wallsStart !== undefined ? wallsStart : (currentMark.order?.start ?? null);
@@ -196,8 +206,9 @@ export function WallsView({
       setPairError(null);
       setPairNumber('');
       setPairName('');
+    } else if (pairError !== null && pairError.start !== currentWallsStart) {
+      setPairError(null);
     }
-    setPairError((prev) => (prev !== null && prev.start !== currentWallsStart ? null : prev));
     setLocationId((prev) =>
       prev !== null && walls.some((wall) => wall.id === prev && wall.approved) ? prev : null,
     );
@@ -292,8 +303,7 @@ export function WallsView({
   };
 
   const submitPair = async (number: string, name: string, again: boolean) => {
-    const endPairBusy = busy.beginPair();
-    setPairError(null);
+    const pairHandle = busy.beginPair();
     const asked = wallsMark();
     try {
       const res = await pairWall(number, name, again);
@@ -347,17 +357,14 @@ export function WallsView({
         cause instanceof ApiError &&
         (cause.status === 400 || cause.status === 404 || cause.status === 429 || cause.status === 503)
       ) {
-        setPairError({
-          message: cause.message,
-          start: current.order?.start ?? currentWallsStart,
-        });
+        pairHandle.setError(cause.message, current.order?.start ?? currentWallsStart);
       } else if (cause instanceof ApiError) {
         onError(cause.message, cause.status);
       } else {
         onError('Could not pair wall.');
       }
     } finally {
-      endPairBusy();
+      pairHandle.end();
     }
   };
 

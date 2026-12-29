@@ -45,8 +45,10 @@ const firmware = { available: null, error: null };
 const idleBusy = {
   walls: {},
   pair: false,
+  pairError: null,
+  setPairError: () => undefined,
   beginWall: () => () => undefined,
-  beginPair: () => () => undefined,
+  beginPair: () => ({ end: () => undefined, setError: () => undefined }),
 };
 
 describe('WallsView', () => {
