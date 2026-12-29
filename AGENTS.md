@@ -9,6 +9,7 @@ TypeScript directly across server, engine, and plugins; only `packages/dashboard
 - `packages/sdk/` — Public plugin API (`definePlugin`, `field`, `format`, dates, sun math, re-exported canvas helpers).
 - `packages/engine/` — Headless plugin host (`worker_threads`), show scheduler, theme compositor, automations, SQLite store, network fetcher, and plugin auditor.
 - `packages/server/` — Access/scrypt/tokens/sessions, vault (`secrets.json`), firmware offer store, HTTP/1.0 wall hub & server (`8770`), Hono v5 API + `/api/live` WebSocket + static dashboard (`8771`), and CLI (`src/cli.ts`).
+- `packages/host/` — The host of a hosted Flightdeck, which runs one Flightdeck server for each home: the directory of accounts, homes, and invitations (`directory.ts`, `node:sqlite`, a file that only its owner can read) with the command line `flightdeck-host` (`cli.ts`). The interfaces that these parts share are in `types.ts`. A server at home does not use this package.
 - `packages/dashboard/` — Vite + React 19 + TypeScript responsive dark LED-console UI (`dist/` is gitignored).
 - `plugins/` — 29 built-in plugins plus `plugins/contract.test.ts`.
 - `firmware/wall/` — MIT ESP32-S3 firmware 0.6.0, based on upstream v0.1.7 from `pbarcio/flightwall-mini` (changes listed in `firmware/wall/SOURCE.md`; arduino-esp32 2.0.17, so C++11 only).
@@ -49,7 +50,7 @@ pnpm verify
 3. `pnpm typecheck` — Root `tsc -p tsconfig.json` (packages, server, plugins, scripts, firmware test, e2e, playwright config).
 4. `pnpm typecheck:dashboard` — `packages/dashboard` TypeScript check.
 5. `pnpm build:dashboard` — Vite production bundle to `packages/dashboard/dist`.
-6. `pnpm test` — Vitest suite (canvas, sdk, engine, server, all 29 plugins + contract tests, docs test, C++ firmware parser tests).
+6. `pnpm test` — Vitest suite (canvas, sdk, engine, server, host, all 29 plugins + contract tests, docs test, C++ firmware parser tests).
 7. `pnpm test:e2e` — Playwright E2E suite across desktop (`1280×800`) and mobile (`390×844`) viewports.
 
 Additional targeted checks:
