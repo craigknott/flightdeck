@@ -1964,4 +1964,105 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     await expectPortRefused(portA, '::1');
     await expectPortRefused(portB, '::1');
   });
+
+  it('rejects with AbortError and leaves no port open when aborted during close of the eighth port-0 candidate for either listener', async () => {
+    const range = await reserveFreePortRange(4);
+    const homeRange = { first: range.first, count: 2 };
+    const explicitDoorPort = range.first + 2;
+    const explicitRouterPort = range.first + 3;
+
+    const originalListen = Reflect.get(NetServer.prototype, 'listen') as (
+      this: NetServer,
+      ...args: unknown[]
+    ) => NetServer;
+    const originalClose = Reflect.get(NetServer.prototype, 'close') as (
+      this: NetServer,
+      ...args: unknown[]
+    ) => NetServer;
+
+    const eightCandidates = [
+      homeRange.first,
+      homeRange.first + 1,
+      homeRange.first,
+      homeRange.first + 1,
+      homeRange.first,
+      homeRange.first + 1,
+      homeRange.first,
+      homeRange.first + 1,
+    ];
+
+    const runEighthCloseAbortCase = async (listenerKind: 'frontDoor' | 'router'): Promise<unknown> => {
+      const controller = new AbortController();
+      let portZeroCount = 0;
+      const candidateServers = new WeakSet<NetServer>();
+      let candidateCloses = 0;
+
+      const listenSpy = vi.spyOn(NetServer.prototype, 'listen').mockImplementation(function (
+        this: NetServer,
+        ...args: unknown[]
+      ) {
+        if (args[0] === 0 && portZeroCount < eightCandidates.length) {
+          const forced = eightCandidates[portZeroCount]!;
+          portZeroCount += 1;
+          candidateServers.add(this);
+          return originalListen.apply(this, [forced, ...args.slice(1)]);
+        }
+        return originalListen.apply(this, args);
+      });
+
+      const closeSpy = vi.spyOn(NetServer.prototype, 'close').mockImplementation(function (
+        this: NetServer,
+        ...args: unknown[]
+      ) {
+        if (candidateServers.has(this)) {
+          candidateCloses += 1;
+          if (candidateCloses === 8) {
+            controller.abort();
+          }
+        }
+        return originalClose.apply(this, args);
+      });
+
+      let caught: unknown;
+      let leaked: Awaited<ReturnType<typeof startHost>> | undefined;
+      try {
+        leaked = await startHost({
+          dataDir: join(rootDir, `abort-eighth-${listenerKind}`),
+          domain,
+          listen: listenerKind === 'frontDoor' ? explicitRouterPort : 0,
+          frontDoorPort: listenerKind === 'router' ? explicitDoorPort : 0,
+          ports: homeRange,
+          signal: controller.signal,
+          oidc: {
+            issuer: idp.issuer,
+            clientId: idp.clientId,
+            clientSecret: idp.clientSecret,
+          },
+          allowLoopbackHttp: true,
+        });
+      } catch (cause) {
+        caught = cause;
+      } finally {
+        listenSpy.mockRestore();
+        closeSpy.mockRestore();
+        await leaked?.close();
+      }
+
+      expect(portZeroCount).toBe(8);
+      expect(candidateCloses).toBe(8);
+      for (const port of [homeRange.first, homeRange.first + 1, explicitDoorPort, explicitRouterPort]) {
+        await expectPortRefused(port);
+        await assertPortFree(port);
+      }
+      return caught;
+    };
+
+    const doorAbortErr = await runEighthCloseAbortCase('frontDoor');
+    expect(doorAbortErr).toBeInstanceOf(Error);
+    expect((doorAbortErr as Error).name).toBe('AbortError');
+
+    const routerAbortErr = await runEighthCloseAbortCase('router');
+    expect(routerAbortErr).toBeInstanceOf(Error);
+    expect((routerAbortErr as Error).name).toBe('AbortError');
+  });
 });

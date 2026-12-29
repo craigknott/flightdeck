@@ -425,6 +425,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
           break;
         }
         await candidate.close();
+        throwIfAborted();
       }
       if (frontDoorServer === undefined) {
         throw new ListenerPortRangeError(
@@ -488,6 +489,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
           break;
         }
         await closeRouter(router);
+        throwIfAborted();
       }
       if (boundPort === undefined) {
         throw new ListenerPortRangeError(
