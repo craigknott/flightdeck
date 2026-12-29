@@ -320,6 +320,144 @@ describe('homeCommand and nodeLauncher', () => {
     expect(isReady).toBe(false);
   });
 
+  it('does not resolve ready from the remainder of a split oversized line, even on an exact piece boundary', async () => {
+    const gateOne = join(tempDir, 'split-gate-1');
+    const gateTwo = join(tempDir, 'split-gate-2');
+    const gateThree = join(tempDir, 'split-gate-3');
+    const gateFour = join(tempDir, 'split-gate-4');
+    const script = join(tempDir, 'split-oversized.mjs');
+    writeFileSync(
+      script,
+      [
+        "import { existsSync } from 'node:fs';",
+        "process.stdout.write('x'.repeat(16_384) + 'Flightdeck is ');",
+        'let step = 1;',
+        'const poll = setInterval(() => {',
+        `  if (step === 1 && existsSync(${JSON.stringify(gateOne)})) {`,
+        '    step = 2;',
+        "    process.stdout.write('running.\\nafter-partial-tail\\n');",
+        `  } else if (step === 2 && existsSync(${JSON.stringify(gateTwo)})) {`,
+        '    step = 3;',
+        "    process.stdout.write('x'.repeat(16_384) + 'Flightdeck is running.');",
+        `  } else if (step === 3 && existsSync(${JSON.stringify(gateThree)})) {`,
+        '    step = 4;',
+        "    process.stdout.write('\\nafter-exact-tail\\n');",
+        `  } else if (step === 4 && existsSync(${JSON.stringify(gateFour)})) {`,
+        '    clearInterval(poll);',
+        "    process.stdout.write('Flightdeck is running.\\ndone\\n');",
+        '  }',
+        '}, 5);',
+      ].join('\n'),
+    );
+
+    const lines: string[] = [];
+    const waiters: Array<() => void> = [];
+    const waitForLine = (predicate: () => boolean): Promise<void> => {
+      if (predicate()) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        const check = () => {
+          if (predicate()) {
+            resolve();
+          } else {
+            waiters.push(check);
+          }
+        };
+        waiters.push(check);
+      });
+    };
+
+    const launch = nodeLauncher({
+      cli: script,
+      command: (_launch, cli) => ({ file: process.execPath, args: [cli] }),
+      log: (_home, line) => {
+        lines.push(line);
+        const pending = waiters.splice(0, waiters.length);
+        for (const wake of pending) wake();
+      },
+    });
+
+    const run = launch({ ...sampleLaunch, dataDir: join(tempDir, 'home-oversized-split') });
+    onTestFinished(() => run.stop());
+
+    let readyResolved = false;
+    void run.ready.then(() => {
+      readyResolved = true;
+    });
+
+    await waitForLine(() => lines.filter((line) => line.length === 16_384).length === 1);
+    writeFileSync(gateOne, 'go');
+    await waitForLine(() => lines.includes('after-partial-tail'));
+    await new Promise<void>((resolveMacro) => setImmediate(resolveMacro));
+    expect(readyResolved).toBe(false);
+
+    writeFileSync(gateTwo, 'go');
+    await waitForLine(() => lines.filter((line) => line.length === 16_384).length === 2);
+    writeFileSync(gateThree, 'go');
+    await waitForLine(() => lines.includes('after-exact-tail'));
+    await new Promise<void>((resolveMacro) => setImmediate(resolveMacro));
+    expect(readyResolved).toBe(false);
+
+    writeFileSync(gateFour, 'go');
+    await run.ready;
+    expect(readyResolved).toBe(true);
+    await run.exited;
+  });
+
+  it('emits no unhandled rejection when the launcher log callback returns a rejected promise', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const script = join(tempDir, 'rejecting-log-child.mjs');
+    writeFileSync(
+      script,
+      [
+        "process.on('SIGTERM', () => {",
+        "  process.stderr.write('stopping\\n', () => process.exit(0));",
+        '});',
+        "process.stdout.write('booting\\nFlightdeck is running.\\n');",
+        "process.stderr.write('warn-line\\n');",
+        'setInterval(() => undefined, 1000);',
+      ].join('\n'),
+    );
+
+    let logCalls = 0;
+    const rejectingLog: (home: string, line: string) => unknown = async () => {
+      logCalls += 1;
+      if (logCalls % 2 === 0) {
+        await Promise.resolve();
+      }
+      throw new Error(`launcher async log failure ${logCalls}`);
+    };
+
+    const launch = nodeLauncher({
+      cli: script,
+      command: (_launch, cli) => ({ file: process.execPath, args: [cli] }),
+      log: rejectingLog,
+    });
+
+    const first = launch({ ...sampleLaunch, dataDir: join(tempDir, 'home-async-log-1') });
+    onTestFinished(() => first.stop());
+    await first.ready;
+    await first.stop();
+    await first.exited;
+
+    const second = launch({ ...sampleLaunch, dataDir: join(tempDir, 'home-async-log-2') });
+    onTestFinished(() => second.stop());
+    await second.ready;
+    await second.stop();
+    await second.exited;
+
+    await new Promise<void>((resolveMacro) => setImmediate(resolveMacro));
+    expect(logCalls).toBeGreaterThanOrEqual(6);
+    expect(unhandled).toEqual([]);
+  });
+
   it('keeps ready unresolved when the child exits or stops first without leaving rejections or timers', async () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => {
@@ -362,7 +500,9 @@ describe('homeCommand and nodeLauncher', () => {
     writeFileSync(
       stopFirstScript,
       [
-        "process.on('SIGTERM', () => process.exit(0));",
+        "process.on('SIGTERM', () => {",
+        "  process.stdout.write('Flightdeck is running.\\n', () => process.exit(0));",
+        '});',
         "process.stdout.write('waiting-for-stop\\n');",
         'setInterval(() => undefined, 1000);',
       ].join('\n'),

@@ -45,18 +45,34 @@ function childEnvironment(): NodeJS.ProcessEnv {
   return env;
 }
 
+function writeLog(log: ((home: string, line: string) => void) | undefined, home: string, line: string): void {
+  if (!log) return;
+  try {
+    const out: unknown = log(home, line);
+    if (out !== null && (typeof out === 'object' || typeof out === 'function') && 'then' in out) {
+      const then = (out as { then?: unknown }).then;
+      if (typeof then === 'function') {
+        void Promise.resolve(out).catch(() => undefined);
+      }
+    }
+  } catch {
+    void 0;
+  }
+}
+
 function pipeLines(
   stream: NodeJS.ReadableStream | null,
-  onLine: (line: string, terminated: boolean) => void,
+  onLine: (line: string, whole: boolean) => void,
   active?: () => boolean,
 ): void {
   if (!stream) return;
   const decoder = new StringDecoder('utf8');
   let rest = '';
-  const emit = (raw: string, terminated: boolean) => {
+  let continued = false;
+  const emit = (raw: string, whole: boolean) => {
     const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
     try {
-      onLine(line, terminated);
+      onLine(line, whole);
     } catch {
       void 0;
     }
@@ -64,16 +80,20 @@ function pipeLines(
   stream.on('data', (chunk: Buffer | string) => {
     if (active && !active()) {
       rest = '';
+      continued = false;
       return;
     }
     rest += typeof chunk === 'string' ? chunk : decoder.write(chunk);
     let newline = rest.indexOf('\n');
     while (newline >= 0) {
-      emit(rest.slice(0, newline), true);
+      const whole = !continued;
+      continued = false;
+      emit(rest.slice(0, newline), whole);
       rest = rest.slice(newline + 1);
       newline = rest.indexOf('\n');
     }
     while (rest.length > longestLine) {
+      continued = true;
       emit(rest.slice(0, longestLine), false);
       rest = rest.slice(longestLine);
     }
@@ -81,13 +101,20 @@ function pipeLines(
   stream.on('end', () => {
     if (active && !active()) {
       rest = '';
+      continued = false;
       return;
     }
     rest += decoder.end();
+    while (rest.length > longestLine) {
+      continued = true;
+      emit(rest.slice(0, longestLine), false);
+      rest = rest.slice(longestLine);
+    }
     if (rest.length > 0) {
       emit(rest, false);
       rest = '';
     }
+    continued = false;
   });
   stream.on('error', () => undefined);
 }
@@ -126,7 +153,7 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
     });
 
     const markReady = () => {
-      if (ended || !resolveReady) return;
+      if (ended || stopping || !resolveReady) return;
       const settle = resolveReady;
       resolveReady = undefined;
       settle();
@@ -134,19 +161,17 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
 
     pipeLines(
       child.stdout,
-      (line, terminated) => {
-        if (terminated && line === readyLine) {
+      (line, whole) => {
+        if (whole && line === readyLine) {
           markReady();
         }
-        if (log) {
-          log(launch.name, line);
-        }
+        writeLog(log, launch.name, line);
       },
       log ? undefined : () => resolveReady !== undefined,
     );
     if (log) {
       pipeLines(child.stderr, (line) => {
-        log(launch.name, line);
+        writeLog(log, launch.name, line);
       });
     }
 
@@ -174,6 +199,7 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
       stop(): Promise<void> {
         if (!ended && !stopping) {
           stopping = true;
+          resolveReady = undefined;
           if (child.pid !== undefined) {
             child.kill('SIGTERM');
             killTimer = setTimeout(() => {

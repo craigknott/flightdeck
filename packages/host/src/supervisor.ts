@@ -5,6 +5,7 @@ import type { HomePorts, Launched, Launcher, Lookup, Route } from './types.ts';
 
 const probeIntervalMs = 200;
 const probeTimeoutMs = 2_000;
+const defaultStartupTimeoutMs = 60_000;
 const initialBackoffMs = 1_000;
 const maxBackoffMs = 30_000;
 const resetRunningMs = 60_000;
@@ -19,6 +20,7 @@ export interface SupervisorOptions {
   readonly ticketKey: string;
   readonly launcher: Launcher;
   readonly ports: { readonly first: number; readonly count: number };
+  readonly startupTimeoutMs?: number;
   readonly probe?: (port: number, host: string) => Promise<boolean>;
   readonly timers?: { set: (run: () => void, ms: number) => unknown; clear: (timer: unknown) => void };
   readonly now?: () => number;
@@ -42,11 +44,13 @@ interface ActiveRun {
   readonly ports: HomePorts;
   readonly launched: Launched;
   readonly done: Promise<void>;
+  readonly startupDeadlineTimer: TimerSlot;
   readonly probeTimer: TimerSlot;
   readonly probeDeadlineTimer: TimerSlot;
   childReady: boolean;
   probeCancelled: boolean;
   stopRequested: boolean;
+  ownerStopped: boolean;
   ended: boolean;
   runningAt: number | undefined;
 }
@@ -144,6 +148,11 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
     throw new Error('Invalid supervisor port range.');
   }
 
+  const startupTimeoutMs = options.startupTimeoutMs ?? defaultStartupTimeoutMs;
+  if (!Number.isFinite(startupTimeoutMs) || startupTimeoutMs < 0) {
+    throw new Error('Invalid supervisor startup timeout.');
+  }
+
   const probe = options.probe ?? defaultProbe;
   const timers = options.timers ?? defaultTimers;
   const now = options.now ?? (() => Date.now());
@@ -156,7 +165,13 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
   function writeLog(home: string, line: string): void {
     if (!rawLog) return;
     try {
-      rawLog(home, line);
+      const out: unknown = rawLog(home, line);
+      if (out !== null && (typeof out === 'object' || typeof out === 'function') && 'then' in out) {
+        const then = (out as { then?: unknown }).then;
+        if (typeof then === 'function') {
+          void Promise.resolve(out).catch(() => undefined);
+        }
+      }
     } catch {
       void 0;
     }
@@ -226,12 +241,16 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
 
   function cancelProbes(run: ActiveRun): void {
     run.probeCancelled = true;
+    clearTimer(run.startupDeadlineTimer);
     clearTimer(run.probeTimer);
     clearTimer(run.probeDeadlineTimer);
   }
 
-  function stopRun(run: ActiveRun): void {
+  function stopRun(run: ActiveRun, byOwner: boolean): void {
     cancelProbes(run);
+    if (byOwner) {
+      run.ownerStopped = true;
+    }
     if (run.stopRequested || run.ended) return;
     run.stopRequested = true;
     try {
@@ -364,11 +383,13 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
       ports,
       launched,
       done,
+      startupDeadlineTimer: { active: false, id: undefined },
       probeTimer: { active: false, id: undefined },
       probeDeadlineTimer: { active: false, id: undefined },
       childReady: false,
       probeCancelled: false,
       stopRequested: false,
+      ownerStopped: false,
       ended: false,
       runningAt: undefined,
     };
@@ -407,7 +428,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
         return;
       }
 
-      if (run.stopRequested) {
+      if (run.ownerStopped) {
         resolveDone();
         try {
           launchNow(home);
@@ -423,12 +444,22 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
       resolveDone();
     };
 
+    const failStartup = () => {
+      if (closed || run.ended || run.childReady || home.active !== run || home.desired !== 'running') {
+        return;
+      }
+      stopRun(run, false);
+    };
+
     launched.exited.then(onExit, onExit);
+    scheduleTimer(run.startupDeadlineTimer, startupTimeoutMs, failStartup);
     launched.ready.then(
       () => {
+        clearTimer(run.startupDeadlineTimer);
         if (
           closed ||
           run.ended ||
+          run.stopRequested ||
           run.probeCancelled ||
           home.active !== run ||
           home.desired !== 'running' ||
@@ -439,7 +470,10 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
         run.childReady = true;
         scheduleNextProbe(home, run);
       },
-      () => undefined,
+      () => {
+        clearTimer(run.startupDeadlineTimer);
+        failStartup();
+      },
     );
   }
 
@@ -493,7 +527,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
     clearTimer(home.restartTimer);
     if (!home.active) return Promise.resolve();
     const active = home.active;
-    stopRun(active);
+    stopRun(active, true);
     return active.done;
   }
 
@@ -509,7 +543,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
       return Promise.resolve();
     }
     const active = home.active;
-    stopRun(active);
+    stopRun(active, true);
     return active.done;
   }
 
@@ -533,7 +567,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
       home.ready = false;
       clearTimer(home.restartTimer);
       if (home.active) {
-        stopRun(home.active);
+        stopRun(home.active, true);
         waits.push(home.active.done);
       }
     }

@@ -73,6 +73,7 @@ export interface FakeProcess {
   alive: boolean;
   ready: boolean;
   markReady(): void;
+  rejectReady(reason?: unknown): void;
   exit(): void;
 }
 
@@ -103,8 +104,10 @@ export function createFakeLauncher(
       peakCounts.set(launch.name, Math.max(peakCounts.get(launch.name) ?? 0, currentLive));
 
       let resolveReady: (() => void) | undefined;
-      const ready = new Promise<void>((resolve) => {
+      let failReady: ((reason?: unknown) => void) | undefined;
+      const ready = new Promise<void>((resolve, reject) => {
         resolveReady = resolve;
+        failReady = reject;
       });
       let resolveExited!: () => void;
       const exited = new Promise<void>((resolve) => {
@@ -121,12 +124,21 @@ export function createFakeLauncher(
           proc.ready = true;
           const settle = resolveReady;
           resolveReady = undefined;
+          failReady = undefined;
           settle?.();
+        },
+        rejectReady(reason: unknown = new Error('ready failed')) {
+          if (!proc.alive || proc.ready) return;
+          const fail = failReady;
+          resolveReady = undefined;
+          failReady = undefined;
+          fail?.(reason);
         },
         exit() {
           if (!proc.alive) return;
           proc.alive = false;
           resolveReady = undefined;
+          failReady = undefined;
           const remaining = Math.max(0, (liveCounts.get(launch.name) ?? 1) - 1);
           liveCounts.set(launch.name, remaining);
           resolveExited();

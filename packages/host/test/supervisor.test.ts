@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -621,6 +621,449 @@ describe('createSupervisor', () => {
 
     await supervisor.close();
     expect(supervisor.route('alpha')).toEqual({ state: 'stopped' });
+    expect(unhandled).toEqual([]);
+  });
+
+  it('restarts an exited home and emits no unhandled rejection when an async log callback rejects on every call', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const clock = new FakeClock();
+    const fake = createFakeLauncher({ autoExitOnStop: true });
+    let failNextLaunch = false;
+    let logCalls = 0;
+
+    const rejectingLog: (home: string, line: string) => unknown = async () => {
+      logCalls += 1;
+      if (logCalls % 2 === 0) {
+        await Promise.resolve();
+      }
+      throw new Error(`async logger failure ${logCalls}`);
+    };
+
+    const supervisor = createSupervisor({
+      root: rootDir,
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: (launch) => {
+        if (failNextLaunch) {
+          failNextLaunch = false;
+          throw new Error('transient launch error');
+        }
+        return fake.launcher(launch);
+      },
+      ports: { first: 31_100, count: 4 },
+      probe: async () => true,
+      timers: clock.timers,
+      now: clock.now,
+      log: rejectingLog,
+    });
+    onTestFinished(() => supervisor.close());
+
+    supervisor.start('alpha');
+    await clock.advance(200);
+    await new Promise<void>((resolveMacro) => setImmediate(resolveMacro));
+    expect(supervisor.route('alpha')).toEqual({
+      state: 'running',
+      ports: fake.processes[0]!.launch.ports,
+    });
+
+    fake.processes[0]!.exit();
+    await flushMicrotasks();
+    await new Promise<void>((resolveMacro) => setImmediate(resolveMacro));
+    expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
+
+    await clock.advance(1_000);
+    expect(fake.processes).toHaveLength(2);
+    await clock.advance(200);
+    await new Promise<void>((resolveMacro) => setImmediate(resolveMacro));
+    expect(supervisor.route('alpha')).toEqual({
+      state: 'running',
+      ports: fake.processes[1]!.launch.ports,
+    });
+
+    failNextLaunch = true;
+    fake.processes[1]!.exit();
+    await flushMicrotasks();
+    await clock.advance(2_000);
+    expect(fake.processes).toHaveLength(2);
+
+    await clock.advance(4_000);
+    expect(fake.processes).toHaveLength(3);
+    await clock.advance(200);
+    await new Promise<void>((resolveMacro) => setImmediate(resolveMacro));
+    expect(supervisor.route('alpha')).toEqual({
+      state: 'running',
+      ports: fake.processes[2]!.launch.ports,
+    });
+
+    await supervisor.close();
+    await new Promise<void>((resolveMacro) => setImmediate(resolveMacro));
+    expect(supervisor.route('alpha')).toEqual({ state: 'stopped' });
+    expect(logCalls).toBe(7);
+    expect(unhandled).toEqual([]);
+  });
+
+  it('does not probe an independent HTTP service on split oversized lines and succeeds after a real ready line', async () => {
+    const range = await reserveFreePortRange(4);
+    let strangerRequests = 0;
+    let strangerOpen = true;
+
+    const strangerWall = createServer((socket) => {
+      let reqText = '';
+      socket.on('data', (chunk) => {
+        reqText += chunk.toString('latin1');
+        if (reqText.includes('\r\n\r\n')) {
+          strangerRequests += 1;
+          socket.end('HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok');
+        }
+      });
+    });
+    await new Promise<void>((resolveListen) => strangerWall.listen(range.first, '127.0.0.1', resolveListen));
+    onTestFinished(() =>
+      strangerOpen
+        ? new Promise<void>((resolveClose) => {
+            strangerOpen = false;
+            strangerWall.close(() => resolveClose());
+          })
+        : Promise.resolve(),
+    );
+
+    const gateOne = join(rootDir, 'sup-split-1');
+    const gateTwo = join(rootDir, 'sup-split-2');
+    const gateThree = join(rootDir, 'sup-split-3');
+    const gateFour = join(rootDir, 'sup-split-4');
+    const childScript = join(rootDir, 'oversized-child.mjs');
+    writeFileSync(
+      childScript,
+      [
+        "import { existsSync } from 'node:fs';",
+        "import { createServer } from 'node:net';",
+        'const wallPort = Number(process.argv[2]);',
+        'let server;',
+        "process.on('SIGTERM', () => {",
+        '  if (server) server.close(() => process.exit(0));',
+        '  else process.exit(0);',
+        '});',
+        "process.stdout.write('x'.repeat(16_384) + 'Flightdeck is ');",
+        'let step = 1;',
+        'const poll = setInterval(() => {',
+        `  if (step === 1 && existsSync(${JSON.stringify(gateOne)})) {`,
+        '    step = 2;',
+        "    process.stdout.write('running.\\nafter-split-1\\n');",
+        `  } else if (step === 2 && existsSync(${JSON.stringify(gateTwo)})) {`,
+        '    step = 3;',
+        "    process.stdout.write('x'.repeat(16_384) + 'Flightdeck is running.');",
+        `  } else if (step === 3 && existsSync(${JSON.stringify(gateThree)})) {`,
+        '    step = 4;',
+        "    process.stdout.write('\\nafter-split-2\\n');",
+        `  } else if (step === 4 && existsSync(${JSON.stringify(gateFour)})) {`,
+        '    clearInterval(poll);',
+        '    server = createServer((socket) => {',
+        "      let req = '';",
+        '      socket.on("data", (chunk) => {',
+        "        req += chunk.toString('latin1');",
+        "        if (req.includes('\\r\\n\\r\\n')) {",
+        "          socket.end('HTTP/1.0 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nok');",
+        '        }',
+        '      });',
+        '    });',
+        "    server.listen(wallPort, '127.0.0.1', () => {",
+        "      process.stdout.write('Flightdeck is running.\\n');",
+        '    });',
+        '  }',
+        '}, 5);',
+      ].join('\n'),
+    );
+
+    const lines: string[] = [];
+    const waiters: Array<() => void> = [];
+    const waitForLine = (predicate: () => boolean): Promise<void> => {
+      if (predicate()) return Promise.resolve();
+      return new Promise<void>((resolveWait) => {
+        const check = () => {
+          if (predicate()) resolveWait();
+          else waiters.push(check);
+        };
+        waiters.push(check);
+      });
+    };
+
+    const baseLauncher = nodeLauncher({
+      cli: childScript,
+      command: (launch, cli) => ({
+        file: process.execPath,
+        args: [cli, String(launch.ports.wall)],
+      }),
+      log: (_home, line) => {
+        lines.push(line);
+        const pending = waiters.splice(0, waiters.length);
+        for (const wake of pending) wake();
+      },
+    });
+
+    let readyResolved = false;
+    let readyPromise!: Promise<void>;
+    const clock = new FakeClock();
+    const supervisor = createSupervisor({
+      root: rootDir,
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: (launch) => {
+        const launched = baseLauncher(launch);
+        readyPromise = launched.ready;
+        void launched.ready.then(() => {
+          readyResolved = true;
+        });
+        return launched;
+      },
+      ports: range,
+      timers: clock.timers,
+      now: clock.now,
+    });
+    onTestFinished(() => supervisor.close());
+
+    supervisor.start('alpha');
+
+    await waitForLine(() => lines.filter((line) => line.length === 16_384).length === 1);
+    writeFileSync(gateOne, 'go');
+    await waitForLine(() => lines.includes('after-split-1'));
+    await flushMicrotasks();
+    await clock.advance(1_000);
+    expect(readyResolved).toBe(false);
+    expect(strangerRequests).toBe(0);
+    expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
+
+    writeFileSync(gateTwo, 'go');
+    await waitForLine(() => lines.filter((line) => line.length === 16_384).length === 2);
+    writeFileSync(gateThree, 'go');
+    await waitForLine(() => lines.includes('after-split-2'));
+    await flushMicrotasks();
+    await clock.advance(1_000);
+    expect(readyResolved).toBe(false);
+    expect(strangerRequests).toBe(0);
+    expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
+
+    strangerOpen = false;
+    await new Promise<void>((resolveClose) => strangerWall.close(() => resolveClose()));
+    expect(strangerRequests).toBe(0);
+
+    writeFileSync(gateFour, 'go');
+    await readyPromise;
+    expect(readyResolved).toBe(true);
+    await clock.advance(200);
+    await viWaitUntil(() => supervisor.route('alpha').state === 'running');
+    expect(supervisor.route('alpha')).toEqual({
+      state: 'running',
+      ports: { wall: range.first, dashboard: range.first + 1 },
+    });
+
+    await supervisor.close();
+  });
+
+  it('stops silent children after the startup deadline, backs off, recovers, and leaves no timers', async () => {
+    const clock = new FakeClock();
+    const fake = createFakeLauncher({ autoReady: false, autoExitOnStop: false });
+
+    const supervisor = createSupervisor({
+      root: rootDir,
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: fake.launcher,
+      ports: { first: 34_000, count: 6 },
+      probe: async () => true,
+      timers: clock.timers,
+      now: clock.now,
+    });
+    onTestFinished(() => {
+      fake.autoExitOnStop = true;
+      return supervisor.close();
+    });
+
+    supervisor.start('alpha');
+    expect(fake.processes).toHaveLength(1);
+    expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
+
+    await clock.advance(59_999);
+    expect(fake.processes[0]!.stopCalls).toBe(0);
+    expect(fake.processes).toHaveLength(1);
+
+    await clock.advance(1);
+    expect(fake.processes[0]!.stopCalls).toBe(1);
+    expect(fake.processes).toHaveLength(1);
+    expect(fake.maxConcurrentByHome('alpha')).toBe(1);
+
+    await clock.advance(5_000);
+    expect(fake.processes).toHaveLength(1);
+    expect(fake.maxConcurrentByHome('alpha')).toBe(1);
+
+    fake.processes[0]!.exit();
+    await flushMicrotasks();
+    expect(fake.activeByHome('alpha')).toBe(0);
+    expect(fake.processes).toHaveLength(1);
+
+    await clock.advance(999);
+    expect(fake.processes).toHaveLength(1);
+    await clock.advance(1);
+    expect(fake.processes).toHaveLength(2);
+    expect(fake.maxConcurrentByHome('alpha')).toBe(1);
+
+    await clock.advance(59_999);
+    expect(fake.processes[1]!.stopCalls).toBe(0);
+    await clock.advance(1);
+    expect(fake.processes[1]!.stopCalls).toBe(1);
+
+    fake.processes[1]!.exit();
+    await flushMicrotasks();
+
+    await clock.advance(1_999);
+    expect(fake.processes).toHaveLength(2);
+    await clock.advance(1);
+    expect(fake.processes).toHaveLength(3);
+    expect(fake.maxConcurrentByHome('alpha')).toBe(1);
+
+    await clock.advance(10_000);
+    fake.processes[2]!.markReady();
+    await flushMicrotasks();
+    await clock.advance(200);
+    expect(supervisor.route('alpha')).toEqual({
+      state: 'running',
+      ports: fake.processes[2]!.launch.ports,
+    });
+
+    await clock.advance(120_000);
+    expect(fake.processes[2]!.stopCalls).toBe(0);
+    expect(clock.pendingCount()).toBe(0);
+
+    supervisor.start('beta');
+    supervisor.start('gamma');
+    expect(clock.pendingCount()).toBe(2);
+
+    const stoppingBeta = supervisor.stop('beta');
+    fake.processes[3]!.exit();
+    await stoppingBeta;
+
+    const removingGamma = supervisor.remove('gamma');
+    fake.processes[4]!.exit();
+    await removingGamma;
+    expect(clock.pendingCount()).toBe(0);
+
+    supervisor.start('beta');
+    expect(clock.pendingCount()).toBe(1);
+    fake.autoExitOnStop = true;
+    await supervisor.close();
+    expect(clock.pendingCount()).toBe(0);
+  });
+
+  it('treats a rejected ready promise and custom startupTimeoutMs as startup failures with backoff and recovery', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const clock = new FakeClock();
+    const fake = createFakeLauncher({ autoReady: false, autoExitOnStop: false });
+    let rejectImmediately = true;
+
+    const supervisor = createSupervisor({
+      root: rootDir,
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: (launch) => {
+        const launched = fake.launcher(launch);
+        if (rejectImmediately) {
+          rejectImmediately = false;
+          return {
+            ...launched,
+            ready: Promise.reject(new Error('immediate ready rejection')),
+          };
+        }
+        return launched;
+      },
+      ports: { first: 35_000, count: 6 },
+      probe: async () => true,
+      startupTimeoutMs: 5_000,
+      timers: clock.timers,
+      now: clock.now,
+    });
+    onTestFinished(() => {
+      fake.autoExitOnStop = true;
+      return supervisor.close();
+    });
+
+    supervisor.start('alpha');
+    await flushMicrotasks();
+    expect(fake.processes).toHaveLength(1);
+    expect(fake.processes[0]!.stopCalls).toBe(1);
+    expect(clock.pendingCount()).toBe(0);
+
+    await clock.advance(3_000);
+    expect(fake.processes).toHaveLength(1);
+    expect(fake.maxConcurrentByHome('alpha')).toBe(1);
+
+    fake.processes[0]!.exit();
+    await flushMicrotasks();
+
+    await clock.advance(999);
+    expect(fake.processes).toHaveLength(1);
+    await clock.advance(1);
+    expect(fake.processes).toHaveLength(2);
+    expect(fake.maxConcurrentByHome('alpha')).toBe(1);
+
+    await clock.advance(1_500);
+    fake.processes[1]!.rejectReady(new Error('delayed ready rejection'));
+    await flushMicrotasks();
+    expect(fake.processes[1]!.stopCalls).toBe(1);
+    expect(clock.pendingCount()).toBe(0);
+
+    fake.processes[1]!.exit();
+    await flushMicrotasks();
+
+    await clock.advance(1_999);
+    expect(fake.processes).toHaveLength(2);
+    await clock.advance(1);
+    expect(fake.processes).toHaveLength(3);
+
+    await clock.advance(4_999);
+    expect(fake.processes[2]!.stopCalls).toBe(0);
+    await clock.advance(1);
+    expect(fake.processes[2]!.stopCalls).toBe(1);
+
+    fake.processes[2]!.exit();
+    await flushMicrotasks();
+
+    await clock.advance(3_999);
+    expect(fake.processes).toHaveLength(3);
+    await clock.advance(1);
+    expect(fake.processes).toHaveLength(4);
+    expect(fake.maxConcurrentByHome('alpha')).toBe(1);
+
+    fake.processes[3]!.markReady();
+    await flushMicrotasks();
+    await clock.advance(200);
+    expect(supervisor.route('alpha')).toEqual({
+      state: 'running',
+      ports: fake.processes[3]!.launch.ports,
+    });
+
+    fake.autoExitOnStop = true;
+    await supervisor.close();
+    await new Promise<void>((resolveMacro) => setImmediate(resolveMacro));
+    expect(clock.pendingCount()).toBe(0);
     expect(unhandled).toEqual([]);
   });
 
