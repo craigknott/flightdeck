@@ -78,3 +78,11 @@ export function methodNotAllowedPage(): string {
     heading: 'Method not allowed.',
   });
 }
+
+export function busyPage(): string {
+  return renderPage({
+    title: 'Sign in',
+    heading: 'Sign in is busy. Try again shortly.',
+    action: { href: '/sign-in', label: 'Start again' },
+  });
+}

@@ -75,6 +75,11 @@ export interface HeldJwksResponse {
   release(): void;
 }
 
+export interface HeldTokenResponse {
+  readonly code: string | undefined;
+  release(): void;
+}
+
 interface SigningKeyEntry {
   readonly kid: string;
   readonly alg: 'ES256' | 'RS256';
@@ -114,6 +119,7 @@ export interface StandInIdp {
   readonly issuedTokens: string[];
   requestsTo(pathname: string): number;
   holdNextJwks(): Promise<HeldJwksResponse>;
+  holdNextToken(): Promise<HeldTokenResponse>;
   waitForTokenRequest(expectedCount: number): Promise<void>;
   setAccount(account: IdpAccount): void;
   enqueueAccount(account: IdpAccount): void;
@@ -257,6 +263,8 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
   const pathCounts = new Map<string, number>();
   const jwksHoldWaiters: Array<(held: HeldJwksResponse) => void> = [];
   const activeJwksReleases = new Set<() => void>();
+  const tokenHoldWaiters: Array<(held: HeldTokenResponse) => void> = [];
+  const activeTokenReleases = new Set<() => void>();
   const tokenWaiters: Array<{ readonly count: number; readonly resolve: () => void }> = [];
   const sockets = new Set<Socket>();
 
@@ -524,6 +532,23 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
         if (misbehavior.tokenHang) {
           return;
         }
+        const tokenHoldWaiter = tokenHoldWaiters.shift();
+        if (tokenHoldWaiter !== undefined) {
+          await new Promise<void>((resolveRelease) => {
+            let released = false;
+            const release = () => {
+              if (released) return;
+              released = true;
+              activeTokenReleases.delete(release);
+              resolveRelease();
+            };
+            activeTokenReleases.add(release);
+            tokenHoldWaiter({ code: recorded.code, release });
+          });
+          if (res.destroyed) {
+            return;
+          }
+        }
         if (misbehavior.tokenRedirectTo !== undefined) {
           res.writeHead(302, { location: misbehavior.tokenRedirectTo });
           res.end();
@@ -617,6 +642,11 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
         jwksHoldWaiters.push(resolve);
       });
     },
+    holdNextToken() {
+      return new Promise((resolve) => {
+        tokenHoldWaiters.push(resolve);
+      });
+    },
     waitForTokenRequest(expectedCount) {
       if (counts.token >= expectedCount) {
         return Promise.resolve();
@@ -666,6 +696,9 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
     },
     async close() {
       for (const release of [...activeJwksReleases]) {
+        release();
+      }
+      for (const release of [...activeTokenReleases]) {
         release();
       }
       for (const socket of sockets) {

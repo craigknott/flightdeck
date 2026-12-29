@@ -1,8 +1,8 @@
-import { createHash } from 'node:crypto';
+import { createCipheriv, createHash } from 'node:crypto';
 import { type OutgoingHttpHeaders, request as httpRequest } from 'node:http';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createFrontDoor, type FrontDoor, serveFrontDoor } from '../src/front-door.ts';
+import { createFrontDoor, doorCookieAad, type FrontDoor, serveFrontDoor } from '../src/front-door.ts';
 import { isName } from '../src/names.ts';
 import { escapeHtml, renderPage } from '../src/pages.ts';
 import type { Directory, Sealer, TicketClaims } from '../src/types.ts';
@@ -27,7 +27,18 @@ const requiredSecurityHeaders: Readonly<Record<string, string>> = {
   'referrer-policy': 'no-referrer',
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'DENY',
+  'strict-transport-security': 'max-age=63072000; includeSubDomains',
 };
+
+function sealDoorCookieForTest(payload: unknown, key: Uint8Array, ivSeed = 1): string {
+  const iv = Buffer.alloc(12, ivSeed);
+  const cipher = createCipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
+  cipher.setAAD(Buffer.from(doorCookieAad, 'utf8'));
+  const plaintext = Buffer.from(JSON.stringify(payload), 'utf8');
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([iv, ciphertext, tag]).toString('base64url');
+}
 
 function makeTestSealer(): {
   readonly seal: Sealer;
@@ -205,7 +216,7 @@ describe('front door', () => {
     const start = await browser.get(door, `/sign-in?home=${plannedHome}&bind=${sampleBind}`);
     expect(start.status).toBe(302);
     expectSecurityHeaders(start.headers);
-    expect(browser.cookieValue).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(browser.cookieValue).toMatch(/^[A-Za-z0-9_-]{40,1024}$/);
 
     const authorizeUrl = start.headers.get('location') ?? '';
     const parsedAuthorize = new URL(authorizeUrl);
@@ -470,18 +481,23 @@ describe('front door', () => {
     );
     expect(dupBind.status).toBe(400);
 
-    for (const mutateCallback of [
-      (cb: URL) => cb.searchParams.append('code', 'second-code'),
-      (cb: URL) => cb.searchParams.append('state', cb.searchParams.get('state') ?? ''),
-      (cb: URL) => cb.searchParams.append('error', 'access_denied'),
-    ]) {
+    for (const [mutateCallback, expectsClearedCookie] of [
+      [(cb: URL) => cb.searchParams.append('code', 'second-code'), true],
+      [(cb: URL) => cb.searchParams.append('state', cb.searchParams.get('state') ?? ''), false],
+      [(cb: URL) => cb.searchParams.append('error', 'access_denied'), true],
+    ] as const) {
       const browser = new BrowserSession();
       const start = await browser.get(door, `/sign-in?home=${fixtureHomes.primary}&bind=${sampleBind}`);
       const cbUrl = new URL(await authorizeAtIdp(start.headers.get('location') ?? ''));
       mutateCallback(cbUrl);
       const finish = await browser.get(door, `${cbUrl.pathname}${cbUrl.search}`);
       expect(finish.status).toBe(400);
-      expect(browser.cookieValue).toBeUndefined();
+      if (expectsClearedCookie) {
+        expect(browser.cookieValue).toBeUndefined();
+      } else {
+        expect(finish.headers.get('set-cookie')).toBeNull();
+        expect(browser.cookieValue).toBeDefined();
+      }
     }
 
     expect(sealed).toEqual([]);
@@ -576,7 +592,8 @@ describe('front door', () => {
 
     expect(finish.status).toBe(400);
     expect(await finish.text()).toContain('That did not work. Start again.');
-    expect(browser.cookieValue).toBeUndefined();
+    expect(finish.headers.get('set-cookie')).toBeNull();
+    expect(browser.cookieValue).toBeDefined();
     expect(sealed).toEqual([]);
     expect(directory.admitCalls).toEqual([]);
   });
@@ -620,17 +637,19 @@ describe('front door', () => {
     const swapped = await browserB.get(door, callbackPathFromUrl(callbackA));
     expect(swapped.status).toBe(400);
     expect(await swapped.text()).toContain('That did not work. Start again.');
-    expect(browserB.cookieValue).toBeUndefined();
+    expect(swapped.headers.get('set-cookie')).toBeNull();
+    expect(browserB.cookieValue).toBeDefined();
     expect(sealed).toEqual([]);
     expect(directory.admitCalls).toEqual([]);
 
-    const replayB = await browserB.get(door, callbackPathFromUrl(callbackB));
-    expect(replayB.status).toBe(400);
+    const validB = await browserB.get(door, callbackPathFromUrl(callbackB));
+    expect(validB.status).toBe(302);
 
     const validA = await browserA.get(door, callbackPathFromUrl(callbackA));
     expect(validA.status).toBe(302);
-    expect(directory.admitCalls).toHaveLength(1);
-    expect(directory.admitCalls[0]?.person.subject).toBe('sub-a');
+    expect(directory.admitCalls).toHaveLength(2);
+    expect(directory.admitCalls[0]?.person.subject).toBe('sub-b');
+    expect(directory.admitCalls[1]?.person.subject).toBe('sub-a');
   });
 
   it('refuses the same callback answer a second time', async () => {
@@ -675,7 +694,7 @@ describe('front door', () => {
     const finish = await browser.get(door, callbackPathFromUrl(callbackLocation));
     expect(finish.status).toBe(400);
     expect(await finish.text()).toContain('That did not work. Start again.');
-    expect(browser.cookieValue).toBeUndefined();
+    expect(finish.headers.get('set-cookie')).toBeNull();
     expect(sealed).toEqual([]);
     expect(directory.admitCalls).toEqual([]);
   });
@@ -707,33 +726,6 @@ describe('front door', () => {
       }),
     );
     expect(secondTry.status).toBe(400);
-  });
-
-  it('replaces the previous cookie and pending entry when a browser starts a new sign-in', async () => {
-    const directory = new MemoryDirectory();
-    directory.invite('someone@example.com', clock);
-    const { seal } = makeTestSealer();
-    const door = makeDoor(directory, seal);
-    const browser = new BrowserSession();
-
-    const firstStart = await browser.get(door, '/sign-in');
-    const oldCookie = browser.cookieValue ?? '';
-    const firstCallback = await authorizeAtIdp(firstStart.headers.get('location') ?? '');
-
-    const secondStart = await browser.get(door, '/sign-in');
-    expect(browser.cookieValue).not.toBe(oldCookie);
-    const secondCallback = await authorizeAtIdp(secondStart.headers.get('location') ?? '');
-
-    const staleAttempt = await door.handle(
-      new Request(`${origin}${callbackPathFromUrl(firstCallback)}`, {
-        method: 'GET',
-        headers: { cookie: `__Host-fd-door=${oldCookie}` },
-      }),
-    );
-    expect(staleAttempt.status).toBe(400);
-
-    const currentAttempt = await browser.get(door, callbackPathFromUrl(secondCallback));
-    expect(currentAttempt.status).toBe(302);
   });
 
   it('completes two concurrent sign-ins in two browsers, each receiving a ticket for its own home and bind', async () => {
@@ -1022,7 +1014,7 @@ describe('front door', () => {
 
       const setCookie = signInRes.headers.get('set-cookie') ?? '';
       const segments = setCookie.split(';').map((part) => part.trim());
-      expect(segments[0]).toMatch(/^__Host-fd-door=[A-Za-z0-9_-]{43}$/);
+      expect(segments[0]).toMatch(/^__Host-fd-door=[A-Za-z0-9_-]{40,1024}$/);
       expect(segments.slice(1)).toEqual(['Path=/', 'Secure', 'HttpOnly', 'SameSite=Lax', 'Max-Age=600']);
       expect(setCookie.toLowerCase()).not.toContain('domain=');
 
@@ -1033,7 +1025,18 @@ describe('front door', () => {
       });
       expect(badCallback.status).toBe(400);
       expectSecurityHeaders(badCallback.headers);
-      expect(badCallback.headers.get('set-cookie')).toBe(
+      expect(badCallback.headers.get('set-cookie')).toBeNull();
+
+      const signInState = new URL(signInRes.headers.get('location') ?? '').searchParams.get('state') ?? '';
+      const matchedFailedCallback = await rawHttpGet({
+        port: running.port,
+        path: `/callback?error=access_denied&state=${encodeURIComponent(signInState)}`,
+        hostHeader: 'app.example.com',
+        cookie: segments[0],
+      });
+      expect(matchedFailedCallback.status).toBe(400);
+      expectSecurityHeaders(matchedFailedCallback.headers);
+      expect(matchedFailedCallback.headers.get('set-cookie')).toBe(
         '__Host-fd-door=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0',
       );
 
@@ -1212,74 +1215,7 @@ describe('front door', () => {
     expect(idp.counts.jwks).toBe(3);
   });
 
-  it('caps pending sign-ins in memory at 10,000 entries by evicting the oldest entry', async () => {
-    const directory = new MemoryDirectory();
-    directory.invite('someone@example.com', clock);
-    const { seal } = makeTestSealer();
-    const door = makeDoor(directory, seal);
-
-    const oldestBrowser = new BrowserSession();
-    const oldestStart = await oldestBrowser.get(door, '/sign-in');
-
-    const secondOldestBrowser = new BrowserSession();
-    const secondOldestStart = await secondOldestBrowser.get(door, '/sign-in');
-
-    for (let index = 2; index < 10_000; index += 1) {
-      const filler = await door.handle(new Request(`${origin}/sign-in`));
-      expect(filler.status).toBe(302);
-    }
-
-    const newestBrowser = new BrowserSession();
-    const newestStart = await newestBrowser.get(door, '/sign-in');
-
-    const oldestCallback = await authorizeAtIdp(oldestStart.headers.get('location') ?? '');
-    const evictedResult = await oldestBrowser.get(door, callbackPathFromUrl(oldestCallback));
-    expect(evictedResult.status).toBe(400);
-
-    const secondOldestCallback = await authorizeAtIdp(secondOldestStart.headers.get('location') ?? '');
-    const keptResult = await secondOldestBrowser.get(door, callbackPathFromUrl(secondOldestCallback));
-    expect(keptResult.status).toBe(302);
-
-    const newestCallback = await authorizeAtIdp(newestStart.headers.get('location') ?? '');
-    const newestResult = await newestBrowser.get(door, callbackPathFromUrl(newestCallback));
-    expect(newestResult.status).toBe(302);
-  });
-
-  it('does not evict a live honest sign-in on invalid requests, single-cookie floods, or expired entries', async () => {
-    const directory = new MemoryDirectory();
-    directory.invite('someone@example.com', clock);
-    const { seal } = makeTestSealer();
-    const door = makeDoor(directory, seal);
-
-    for (let index = 0; index < 5_000; index += 1) {
-      await door.handle(new Request(`${origin}/sign-in`));
-    }
-    clock += 10 * 60_000;
-
-    const honestBrowser = new BrowserSession();
-    const honestStart = await honestBrowser.get(door, '/sign-in');
-
-    for (let index = 0; index < 10_200; index += 1) {
-      const bad = await door.handle(new Request(`${origin}/sign-in?home=bad`));
-      expect(bad.status).toBe(400);
-    }
-
-    const attackerSingleBrowser = new BrowserSession();
-    for (let index = 0; index < 500; index += 1) {
-      const repeat = await attackerSingleBrowser.get(door, '/sign-in');
-      expect(repeat.status).toBe(302);
-    }
-
-    for (let index = 0; index < 9_998; index += 1) {
-      await door.handle(new Request(`${origin}/sign-in`));
-    }
-
-    const honestCallback = await authorizeAtIdp(honestStart.headers.get('location') ?? '');
-    const honestFinish = await honestBrowser.get(door, callbackPathFromUrl(honestCallback));
-    expect(honestFinish.status).toBe(302);
-  });
-
-  it('emits no log output or thrown error message containing codes, tokens, client secret, cookies, tickets, or email addresses', async () => {
+  it('emits no log output or thrown error message containing codes, tokens, client secret, cookie key, cookies, tickets, or email addresses', async () => {
     const collected: string[] = [];
     const recordArgs = (...args: unknown[]) => {
       collected.push(args.map((arg) => String(arg)).join(' '));
@@ -1295,6 +1231,10 @@ describe('front door', () => {
 
     const secretMarker = 'client-secret-marker-9f4e2a';
     const emailMarker = 'private-person@example.com';
+    const cookieKeyMarker = Buffer.from(
+      '7a4e1c9b3d8f2a6e0c5b1d7f9a3e5c8b2d4f6a8c0e2a4c6e8f0a2b4c6d8e0f1a',
+      'hex',
+    );
     const customIdp = await startStandInIdp({
       clientSecret: secretMarker,
       now: () => clock,
@@ -1319,6 +1259,7 @@ describe('front door', () => {
         clientSecret: secretMarker,
         directory,
         seal,
+        cookieKey: cookieKeyMarker,
         now: () => clock,
         allowLoopbackHttp: true,
       });
@@ -1357,6 +1298,9 @@ describe('front door', () => {
         secretMarker,
         emailMarker,
         'uninvited-check@example.com',
+        cookieKeyMarker.toString('hex'),
+        cookieKeyMarker.toString('base64url'),
+        cookieKeyMarker.toString('base64'),
         capturedCookie,
         capturedCode,
         code3,
@@ -1373,5 +1317,526 @@ describe('front door', () => {
       }
       await customIdp.close();
     }
+  });
+
+  it('completes an honest sign-in with a ticket after 20,000 anonymous /sign-in requests without per-sign-in server memory', async () => {
+    const plannedHome = fixtureHomes.primary;
+    const directory = new MemoryDirectory({ homeNames: [plannedHome] });
+    directory.invite('someone@example.com', clock);
+    const { seal, sealed, decode } = makeTestSealer();
+    const door = makeDoor(directory, seal);
+    const honestBrowser = new BrowserSession();
+
+    const honestStart = await honestBrowser.get(door, `/sign-in?home=${plannedHome}&bind=${sampleBind}`);
+    expect(honestStart.status).toBe(302);
+
+    for (let index = 0; index < 20_000; index += 1) {
+      const flood = await door.handle(new Request(`${origin}/sign-in`));
+      expect(flood.status).toBe(302);
+    }
+
+    const callbackLocation = await authorizeAtIdp(honestStart.headers.get('location') ?? '');
+    const honestFinish = await honestBrowser.get(door, callbackPathFromUrl(callbackLocation));
+    expect(honestFinish.status).toBe(302);
+    expect(sealed).toHaveLength(1);
+    const ticketUrl = new URL(honestFinish.headers.get('location') ?? '');
+    const claims = decode(ticketUrl.searchParams.get('t') ?? '');
+    expect(claims.home).toBe(`${plannedHome}.${domain}`);
+    expect(claims.bind).toBe(sampleBind);
+    expect(Object.keys(door)).toEqual(['handle']);
+  });
+
+  it('answers 400 without clearing the cookie on a forged callback with a wrong state and completes the honest callback afterward', async () => {
+    const plannedHome = fixtureHomes.primary;
+    const directory = new MemoryDirectory({ homeNames: [plannedHome] });
+    directory.invite('someone@example.com', clock);
+    const { seal, sealed } = makeTestSealer();
+    const door = makeDoor(directory, seal);
+    const victimBrowser = new BrowserSession();
+
+    const start = await victimBrowser.get(door, `/sign-in?home=${plannedHome}&bind=${sampleBind}`);
+    expect(start.status).toBe(302);
+    const cookieBeforeForged = victimBrowser.cookieValue;
+    expect(cookieBeforeForged).toBeDefined();
+
+    const realCallbackLocation = await authorizeAtIdp(start.headers.get('location') ?? '');
+    const forged = await victimBrowser.get(door, `/callback?state=${'x'.repeat(43)}&code=forged-code`);
+    expect(forged.status).toBe(400);
+    expect(forged.headers.get('set-cookie')).toBeNull();
+    expect(victimBrowser.cookieValue).toBe(cookieBeforeForged);
+    expect(idp.counts.token).toBe(0);
+
+    const honestFinish = await victimBrowser.get(door, callbackPathFromUrl(realCallbackLocation));
+    expect(honestFinish.status).toBe(302);
+    expect(victimBrowser.cookieValue).toBeUndefined();
+    expect(sealed).toHaveLength(1);
+  });
+
+  it('caps concurrent token exchanges, answers 503 with Retry-After without clearing the cookie when full, and serves the next callback after one finishes', async () => {
+    const homeOne = fixtureHomes.first;
+    const homeTwo = fixtureHomes.second;
+    const homeThree = fixtureHomes.primary;
+    const directory = new MemoryDirectory({ homeNames: [homeOne, homeTwo, homeThree] });
+    directory.invite('one@example.com', clock);
+    directory.invite('two@example.com', clock);
+    directory.invite('three@example.com', clock);
+    const { seal } = makeTestSealer();
+    const door = createFrontDoor({
+      origin,
+      domain,
+      issuer: idp.issuer,
+      clientId: idp.clientId,
+      clientSecret: idp.clientSecret,
+      directory,
+      seal,
+      maxExchanges: 2,
+      now: () => clock,
+      allowLoopbackHttp: true,
+    });
+
+    idp.enqueueAccount({ sub: 'sub-1', email: 'one@example.com', emailVerified: true });
+    idp.enqueueAccount({ sub: 'sub-2', email: 'two@example.com', emailVerified: true });
+    idp.enqueueAccount({ sub: 'sub-3', email: 'three@example.com', emailVerified: true });
+
+    const browser1 = new BrowserSession();
+    const browser2 = new BrowserSession();
+    const browser3 = new BrowserSession();
+
+    const start1 = await browser1.get(door, `/sign-in?home=${homeOne}&bind=${sampleBind}`);
+    const start2 = await browser2.get(door, `/sign-in?home=${homeTwo}&bind=${secondBind}`);
+    const start3 = await browser3.get(door, `/sign-in?home=${homeThree}&bind=${sampleBind}`);
+
+    const cb1 = callbackPathFromUrl(await authorizeAtIdp(start1.headers.get('location') ?? ''));
+    const cb2 = callbackPathFromUrl(await authorizeAtIdp(start2.headers.get('location') ?? ''));
+    const cb3 = callbackPathFromUrl(await authorizeAtIdp(start3.headers.get('location') ?? ''));
+
+    const held1Promise = idp.holdNextToken();
+    const held2Promise = idp.holdNextToken();
+
+    const pending1 = browser1.get(door, cb1);
+    const pending2 = browser2.get(door, cb2);
+
+    const held1 = await held1Promise;
+    const held2 = await held2Promise;
+
+    const cookie3Before = browser3.cookieValue;
+    const busy3 = await browser3.get(door, cb3);
+    expect(busy3.status).toBe(503);
+    expectSecurityHeaders(busy3.headers);
+    expect(busy3.headers.get('retry-after')).toMatch(/^[1-9]\d*$/);
+    expect(busy3.headers.get('set-cookie')).toBeNull();
+    expect(browser3.cookieValue).toBe(cookie3Before);
+    expect(idp.counts.token).toBe(2);
+
+    const invalidWhileFull = await door.handle(
+      new Request(`${origin}/callback?state=${'z'.repeat(43)}&code=junk`, {
+        method: 'GET',
+        headers: { cookie: `__Host-fd-door=${cookie3Before ?? ''}` },
+      }),
+    );
+    expect(invalidWhileFull.status).toBe(400);
+    expect(idp.counts.token).toBe(2);
+
+    for (const badCap of [0, -1, 1.5, Number.NaN]) {
+      expect(() =>
+        createFrontDoor({
+          origin,
+          domain,
+          issuer: idp.issuer,
+          clientId: idp.clientId,
+          clientSecret: idp.clientSecret,
+          directory,
+          seal,
+          maxExchanges: badCap,
+          allowLoopbackHttp: true,
+        }),
+      ).toThrow();
+    }
+
+    held1.release();
+    const finish1 = await pending1;
+    expect(finish1.status).toBe(302);
+
+    const finish3 = await browser3.get(door, cb3);
+    expect(finish3.status).toBe(302);
+    expect(idp.counts.token).toBe(3);
+
+    held2.release();
+    const finish2 = await pending2;
+    expect(finish2.status).toBe(302);
+  });
+
+  it('validates the AES-256-GCM cookie seal against bit flips, wrong keys, lifetime bounds, malformed contents, and produces unique cookies', async () => {
+    const testKey = Buffer.alloc(32, 0x33);
+    const otherKey = Buffer.alloc(32, 0x44);
+    const plannedHome = fixtureHomes.primary;
+    const directory = new MemoryDirectory({ homeNames: [plannedHome] });
+    directory.invite('someone@example.com', clock);
+    const { seal, sealed } = makeTestSealer();
+
+    const makeKeyedDoor = (cookieKey: Uint8Array) =>
+      createFrontDoor({
+        origin,
+        domain,
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        directory,
+        seal,
+        cookieKey,
+        now: () => clock,
+        allowLoopbackHttp: true,
+      });
+
+    const door = makeKeyedDoor(testKey);
+    const otherDoor = makeKeyedDoor(otherKey);
+
+    for (const badKeyLength of [0, 16, 31, 33]) {
+      expect(() => makeKeyedDoor(Buffer.alloc(badKeyLength, 1))).toThrow();
+    }
+
+    const seenCookies = new Set<string>();
+    for (let index = 0; index < 32; index += 1) {
+      const browser = new BrowserSession();
+      const res = await browser.get(door, `/sign-in?home=${plannedHome}&bind=${sampleBind}`);
+      expect(res.status).toBe(302);
+      expect(browser.cookieValue).toBeDefined();
+      seenCookies.add(browser.cookieValue ?? '');
+    }
+    expect(seenCookies.size).toBe(32);
+
+    const tamperBrowser = new BrowserSession();
+    const tamperStart = await tamperBrowser.get(door, `/sign-in?home=${plannedHome}&bind=${sampleBind}`);
+    const tamperCookie = tamperBrowser.cookieValue ?? '';
+    const tamperCbPath = callbackPathFromUrl(await authorizeAtIdp(tamperStart.headers.get('location') ?? ''));
+    const rawCookie = Buffer.from(tamperCookie, 'base64url');
+    const flipPositions = [
+      0,
+      6,
+      11,
+      12,
+      Math.floor(rawCookie.byteLength / 2),
+      rawCookie.byteLength - 17,
+      rawCookie.byteLength - 16,
+      rawCookie.byteLength - 8,
+      rawCookie.byteLength - 1,
+    ];
+    for (const byteIndex of flipPositions) {
+      const mutated = Buffer.from(rawCookie);
+      mutated[byteIndex] = (mutated[byteIndex] ?? 0) ^ 0x01;
+      const flippedCookie = mutated.toString('base64url');
+      const res = await door.handle(
+        new Request(`${origin}${tamperCbPath}`, {
+          method: 'GET',
+          headers: { cookie: `__Host-fd-door=${flippedCookie}` },
+        }),
+      );
+      expect(res.status).toBe(400);
+      expect(res.headers.get('set-cookie')).toBeNull();
+    }
+
+    for (const malformedRaw of ['not+base64/url=', 'a'.repeat(39), 'a'.repeat(1025), 'a'.repeat(41)]) {
+      const res = await door.handle(
+        new Request(`${origin}${tamperCbPath}`, {
+          method: 'GET',
+          headers: { cookie: `__Host-fd-door=${malformedRaw}` },
+        }),
+      );
+      expect(res.status).toBe(400);
+      expect(res.headers.get('set-cookie')).toBeNull();
+    }
+
+    const wrongKeyBrowser = new BrowserSession();
+    const wrongKeyStart = await wrongKeyBrowser.get(otherDoor, '/sign-in');
+    const wrongKeyCbPath = callbackPathFromUrl(
+      await authorizeAtIdp(wrongKeyStart.headers.get('location') ?? ''),
+    );
+    const wrongKeyRes = await door.handle(
+      new Request(`${origin}${wrongKeyCbPath}`, {
+        method: 'GET',
+        headers: { cookie: `__Host-fd-door=${wrongKeyBrowser.cookieValue ?? ''}` },
+      }),
+    );
+    expect(wrongKeyRes.status).toBe(400);
+    expect(wrongKeyRes.headers.get('set-cookie')).toBeNull();
+
+    const wrongAadIv = Buffer.alloc(12, 9);
+    const wrongAadCipher = createCipheriv('aes-256-gcm', testKey, wrongAadIv, { authTagLength: 16 });
+    wrongAadCipher.setAAD(Buffer.from('flightdeck-door-wrong', 'utf8'));
+    const wrongAadState = 'a'.repeat(43);
+    const wrongAadPlaintext = Buffer.from(
+      JSON.stringify({
+        v: 1,
+        state: wrongAadState,
+        nonce: 'n'.repeat(43),
+        verifier: 'v'.repeat(43),
+        at: clock,
+      }),
+      'utf8',
+    );
+    const wrongAadCookie = Buffer.concat([
+      wrongAadIv,
+      wrongAadCipher.update(wrongAadPlaintext),
+      wrongAadCipher.final(),
+      wrongAadCipher.getAuthTag(),
+    ]).toString('base64url');
+    const wrongAadRes = await door.handle(
+      new Request(`${origin}/callback?state=${wrongAadState}&code=test-code`, {
+        method: 'GET',
+        headers: { cookie: `__Host-fd-door=${wrongAadCookie}` },
+      }),
+    );
+    expect(wrongAadRes.status).toBe(400);
+    expect(wrongAadRes.headers.get('set-cookie')).toBeNull();
+
+    const sampleState = 's'.repeat(43);
+    const sampleNonce = 'n'.repeat(43);
+    const sampleVerifier = 'v'.repeat(43);
+    const invalidPayloads: readonly unknown[] = [
+      {
+        v: 2,
+        state: sampleState,
+        nonce: sampleNonce,
+        verifier: sampleVerifier,
+        home: plannedHome,
+        bind: sampleBind,
+        at: clock,
+      },
+      {
+        state: sampleState,
+        nonce: sampleNonce,
+        verifier: sampleVerifier,
+        at: clock,
+      },
+      {
+        v: 1,
+        state: sampleState,
+        nonce: sampleNonce,
+        verifier: sampleVerifier,
+        home: 'home111111',
+        bind: sampleBind,
+        at: clock,
+      },
+      {
+        v: 1,
+        state: sampleState,
+        nonce: sampleNonce,
+        verifier: sampleVerifier,
+        home: plannedHome,
+        at: clock,
+      },
+      {
+        v: 1,
+        state: sampleState,
+        nonce: sampleNonce,
+        verifier: sampleVerifier,
+        bind: sampleBind,
+        at: clock,
+      },
+      {
+        v: 1,
+        nonce: sampleNonce,
+        verifier: sampleVerifier,
+        at: clock,
+      },
+      {
+        v: 1,
+        state: sampleState,
+        verifier: sampleVerifier,
+        at: clock,
+      },
+      {
+        v: 1,
+        state: sampleState,
+        nonce: sampleNonce,
+        at: clock,
+      },
+      {
+        v: 1,
+        state: sampleState,
+        nonce: sampleNonce,
+        verifier: sampleVerifier,
+      },
+      {
+        v: 1,
+        state: sampleState,
+        nonce: sampleNonce,
+        verifier: sampleVerifier,
+        at: clock + 1,
+      },
+      {
+        v: 1,
+        state: sampleState,
+        nonce: sampleNonce,
+        verifier: sampleVerifier,
+        at: clock,
+        extra: 'unexpected',
+      },
+    ];
+
+    for (const badPayload of invalidPayloads) {
+      const forgedCookie = sealDoorCookieForTest(badPayload, testKey);
+      const res = await door.handle(
+        new Request(`${origin}/callback?state=${sampleState}&code=test-code`, {
+          method: 'GET',
+          headers: { cookie: `__Host-fd-door=${forgedCookie}` },
+        }),
+      );
+      expect(res.status).toBe(400);
+      expect(res.headers.get('set-cookie')).toBeNull();
+    }
+
+    expect(idp.counts.token).toBe(0);
+    expect(sealed).toEqual([]);
+
+    const olderBrowser = new BrowserSession();
+    const olderStart = await olderBrowser.get(door, `/sign-in?home=${plannedHome}&bind=${sampleBind}`);
+    const olderCookie = olderBrowser.cookieValue ?? '';
+    clock += 600_001;
+    const olderCbPath = callbackPathFromUrl(await authorizeAtIdp(olderStart.headers.get('location') ?? ''));
+    const olderRes = await door.handle(
+      new Request(`${origin}${olderCbPath}`, {
+        method: 'GET',
+        headers: { cookie: `__Host-fd-door=${olderCookie}` },
+      }),
+    );
+    expect(olderRes.status).toBe(400);
+    expect(olderRes.headers.get('set-cookie')).toBeNull();
+    expect(idp.counts.token).toBe(0);
+
+    const youngerBrowser = new BrowserSession();
+    const youngerStart = await youngerBrowser.get(door, `/sign-in?home=${plannedHome}&bind=${sampleBind}`);
+    clock += 599_999;
+    const youngerCbPath = callbackPathFromUrl(
+      await authorizeAtIdp(youngerStart.headers.get('location') ?? ''),
+    );
+    const youngerRes = await youngerBrowser.get(door, youngerCbPath);
+    expect(youngerRes.status).toBe(302);
+    expect(sealed).toHaveLength(1);
+
+    const callerOwnedKey = Buffer.alloc(32, 0x55);
+    const isolatedDoor = makeKeyedDoor(callerOwnedKey);
+    const isolatedBrowser = new BrowserSession();
+    const isolatedStart = await isolatedBrowser.get(isolatedDoor, '/sign-in');
+    callerOwnedKey.fill(0);
+    const isolatedCb = callbackPathFromUrl(await authorizeAtIdp(isolatedStart.headers.get('location') ?? ''));
+    const isolatedFinish = await isolatedBrowser.get(isolatedDoor, isolatedCb);
+    expect(isolatedFinish.status).toBe(302);
+  });
+
+  it('keeps login CSRF closed and seals the ticket with home and bind from the cookie rather than the callback query', async () => {
+    const homeOne = fixtureHomes.first;
+    const homeTwo = fixtureHomes.second;
+    const directory = new MemoryDirectory({ homeNames: [homeOne, homeTwo] });
+    directory.invite('someone@example.com', clock);
+    const { seal, sealed, decode } = makeTestSealer();
+    const door = makeDoor(directory, seal);
+
+    const browserA = new BrowserSession();
+    const browserB = new BrowserSession();
+
+    const startA = await browserA.get(door, `/sign-in?home=${homeOne}&bind=${sampleBind}`);
+    await browserB.get(door, `/sign-in?home=${homeTwo}&bind=${secondBind}`);
+    const callbackUrlA = new URL(await authorizeAtIdp(startA.headers.get('location') ?? ''));
+
+    const withoutCookie = await door.handle(
+      new Request(`${origin}${callbackUrlA.pathname}${callbackUrlA.search}`, { method: 'GET' }),
+    );
+    expect(withoutCookie.status).toBe(400);
+    expect(withoutCookie.headers.get('set-cookie')).toBeNull();
+
+    const withOtherCookie = await door.handle(
+      new Request(`${origin}${callbackUrlA.pathname}${callbackUrlA.search}`, {
+        method: 'GET',
+        headers: { cookie: `__Host-fd-door=${browserB.cookieValue ?? ''}` },
+      }),
+    );
+    expect(withOtherCookie.status).toBe(400);
+    expect(withOtherCookie.headers.get('set-cookie')).toBeNull();
+    expect(idp.counts.token).toBe(0);
+    expect(sealed).toEqual([]);
+
+    callbackUrlA.searchParams.set('home', homeTwo);
+    callbackUrlA.searchParams.set('bind', secondBind);
+    const finishA = await browserA.get(door, `${callbackUrlA.pathname}${callbackUrlA.search}`);
+    expect(finishA.status).toBe(302);
+    expect(sealed).toHaveLength(1);
+
+    const ticketText = new URL(finishA.headers.get('location') ?? '').searchParams.get('t') ?? '';
+    const claims = decode(ticketText);
+    expect(claims.home).toBe(`${homeOne}.${domain}`);
+    expect(claims.bind).toBe(sampleBind);
+  });
+
+  it('sends Strict-Transport-Security on pages, redirects, and every error status', async () => {
+    const expectedHsts = 'max-age=63072000; includeSubDomains';
+    const homeName = fixtureHomes.primary;
+    const directory = new MemoryDirectory({ homeNames: [homeName] });
+    const { seal } = makeTestSealer();
+    const door = createFrontDoor({
+      origin,
+      domain,
+      issuer: idp.issuer,
+      clientId: idp.clientId,
+      clientSecret: idp.clientSecret,
+      directory,
+      seal,
+      maxExchanges: 1,
+      now: () => clock,
+      allowLoopbackHttp: true,
+    });
+
+    const page200 = await door.handle(new Request(`${origin}/`));
+    expect(page200.status).toBe(200);
+    expect(page200.headers.get('strict-transport-security')).toBe(expectedHsts);
+
+    const uninvitedBrowser = new BrowserSession();
+    const redirectSignIn = await uninvitedBrowser.get(door, '/sign-in');
+    expect(redirectSignIn.status).toBe(302);
+    expect(redirectSignIn.headers.get('strict-transport-security')).toBe(expectedHsts);
+
+    const cbUninvited = callbackPathFromUrl(
+      await authorizeAtIdp(redirectSignIn.headers.get('location') ?? ''),
+    );
+    const error403 = await uninvitedBrowser.get(door, cbUninvited);
+    expect(error403.status).toBe(403);
+    expect(error403.headers.get('strict-transport-security')).toBe(expectedHsts);
+
+    directory.invite('someone@example.com', clock);
+    directory.invite('second@example.com', clock);
+    idp.enqueueAccount({ sub: 'sub-1', email: 'someone@example.com', emailVerified: true });
+    idp.enqueueAccount({ sub: 'sub-2', email: 'second@example.com', emailVerified: true });
+
+    const browser1 = new BrowserSession();
+    const browser2 = new BrowserSession();
+    const start1 = await browser1.get(door, `/sign-in?home=${homeName}&bind=${sampleBind}`);
+    const start2 = await browser2.get(door, '/sign-in');
+    const cb1 = callbackPathFromUrl(await authorizeAtIdp(start1.headers.get('location') ?? ''));
+    const cb2 = callbackPathFromUrl(await authorizeAtIdp(start2.headers.get('location') ?? ''));
+
+    const held = idp.holdNextToken();
+    const pending1 = browser1.get(door, cb1);
+    const heldToken = await held;
+
+    const error503 = await browser2.get(door, cb2);
+    expect(error503.status).toBe(503);
+    expect(error503.headers.get('strict-transport-security')).toBe(expectedHsts);
+
+    heldToken.release();
+    const redirectCallback = await pending1;
+    expect(redirectCallback.status).toBe(302);
+    expect(redirectCallback.headers.get('strict-transport-security')).toBe(expectedHsts);
+
+    const error400 = await door.handle(new Request(`${origin}/sign-in?home=bad`));
+    expect(error400.status).toBe(400);
+    expect(error400.headers.get('strict-transport-security')).toBe(expectedHsts);
+
+    const error404 = await door.handle(new Request(`${origin}/missing`));
+    expect(error404.status).toBe(404);
+    expect(error404.headers.get('strict-transport-security')).toBe(expectedHsts);
+
+    const error405 = await door.handle(new Request(`${origin}/sign-in`, { method: 'POST' }));
+    expect(error405.status).toBe(405);
+    expect(error405.headers.get('strict-transport-security')).toBe(expectedHsts);
   });
 });

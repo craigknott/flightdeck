@@ -1,10 +1,17 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { parseHostHeader } from '@flightdeck/server';
 import { isName } from './names.ts';
 import { createOidcClient, pkceChallenge, safeEqualText } from './oidc.ts';
-import { methodNotAllowedPage, noInvitationPage, notFoundPage, signInPage, startAgainPage } from './pages.ts';
+import {
+  busyPage,
+  methodNotAllowedPage,
+  noInvitationPage,
+  notFoundPage,
+  signInPage,
+  startAgainPage,
+} from './pages.ts';
 import type { Directory, Sealer } from './types.ts';
 
 export interface FrontDoorOptions {
@@ -15,6 +22,8 @@ export interface FrontDoorOptions {
   readonly clientSecret: string;
   readonly directory: Directory;
   readonly seal: Sealer;
+  readonly cookieKey?: Uint8Array;
+  readonly maxExchanges?: number;
   readonly now?: () => number;
   readonly fetch?: typeof fetch;
   readonly random?: (bytes: number) => Buffer;
@@ -31,22 +40,33 @@ export interface FrontDoorServer {
   readonly close: () => Promise<void>;
 }
 
-interface PendingEntry {
+interface SealedDoorCookie {
+  readonly v: 1;
   readonly state: string;
   readonly nonce: string;
   readonly verifier: string;
-  readonly home: string | undefined;
-  readonly bind: string | undefined;
-  readonly purpose: 'sign-in';
-  readonly createdAt: number;
+  readonly home?: string;
+  readonly bind?: string;
+  readonly at: number;
 }
 
+export const doorCookieAad = 'flightdeck-door-1';
+const doorCookieAadBytes = Buffer.from(doorCookieAad, 'utf8');
 const doorCookieName = '__Host-fd-door';
-const doorCookieMaxAgeSeconds = 600;
-const pendingLifetimeMs = 600_000;
-const maxPendingEntries = 10_000;
+const signInLifetimeSeconds = 600;
+const signInLifetimeMs = signInLifetimeSeconds * 1000;
+const cookieKeyLength = 32;
+const cookieIvLength = 12;
+const cookieTagLength = 16;
+const minSealedCookieBytes = cookieIvLength + cookieTagLength + 2;
+const minSealedCookieLength = 40;
+const maxSealedCookieLength = 1024;
 const maxCookieHeaderLength = 8192;
 const maxCodeLength = 4096;
+const defaultMaxExchanges = 16;
+const busyRetryAfterSeconds = '5';
+const base64UrlPattern = /^[A-Za-z0-9_-]+$/;
+const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
 const bindPattern = /^[A-Za-z0-9_-]{43}$/;
 const domainPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
 
@@ -59,14 +79,11 @@ const baseSecurityHeaders: Readonly<Record<string, string>> = {
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Content-Security-Policy': frontDoorCsp,
+  'Strict-Transport-Security': 'max-age=63072000; includeSubDomains',
 };
 
-function sha256Hex(value: string): string {
-  return createHash('sha256').update(value, 'utf8').digest('hex');
-}
-
 function buildSetDoorCookie(value: string): string {
-  return `${doorCookieName}=${value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${doorCookieMaxAgeSeconds}`;
+  return `${doorCookieName}=${value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${signInLifetimeSeconds}`;
 }
 
 const clearDoorCookieHeader = `${doorCookieName}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`;
@@ -168,11 +185,36 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
     throw new Error('Invalid front door domain');
   }
 
+  const maxExchanges = options.maxExchanges ?? defaultMaxExchanges;
+  if (!Number.isInteger(maxExchanges) || maxExchanges < 1) {
+    throw new Error('Invalid front door maxExchanges');
+  }
+
   const expectedHost = originUrl.host.toLowerCase();
   const redirectUri = `${originUrl.origin}/callback`;
   const now = options.now ?? Date.now;
   const random = options.random ?? randomBytes;
   const { domain, issuer, directory, seal } = options;
+
+  const randomBuffer = (bytes: number): Buffer => {
+    const buffer = random(bytes);
+    if (!Buffer.isBuffer(buffer) || buffer.byteLength !== bytes) {
+      throw new Error('Random generator returned unexpected buffer');
+    }
+    return buffer;
+  };
+
+  const randomToken = (bytes: number): string => randomBuffer(bytes).toString('base64url');
+
+  let cookieKey: Buffer;
+  if (options.cookieKey !== undefined) {
+    if (!(options.cookieKey instanceof Uint8Array) || options.cookieKey.byteLength !== cookieKeyLength) {
+      throw new Error('Invalid front door cookie key');
+    }
+    cookieKey = Buffer.from(options.cookieKey);
+  } else {
+    cookieKey = Buffer.from(randomBuffer(cookieKeyLength));
+  }
 
   const oidc = createOidcClient({
     issuer,
@@ -183,40 +225,111 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
     allowLoopbackHttp,
   });
 
-  const pending = new Map<string, PendingEntry>();
+  let activeExchanges = 0;
 
-  const randomToken = (bytes: number): string => {
-    const buffer = random(bytes);
-    if (!Buffer.isBuffer(buffer) || buffer.byteLength !== bytes) {
-      throw new Error('Random generator returned unexpected buffer');
-    }
-    return buffer.toString('base64url');
+  const sealDoorCookie = (payload: SealedDoorCookie): string => {
+    const iv = randomBuffer(cookieIvLength);
+    const cipher = createCipheriv('aes-256-gcm', cookieKey, iv, { authTagLength: cookieTagLength });
+    cipher.setAAD(doorCookieAadBytes);
+    const plaintext = Buffer.from(JSON.stringify(payload), 'utf8');
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return Buffer.concat([iv, ciphertext, tag]).toString('base64url');
   };
 
-  const rememberPending = (cookieHash: string, entry: PendingEntry, currentTime: number): void => {
-    pending.delete(cookieHash);
-    for (const [key, existing] of pending) {
-      if (currentTime - existing.createdAt >= pendingLifetimeMs) {
-        pending.delete(key);
-      } else {
-        break;
+  const openDoorCookie = (cookieValue: string, currentTime: number): SealedDoorCookie | undefined => {
+    if (
+      cookieValue.length < minSealedCookieLength ||
+      cookieValue.length > maxSealedCookieLength ||
+      cookieValue.length % 4 === 1 ||
+      !base64UrlPattern.test(cookieValue)
+    ) {
+      return undefined;
+    }
+    const raw = Buffer.from(cookieValue, 'base64url');
+    if (raw.byteLength < minSealedCookieBytes || raw.toString('base64url') !== cookieValue) {
+      return undefined;
+    }
+
+    const iv = raw.subarray(0, cookieIvLength);
+    const ciphertext = raw.subarray(cookieIvLength, raw.byteLength - cookieTagLength);
+    const tag = raw.subarray(raw.byteLength - cookieTagLength);
+
+    let plaintext: string;
+    try {
+      const decipher = createDecipheriv('aes-256-gcm', cookieKey, iv, { authTagLength: cookieTagLength });
+      decipher.setAAD(doorCookieAadBytes);
+      decipher.setAuthTag(tag);
+      plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    } catch {
+      return undefined;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(plaintext) as unknown;
+    } catch {
+      return undefined;
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return undefined;
+    }
+
+    const record = parsed as Record<string, unknown>;
+    for (const key of Object.keys(record)) {
+      if (
+        key !== 'v' &&
+        key !== 'state' &&
+        key !== 'nonce' &&
+        key !== 'verifier' &&
+        key !== 'home' &&
+        key !== 'bind' &&
+        key !== 'at'
+      ) {
+        return undefined;
       }
     }
-    while (pending.size >= maxPendingEntries) {
-      const oldest = pending.keys().next();
-      if (oldest.done) break;
-      pending.delete(oldest.value);
+
+    if (record.v !== 1) {
+      return undefined;
     }
-    pending.set(cookieHash, entry);
+
+    const { state, nonce, verifier, home, bind, at } = record;
+    if (
+      typeof state !== 'string' ||
+      !tokenPattern.test(state) ||
+      typeof nonce !== 'string' ||
+      !tokenPattern.test(nonce) ||
+      typeof verifier !== 'string' ||
+      !tokenPattern.test(verifier)
+    ) {
+      return undefined;
+    }
+
+    if (
+      typeof at !== 'number' ||
+      !Number.isFinite(at) ||
+      at > currentTime ||
+      currentTime - at >= signInLifetimeMs
+    ) {
+      return undefined;
+    }
+
+    if (home === undefined && bind === undefined) {
+      return { v: 1, state, nonce, verifier, at };
+    }
+    if (typeof home === 'string' && typeof bind === 'string' && isName(home) && bindPattern.test(bind)) {
+      return { v: 1, state, nonce, verifier, home, bind, at };
+    }
+    return undefined;
   };
 
-  const handleSignIn = async (request: Request, url: URL): Promise<Response> => {
+  const handleSignIn = async (_request: Request, url: URL): Promise<Response> => {
     const parsedQuery = parseSignInQuery(url);
     if (!parsedQuery.ok) {
       return htmlResponse(400, startAgainPage());
     }
 
-    const cookieValue = randomToken(32);
     const state = randomToken(32);
     const nonce = randomToken(32);
     const verifier = randomToken(32);
@@ -234,126 +347,116 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
       return htmlResponse(400, startAgainPage());
     }
 
-    const previousCookies = readDoorCookies(request.headers.get('cookie'));
-    if (previousCookies !== 'oversize') {
-      for (const previousCookie of previousCookies) {
-        if (bindPattern.test(previousCookie)) {
-          pending.delete(sha256Hex(previousCookie));
-        }
-      }
-    }
-
-    const currentTime = now();
-    rememberPending(
-      sha256Hex(cookieValue),
-      {
-        state,
-        nonce,
-        verifier,
-        home: parsedQuery.home,
-        bind: parsedQuery.bind,
-        purpose: 'sign-in',
-        createdAt: currentTime,
-      },
-      currentTime,
-    );
+    const cookieValue = sealDoorCookie({
+      v: 1,
+      state,
+      nonce,
+      verifier,
+      ...(parsedQuery.home !== undefined && parsedQuery.bind !== undefined
+        ? { home: parsedQuery.home, bind: parsedQuery.bind }
+        : {}),
+      at: now(),
+    });
 
     return redirectResponse(location, buildSetDoorCookie(cookieValue));
   };
 
-  const failCallback = (): Response =>
+  const failBeforeStateMatch = (): Response => htmlResponse(400, startAgainPage());
+
+  const failAfterStateMatch = (): Response =>
     htmlResponse(400, startAgainPage(), { 'Set-Cookie': clearDoorCookieHeader });
 
   const handleCallback = async (request: Request, url: URL): Promise<Response> => {
     const cookies = readDoorCookies(request.headers.get('cookie'));
-    if (cookies === 'oversize') {
-      return failCallback();
-    }
-    if (cookies.length !== 1) {
-      for (const value of cookies) {
-        if (bindPattern.test(value)) {
-          pending.delete(sha256Hex(value));
-        }
-      }
-      return failCallback();
+    if (cookies === 'oversize' || cookies.length !== 1) {
+      return failBeforeStateMatch();
     }
     const cookieValue = cookies[0];
-    if (cookieValue === undefined || !bindPattern.test(cookieValue)) {
-      return failCallback();
+    if (cookieValue === undefined) {
+      return failBeforeStateMatch();
     }
 
-    const cookieHash = sha256Hex(cookieValue);
-    const entry = pending.get(cookieHash);
-    pending.delete(cookieHash);
+    const entry = openDoorCookie(cookieValue, now());
+    if (!entry) {
+      return failBeforeStateMatch();
+    }
 
-    if (!entry || entry.purpose !== 'sign-in' || now() - entry.createdAt >= pendingLifetimeMs) {
-      return failCallback();
+    const states = url.searchParams.getAll('state');
+    const stateMatches =
+      states.length === 1 && states[0] !== undefined && safeEqualText(states[0], entry.state);
+    if (!stateMatches) {
+      return failBeforeStateMatch();
     }
 
     const providerErrors = url.searchParams.getAll('error');
-    const states = url.searchParams.getAll('state');
     const codes = url.searchParams.getAll('code');
-    const stateMatches =
-      states.length === 1 && states[0] !== undefined && safeEqualText(states[0], entry.state);
-
-    if (providerErrors.length > 0 || !stateMatches || codes.length !== 1) {
-      return failCallback();
+    if (providerErrors.length > 0 || codes.length !== 1) {
+      return failAfterStateMatch();
     }
     const code = codes[0];
     if (code === undefined || code.length === 0 || code.length > maxCodeLength) {
-      return failCallback();
+      return failAfterStateMatch();
     }
 
-    let verified: Awaited<ReturnType<typeof oidc.exchangeCode>>;
+    if (activeExchanges >= maxExchanges) {
+      return htmlResponse(503, busyPage(), { 'Retry-After': busyRetryAfterSeconds });
+    }
+
     try {
-      verified = await oidc.exchangeCode({
-        code,
-        redirectUri,
-        codeVerifier: entry.verifier,
-        expectedNonce: entry.nonce,
-      });
-    } catch {
-      return failCallback();
-    }
+      let verified: Awaited<ReturnType<typeof oidc.exchangeCode>>;
+      activeExchanges += 1;
+      try {
+        verified = await oidc.exchangeCode({
+          code,
+          redirectUri,
+          codeVerifier: entry.verifier,
+          expectedNonce: entry.nonce,
+        });
+      } finally {
+        activeExchanges -= 1;
+      }
 
-    const admittedAt = now();
-    const admission = directory.admit(
-      {
-        issuer: verified.issuer,
-        subject: verified.subject,
-        email: verified.email,
-      },
-      admittedAt,
-    );
-
-    if (!admission) {
-      return htmlResponse(403, noInvitationPage(), { 'Set-Cookie': clearDoorCookieHeader });
-    }
-
-    const homeName = admission.home.name;
-    if (!isName(homeName)) {
-      return failCallback();
-    }
-
-    const homeHost = `${homeName}.${domain}`;
-    if (entry.home !== undefined && entry.bind !== undefined && entry.home === homeName) {
-      const ticket = seal({
-        v: 1,
-        home: homeHost,
-        iss: issuer,
-        sub: verified.subject,
-        email: verified.email,
-        bind: entry.bind,
-        id: randomToken(16),
-        at: admittedAt,
-      });
-      return redirectResponse(
-        `https://${homeHost}/auth/ticket?t=${encodeURIComponent(ticket)}`,
-        clearDoorCookieHeader,
+      const admittedAt = now();
+      const admission = directory.admit(
+        {
+          issuer: verified.issuer,
+          subject: verified.subject,
+          email: verified.email,
+        },
+        admittedAt,
       );
-    }
 
-    return redirectResponse(`https://${homeHost}/`, clearDoorCookieHeader);
+      if (!admission) {
+        return htmlResponse(403, noInvitationPage(), { 'Set-Cookie': clearDoorCookieHeader });
+      }
+
+      const homeName = admission.home.name;
+      if (!isName(homeName)) {
+        return failAfterStateMatch();
+      }
+
+      const homeHost = `${homeName}.${domain}`;
+      if (entry.home !== undefined && entry.bind !== undefined && entry.home === homeName) {
+        const ticket = seal({
+          v: 1,
+          home: homeHost,
+          iss: issuer,
+          sub: verified.subject,
+          email: verified.email,
+          bind: entry.bind,
+          id: randomToken(16),
+          at: admittedAt,
+        });
+        return redirectResponse(
+          `https://${homeHost}/auth/ticket?t=${encodeURIComponent(ticket)}`,
+          clearDoorCookieHeader,
+        );
+      }
+
+      return redirectResponse(`https://${homeHost}/`, clearDoorCookieHeader);
+    } catch {
+      return failAfterStateMatch();
+    }
   };
 
   const handle = async (request: Request): Promise<Response> => {
@@ -393,9 +496,6 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
       }
       return await handleCallback(request, url);
     } catch {
-      if (pathname === '/callback') {
-        return failCallback();
-      }
       return htmlResponse(400, startAgainPage());
     }
   };
