@@ -1,11 +1,11 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { z } from 'zod';
-import { type RunningServer, startServer } from '../src/index.ts';
+import { realDisk, type RunningServer, startServer } from '../src/index.ts';
 import { NumberBook } from '../src/numbers.ts';
 import { type Feed, SimWall } from './support/sim-wall.ts';
 import { pictureFromFrames, readWaitingNumber } from './support/wall.ts';
@@ -270,6 +270,32 @@ const strictPairSentResponse = z
   })
   .strict();
 
+const strictPairConfirmResponse = z
+  .object({
+    ok: z.literal(false),
+    state: z.literal('confirm'),
+    id: z.string(),
+    name: z.string(),
+    walls: z.array(z.unknown()),
+    pairByNumber: z.boolean(),
+    waiting: strictWaiting,
+    wallsOrder: strictWallsOrder,
+  })
+  .strict();
+
+const strictWallFailureResponse = z
+  .object({
+    error: z.string().min(1),
+    state: z.enum(['failed', 'unknown']).optional(),
+    walls: z.array(z.object({ id: z.string(), connected: z.boolean(), pairing: z.string().nullable() })),
+    pairByNumber: z.boolean(),
+    waiting: strictWaiting,
+    wallsOrder: strictWallsOrder,
+  })
+  .strict();
+
+const listFields = ['walls', 'pairByNumber', 'waiting', 'wallsOrder'] as const;
+
 const strictWallMutationResponse = z
   .object({
     ok: z.literal(true),
@@ -419,11 +445,14 @@ describe('POST /api/walls/pair outcomes and validation', () => {
       JSON.stringify({ number: secondNumber, name: 'Other name' }),
     );
     expect(confirm.status).toBe(200);
-    expect(JSON.parse(confirm.body.toString('utf8'))).toEqual({
+    expect(strictPairConfirmResponse.parse(JSON.parse(confirm.body.toString('utf8')))).toMatchObject({
       ok: false,
       state: 'confirm',
       id,
       name: 'Hall',
+      walls: [{ id, name: 'Hall', connected: true, pairing: null }],
+      pairByNumber: true,
+      waiting: { total: 1, numbered: 1 },
     });
     expect(signed.ended).toBe(false);
     expect(second.feed.of('K')).toEqual([]);
@@ -1164,5 +1193,198 @@ describe('dashboard payloads and live socket in pair mode', () => {
     } finally {
       ws.terminate();
     }
+  });
+});
+
+describe('answers of wall changes that fail', () => {
+  it('carry the numbered list on every failure of the five routes, and no refused caller gets one', async () => {
+    const server = await boot(true);
+    const waiting = await connectWaitingWall(server.wallPort, id);
+    const number = waiting.number ?? '';
+    expect(number).toMatch(/^\d{6}$/);
+    const json = (body: unknown) => JSON.stringify(body);
+    let lastN = 0;
+    const failure = async (
+      method: string,
+      path: string,
+      body: string | undefined,
+      status: number,
+    ): Promise<z.infer<typeof strictWallFailureResponse>> => {
+      const res = await customRequest(server.apiPort, method, path, sameOriginHeaders(), body);
+      expect(res.status).toBe(status);
+      const parsed = strictWallFailureResponse.parse(JSON.parse(res.body.toString('utf8')));
+      expect(parsed.wallsOrder.start).toBe(server.deck.startNumber);
+      expect(parsed.wallsOrder.n).toBeGreaterThan(lastN);
+      lastN = parsed.wallsOrder.n;
+      expect(parsed.pairByNumber).toBe(true);
+      expect(parsed.waiting).toEqual({ total: 1, numbered: 1 });
+      return parsed;
+    };
+
+    await failure('POST', '/api/walls/pair', json({ number: '12ab56', name: 'Hall' }), 400);
+    await failure('POST', '/api/walls/pair', '{', 400);
+    const unknown = await failure(
+      'POST',
+      '/api/walls/pair',
+      json({ number: differentNumber(number), name: 'Hall' }),
+      404,
+    );
+    expect(unknown.state).toBe('unknown');
+
+    const pairSpy = vi.spyOn(server.deck, 'pairWall').mockReturnValueOnce({ state: 'failed' });
+    const failed = await failure('POST', '/api/walls/pair', json({ number, name: 'Hall' }), 503);
+    pairSpy.mockRestore();
+    expect(failed.state).toBe('failed');
+
+    const approve = await failure('POST', `/api/walls/${id}/approve`, json({ name: 'Hall' }), 400);
+    expect(approve.error).toBe('This server pairs a wall by its number.');
+    await failure('POST', '/api/walls/not-a-wall/approve', json({ name: 'Hall' }), 400);
+    await failure('PATCH', `/api/walls/${id}`, json({ name: '' }), 400);
+
+    const dismissSpy = vi.spyOn(server.deck, 'dismissWall').mockImplementationOnce(() => {
+      throw new Error('The disk is gone.');
+    });
+    const dismissed = await failure('POST', `/api/walls/${id}/dismiss`, undefined, 500);
+    dismissSpy.mockRestore();
+    expect(dismissed.error).toBe('Something went wrong.');
+
+    const removeSpy = vi
+      .spyOn(server.deck, 'removeWall')
+      .mockRejectedValueOnce(new Error('The disk is gone.'));
+    const removed = await failure('DELETE', `/api/walls/${id}`, undefined, 500);
+    removeSpy.mockRestore();
+    expect(removed.error).toBe('Something went wrong.');
+
+    for (let wrong = 0; wrong < 12; wrong += 1) {
+      const res = await customRequest(
+        server.apiPort,
+        'POST',
+        '/api/walls/pair',
+        sameOriginHeaders(),
+        json({ number: differentNumber(number), name: 'Hall' }),
+      );
+      if (res.status === 429) break;
+      expect(res.status).toBe(404);
+    }
+    lastN = 0;
+    const braked = await failure('POST', '/api/walls/pair', json({ number, name: 'Hall' }), 429);
+    expect(braked.walls).toEqual([]);
+
+    const { secret } = server.deck.access.createToken({
+      name: 'reader',
+      scope: 'read',
+      input: {},
+      inUrl: false,
+      expires: null,
+    });
+    const routes: readonly (readonly [string, string, string | undefined])[] = [
+      ['POST', '/api/walls/pair', json({ number, name: 'Hall' })],
+      ['POST', `/api/walls/${id}/approve`, json({ name: 'Hall' })],
+      ['PATCH', `/api/walls/${id}`, json({ name: 'Hall' })],
+      ['POST', `/api/walls/${id}/dismiss`, undefined],
+      ['DELETE', `/api/walls/${id}`, undefined],
+    ];
+    const refusals: readonly (readonly [number, Record<string, string>])[] = [
+      [401, { Host: hostHeader, Origin: baseUrl, 'Content-Type': 'application/json' }],
+      [403, { Host: hostHeader, Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' }],
+      [
+        403,
+        {
+          Host: hostHeader,
+          Origin: 'http://evil.example',
+          Cookie: cookieHeader,
+          'Content-Type': 'application/json',
+        },
+      ],
+    ];
+    for (const [method, path, body] of routes) {
+      for (const [status, headers] of refusals) {
+        const res = await customRequest(server.apiPort, method, path, headers, body);
+        expect(res.status).toBe(status);
+        const text = res.body.toString('utf8');
+        for (const field of listFields) expect(text).not.toContain(field);
+        expect(text).not.toContain(id);
+      }
+    }
+
+    const elsewhere = await customRequest(
+      server.apiPort,
+      'PATCH',
+      '/api/settings',
+      sameOriginHeaders(),
+      json({ nothing: true }),
+    );
+    expect(elsewhere.status).toBeGreaterThanOrEqual(400);
+    const elsewhereBody = JSON.parse(elsewhere.body.toString('utf8')) as Record<string, unknown>;
+    for (const field of listFields) expect(elsewhereBody).not.toHaveProperty(field);
+  });
+
+  it('shows a wall whose second pairing was not saved for good as not finished and not connected in the 503 answer itself', async () => {
+    const server = await boot(true);
+    const first = await connectWaitingWall(server.wallPort, id);
+    const sent = await customRequest(
+      server.apiPort,
+      'POST',
+      '/api/walls/pair',
+      sameOriginHeaders(),
+      JSON.stringify({ number: first.number ?? '', name: 'Hall' }),
+    );
+    expect(sent.status).toBe(200);
+    await first.feed.until(() => first.feed.ended);
+    first.wall.key = first.feed.of('K')[0];
+    expect(first.wall.key).toBeDefined();
+    const signed = await first.wall.open(caps);
+    await signed.until(() => signed.heard.length >= 3);
+
+    const before = await customRequest(server.apiPort, 'GET', '/api/walls', sameOriginHeaders());
+    const beforeBody = strictWallsResponse.parse(JSON.parse(before.body.toString('utf8')));
+    expect(beforeBody.walls).toMatchObject([{ id, connected: true, pairing: null }]);
+
+    const second = await connectWaitingWall(server.wallPort, id);
+    const real = { ...realDisk };
+    let armed = false;
+    let failures = 0;
+    const renameSpy = vi.spyOn(realDisk, 'rename').mockImplementation((from, to) => {
+      real.rename(from, to);
+      if (basename(to) === 'secrets.json') armed = true;
+    });
+    const syncSpy = vi.spyOn(realDisk, 'syncFolder').mockImplementation((path) => {
+      if (armed) {
+        armed = false;
+        failures += 1;
+        throw new Error('The folder could not be synced.');
+      }
+      real.syncFolder(path);
+    });
+    let failed: Awaited<ReturnType<typeof customRequest>>;
+    try {
+      failed = await customRequest(
+        server.apiPort,
+        'POST',
+        '/api/walls/pair',
+        sameOriginHeaders(),
+        JSON.stringify({ number: second.number ?? '', name: 'Hall', again: true }),
+      );
+    } finally {
+      renameSpy.mockRestore();
+      syncSpy.mockRestore();
+    }
+    expect(failures).toBe(1);
+    expect(failed.status).toBe(503);
+    const failedBody = strictWallFailureResponse.parse(JSON.parse(failed.body.toString('utf8')));
+    expect(failedBody.state).toBe('failed');
+    expect(failedBody.error).toMatch(/could not be saved/i);
+    expect(failedBody.walls).toMatchObject([{ id, connected: false, pairing: 'stalled' }]);
+    expect(failedBody.waiting).toEqual({ total: 1, numbered: 1 });
+    expect(failedBody.wallsOrder.start).toBe(beforeBody.wallsOrder.start);
+    expect(failedBody.wallsOrder.n).toBeGreaterThan(beforeBody.wallsOrder.n);
+    await signed.until(() => signed.ended);
+    expect(second.feed.of('K')).toEqual([]);
+    expect(second.feed.ended).toBe(false);
+
+    const after = await customRequest(server.apiPort, 'GET', '/api/walls', sameOriginHeaders());
+    const afterBody = strictWallsResponse.parse(JSON.parse(after.body.toString('utf8')));
+    expect(afterBody.walls).toMatchObject([{ id, connected: false, pairing: 'stalled' }]);
+    expect(afterBody.wallsOrder.n).toBeGreaterThan(failedBody.wallsOrder.n);
   });
 });
