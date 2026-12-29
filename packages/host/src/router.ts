@@ -7,11 +7,17 @@ export interface RouterOptions {
   readonly lookup: Lookup;
   readonly headTimeoutMs?: number;
   readonly maxHeadBytes?: number;
+  readonly lingerMs?: number;
+  readonly maxConnections?: number;
   readonly upstreamHost?: string;
 }
 
 const DEFAULT_HEAD_TIMEOUT_MS = 5000;
 const DEFAULT_MAX_HEAD_BYTES = 4096;
+const DEFAULT_LINGER_MS = 2000;
+const DEFAULT_MAX_CONNECTIONS = 4096;
+const CLIENT_KEEP_ALIVE_MS = 60_000;
+const MAX_LINGER_BYTES = 16_384;
 const DEFAULT_UPSTREAM_HOST = '127.0.0.1';
 
 const WALL_PATHS = new Set([
@@ -168,15 +174,6 @@ function resolveTarget(
   }
 }
 
-function replyAndClose(client: net.Socket, payload: Buffer): void {
-  if (client.destroyed) return;
-  client.on('data', () => {});
-  client.resume();
-  if (!client.writableEnded) {
-    client.end(payload);
-  }
-}
-
 function handleConnection(
   client: net.Socket,
   domainSuffix: string,
@@ -185,9 +182,11 @@ function handleConnection(
   lookup: Lookup,
   headTimeoutMs: number,
   maxHeadBytes: number,
+  lingerMs: number,
   upstreamHost: string,
 ): void {
   client.setNoDelay(true);
+  client.setKeepAlive(true, CLIENT_KEEP_ALIVE_MS);
 
   let phase: 'head' | 'connecting' | 'proxying' | 'done' = 'head';
   const chunks: Buffer[] = [];
@@ -195,24 +194,87 @@ function handleConnection(
   let matched = 0;
   let clientEnded = false;
   let clientFailed = false;
+  let lingering = false;
+  let lingerBytes = 0;
   let upstream: net.Socket | undefined;
   let upstreamEnded = false;
   let upstreamFailed = false;
+  let onClientData: ((piece: Buffer) => void) | undefined;
 
-  const headTimer = setTimeout(() => {
+  let headTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+    headTimer = undefined;
     if (phase !== 'head') return;
     phase = 'done';
     chunks.length = 0;
     client.destroy();
   }, headTimeoutMs);
 
+  let lingerTimer: ReturnType<typeof setTimeout> | undefined;
+
   const clearHeadTimer = () => {
-    clearTimeout(headTimer);
+    if (headTimer !== undefined) {
+      clearTimeout(headTimer);
+      headTimer = undefined;
+    }
+  };
+
+  const clearLingerTimer = () => {
+    if (lingerTimer !== undefined) {
+      clearTimeout(lingerTimer);
+      lingerTimer = undefined;
+    }
+  };
+
+  const clearTimers = () => {
+    clearHeadTimer();
+    clearLingerTimer();
+  };
+
+  const onLingerData = (chunk: Buffer) => {
+    lingerBytes += chunk.length;
+    if (lingerBytes > MAX_LINGER_BYTES && !client.destroyed) {
+      clearTimers();
+      client.destroy();
+    }
+  };
+
+  const endClient = (payload?: Buffer) => {
+    clearHeadTimer();
+    chunks.length = 0;
+    if (client.destroyed) {
+      clearLingerTimer();
+      return;
+    }
+    if (!lingering) {
+      lingering = true;
+      client.off('data', onHeadData);
+      if (onClientData) {
+        client.off('data', onClientData);
+        onClientData = undefined;
+      }
+      lingerTimer = setTimeout(() => {
+        lingerTimer = undefined;
+        if (!client.destroyed) {
+          client.destroy();
+        }
+      }, lingerMs);
+      if (!clientEnded) {
+        client.on('data', onLingerData);
+        client.resume();
+      }
+    }
+    if (!client.writableEnded) {
+      if (payload !== undefined) {
+        client.end(payload);
+      } else {
+        client.end();
+      }
+    }
   };
 
   client.on('error', () => {
     clientFailed = true;
-    clearHeadTimer();
+    clearTimers();
     if (upstream && !upstream.destroyed) {
       upstream.destroy();
     }
@@ -225,7 +287,7 @@ function handleConnection(
     clientEnded = true;
     if (phase === 'head') {
       phase = 'done';
-      clearHeadTimer();
+      clearTimers();
       chunks.length = 0;
       client.destroy();
       return;
@@ -236,7 +298,7 @@ function handleConnection(
   });
 
   client.on('close', (hadError) => {
-    clearHeadTimer();
+    clearTimers();
     chunks.length = 0;
     if (!upstream || upstream.destroyed) return;
     if (phase !== 'proxying' || hadError || clientFailed || !clientEnded) {
@@ -272,7 +334,7 @@ function handleConnection(
       totalBytes += chunk.length;
       if (totalBytes >= maxHeadBytes) {
         phase = 'done';
-        clearHeadTimer();
+        clearTimers();
         chunks.length = 0;
         client.destroy();
         return;
@@ -297,8 +359,7 @@ function handleConnection(
     const parsed = parseHead(headBytes);
     if (!parsed.ok) {
       phase = 'done';
-      chunks.length = 0;
-      replyAndClose(client, REPLY_400);
+      endClient(REPLY_400);
       return;
     }
 
@@ -312,8 +373,7 @@ function handleConnection(
     );
     if (resolution.kind === 'reply') {
       phase = 'done';
-      chunks.length = 0;
-      replyAndClose(client, resolution.payload);
+      endClient(resolution.payload);
       return;
     }
 
@@ -329,14 +389,14 @@ function handleConnection(
       upstreamFailed = true;
       if (phase === 'connecting') {
         phase = 'done';
-        chunks.length = 0;
         target.destroy();
-        replyAndClose(client, REPLY_503);
+        endClient(REPLY_503);
         return;
       }
       if (!target.destroyed) {
         target.destroy();
       }
+      clearTimers();
       if (!client.destroyed) {
         client.destroy();
       }
@@ -373,9 +433,10 @@ function handleConnection(
 
       target.on('end', () => {
         upstreamEnded = true;
-        if (!client.destroyed && !client.writableEnded) {
-          client.end();
+        if (!target.destroyed && !target.writableEnded) {
+          target.end();
         }
+        endClient();
       });
 
       if (clientEnded) {
@@ -383,16 +444,18 @@ function handleConnection(
         return;
       }
 
-      client.on('data', (piece: Buffer) => {
-        if (!target.destroyed && !target.writableEnded) {
+      onClientData = (piece: Buffer) => {
+        if (!lingering && !target.destroyed && !target.writableEnded) {
           if (!target.write(piece)) {
             client.pause();
           }
         }
-      });
+      };
+
+      client.on('data', onClientData);
 
       target.on('drain', () => {
-        if (!client.destroyed) {
+        if (!lingering && !client.destroyed) {
           client.resume();
         }
       });
@@ -405,18 +468,14 @@ function handleConnection(
     target.on('close', (hadError) => {
       if (phase === 'connecting') {
         phase = 'done';
-        chunks.length = 0;
-        replyAndClose(client, REPLY_503);
+        endClient(REPLY_503);
         return;
       }
       if (phase !== 'proxying' || client.destroyed) {
         return;
       }
       if (hadError || upstreamFailed || !upstreamEnded) {
-        client.destroy();
-        return;
-      }
-      if (client.writableFinished) {
+        clearTimers();
         client.destroy();
       }
     });
@@ -432,9 +491,17 @@ export function createRouter(options: RouterOptions): net.Server {
   const frontDoorPort = options.frontDoor.port;
   const headTimeoutMs = options.headTimeoutMs ?? DEFAULT_HEAD_TIMEOUT_MS;
   const maxHeadBytes = options.maxHeadBytes ?? DEFAULT_MAX_HEAD_BYTES;
+  const lingerMs = options.lingerMs ?? DEFAULT_LINGER_MS;
+  if (!Number.isFinite(lingerMs) || lingerMs <= 0) {
+    throw new Error('Invalid router linger timeout.');
+  }
+  const maxConnections = options.maxConnections ?? DEFAULT_MAX_CONNECTIONS;
+  if (!Number.isInteger(maxConnections) || maxConnections <= 0) {
+    throw new Error('Invalid router connection limit.');
+  }
   const upstreamHost = options.upstreamHost ?? DEFAULT_UPSTREAM_HOST;
 
-  return net.createServer({ allowHalfOpen: true }, (client) => {
+  const server = net.createServer({ allowHalfOpen: true }, (client) => {
     handleConnection(
       client,
       domainSuffix,
@@ -443,7 +510,10 @@ export function createRouter(options: RouterOptions): net.Server {
       options.lookup,
       headTimeoutMs,
       maxHeadBytes,
+      lingerMs,
       upstreamHost,
     );
   });
+  server.maxConnections = maxConnections;
+  return server;
 }

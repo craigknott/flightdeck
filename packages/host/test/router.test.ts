@@ -62,6 +62,8 @@ async function startTestRouter(options: {
   readonly lookup: Lookup;
   readonly headTimeoutMs?: number;
   readonly maxHeadBytes?: number;
+  readonly lingerMs?: number;
+  readonly maxConnections?: number;
 }): Promise<{ readonly server: net.Server; readonly port: number }> {
   const server = createRouter({
     domain: options.domain ?? 'example.com',
@@ -69,6 +71,8 @@ async function startTestRouter(options: {
     lookup: options.lookup,
     headTimeoutMs: options.headTimeoutMs,
     maxHeadBytes: options.maxHeadBytes,
+    lingerMs: options.lingerMs,
+    maxConnections: options.maxConnections,
   });
   activeRouters.push(server);
   const port = await listenServer(server);
@@ -89,6 +93,29 @@ function waitForCondition(check: () => Promise<boolean> | boolean, timeoutMs = 2
           return;
         }
         setTimeout(() => void step(), 5);
+      } catch (cause) {
+        reject(cause instanceof Error ? cause : new Error('Condition failed', { cause }));
+      }
+    };
+    void step();
+  });
+}
+
+function waitForImmediateCondition(check: () => Promise<boolean> | boolean, maxTurns = 400): Promise<void> {
+  let turns = 0;
+  return new Promise((resolve, reject) => {
+    const step = async () => {
+      try {
+        if (await check()) {
+          resolve();
+          return;
+        }
+        turns += 1;
+        if (turns >= maxTurns) {
+          reject(new Error('Timed out waiting for immediate condition'));
+          return;
+        }
+        setImmediate(() => void step());
       } catch (cause) {
         reject(cause instanceof Error ? cause : new Error('Condition failed', { cause }));
       }
@@ -1554,6 +1581,634 @@ describe('host TCP router', () => {
         srv.closeAllConnections();
         await new Promise<void>((resolve) => srv.close(() => resolve()));
       }
+    }
+  });
+
+  it('destroys clients that never close after 400, 404, 503, or upstream end once lingerMs passes', async () => {
+    const tempServer = net.createServer();
+    const closedPort = await listenServer(tempServer);
+    await closeNetServer(tempServer);
+
+    const home = await startStandIn((socket) => {
+      let raw = '';
+      socket.on('data', (chunk) => {
+        raw += chunk.toString('latin1');
+        if (raw.includes('\r\n\r\n')) {
+          socket.end('HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok');
+        }
+      });
+    });
+
+    const expected400 = Buffer.from(
+      'HTTP/1.0 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request',
+      'utf8',
+    );
+    const expected404 = Buffer.from(
+      'HTTP/1.0 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found',
+      'utf8',
+    );
+    const expected503 = Buffer.from(
+      'HTTP/1.0 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 19\r\nConnection: close\r\n\r\nservice unavailable',
+      'utf8',
+    );
+    const expected200 = Buffer.from(
+      'HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok',
+      'utf8',
+    );
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { server: routerServer, port } = await startTestRouter({
+        lookup: (name) => {
+          if (name === 'homea') return { state: 'running', ports: { wall: home.port, dashboard: home.port } };
+          if (name === 'starting1') return { state: 'starting' };
+          if (name === 'refused1') {
+            return { state: 'running', ports: { wall: closedPort, dashboard: closedPort } };
+          }
+          return { state: 'unknown' };
+        },
+      });
+
+      const cases: ReadonlyArray<{ readonly request: string; readonly expected: Buffer }> = [
+        { request: 'x\r\n\r\n', expected: expected400 },
+        { request: 'GET /healthz HTTP/1.0\r\nHost: missing1.example.com\r\n\r\n', expected: expected404 },
+        { request: 'GET /healthz HTTP/1.0\r\nHost: starting1.example.com\r\n\r\n', expected: expected503 },
+        { request: 'GET /healthz HTTP/1.0\r\nHost: refused1.example.com\r\n\r\n', expected: expected503 },
+        { request: 'GET /healthz HTTP/1.0\r\nHost: homea.example.com\r\n\r\n', expected: expected200 },
+      ];
+
+      for (const testCase of cases) {
+        const accepted = new Promise<net.Socket>((resolve) => {
+          routerServer.once('connection', resolve);
+        });
+        const client = trackClient(net.connect({ port, host: '127.0.0.1', allowHalfOpen: true }));
+        client.setNoDelay(true);
+        client.on('error', () => {});
+        const chunks: Buffer[] = [];
+        const endedPromise = new Promise<Buffer>((resolve) => {
+          client.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+          client.once('end', () => resolve(Buffer.concat(chunks)));
+        });
+
+        client.on('connect', () => {
+          client.write(testCase.request);
+        });
+
+        const routerSide = await accepted;
+        let routerClosed = false;
+        const routerClosedPromise = new Promise<void>((resolve) => {
+          routerSide.once('close', () => {
+            routerClosed = true;
+            resolve();
+          });
+        });
+        const reply = await endedPromise;
+        expect(reply.equals(testCase.expected)).toBe(true);
+        expect(await getServerConnectionCount(routerServer)).toBe(1);
+
+        vi.advanceTimersByTime(1999);
+        expect(routerSide.destroyed).toBe(false);
+        expect(routerClosed).toBe(false);
+        expect(await getServerConnectionCount(routerServer)).toBe(1);
+
+        vi.advanceTimersByTime(1);
+        expect(routerSide.destroyed).toBe(true);
+        await routerClosedPromise;
+        expect(await getServerConnectionCount(routerServer)).toBe(0);
+        expect(vi.getTimerCount()).toBe(0);
+        client.destroy();
+      }
+
+      const customRouter = await startTestRouter({
+        lingerMs: 350,
+        lookup: () => ({ state: 'unknown' }),
+      });
+      const acceptedCustom = new Promise<net.Socket>((resolve) => {
+        customRouter.server.once('connection', resolve);
+      });
+      const customClient = trackClient(
+        net.connect({ port: customRouter.port, host: '127.0.0.1', allowHalfOpen: true }),
+      );
+      customClient.setNoDelay(true);
+      customClient.on('error', () => {});
+      const customEnded = new Promise<void>((resolve) => {
+        customClient.resume();
+        customClient.once('end', () => resolve());
+      });
+      customClient.on('connect', () => {
+        customClient.write('x\r\n\r\n');
+      });
+      const customRouterSide = await acceptedCustom;
+      const customRouterClosed = new Promise<void>((resolve) => {
+        customRouterSide.once('close', () => resolve());
+      });
+      await customEnded;
+
+      vi.advanceTimersByTime(349);
+      expect(customRouterSide.destroyed).toBe(false);
+      expect(await getServerConnectionCount(customRouter.server)).toBe(1);
+      vi.advanceTimersByTime(1);
+      expect(customRouterSide.destroyed).toBe(true);
+      await customRouterClosed;
+      expect(await getServerConnectionCount(customRouter.server)).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      customClient.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not buffer megabytes sent after 400 and destroys the socket within lingerMs', async () => {
+    const { server: routerServer, port } = await startTestRouter({
+      lingerMs: 120,
+      lookup: () => ({ state: 'unknown' }),
+    });
+
+    const accepted = new Promise<net.Socket>((resolve) => {
+      routerServer.once('connection', resolve);
+    });
+
+    const client = trackClient(net.connect({ port, host: '127.0.0.1', allowHalfOpen: true }));
+    client.setNoDelay(true);
+    client.on('error', () => {});
+    const replyChunks: Buffer[] = [];
+    const replyEnded = new Promise<Buffer>((resolve) => {
+      client.on('data', (chunk) => replyChunks.push(Buffer.from(chunk)));
+      client.once('end', () => resolve(Buffer.concat(replyChunks)));
+    });
+
+    client.on('connect', () => {
+      client.write('x\r\n\r\n');
+    });
+
+    const routerSide = await accepted;
+    let routerClosed = false;
+    const routerClosedPromise = new Promise<void>((resolve) => {
+      routerSide.once('close', () => {
+        routerClosed = true;
+        resolve();
+      });
+    });
+    let peakRouterReadable = 0;
+    routerSide.on('data', () => {
+      if (routerSide.readableLength > peakRouterReadable) {
+        peakRouterReadable = routerSide.readableLength;
+      }
+    });
+
+    const reply = await replyEnded;
+    expect(reply.toString('latin1').startsWith('HTTP/1.0 400 Bad Request\r\n')).toBe(true);
+
+    const block = Buffer.alloc(64 * 1024, 0x61);
+    const totalBlocks = 128;
+    let sentBlocks = 0;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+      const pump = () => {
+        while (sentBlocks < totalBlocks && !client.destroyed && !settled) {
+          sentBlocks += 1;
+          if (routerSide.readableLength > peakRouterReadable) {
+            peakRouterReadable = routerSide.readableLength;
+          }
+          if (!client.write(block)) {
+            client.once('drain', pump);
+            return;
+          }
+        }
+        done();
+      };
+      void routerClosedPromise.then(done);
+      client.once('close', done);
+      pump();
+    });
+
+    await waitForCondition(() => routerSide.destroyed, 200);
+    await routerClosedPromise;
+    expect(routerClosed).toBe(true);
+    expect(peakRouterReadable).toBe(0);
+    expect(routerSide.bytesRead).toBeLessThan(512 * 1024);
+    await waitForCondition(async () => (await getServerConnectionCount(routerServer)) === 0);
+    client.destroy();
+  });
+
+  it('delivers a long answer in full when the client ends its side first', async () => {
+    const responseBody = randomBytes(2 * 1024 * 1024);
+    const responseHead = Buffer.from(
+      `HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${responseBody.length}\r\nConnection: close\r\n\r\n`,
+      'latin1',
+    );
+    const fullResponse = Buffer.concat([responseHead, responseBody]);
+    const expectedHash = createHash('sha256').update(fullResponse).digest('hex');
+
+    let upstreamSawClientEnd = false;
+    let releaseResponse!: () => void;
+    const responseGate = new Promise<void>((resolve) => {
+      releaseResponse = resolve;
+    });
+    let markClientEndedAtHome!: () => void;
+    const clientEndedAtHome = new Promise<void>((resolve) => {
+      markClientEndedAtHome = resolve;
+    });
+
+    const halfOpenSockets = new Set<net.Socket>();
+    const halfOpenServer = net.createServer({ allowHalfOpen: true }, (socket) => {
+      socket.setNoDelay(true);
+      halfOpenSockets.add(socket);
+      socket.on('error', () => {});
+      socket.on('close', () => halfOpenSockets.delete(socket));
+      socket.resume();
+      socket.once('end', () => {
+        upstreamSawClientEnd = true;
+        markClientEndedAtHome();
+        void responseGate.then(() => {
+          const stepSize = 64 * 1024;
+          let offset = 0;
+          const sendMore = () => {
+            while (offset < fullResponse.length && !socket.destroyed) {
+              const next = Math.min(offset + stepSize, fullResponse.length);
+              const ok = socket.write(fullResponse.subarray(offset, next));
+              offset = next;
+              if (!ok && offset < fullResponse.length) {
+                socket.once('drain', sendMore);
+                return;
+              }
+            }
+            if (!socket.destroyed) {
+              socket.end();
+            }
+          };
+          sendMore();
+        });
+      });
+    });
+    const halfOpenPort = await listenServer(halfOpenServer);
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { server: routerServer, port } = await startTestRouter({
+        lingerMs: 100,
+        lookup: (name) =>
+          name === 'homea'
+            ? { state: 'running', ports: { wall: halfOpenPort, dashboard: halfOpenPort } }
+            : { state: 'unknown' },
+      });
+
+      const receivedHash = createHash('sha256');
+      let receivedBytes = 0;
+      const client = trackClient(net.connect({ port, host: '127.0.0.1', allowHalfOpen: true }));
+      client.setNoDelay(true);
+      const clientDone = new Promise<void>((resolve, reject) => {
+        client.on('error', reject);
+        client.on('data', (chunk) => {
+          receivedHash.update(chunk);
+          receivedBytes += chunk.length;
+        });
+        client.once('end', () => resolve());
+      });
+
+      client.on('connect', () => {
+        client.end('GET /film HTTP/1.0\r\nHost: homea.example.com\r\n\r\n');
+      });
+
+      await clientEndedAtHome;
+      expect(upstreamSawClientEnd).toBe(true);
+      vi.advanceTimersByTime(5_000);
+      expect(client.destroyed).toBe(false);
+
+      releaseResponse();
+      await clientDone;
+      expect(receivedBytes).toBe(fullResponse.length);
+      expect(receivedHash.digest('hex')).toBe(expectedHash);
+
+      await waitForImmediateCondition(async () => (await getServerConnectionCount(routerServer)) === 0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      await closeNetServer(halfOpenServer, halfOpenSockets);
+    }
+  });
+
+  it('caps concurrent connections with maxConnections without dialing upstream and serves again after close', async () => {
+    const heldAtHome: net.Socket[] = [];
+    const home = await startStandIn((socket) => {
+      heldAtHome.push(socket);
+      let raw = '';
+      socket.on('data', (chunk) => {
+        raw += chunk.toString('latin1');
+        if (raw.includes('\r\n\r\n')) {
+          socket.write('HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok');
+        }
+      });
+    });
+
+    const defaultRouter = createRouter({
+      domain: 'example.com',
+      frontDoor: { name: 'app.example.com', port: 1 },
+      lookup: () => ({ state: 'unknown' }),
+    });
+    expect(defaultRouter.maxConnections).toBe(4096);
+
+    for (const invalidLinger of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() =>
+        createRouter({
+          domain: 'example.com',
+          frontDoor: { name: 'app.example.com', port: 1 },
+          lookup: () => ({ state: 'unknown' }),
+          lingerMs: invalidLinger,
+        }),
+      ).toThrow('Invalid router linger timeout.');
+    }
+
+    for (const invalidCap of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() =>
+        createRouter({
+          domain: 'example.com',
+          frontDoor: { name: 'app.example.com', port: 1 },
+          lookup: () => ({ state: 'unknown' }),
+          maxConnections: invalidCap,
+        }),
+      ).toThrow('Invalid router connection limit.');
+    }
+
+    const limit = 3;
+    let lookupCalls = 0;
+    const { server: routerServer, port } = await startTestRouter({
+      maxConnections: limit,
+      lookup: (name) => {
+        lookupCalls += 1;
+        return name === 'homea'
+          ? { state: 'running', ports: { wall: home.port, dashboard: home.port } }
+          : { state: 'unknown' };
+      },
+    });
+    expect(routerServer.maxConnections).toBe(limit);
+
+    const activeHolders: net.Socket[] = [];
+    for (let i = 0; i < limit; i += 1) {
+      const sock = await new Promise<net.Socket>((resolve, reject) => {
+        const client = trackClient(net.connect(port, '127.0.0.1'));
+        client.setNoDelay(true);
+        let text = '';
+        client.on('error', reject);
+        client.on('connect', () => {
+          client.write('GET /wall HTTP/1.0\r\nHost: homea.example.com\r\n\r\n');
+        });
+        client.on('data', (chunk) => {
+          text += chunk.toString('latin1');
+          if (text.endsWith('ok')) {
+            client.off('error', reject);
+            client.on('error', () => {});
+            resolve(client);
+          }
+        });
+      });
+      activeHolders.push(sock);
+    }
+
+    expect(home.connections).toBe(limit);
+    expect(lookupCalls).toBe(limit);
+    expect(await getServerConnectionCount(routerServer)).toBe(limit);
+
+    const excessBytes = await new Promise<Buffer>((resolve, reject) => {
+      const excess = trackClient(net.connect(port, '127.0.0.1'));
+      excess.setNoDelay(true);
+      const chunks: Buffer[] = [];
+      const timer = setTimeout(() => {
+        excess.destroy();
+        reject(new Error('Excess connection remained open past maxConnections cap'));
+      }, 300);
+      excess.on('error', () => {});
+      excess.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+      excess.on('connect', () => {
+        excess.write('GET /wall HTTP/1.0\r\nHost: homea.example.com\r\n\r\n');
+      });
+      excess.on('close', () => {
+        clearTimeout(timer);
+        resolve(Buffer.concat(chunks));
+      });
+    });
+
+    expect(excessBytes.length).toBe(0);
+    expect(home.connections).toBe(limit);
+    expect(lookupCalls).toBe(limit);
+
+    const releasedClient = activeHolders.shift()!;
+    const releasedHome = heldAtHome.shift()!;
+    releasedHome.destroy();
+    releasedClient.destroy();
+    await waitForCondition(async () => (await getServerConnectionCount(routerServer)) === limit - 1);
+
+    const nextReply = await new Promise<string>((resolve, reject) => {
+      const client = trackClient(net.connect(port, '127.0.0.1'));
+      client.setNoDelay(true);
+      let text = '';
+      client.on('error', reject);
+      client.on('connect', () => {
+        client.write('GET /healthz HTTP/1.0\r\nHost: homea.example.com\r\n\r\n');
+      });
+      client.on('data', (chunk) => {
+        text += chunk.toString('latin1');
+        if (text.endsWith('ok')) {
+          client.destroy();
+          resolve(text);
+        }
+      });
+    });
+
+    expect(nextReply).toContain('HTTP/1.0 200 OK');
+    expect(home.connections).toBe(limit + 1);
+    expect(lookupCalls).toBe(limit + 1);
+  });
+
+  it('enables 60-second TCP keep-alive on accepted client sockets and leaves zero timers after varied traffic', async () => {
+    const keepAliveSpy = vi.spyOn(net.Socket.prototype, 'setKeepAlive');
+    try {
+      const tempServer = net.createServer();
+      const closedPort = await listenServer(tempServer);
+      await closeNetServer(tempServer);
+
+      let latestHomeSocket: net.Socket | undefined;
+      const home = await startStandIn((socket) => {
+        latestHomeSocket = socket;
+        socket.on('data', (chunk) => {
+          const text = chunk.toString('latin1');
+          if (text.includes('GET /hold ')) {
+            socket.write('HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nhold');
+            return;
+          }
+          if (text.includes('\r\n\r\n')) {
+            socket.end('HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok');
+          }
+        });
+      });
+
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const { server: routerServer, port } = await startTestRouter({
+          lingerMs: 250,
+          headTimeoutMs: 400,
+          maxHeadBytes: 256,
+          lookup: (name) => {
+            if (name === 'homea') {
+              return { state: 'running', ports: { wall: home.port, dashboard: home.port } };
+            }
+            if (name === 'starting1') return { state: 'starting' };
+            if (name === 'refused1') {
+              return { state: 'running', ports: { wall: closedPort, dashboard: closedPort } };
+            }
+            return { state: 'unknown' };
+          },
+        });
+
+        keepAliveSpy.mockClear();
+        const accepted = new Promise<net.Socket>((resolve) => {
+          routerServer.once('connection', resolve);
+        });
+        const firstReply = await sendRawRequest(
+          port,
+          'GET /healthz HTTP/1.0\r\nHost: homea.example.com\r\n\r\n',
+        );
+        const acceptedSocket = await accepted;
+        expect(firstReply.toString('latin1').endsWith('\r\n\r\nok')).toBe(true);
+        const acceptedKeepAliveCall = keepAliveSpy.mock.calls.find(
+          (_call, idx) => keepAliveSpy.mock.instances[idx] === acceptedSocket,
+        );
+        expect(acceptedKeepAliveCall).toEqual([true, 60_000]);
+
+        await new Promise<void>((resolve) => {
+          const overHead = trackClient(net.connect(port, '127.0.0.1'));
+          overHead.on('error', () => {});
+          overHead.once('close', () => resolve());
+          overHead.on('connect', () => {
+            overHead.write('x'.repeat(300));
+          });
+        });
+
+        await new Promise<void>((resolve) => {
+          const truncated = trackClient(net.connect(port, '127.0.0.1'));
+          truncated.on('error', () => {});
+          truncated.once('close', () => resolve());
+          truncated.on('connect', () => {
+            truncated.end('GET /truncated HTTP/1.0\r\n');
+          });
+        });
+
+        const floodAccepted = new Promise<net.Socket>((resolve) => {
+          routerServer.once('connection', resolve);
+        });
+        const flooder = trackClient(net.connect({ port, host: '127.0.0.1', allowHalfOpen: true }));
+        flooder.setNoDelay(true);
+        flooder.on('error', () => {});
+        flooder.resume();
+        const floodReplyEnded = new Promise<void>((resolve) => flooder.once('end', () => resolve()));
+        flooder.on('connect', () => {
+          flooder.write('x\r\n\r\n');
+        });
+        const floodRouterSide = await floodAccepted;
+        const floodRouterClosed = new Promise<void>((resolve) => {
+          floodRouterSide.once('close', () => resolve());
+        });
+        await floodReplyEnded;
+        flooder.write(Buffer.alloc(32 * 1024, 0x7a));
+        await floodRouterClosed;
+        flooder.destroy();
+
+        const abortedStream = await new Promise<net.Socket>((resolve, reject) => {
+          const client = trackClient(net.connect(port, '127.0.0.1'));
+          client.setNoDelay(true);
+          let text = '';
+          client.on('error', reject);
+          client.on('connect', () => {
+            client.write('GET /hold HTTP/1.0\r\nHost: homea.example.com\r\n\r\n');
+          });
+          client.on('data', (chunk) => {
+            text += chunk.toString('latin1');
+            if (text.endsWith('hold')) {
+              client.off('error', reject);
+              client.on('error', () => {});
+              resolve(client);
+            }
+          });
+        });
+        const abortedClosed = new Promise<void>((resolve) => abortedStream.once('close', () => resolve()));
+        latestHomeSocket?.destroy();
+        await abortedClosed;
+
+        const routerAcceptedSockets: net.Socket[] = [];
+        const onRouterConn = (sock: net.Socket) => {
+          routerAcceptedSockets.push(sock);
+        };
+        routerServer.on('connection', onRouterConn);
+
+        const openLingering = (req: string) =>
+          new Promise<net.Socket>((resolve) => {
+            const client = trackClient(net.connect({ port, host: '127.0.0.1', allowHalfOpen: true }));
+            client.setNoDelay(true);
+            client.on('error', () => {});
+            client.resume();
+            client.once('end', () => resolve(client));
+            client.on('connect', () => {
+              client.write(req);
+            });
+          });
+
+        const lingerers = await Promise.all([
+          openLingering('x\r\n\r\n'),
+          openLingering('GET / HTTP/1.0\r\nHost: unknown.example.com\r\n\r\n'),
+          openLingering('GET / HTTP/1.0\r\nHost: starting1.example.com\r\n\r\n'),
+          openLingering('GET / HTTP/1.0\r\nHost: refused1.example.com\r\n\r\n'),
+          openLingering('GET /healthz HTTP/1.0\r\nHost: homea.example.com\r\n\r\n'),
+        ]);
+        expect(await getServerConnectionCount(routerServer)).toBe(5);
+
+        const stalledAccepted = new Promise<net.Socket>((resolve) => {
+          routerServer.once('connection', resolve);
+        });
+        const stalled = trackClient(net.connect(port, '127.0.0.1'));
+        stalled.on('error', () => {});
+        stalled.on('connect', () => {
+          stalled.write('GET /incomplete HTTP/1.0\r\n');
+        });
+        const stalledRouterSide = await stalledAccepted;
+        await new Promise<void>((resolve) => stalledRouterSide.once('data', () => resolve()));
+        routerServer.off('connection', onRouterConn);
+
+        const routerSidesClosed = Promise.all(
+          routerAcceptedSockets.map((sock) =>
+            sock.destroyed
+              ? Promise.resolve()
+              : new Promise<void>((resolve) => sock.once('close', () => resolve())),
+          ),
+        );
+
+        vi.advanceTimersByTime(250);
+        expect(await getServerConnectionCount(routerServer)).toBe(1);
+
+        vi.advanceTimersByTime(150);
+        await routerSidesClosed;
+
+        await waitForImmediateCondition(
+          async () =>
+            home.sockets.size === 0 &&
+            (await getServerConnectionCount(routerServer)) === 0 &&
+            (await getServerConnectionCount(home.server)) === 0,
+        );
+        expect(vi.getTimerCount()).toBe(0);
+        for (const sock of lingerers) {
+          sock.destroy();
+        }
+        stalled.destroy();
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      keepAliveSpy.mockRestore();
     }
   });
 });
