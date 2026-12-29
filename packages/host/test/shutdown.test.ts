@@ -4789,6 +4789,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       readonly filledBytes: number;
       readonly drainAll: () => string;
       readonly closeRead: () => void;
+      readonly closeWrite: () => void;
     } => {
       const fifoPath = join(root, `${name}.fifo`);
       execFileSync('mkfifo', [fifoPath]);
@@ -4796,7 +4797,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       const writeFd = openSync(fifoPath, constants.O_WRONLY | constants.O_NONBLOCK);
       let readClosed = false;
       let writeClosed = false;
-      onTestFinished(() => {
+      const closeWrite = () => {
         if (!writeClosed) {
           writeClosed = true;
           try {
@@ -4805,6 +4806,8 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
             void 0;
           }
         }
+      };
+      const closeRead = () => {
         if (!readClosed) {
           readClosed = true;
           try {
@@ -4813,6 +4816,10 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
             void 0;
           }
         }
+      };
+      onTestFinished(() => {
+        closeWrite();
+        closeRead();
       });
 
       let filledBytes = 0;
@@ -4861,12 +4868,8 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
           const all = Buffer.concat(drainChunks);
           return all.subarray(filledBytes).toString('utf8');
         },
-        closeRead: () => {
-          if (!readClosed) {
-            readClosed = true;
-            closeSync(readFd);
-          }
-        },
+        closeRead,
+        closeWrite,
       };
     };
 
@@ -4910,7 +4913,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
           stdio: ['ignore', pipe.writeFd, 'pipe'],
         },
       );
-      closeSync(pipe.writeFd);
+      pipe.closeWrite();
       onTestFinished(async () => {
         if (child.exitCode === null && child.signalCode === null) {
           child.kill('SIGKILL');
@@ -5048,7 +5051,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
           stdio: ['ignore', 'pipe', pipe.writeFd],
         },
       );
-      closeSync(pipe.writeFd);
+      pipe.closeWrite();
       onTestFinished(async () => {
         if (child.exitCode === null && child.signalCode === null) {
           child.kill('SIGKILL');

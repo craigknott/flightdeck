@@ -79,6 +79,7 @@ interface FullFifoPipe {
   readonly fillerBytes: number;
   readonly drainPostFiller: () => string;
   readonly closeRead: () => void;
+  readonly closeWrite: () => void;
 }
 
 function openFullFifoPipe(root: string, tag: string): FullFifoPipe {
@@ -100,9 +101,10 @@ function openFullFifoPipe(root: string, tag: string): FullFifoPipe {
     }
   }
   const collected: Buffer[] = [];
-  let closed = false;
+  let readClosed = false;
+  let writeClosed = false;
   const pullAvailable = () => {
-    if (closed) return;
+    if (readClosed) return;
     const buf = Buffer.alloc(16384);
     while (true) {
       try {
@@ -116,9 +118,18 @@ function openFullFifoPipe(root: string, tag: string): FullFifoPipe {
       }
     }
   };
+  const closeWrite = () => {
+    if (writeClosed) return;
+    writeClosed = true;
+    try {
+      closeSync(writeFd);
+    } catch {
+      void 0;
+    }
+  };
   const closeRead = () => {
-    if (closed) return;
-    closed = true;
+    if (readClosed) return;
+    readClosed = true;
     try {
       closeSync(readFd);
     } catch {
@@ -134,6 +145,7 @@ function openFullFifoPipe(root: string, tag: string): FullFifoPipe {
       return Buffer.concat(collected).subarray(fillerBytes).toString('utf8');
     },
     closeRead,
+    closeWrite,
   };
 }
 
@@ -763,6 +775,7 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
   if (row.fullPipe !== undefined) {
     fullPipe = openFullFifoPipe(root, row.id);
     onTestFinished(() => {
+      fullPipe?.closeWrite();
       fullPipe?.closeRead();
     });
   }
@@ -809,7 +822,7 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
     },
   );
   if (fullPipe !== undefined) {
-    closeSync(fullPipe.writeFd);
+    fullPipe.closeWrite();
   }
   if (child.pid !== undefined) {
     writeFileSync(join(root, 'host.pid'), String(child.pid));
