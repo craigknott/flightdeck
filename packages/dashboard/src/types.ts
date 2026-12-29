@@ -71,6 +71,18 @@ export interface WaitingWalls {
   readonly numbered: number;
 }
 
+export interface WallsOrder {
+  readonly start: number;
+  readonly n: number;
+}
+
+export interface WallsUpdate {
+  readonly walls: readonly WallInfo[];
+  readonly wallsOrder: WallsOrder;
+  readonly waiting: WaitingWalls;
+  readonly pairByNumber: boolean;
+}
+
 export interface WallInfo {
   readonly id: string;
   readonly name: string | null;
@@ -105,8 +117,17 @@ export interface WallInfo {
 }
 
 export type PairWallResponse =
-  | { readonly ok: true; readonly state: 'sent'; readonly id: string; readonly walls: readonly WallInfo[] }
-  | { readonly ok: false; readonly state: 'confirm'; readonly id: string; readonly name: string };
+  | ({
+      readonly ok: true;
+      readonly state: 'sent';
+      readonly id: string;
+    } & WallsUpdate)
+  | ({
+      readonly ok: false;
+      readonly state: 'confirm';
+      readonly id: string;
+      readonly name: string;
+    } & WallsUpdate);
 
 export interface LogEntry {
   readonly at: number;
@@ -254,13 +275,10 @@ export interface PanelSize {
   readonly height: number;
 }
 
-export interface StateResponse extends EngineState {
+export interface StateResponse extends EngineState, WallsUpdate {
   readonly revision: string;
   readonly panel: PanelSize;
   readonly firmware: FirmwareStatus;
-  readonly walls: readonly WallInfo[];
-  readonly pairByNumber: boolean;
-  readonly waiting: WaitingWalls;
 }
 
 export type Condition =
@@ -367,6 +385,7 @@ export interface LiveHandlers {
       readonly walls?: readonly WallInfo[];
       readonly pairByNumber?: boolean;
       readonly waiting?: WaitingWalls;
+      readonly wallsOrder?: WallsOrder;
       readonly panel?: PanelSize;
       readonly revision?: string;
       readonly epoch?: string;
@@ -375,9 +394,10 @@ export interface LiveHandlers {
   ) => void;
   readonly onWalls?: (
     walls: readonly WallInfo[],
-    extra?: {
-      readonly pairByNumber?: boolean;
-      readonly waiting?: WaitingWalls;
+    extra: {
+      readonly wallsOrder: WallsOrder;
+      readonly pairByNumber: boolean;
+      readonly waiting: WaitingWalls;
     },
   ) => void;
   readonly onDisplay?: (update: {

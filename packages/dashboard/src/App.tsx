@@ -10,8 +10,11 @@ import {
   listMedia,
   LiveSocket,
   patchSettings,
+  readFirmwareStatus,
+  readWallsUpdate,
   setUnauthorizedHandler,
   signOut,
+  unreadableAnswerMessage,
   uploadMedia,
 } from './api.ts';
 import { AuthGate } from './components/AuthGate.tsx';
@@ -24,20 +27,27 @@ import {
   applySettingsSyncState,
   type AuthCheckRunner,
   beginGuardedRead,
+  canAcceptPairConfirm,
   createAuthCheckRunner,
   createStaleGuard,
   createSyncRunner,
   dashboardNeedsSync,
   type DashboardSnapshotState,
   emptyDashboardState,
+  emptyWallsOrderState,
   finishGuardedRead,
   isActiveSession,
+  isCurrentPairFeedbackStart,
+  isFreshWallChangeList,
+  isGuardedReadOutdated,
   isGuardedReadSuperseded,
   recordGuardedWrite,
   resetDashboardState,
   shouldClearAuthSession,
-  type StaleGuardToken,
   type SyncRunner,
+  takeWallsList,
+  type WallsOrderState,
+  type WallsRequestMark,
 } from './revision.ts';
 import type {
   AuthStatus,
@@ -55,13 +65,20 @@ import type {
   SettingsSubTab,
   WaitingWalls,
   WallInfo,
+  WallsOrder,
+  WallsUpdate,
 } from './types.ts';
 import { AutomationsView } from './views/AutomationsView.tsx';
 import { LiveView } from './views/LiveView.tsx';
 import { PlaylistView } from './views/PlaylistView.tsx';
 import { PluginsView } from './views/PluginsView.tsx';
 import { SettingsView } from './views/SettingsView.tsx';
-import { WallsView } from './views/WallsView.tsx';
+import {
+  type PairConfirmPrompt,
+  type PairFormError,
+  type PairRequestHandle,
+  WallsView,
+} from './views/WallsView.tsx';
 
 const navItems: readonly { readonly id: NavTab; readonly label: string; readonly icon: IconName }[] = [
   { id: 'live', label: 'Live', icon: 'live' },
@@ -74,6 +91,7 @@ const navItems: readonly { readonly id: NavTab; readonly label: string; readonly
 
 const emptyConfigs: Readonly<Record<string, PluginConfigEntry>> = {};
 const maxReloadAttempts = 3;
+const invalidWallsMessage = 'The server sent a list of walls that this page cannot read. Reload the page.';
 
 class RetrySyncSignal extends Error {}
 
@@ -104,7 +122,12 @@ export function App() {
   const [firmware, setFirmware] = useState<FirmwareStatus>({ available: null, error: null });
   const [media, setMedia] = useState<readonly MediaInfo[]>([]);
   const [logs, setLogs] = useState<readonly LogEntry[]>([]);
-  const [banner, setBanner] = useState<{ readonly message: string; readonly conflict: boolean } | null>(null);
+  const [banner, setBanner] = useState<{
+    readonly message: string;
+    readonly conflict: boolean;
+    readonly fromPairing?: boolean;
+    readonly pairingStart?: number | null;
+  } | null>(null);
   const socketRef = useRef<LiveSocket | null>(null);
   const dashboardRef = useRef(dashboard);
   const authRef = useRef(false);
@@ -116,7 +139,22 @@ export function App() {
   const syncRunnerRef = useRef<SyncRunner | null>(null);
   const authCheckRunnerRef = useRef<AuthCheckRunner | null>(null);
   const fullLoadSeqRef = useRef(0);
-  const wallsGuardRef = useRef(createStaleGuard());
+  const errorSeqRef = useRef(0);
+  const wallsOrderRef = useRef<WallsOrderState>(emptyWallsOrderState());
+  const wallsRef = useRef<readonly WallInfo[]>([]);
+  const waitingWallsRef = useRef<WaitingWalls>({ total: 0, numbered: 0 });
+  const lastZeroNumberedOrderRef = useRef<WallsOrder | null>(null);
+  const lastWallLeftOrdersRef = useRef<Map<string, WallsOrder>>(new Map());
+  const [wallsStart, setWallsStart] = useState<number | null>(null);
+  const [wallsUnsure, setWallsUnsure] = useState(false);
+  const wallsUnsureRef = useRef(false);
+  const pairByNumberRef = useRef(false);
+  const [busyWallCounts, setBusyWallCounts] = useState<Readonly<Record<string, number>>>({});
+  const [pairBusyCount, setPairBusyCount] = useState(0);
+  const [pairFormError, setPairFormError] = useState<PairFormError | null>(null);
+  const [pairConfirm, setPairConfirm] = useState<PairConfirmPrompt | null>(null);
+  const unsureMarkRef = useRef(0);
+  const liveAskedRef = useRef<WallsRequestMark>({ mark: 0, order: null });
   const firmwareGuardRef = useRef(createStaleGuard());
   const mediaGuardRef = useRef(createStaleGuard());
   const isAuthenticated = auth?.authenticated === true && !signingOut && !signingOutRef.current;
@@ -156,6 +194,7 @@ export function App() {
   );
 
   const reportError = useCallback((message: string, status?: number) => {
+    errorSeqRef.current += 1;
     setBanner({ message, conflict: status === 409 });
   }, []);
 
@@ -167,24 +206,70 @@ export function App() {
     [sessionToken, reportError],
   );
 
-  const beginWallsRead = useCallback((): StaleGuardToken => {
-    const read = beginGuardedRead(wallsGuardRef.current);
-    wallsGuardRef.current = read.state;
-    return read.token;
-  }, []);
-
-  const handleWallsChanged = useCallback(
-    (nextWalls: readonly WallInfo[], token?: StaleGuardToken) => {
-      if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
-      if (token !== undefined) {
-        const applied = finishGuardedRead(wallsGuardRef.current, token);
-        wallsGuardRef.current = applied.state;
-        if (!applied.accepted) return;
+  const applyWallsList = useCallback(
+    (
+      raw: unknown,
+      source: 'refresh' | 'load' | 'change' | 'quiet' | 'live',
+      asked: WallsRequestMark,
+    ): boolean => {
+      const next = readWallsUpdate(raw);
+      if (!next || !isFreshWallChangeList(asked, next.wallsOrder)) {
+        if (source === 'refresh' || source === 'change') reportError(invalidWallsMessage);
+        return false;
       }
-      wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
-      setWalls(nextWalls);
+      if (asked.mark === unsureMarkRef.current) {
+        wallsUnsureRef.current = false;
+        setWallsUnsure(false);
+      }
+      if (takeWallsList(wallsOrderRef.current, next.wallsOrder)) {
+        const previousOrder = wallsOrderRef.current;
+        const previousWalls = wallsRef.current;
+        const wasPairByNumber = pairByNumberRef.current;
+        if (previousOrder !== null && previousOrder.start !== next.wallsOrder.start) {
+          lastWallLeftOrdersRef.current.clear();
+        } else {
+          const nextWallIds = new Set(next.walls.map((wall) => wall.id));
+          for (const previousWall of previousWalls) {
+            if (!nextWallIds.has(previousWall.id)) {
+              lastWallLeftOrdersRef.current.set(previousWall.id, next.wallsOrder);
+            }
+          }
+        }
+        if (!next.pairByNumber || next.waiting.numbered === 0) {
+          lastZeroNumberedOrderRef.current = next.wallsOrder;
+        }
+        wallsOrderRef.current = next.wallsOrder;
+        wallsRef.current = next.walls;
+        waitingWallsRef.current = next.waiting;
+        pairByNumberRef.current = next.pairByNumber;
+        setWallsStart(next.wallsOrder.start);
+        setWalls(next.walls);
+        setPairByNumber(next.pairByNumber);
+        setWaitingWalls(next.waiting);
+        if (!next.pairByNumber) {
+          setPairFormError(null);
+          setPairConfirm(null);
+        } else {
+          setPairFormError((prev) => (prev !== null && prev.start !== next.wallsOrder.start ? null : prev));
+          setPairConfirm((prev) =>
+            prev !== null &&
+            (prev.start !== next.wallsOrder.start ||
+              next.waiting.numbered === 0 ||
+              !next.walls.some((wall) => wall.id === prev.id))
+              ? null
+              : prev,
+          );
+        }
+        setBanner((prev) =>
+          prev?.fromPairing &&
+          ((wasPairByNumber && !next.pairByNumber) || prev.pairingStart !== next.wallsOrder.start)
+            ? null
+            : prev,
+        );
+      }
+      return true;
     },
-    [sessionToken],
+    [reportError],
   );
 
   const handleMediaChanged = useCallback(
@@ -208,7 +293,21 @@ export function App() {
     socketRef.current = null;
     syncRunnerRef.current?.cancel();
     fullLoadSeqRef.current += 1;
-    wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
+    unsureMarkRef.current += 1;
+    wallsOrderRef.current = emptyWallsOrderState();
+    wallsRef.current = [];
+    waitingWallsRef.current = { total: 0, numbered: 0 };
+    lastZeroNumberedOrderRef.current = null;
+    lastWallLeftOrdersRef.current.clear();
+    liveAskedRef.current = { mark: unsureMarkRef.current, order: null };
+    wallsUnsureRef.current = false;
+    pairByNumberRef.current = false;
+    setWallsStart(null);
+    setWallsUnsure(false);
+    setBusyWallCounts({});
+    setPairBusyCount(0);
+    setPairFormError(null);
+    setPairConfirm(null);
     firmwareGuardRef.current = recordGuardedWrite(firmwareGuardRef.current);
     mediaGuardRef.current = recordGuardedWrite(mediaGuardRef.current);
     setEngineState(null);
@@ -218,6 +317,7 @@ export function App() {
     setPairByNumber(false);
     setWaitingWalls({ total: 0, numbered: 0 });
     setFirmware({ available: null, error: null });
+    errorSeqRef.current += 1;
     setBanner(null);
     mutateDashboard(resetDashboardState);
   }, [mutateDashboard]);
@@ -271,47 +371,73 @@ export function App() {
   }
 
   const loadAll = useCallback(
-    async (assignedLoadSeq?: number) => {
+    async (assignedLoadSeq?: number, assignedErrorSeq?: number) => {
       const startedEpochSeq = dashboardRef.current.snapshot.epochSeq;
       const startedStatusSeq = dashboardRef.current.statusSeq;
       const startedAuthSession = authSessionRef.current;
+      const startedErrorSeq = assignedErrorSeq ?? errorSeqRef.current;
+      const askedWalls: WallsRequestMark = {
+        mark: unsureMarkRef.current,
+        order: wallsOrderRef.current,
+      };
       const myLoadSeq = assignedLoadSeq ?? fullLoadSeqRef.current + 1;
       if (assignedLoadSeq === undefined) {
         fullLoadSeqRef.current = myLoadSeq;
       }
-      const isCurrentLoad = () =>
-        authRef.current &&
-        startedAuthSession === authSessionRef.current &&
-        myLoadSeq === fullLoadSeqRef.current;
-      const wallsRead = beginGuardedRead(wallsGuardRef.current);
-      wallsGuardRef.current = wallsRead.state;
+      const isSameSession = () => authRef.current && startedAuthSession === authSessionRef.current;
+      const isCurrentLoad = () => isSameSession() && myLoadSeq === fullLoadSeqRef.current;
       const firmwareRead = beginGuardedRead(firmwareGuardRef.current);
       firmwareGuardRef.current = firmwareRead.state;
       const mediaRead = beginGuardedRead(mediaGuardRef.current);
       mediaGuardRef.current = mediaRead.state;
+      let stateWallsOk = false;
+      let wallsListOk = false;
+      const stateTask = getState().then((res) => {
+        if (isSameSession()) {
+          stateWallsOk = applyWallsList(res, 'load', askedWalls);
+        }
+        return res;
+      });
+      const wallsTask = getWalls().then((res) => {
+        if (isSameSession()) {
+          wallsListOk = applyWallsList(res, 'load', askedWalls);
+          if (wallsListOk) {
+            const nextFirmware =
+              typeof res === 'object' && res !== null
+                ? readFirmwareStatus((res as { readonly firmware?: unknown }).firmware)
+                : undefined;
+            if (nextFirmware) {
+              const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
+              firmwareGuardRef.current = firmwareApplied.state;
+              if (firmwareApplied.accepted) {
+                setFirmware(nextFirmware);
+              }
+            }
+          }
+        }
+        return res;
+      });
+      const logsTask = getLogs(200);
+      const settingsTask = getSettings();
+      const pluginsTask = getPlugins();
+      const mediaTask = listMedia();
+      await Promise.allSettled([stateTask, logsTask, settingsTask, pluginsTask, wallsTask, mediaTask]);
       let responses: Awaited<
         ReturnType<
           typeof Promise.all<
             [
-              ReturnType<typeof getState>,
-              ReturnType<typeof getLogs>,
-              ReturnType<typeof getSettings>,
-              ReturnType<typeof getPlugins>,
-              ReturnType<typeof getWalls>,
-              ReturnType<typeof listMedia>,
+              typeof stateTask,
+              typeof logsTask,
+              typeof settingsTask,
+              typeof pluginsTask,
+              typeof wallsTask,
+              typeof mediaTask,
             ]
           >
         >
       >;
       try {
-        responses = await Promise.all([
-          getState(),
-          getLogs(200),
-          getSettings(),
-          getPlugins(),
-          getWalls(),
-          listMedia(),
-        ]);
+        responses = await Promise.all([stateTask, logsTask, settingsTask, pluginsTask, wallsTask, mediaTask]);
       } catch (cause) {
         if (!isCurrentLoad()) {
           return { accepted: false, mismatchedPlugins: false, cancelled: true };
@@ -344,24 +470,33 @@ export function App() {
         prev !== null && dashboardRef.current.statusSeq > startedStatusSeq ? prev : stateRes,
       );
       setLogs(logsRes.logs);
-      const wallsApplied = finishGuardedRead(wallsGuardRef.current, wallsRead.token);
-      wallsGuardRef.current = wallsApplied.state;
-      if (wallsApplied.accepted) {
-        setWalls(wallsRes.walls);
-        setPairByNumber(wallsRes.pairByNumber);
-        setWaitingWalls(wallsRes.waiting);
-      }
-      const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
-      firmwareGuardRef.current = firmwareApplied.state;
-      if (firmwareApplied.accepted) setFirmware(wallsRes.firmware);
       const mediaApplied = finishGuardedRead(mediaGuardRef.current, mediaRead.token);
       mediaGuardRef.current = mediaApplied.state;
       if (mediaApplied.accepted) setMedia(mediaRes.media);
       setSnapshotVersion((prev) => prev + 1);
-      setBanner(null);
+      if (errorSeqRef.current === startedErrorSeq) {
+        setBanner(null);
+        const wallsReadable = stateWallsOk && wallsListOk;
+        const wallsFirmware =
+          typeof wallsRes === 'object' && wallsRes !== null
+            ? readFirmwareStatus((wallsRes as { readonly firmware?: unknown }).firmware)
+            : undefined;
+        const stateFirmware =
+          typeof stateRes === 'object' && stateRes !== null
+            ? readFirmwareStatus((stateRes as { readonly firmware?: unknown }).firmware)
+            : undefined;
+        if (!wallsReadable) {
+          reportError(invalidWallsMessage);
+        } else if (
+          (!wallsFirmware || !stateFirmware) &&
+          !isGuardedReadOutdated(firmwareGuardRef.current, firmwareRead.token)
+        ) {
+          reportError(unreadableAnswerMessage);
+        }
+      }
       return { accepted: true, mismatchedPlugins: applied.mismatchedPlugins, cancelled: false };
     },
-    [updateDashboard],
+    [updateDashboard, applyWallsList, reportError],
   );
 
   if (syncRunnerRef.current === null) {
@@ -417,6 +552,7 @@ export function App() {
 
   const handleReloadLatest = useCallback(async () => {
     const startedAuthSession = authSessionRef.current;
+    const startedErrorSeq = errorSeqRef.current;
     const myLoadSeq = fullLoadSeqRef.current + 1;
     fullLoadSeqRef.current = myLoadSeq;
     const isCurrentReload = () =>
@@ -425,7 +561,7 @@ export function App() {
       myLoadSeq === fullLoadSeqRef.current;
     try {
       for (let attempt = 0; attempt < maxReloadAttempts; attempt += 1) {
-        const result = await loadAll(myLoadSeq);
+        const result = await loadAll(myLoadSeq, startedErrorSeq);
         if (result.cancelled || !isCurrentReload()) return;
         if (result.accepted) {
           if (result.mismatchedPlugins || dashboardNeedsSync(dashboardRef.current)) {
@@ -450,37 +586,201 @@ export function App() {
     setPrefillToken(null);
   }, []);
 
-  const refreshWalls = useCallback(async () => {
-    const startedAuthSession = authSessionRef.current;
-    const wallsRead = beginGuardedRead(wallsGuardRef.current);
-    wallsGuardRef.current = wallsRead.state;
-    const firmwareRead = beginGuardedRead(firmwareGuardRef.current);
-    firmwareGuardRef.current = firmwareRead.state;
-    try {
-      const res = await getWalls();
-      if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
-      const wallsApplied = finishGuardedRead(wallsGuardRef.current, wallsRead.token);
-      wallsGuardRef.current = wallsApplied.state;
-      if (wallsApplied.accepted) {
-        setWalls(res.walls);
-        setPairByNumber(res.pairByNumber);
-        setWaitingWalls(res.waiting);
+  const refreshWalls = useCallback(
+    async (quiet = false) => {
+      const startedAuthSession = authSessionRef.current;
+      const askedWalls: WallsRequestMark = {
+        mark: unsureMarkRef.current,
+        order: wallsOrderRef.current,
+      };
+      const firmwareRead = beginGuardedRead(firmwareGuardRef.current);
+      firmwareGuardRef.current = firmwareRead.state;
+      try {
+        const res = await getWalls();
+        if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
+        if (!applyWallsList(res, quiet ? 'quiet' : 'refresh', askedWalls)) return;
+        const nextFirmware =
+          typeof res === 'object' && res !== null
+            ? readFirmwareStatus((res as { readonly firmware?: unknown }).firmware)
+            : undefined;
+        if (!nextFirmware) {
+          if (!quiet && !isGuardedReadOutdated(firmwareGuardRef.current, firmwareRead.token)) {
+            reportError(unreadableAnswerMessage);
+          }
+          return;
+        }
+        const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
+        firmwareGuardRef.current = firmwareApplied.state;
+        if (firmwareApplied.accepted) {
+          setFirmware(nextFirmware);
+        }
+      } catch (cause) {
+        if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
+        if (isGuardedReadSuperseded(firmwareGuardRef.current, firmwareRead.token)) {
+          return;
+        }
+        if (quiet) return;
+        if (cause instanceof ApiError) reportError(cause.message, cause.status);
+        else reportError('Could not refresh walls.');
       }
-      const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
-      firmwareGuardRef.current = firmwareApplied.state;
-      if (firmwareApplied.accepted) setFirmware(res.firmware);
-    } catch (cause) {
-      if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
-      if (
-        isGuardedReadSuperseded(wallsGuardRef.current, wallsRead.token) &&
-        isGuardedReadSuperseded(firmwareGuardRef.current, firmwareRead.token)
-      ) {
-        return;
+    },
+    [applyWallsList, reportError],
+  );
+
+  const handleWallsChanged = useCallback(
+    (next: WallsUpdate, asked: WallsRequestMark) => {
+      if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
+      applyWallsList(next, 'change', asked);
+    },
+    [sessionToken, applyWallsList],
+  );
+
+  const handleOutcomeUnknown = useCallback(() => {
+    if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
+    unsureMarkRef.current += 1;
+    wallsUnsureRef.current = true;
+    setWallsUnsure(true);
+    setPairFormError(null);
+    setPairConfirm(null);
+    setBanner((prev) => (prev?.fromPairing ? null : prev));
+    void refreshWalls(true);
+  }, [sessionToken, refreshWalls]);
+
+  const readWallsMark = useCallback(
+    (): WallsRequestMark => ({
+      mark: unsureMarkRef.current,
+      order: wallsOrderRef.current,
+      pairByNumber: pairByNumberRef.current,
+      unsure: wallsUnsureRef.current,
+      waiting: waitingWallsRef.current,
+      wallIds: new Set(wallsRef.current.map((wall) => wall.id)),
+      lastZeroNumberedOrder: lastZeroNumberedOrderRef.current,
+      lastWallLeftOrders: lastWallLeftOrdersRef.current,
+    }),
+    [],
+  );
+
+  const beginWallBusy = useCallback(
+    (id: string): (() => void) => {
+      if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) {
+        return () => undefined;
       }
-      if (cause instanceof ApiError) reportError(cause.message, cause.status);
-      else reportError('Could not refresh walls.');
-    }
-  }, [reportError]);
+      const startedAuthSession = authSessionRef.current;
+      let finished = false;
+      setBusyWallCounts((prev) => ({ ...prev, [id]: (prev[id] ?? 0) + 1 }));
+      return () => {
+        if (finished) return;
+        finished = true;
+        if (authSessionRef.current !== startedAuthSession) return;
+        setBusyWallCounts((prev) => {
+          const remaining = (prev[id] ?? 0) - 1;
+          if (remaining > 0) return { ...prev, [id]: remaining };
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      };
+    },
+    [sessionToken],
+  );
+
+  const handleSetPairFormError = useCallback(
+    (next: PairFormError | null) => {
+      if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
+      setPairFormError(next);
+      if (next !== null) {
+        setBanner((prev) => (prev?.fromPairing ? null : prev));
+      }
+    },
+    [sessionToken],
+  );
+
+  const handleSetPairConfirm = useCallback(
+    (next: PairConfirmPrompt | null) => {
+      if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
+      setPairConfirm(next);
+    },
+    [sessionToken],
+  );
+
+  const beginPairBusy = useCallback(
+    (again = false): PairRequestHandle => {
+      if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) {
+        return {
+          end: () => undefined,
+          setConfirm: () => undefined,
+          setError: () => undefined,
+          setBannerError: () => undefined,
+        };
+      }
+      const startedAuthSession = authSessionRef.current;
+      const requestOrder = wallsOrderRef.current;
+      let finished = false;
+      setPairFormError(null);
+      if (!again) setPairConfirm(null);
+      setBanner((prev) => (prev?.fromPairing ? null : prev));
+      setPairBusyCount((prev) => prev + 1);
+      return {
+        end: () => {
+          if (finished) return;
+          finished = true;
+          if (authSessionRef.current !== startedAuthSession) return;
+          setPairBusyCount((prev) => (prev > 1 ? prev - 1 : 0));
+        },
+        setConfirm: (prompt: PairConfirmPrompt | null, start?: number | null) => {
+          if (!authRef.current || authSessionRef.current !== startedAuthSession) return;
+          if (prompt === null) {
+            if (start !== undefined && !isCurrentPairFeedbackStart(start, wallsOrderRef.current)) return;
+            setPairConfirm((prev) =>
+              prev !== null && start !== undefined && prev.start !== start ? prev : null,
+            );
+            return;
+          }
+          if (wallsUnsureRef.current || !pairByNumberRef.current) return;
+          if (wallsOrderRef.current !== null && wallsOrderRef.current.start !== prompt.start) return;
+          const answerOrder =
+            prompt.order ?? (prompt.start !== null ? { start: prompt.start, n: requestOrder?.n ?? 1 } : null);
+          if (answerOrder !== null) {
+            if (
+              !canAcceptPairConfirm({
+                wallId: prompt.id,
+                answerOrder,
+                currentOrder: wallsOrderRef.current,
+                currentWaitingNumbered: waitingWallsRef.current.numbered,
+                currentHasWall: wallsRef.current.some((wall) => wall.id === prompt.id),
+                lastZeroNumberedOrder: lastZeroNumberedOrderRef.current,
+                lastWallLeftOrder: lastWallLeftOrdersRef.current.get(prompt.id),
+              })
+            ) {
+              return;
+            }
+          } else if (
+            waitingWallsRef.current.numbered === 0 ||
+            !wallsRef.current.some((wall) => wall.id === prompt.id)
+          ) {
+            return;
+          }
+          setPairConfirm(prompt);
+        },
+        setError: (message: string, start: number | null) => {
+          if (!authRef.current || authSessionRef.current !== startedAuthSession) return;
+          if (wallsUnsureRef.current || !pairByNumberRef.current) return;
+          if (wallsOrderRef.current !== null && wallsOrderRef.current.start !== start) return;
+          setPairFormError({ message, start });
+        },
+        setBannerError: (message: string, status: number | undefined, start: number | null) => {
+          if (!authRef.current || authSessionRef.current !== startedAuthSession) return;
+          if (!isCurrentPairFeedbackStart(start, wallsOrderRef.current)) {
+            return;
+          }
+          errorSeqRef.current += 1;
+          setBanner({ message, conflict: status === 409, fromPairing: true, pairingStart: start });
+        },
+      };
+    },
+    [sessionToken],
+  );
 
   const checkAuth = useCallback(async () => {
     await authCheckRunnerRef.current?.run();
@@ -512,15 +812,18 @@ export function App() {
       return;
     }
 
+    liveAskedRef.current = { mark: unsureMarkRef.current, order: wallsOrderRef.current };
     const live = new LiveSocket({
       onState: (nextState, extra) => {
         setEngineState(nextState);
-        if (extra.walls) {
-          wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
-          setWalls(extra.walls);
+        if (
+          extra.walls !== undefined ||
+          extra.wallsOrder !== undefined ||
+          extra.waiting !== undefined ||
+          extra.pairByNumber !== undefined
+        ) {
+          applyWallsList(extra, 'live', liveAskedRef.current);
         }
-        if (extra.pairByNumber !== undefined) setPairByNumber(extra.pairByNumber);
-        if (extra.waiting !== undefined) setWaitingWalls(extra.waiting);
         mutateDashboard((prev) =>
           applyServerStateSnapshot(prev, {
             epoch: extra.epoch,
@@ -530,10 +833,16 @@ export function App() {
         );
       },
       onWalls: (nextWalls, extra) => {
-        wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
-        setWalls(nextWalls);
-        if (extra?.pairByNumber !== undefined) setPairByNumber(extra.pairByNumber);
-        if (extra?.waiting !== undefined) setWaitingWalls(extra.waiting);
+        applyWallsList(
+          {
+            walls: nextWalls,
+            wallsOrder: extra?.wallsOrder,
+            pairByNumber: extra?.pairByNumber,
+            waiting: extra?.waiting,
+          },
+          'live',
+          liveAskedRef.current,
+        );
       },
       onDisplay: (update) => {
         mutateDashboard((prev) => {
@@ -546,7 +855,12 @@ export function App() {
           const next = [...prev, entry];
           return next.length > 500 ? next.slice(-500) : next;
         }),
-      onConnection: (status) => setConnection(status),
+      onConnection: (status) => {
+        if (status === 'connecting' || status === 'reconnecting') {
+          liveAskedRef.current = { mark: unsureMarkRef.current, order: wallsOrderRef.current };
+        }
+        setConnection(status);
+      },
       onRevoked: () => {
         socketRef.current = null;
         if (signingOutRef.current) return;
@@ -560,7 +874,7 @@ export function App() {
       live.close();
       if (socketRef.current === live) socketRef.current = null;
     };
-  }, [isAuthenticated, sessionToken, wsEpoch, mutateDashboard]);
+  }, [isAuthenticated, sessionToken, wsEpoch, mutateDashboard, applyWallsList]);
 
   useEffect(() => {
     if (
@@ -717,7 +1031,11 @@ export function App() {
     );
   }
 
-  const pendingWalls = pairByNumber ? waitingWalls.total : walls.filter((wall) => !wall.approved).length;
+  const pendingWalls = wallsUnsure
+    ? 0
+    : pairByNumber
+      ? waitingWalls.total
+      : walls.filter((wall) => !wall.approved).length;
   const connDot = connection === 'live' ? 'green' : connection === 'closed' ? 'red' : 'amber';
   const connText =
     connection === 'live' ? 'Connected' : connection === 'reconnecting' ? 'Reconnecting' : 'Connecting';
@@ -906,13 +1224,27 @@ export function App() {
             )}
             {tab === 'walls' && (
               <WallsView
+                key={sessionToken}
                 walls={walls}
+                wallsStart={wallsStart}
                 firmware={firmware}
                 pairByNumber={pairByNumber}
                 waiting={waitingWalls}
+                unsure={wallsUnsure}
+                busy={{
+                  walls: busyWallCounts,
+                  pair: pairBusyCount > 0,
+                  pairError: pairFormError,
+                  setPairError: handleSetPairFormError,
+                  confirmPair: pairConfirm,
+                  setConfirmPair: handleSetPairConfirm,
+                  beginWall: beginWallBusy,
+                  beginPair: beginPairBusy,
+                }}
                 sharedPlace={settings.place}
-                onBeginWallsRead={beginWallsRead}
+                wallsMark={readWallsMark}
                 onWallsChanged={handleWallsChanged}
+                onOutcomeUnknown={handleOutcomeUnknown}
                 onRefresh={() => void refreshWalls()}
                 onOpenSharedPlace={() => {
                   setSettingsSubTab('general');
@@ -926,6 +1258,7 @@ export function App() {
                 hosted={auth.hosted === true}
                 settings={settings}
                 walls={walls}
+                wallsUnsure={wallsUnsure}
                 revision={revision}
                 epochSeq={settingsSnapshot.epochSeq}
                 snapshotVersion={snapshotVersion}

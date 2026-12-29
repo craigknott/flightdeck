@@ -43,7 +43,7 @@ export type {
   WallKeys,
   WallReport,
 } from './hub.ts';
-export { AlreadyRunningError, lockFolder } from './lock.ts';
+export { AlreadyRunningError, claimFolder, LockFileError, lockFolder } from './lock.ts';
 export { flightdeckServiceType, MdnsAdvertiser } from './mdns.ts';
 export type { MdnsAdvertiserOptions, MdnsInterface, MdnsService } from './mdns.ts';
 export { bindOf, sealTicket, TicketGate, ticketKeyFrom, ticketKeyText } from './ticket.ts';

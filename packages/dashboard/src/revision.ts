@@ -1,4 +1,78 @@
-import { isSecretRef } from './types.ts';
+import { isSecretRef, type WaitingWalls, type WallsOrder } from './types.ts';
+
+export type WallsOrderState = WallsOrder | null;
+
+export interface WallsRequestMark {
+  readonly mark: number;
+  readonly order: WallsOrder | null;
+  readonly pairByNumber?: boolean;
+  readonly unsure?: boolean;
+  readonly waiting?: WaitingWalls;
+  readonly wallIds?: ReadonlySet<string>;
+  readonly lastZeroNumberedOrder?: WallsOrder | null;
+  readonly lastWallLeftOrders?: ReadonlyMap<string, WallsOrder>;
+}
+
+export function emptyWallsOrderState(): WallsOrderState {
+  return null;
+}
+
+export function takeWallsList(current: WallsOrder | null, incoming: WallsOrder): boolean {
+  if (current === null) return true;
+  if (incoming.start !== current.start) return incoming.start > current.start;
+  return incoming.n > current.n;
+}
+
+export function isFreshWallChangeList(asked: WallsRequestMark, incoming: WallsOrder): boolean {
+  return takeWallsList(asked.order, incoming);
+}
+
+export function pairFeedbackStart(
+  validatedAnswerOrder: WallsOrder | null | undefined,
+  issuedOrder: WallsOrder | null | undefined,
+  fallbackStart: number | null = null,
+): number | null {
+  return validatedAnswerOrder?.start ?? issuedOrder?.start ?? fallbackStart;
+}
+
+export function isCurrentPairFeedbackStart(
+  feedbackStart: number | null,
+  currentOrder: WallsOrder | null,
+): boolean {
+  return feedbackStart === null || currentOrder === null || currentOrder.start === feedbackStart;
+}
+
+export function canAcceptPairConfirm(input: {
+  readonly wallId: string;
+  readonly answerOrder: WallsOrder;
+  readonly currentOrder: WallsOrder | null;
+  readonly currentWaitingNumbered: number;
+  readonly currentHasWall: boolean;
+  readonly lastZeroNumberedOrder: WallsOrder | null;
+  readonly lastWallLeftOrder?: WallsOrder | undefined;
+}): boolean {
+  if (input.currentOrder !== null && input.currentOrder.start !== input.answerOrder.start) {
+    return false;
+  }
+  if (input.currentWaitingNumbered <= 0 || !input.currentHasWall) {
+    return false;
+  }
+  if (
+    input.lastZeroNumberedOrder !== null &&
+    input.lastZeroNumberedOrder.start >= input.answerOrder.start &&
+    takeWallsList(input.answerOrder, input.lastZeroNumberedOrder)
+  ) {
+    return false;
+  }
+  if (
+    input.lastWallLeftOrder !== undefined &&
+    input.lastWallLeftOrder.start >= input.answerOrder.start &&
+    takeWallsList(input.answerOrder, input.lastWallLeftOrder)
+  ) {
+    return false;
+  }
+  return true;
+}
 
 export function isActiveSession(
   authenticated: boolean,
@@ -76,6 +150,10 @@ export function finishGuardedRead(
 
 export function isGuardedReadSuperseded(state: StaleGuardState, token: StaleGuardToken): boolean {
   return token.readSeq <= state.appliedReadSeq;
+}
+
+export function isGuardedReadOutdated(state: StaleGuardState, token: StaleGuardToken): boolean {
+  return token.writeSeq !== state.writeSeq || token.readSeq < state.appliedReadSeq;
 }
 
 export function revisionAfter(current: string, previous: string, next: string): string {

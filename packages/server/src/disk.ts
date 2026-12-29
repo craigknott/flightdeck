@@ -47,11 +47,12 @@ export const realDisk: Disk = {
   remove: (path) => rmSync(path, { force: true }),
 };
 
-export function replaceFile(disk: Disk, path: string, text: string): void {
+export function replaceFile(disk: Disk, path: string, text: string, replaced?: () => void): void {
   const draft = `${path}.new`;
   disk.create(draft, text);
   disk.sync(draft);
   disk.rename(draft, path);
+  replaced?.();
   disk.syncFolder(dirname(path));
 }
 
