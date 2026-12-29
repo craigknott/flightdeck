@@ -157,6 +157,31 @@ describe('a wall key that waits for its wall', () => {
     expect(new Vault(files, disk.restart('nothing')).wallKey(id)).toBe(second);
   });
 
+  it('becomes a key in use when its folder could not be synced and the file could not be read back', () => {
+    const disk = new CrashDisk();
+    const vault = new Vault(files, disk);
+    vault.setWallKey(id, first, true);
+    const [syncFolder, read] = [disk.syncFolder.bind(disk), disk.read.bind(disk)];
+    let blind = false;
+    disk.syncFolder = (path) => {
+      syncFolder(path);
+      blind = true;
+      throw new Error('The folder could not be synced.');
+    };
+    disk.read = (path) => {
+      if (blind) throw new Error('The file could not be read.');
+      return read(path);
+    };
+    vault.setWallKey(id, first);
+    expect(vault.wallKey(id)).toBe(first);
+    expect(vault.waitingWallKey(id)).toBeUndefined();
+    disk.syncFolder = syncFolder;
+    disk.read = read;
+    expect(wallsOn(disk)).toEqual({ [id]: first });
+    vault.setWallKey(id, second, true);
+    expect(vault.waitingWallKey(id)).toBe(second);
+  });
+
   it('is in the file but not called saved when its folder could not be synced', () => {
     const disk = new CrashDisk();
     const vault = new Vault(files, disk);

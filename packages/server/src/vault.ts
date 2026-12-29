@@ -216,7 +216,8 @@ export class Vault {
     if (entry !== undefined) walls.push([id, entry]);
     const others = Object.entries(this.book).filter(([book]) => book !== wallBook);
     if (walls.length > 0) others.push([wallBook, Object.fromEntries(walls)]);
-    this.writeSecrets(Object.fromEntries(others), waiting);
+    const settles = !waiting && key !== undefined && this.waitingWallKey(id) === key;
+    this.writeSecrets(Object.fromEntries(others), waiting, waiting || settles);
   }
 
   private find(plugin: string, ref: string): string | undefined {
@@ -232,7 +233,7 @@ export class Vault {
     }
   }
 
-  private writeSecrets(book: SecretBook, mustLast = false): void {
+  private writeSecrets(book: SecretBook, mustLast = false, renamed = mustLast): void {
     const text = write(book);
     let unsynced: unknown;
     let replaced = false;
@@ -241,7 +242,7 @@ export class Vault {
         replaced = true;
       });
     } catch (cause) {
-      if (!(mustLast && replaced) && this.disk.read(this.files.secrets) !== text) throw cause;
+      if (!(renamed && replaced) && this.disk.read(this.files.secrets) !== text) throw cause;
       unsynced = cause;
     }
     this.secretsText = text;
