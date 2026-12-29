@@ -1,5 +1,16 @@
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -78,6 +89,22 @@ function admitElsewhere(file: string, subject: string): Elsewhere {
   });
   const answer = ready.then(next);
   return { ready, answer, go: () => child.send('go') };
+}
+
+function listElsewhere(file: string): Promise<number | null> {
+  const script = `
+    import { openDirectory } from ${JSON.stringify(directorySource)};
+    const directory = openDirectory(process.argv[1]);
+    directory.invitations();
+    directory.close();
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script, file], {
+    stdio: ['ignore', 'ignore', 'inherit'],
+  });
+  return new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('exit', resolve);
+  });
 }
 
 const issuerA = 'https://accounts.example.com';
@@ -410,6 +437,73 @@ describe('the host directory', () => {
     symlinkSync(`${real}-wal`, `${other}-wal`);
     expect(() => openDirectory(other)).toThrow(/plain file/);
     expect(statSync(`${real}-wal`).mode & 0o777).toBe(0o644);
+  });
+
+  it('keeps the locks of an open directory when the same process opens it again', async () => {
+    const file = temporaryFile();
+    const first = openDirectory(file);
+    first.invite('alice@example.com', 1_000);
+    const second = openDirectory(file);
+    expect(await listElsewhere(file)).toBe(0);
+    for (const path of [`${file}-wal`, `${file}-shm`]) expect(existsSync(path)).toBe(true);
+
+    const here = first.admit({ issuer: issuerA, subject: 'sub-1', email: 'alice@example.com' }, 2_000);
+    const other = admitElsewhere(file, 'sub-2');
+    await other.ready;
+    other.go();
+    expect(here?.created).toBe(true);
+    expect(await other.answer).toBe('refused');
+    first.close();
+    second.close();
+
+    const after = openDirectory(file);
+    onTestFinished(() => after.close());
+    expect(after.homes().map(({ name }) => name)).toEqual([here?.home.name]);
+    expect(after.membersOf(here?.home.name ?? '').map(({ subject }) => subject)).toEqual(['sub-1']);
+    expect(after.invitations()).toEqual([]);
+  });
+
+  it('refuses a database or a file next to it that has a second name, and leaves that file alone', () => {
+    for (const ending of ['', '-wal', '-shm']) {
+      const file = temporaryFile();
+      if (ending !== '') openDirectory(file).close();
+      const sample = join(temporaryFile(), '..', 'sample.txt');
+      writeFileSync(sample, 'sample data', { mode: 0o644 });
+      linkSync(sample, `${file}${ending}`);
+      expect(() => openDirectory(file)).toThrow(/one name/);
+      expect(readFileSync(sample, 'utf8')).toBe('sample data');
+      expect(statSync(sample).mode & 0o777).toBe(0o644);
+    }
+  });
+
+  it('changes nothing when it refuses a file next to the database', () => {
+    const real = temporaryFile();
+    writeFileSync(real, '');
+    const absent = temporaryFile();
+    symlinkSync(real, `${absent}-shm`);
+    expect(() => openDirectory(absent)).toThrow(/plain file/);
+    expect(existsSync(absent)).toBe(false);
+
+    const loose = temporaryFile();
+    openDirectory(loose).close();
+    chmodSync(loose, 0o644);
+    symlinkSync(real, `${loose}-shm`);
+    expect(() => openDirectory(loose)).toThrow(/plain file/);
+    expect(statSync(loose).mode & 0o777).toBe(0o644);
+  });
+
+  it('does not open a file where the system knows no owner of a file', () => {
+    const file = temporaryFile();
+    const getuid = process.getuid;
+    onTestFinished(() => {
+      Reflect.set(process, 'getuid', getuid);
+    });
+    Reflect.set(process, 'getuid', undefined);
+    expect(() => openDirectory(file)).toThrow(/owner of a file/);
+    expect(existsSync(file)).toBe(false);
+    const memory = openDirectory(':memory:');
+    expect(memory.invitations()).toEqual([]);
+    memory.close();
   });
 
   it('refuses a folder in the place of the database and leaves its mode alone', () => {

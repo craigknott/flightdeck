@@ -1,4 +1,4 @@
-import { closeSync, constants, fchmodSync, fstatSync, openSync, statSync } from 'node:fs';
+import { chmodSync, closeSync, constants, lstatSync, openSync, type Stats, statSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { drawName } from './names.ts';
@@ -42,8 +42,6 @@ const schema = `
   );
 `;
 
-const noFollow = (constants as Partial<typeof constants>).O_NOFOLLOW ?? 0;
-
 function trustFolder(folder: string, user: number): void {
   const found = statSync(folder);
   if (!found.isDirectory() || found.uid !== user || (found.mode & 0o022) !== 0) {
@@ -53,36 +51,41 @@ function trustFolder(folder: string, user: number): void {
   }
 }
 
-function keepToOwner(path: string, user: number | undefined): void {
-  let handle: number;
+function plainFile(path: string, user: number): Stats | undefined {
+  let found: Stats;
   try {
-    handle = openSync(path, constants.O_RDWR | noFollow);
+    found = lstatSync(path);
   } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return;
-    throw new Error(`${basename(path)} must be a plain file that this user can write.`, { cause });
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw cause;
   }
-  try {
-    const found = fstatSync(handle);
-    if (!found.isFile() || (user !== undefined && found.uid !== user)) {
-      throw new Error(`${basename(path)} must be a plain file of this user.`);
-    }
-    if ((found.mode & 0o777) !== 0o600) fchmodSync(handle, 0o600);
-  } finally {
-    closeSync(handle);
+  if (!found.isFile() || found.uid !== user || found.nlink !== 1) {
+    throw new Error(`${basename(path)} must be a plain file of this user under one name.`);
   }
+  return found;
 }
 
 function ensureFile(file: string): void {
   if (file === ':memory:') return;
   const user = process.getuid?.();
-  if (user !== undefined) trustFolder(dirname(file), user);
-  try {
-    const handle = openSync(file, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR, 0o600);
-    closeSync(handle);
-  } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code !== 'EEXIST') throw cause;
+  if (user === undefined) {
+    throw new Error('The directory needs a system that knows the owner of a file.');
   }
-  for (const path of [file, `${file}-wal`, `${file}-shm`]) keepToOwner(path, user);
+  trustFolder(dirname(file), user);
+  const paths = [file, `${file}-wal`, `${file}-shm`];
+  const found = paths.map((path) => plainFile(path, user));
+  if (found[0] === undefined) {
+    try {
+      closeSync(openSync(file, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR, 0o600));
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== 'EEXIST') throw cause;
+    }
+    found[0] = plainFile(file, user);
+  }
+  paths.forEach((path, at) => {
+    const mode = found[at]?.mode;
+    if (mode !== undefined && (mode & 0o777) !== 0o600) chmodSync(path, 0o600);
+  });
 }
 
 function normalizeEmail(raw: string): string {
