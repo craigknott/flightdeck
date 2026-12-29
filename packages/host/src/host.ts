@@ -12,7 +12,7 @@ import {
   serveFrontDoor,
 } from './front-door.ts';
 import { nodeLauncher } from './launcher.ts';
-import { createRouter } from './router.ts';
+import { closeRouter, createRouter } from './router.ts';
 import { createSupervisor, type HomeSupervisor, NoFreePortsError } from './supervisor.ts';
 import type { Directory, Sealer } from './types.ts';
 
@@ -229,16 +229,21 @@ export async function startHost(options: HostOptions): Promise<Host> {
     if (closePromise !== undefined) return closePromise;
     closing = true;
     closePromise = (async () => {
-      const routerClosed =
-        router !== undefined && router.listening
-          ? new Promise<void>((resolveClose) => {
-              router?.close(() => resolveClose());
-            })
-          : Promise.resolve();
-      for (const socket of [...routerSockets]) {
+      const socketCloses = [...routerSockets].map((socket) => {
+        const closed = socket.closed
+          ? Promise.resolve()
+          : new Promise<void>((resolveSocket) => {
+              socket.once('close', () => resolveSocket());
+            });
         socket.destroy();
+        return closed;
+      });
+      if (router !== undefined) {
+        await closeRouter(router);
       }
-      await routerClosed;
+      if (socketCloses.length > 0) {
+        await Promise.allSettled(socketCloses);
+      }
 
       const results = await Promise.allSettled([
         supervisor?.close(),

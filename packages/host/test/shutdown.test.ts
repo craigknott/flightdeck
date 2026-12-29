@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { type ChildProcess, spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { connect as tcpConnect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -281,5 +281,128 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     expect(lateListening.stderr).toBe('');
     expect(lateListening.stdout).toBe('AbortError\nlate:listening\n');
     await expectPortRefused(range.first + 3);
+  });
+
+  it('clears the idle connection head timer and closes every router socket handle before host.close() resolves', async () => {
+    const root = makeTempDir();
+    const range = await reserveFreePortRange(4);
+    const scriptPath = join(root, 'idle-close-child.mjs');
+
+    writeFileSync(
+      scriptPath,
+      [
+        "import { Server as NetServer } from 'node:net';",
+        "import { join } from 'node:path';",
+        `import { routerOpenConnections, startHost } from ${JSON.stringify(hostIndexUrl)};`,
+        '',
+        'const rootDir = process.argv[2];',
+        'const portFirst = Number(process.argv[3]);',
+        'const count = (items, kind) => items.filter((item) => item === kind).length;',
+        'let routerRef;',
+        'const snapshot = () => {',
+        '  const info = process.getActiveResourcesInfo();',
+        '  return {',
+        "    timeouts: count(info, 'Timeout'),",
+        "    sockets: count(info, 'TCPSocketWrap'),",
+        "    servers: count(info, 'TCPServerWrap'),",
+        '    routerConnections: routerRef ? routerOpenConnections(routerRef) : 0,',
+        '  };',
+        '};',
+        '',
+        'let resolveAccepted;',
+        'const accepted = new Promise((resolve) => {',
+        '  resolveAccepted = resolve;',
+        '});',
+        'const origListen = NetServer.prototype.listen;',
+        'let serverCount = 0;',
+        'NetServer.prototype.listen = function (...args) {',
+        '  serverCount += 1;',
+        '  if (serverCount === 2) {',
+        '    routerRef = this;',
+        "    this.once('connection', () => resolveAccepted());",
+        '  }',
+        '  return origListen.apply(this, args);',
+        '};',
+        '',
+        'const before = snapshot();',
+        'const host = await startHost({',
+        "  dataDir: join(rootDir, 'idle-close-data'),",
+        "  domain: 'example.test',",
+        '  ports: { first: portFirst, count: 2 },',
+        '  oidc: {',
+        "    issuer: 'https://accounts.example.test',",
+        "    clientId: 'client-1',",
+        "    clientSecret: 'secret-1',",
+        '  },',
+        '});',
+        'process.stdout.write(`PORT:${host.port}\\n`);',
+        'await accepted;',
+        'const during = snapshot();',
+        'await host.close();',
+        'const after = snapshot();',
+        'process.stdout.write(`RESULT:${JSON.stringify({ before, during, after })}\\n`);',
+      ].join('\n'),
+    );
+
+    const child: ChildProcess = spawn(process.execPath, [scriptPath, root, String(range.first)], {
+      env: { PATH: process.env['PATH'] ?? '' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let idleClient: ReturnType<typeof tcpConnect> | undefined;
+    onTestFinished(async () => {
+      idleClient?.destroy();
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+        await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+      }
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let connected = false;
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+      if (!connected) {
+        const match = /^PORT:(\d+)$/m.exec(stdout);
+        if (match?.[1]) {
+          connected = true;
+          idleClient = tcpConnect({ port: Number(match[1]), host: '127.0.0.1' });
+          idleClient.on('error', () => undefined);
+        }
+      }
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+
+    const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+      const timer = setTimeout(
+        () => rejectExit(new Error(`Idle close child timed out:\nstdout:\n${stdout}\nstderr:\n${stderr}`)),
+        15_000,
+      );
+      child.once('exit', (code) => {
+        clearTimeout(timer);
+        resolveExit(code);
+      });
+    });
+
+    expect(exitCode).toBe(0);
+    expect(stderr).toBe('');
+    const resultLine = /^RESULT:(.+)$/m.exec(stdout)?.[1];
+    expect(resultLine).toBeDefined();
+    const parsed = JSON.parse(resultLine ?? '{}') as {
+      before: { timeouts: number; sockets: number; servers: number; routerConnections: number };
+      during: { timeouts: number; sockets: number; servers: number; routerConnections: number };
+      after: { timeouts: number; sockets: number; servers: number; routerConnections: number };
+    };
+    expect(parsed.during).toEqual({
+      timeouts: parsed.before.timeouts + 1,
+      sockets: parsed.before.sockets + 1,
+      servers: parsed.before.servers + 2,
+      routerConnections: 1,
+    });
+    expect(parsed.after.timeouts).toBe(parsed.before.timeouts);
+    expect(parsed.after.sockets).toBe(parsed.before.sockets);
+    expect(parsed.after.routerConnections).toBe(0);
   });
 });

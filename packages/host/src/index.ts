@@ -10,7 +10,7 @@ export {
   type Supervisor,
   type SupervisorOptions,
 } from './supervisor.ts';
-export { createRouter, type RouterOptions } from './router.ts';
+export { closeRouter, createRouter, routerOpenConnections, type RouterOptions } from './router.ts';
 export {
   createFrontDoor,
   createFrontDoorServer,
