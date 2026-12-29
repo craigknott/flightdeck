@@ -174,6 +174,7 @@ export class TicketGate {
   private readonly file: string | undefined;
   private readonly disk: Disk;
   private readonly seen = new Map<string, number>();
+  private highestNow: number;
 
   constructor(options: TicketGateOptions) {
     if (options.key.type !== 'public' || options.key.asymmetricKeyType !== 'ed25519') {
@@ -183,6 +184,7 @@ export class TicketGate {
     this.home = options.home;
     this.startedAt = options.startedAt;
     this.now = options.now;
+    this.highestNow = this.now();
     this.file = options.file;
     this.disk = options.disk ?? realDisk;
     if (this.file !== undefined) {
@@ -198,6 +200,14 @@ export class TicketGate {
         }
       }
     }
+  }
+
+  private currentTime(): number {
+    const current = this.now();
+    if (current > this.highestNow) {
+      this.highestNow = current;
+    }
+    return this.highestNow;
   }
 
   accept(ticket: string, bind?: string): TicketClaims | undefined {
@@ -235,7 +245,7 @@ export class TicketGate {
     const claims = parseClaims(parsedJson);
     if (!claims) return undefined;
     if (claims.home !== this.home) return undefined;
-    const currentNow = this.now();
+    const currentNow = this.currentTime();
     if (claims.at > currentNow + maxFutureSkewMs) return undefined;
     if (currentNow - claims.at > maxTicketAgeMs) return undefined;
     if (claims.at < this.startedAt) return undefined;

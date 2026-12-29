@@ -183,7 +183,7 @@ describe('tickets and TicketGate', () => {
       expect(gate.accept(missingBindTicket, bind)).toBeUndefined();
     }
 
-    now = startedAt + 70_000;
+    now = startedAt + 140_000;
     const goodClaims = makeClaims({}, now);
     const goodTicket = sealTicket(goodClaims, privateKey);
     const [goodPayload = '', goodSig = ''] = goodTicket.split('.');
@@ -470,6 +470,44 @@ describe('tickets and TicketGate', () => {
     expect(textAfter65s).not.toContain(whileBehind.id);
     expect(textAfter65s).toContain(atBoundary.id);
     expect(textAfter65s).toContain(after65s.id);
+  });
+
+  it('never lets TicketGate time move backward within one process life after an old id was dropped', () => {
+    const folder = mkdtempSync(join(tmpdir(), 'flightdeck-tickets-monotonic-'));
+    onTestFinished(() => rmSync(folder, { recursive: true, force: true }));
+    const file = join(folder, 'tickets.json');
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+
+    const t0 = startedAt + 10_000;
+    let now = t0;
+    const gate = new TicketGate({ key: publicKey, home, startedAt, now: () => now, file });
+
+    const firstClaims = makeClaims({ id: ticketIdFor(1) }, t0);
+    const firstTicket = sealTicket(firstClaims, privateKey);
+    expect(gate.accept(firstTicket, bind)).toEqual(firstClaims);
+
+    now = t0 + 66_000;
+    const dropTrigger = makeClaims({ id: ticketIdFor(2) }, now);
+    expect(gate.accept(sealTicket(dropTrigger, privateKey), bind)).toEqual(dropTrigger);
+    const storedAfterDrop = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    expect(Object.keys(storedAfterDrop)).toEqual(['version', 'tickets']);
+    expect(readFileSync(file, 'utf8')).not.toContain(firstClaims.id);
+
+    now = t0;
+    expect(gate.accept(firstTicket, bind)).toBeUndefined();
+
+    const tooFarBehind = makeClaims({ id: ticketIdFor(3) }, now);
+    expect(gate.accept(sealTicket(tooFarBehind, privateKey), bind)).toBeUndefined();
+
+    now = t0 + 30_000;
+    const madeWhileSteppedBack = makeClaims({ id: ticketIdFor(4) }, now);
+    const madeWhileSteppedBackTicket = sealTicket(madeWhileSteppedBack, privateKey);
+
+    now = t0 + 66_000;
+    expect(gate.accept(madeWhileSteppedBackTicket, bind)).toEqual(madeWhileSteppedBack);
+
+    const madeAfterCatchUp = makeClaims({ id: ticketIdFor(5) }, now);
+    expect(gate.accept(sealTicket(madeAfterCatchUp, privateKey), bind)).toEqual(madeAfterCatchUp);
   });
 
   it('accepts only canonical 16-byte base64url ticket ids and uses up nothing on malformed ids', () => {
