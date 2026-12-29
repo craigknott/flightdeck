@@ -26,6 +26,7 @@ function formatUptime(seconds: number): string {
 }
 
 const authReasons = new Set([2, 14, 15, 202, 204]);
+const maxPairNumberLength = 256;
 
 function dropReasonLabel(reason: number): string {
   if (reason === 0) return 'None';
@@ -187,6 +188,11 @@ export function WallsView({
 
   const handlePairSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (pairNumber.length > maxPairNumberLength) {
+      setConfirmPair(null);
+      setPairError('Enter the six-digit number shown on the wall.');
+      return;
+    }
     const cleaned = pairNumber.replaceAll(/\s/g, '');
     if (!/^\d{6}$/.test(cleaned)) {
       setConfirmPair(null);
@@ -351,7 +357,7 @@ export function WallsView({
                   inputMode="numeric"
                   autoComplete="off"
                   placeholder="483 291"
-                  maxLength={32}
+                  maxLength={maxPairNumberLength}
                   disabled={pairBusy}
                   value={pairNumber}
                   onChange={(event) => {

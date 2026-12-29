@@ -249,6 +249,40 @@ describe('POST /api/walls/pair outcomes and validation', () => {
     await second.feed.until(() => second.feed.ended);
     expect(second.feed.of('K')).toHaveLength(1);
   });
+
+  it('pairs a right number with more than 26 spaces and rejects raw numbers over 256 characters', async () => {
+    const server = await boot(true);
+    const waiting = await connectWaitingWall(server.wallPort, id);
+    const number = waiting.number ?? '';
+    expect(number).toMatch(/^\d{6}$/);
+
+    const tooLong = await customRequest(
+      server.apiPort,
+      'POST',
+      '/api/walls/pair',
+      sameOriginHeaders(),
+      JSON.stringify({ number: `${' '.repeat(251)}${number}`, name: 'Hall' }),
+    );
+    expect(tooLong.status).toBe(400);
+
+    const padded = `${' '.repeat(15)}${number.slice(0, 3)}   ${number.slice(3)}${' '.repeat(15)}`;
+    expect(padded.replaceAll(/\S/g, '').length).toBeGreaterThan(26);
+    const sent = await customRequest(
+      server.apiPort,
+      'POST',
+      '/api/walls/pair',
+      sameOriginHeaders(),
+      JSON.stringify({ number: padded, name: 'Hall' }),
+    );
+    expect(sent.status).toBe(200);
+    expect(JSON.parse(sent.body.toString('utf8'))).toMatchObject({
+      ok: true,
+      state: 'sent',
+      id,
+    });
+    await waiting.feed.until(() => waiting.feed.ended);
+    expect(waiting.feed.of('K')).toHaveLength(1);
+  });
 });
 
 describe('POST /api/walls/pair authorization and mode guard', () => {

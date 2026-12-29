@@ -142,7 +142,7 @@ const approveWallBody = z.object({
 const pairWallBody = z.object({
   number: z
     .string()
-    .max(32)
+    .max(256, 'Enter the six-digit number shown on the wall.')
     .transform((value) => value.replaceAll(/\s/g, ''))
     .refine((value) => /^\d{6}$/.test(value), 'Enter the six-digit number shown on the wall.'),
   name: z.string().trim().min(1).max(60),
