@@ -33,7 +33,7 @@ import { Access, type WallChange } from './access.ts';
 import { type DataFolder, openDataFolder, realDisk } from './disk.ts';
 import { FirmwareStore } from './firmware.ts';
 import { isPrivateIp, normalizeAddress } from './hosts.ts';
-import { WallHub, type WallInfo } from './hub.ts';
+import { type Pairing, WallHub, type WallInfo } from './hub.ts';
 import { lockFolder } from './lock.ts';
 import { Relay } from './relay.ts';
 import type { FormNode } from './secrets.ts';
@@ -115,6 +115,7 @@ export interface DeckOptions {
   readonly streamOnly?: boolean;
   readonly now?: () => number;
   readonly passwordCost?: number;
+  readonly pairByNumber?: boolean;
 }
 
 export interface PreviewOptions {
@@ -293,7 +294,7 @@ export class Deck extends EventEmitter<DeckEvents> {
   private queue: Promise<void> = Promise.resolve();
   private pressedAt = Number.NEGATIVE_INFINITY;
 
-  constructor({ dataDir, pluginsDir, streamOnly, now = Date.now, passwordCost }: DeckOptions) {
+  constructor({ dataDir, pluginsDir, streamOnly, now = Date.now, passwordCost, pairByNumber }: DeckOptions) {
     super();
     this.now = now;
     this.folder = openDataFolder(dataDir);
@@ -325,7 +326,10 @@ export class Deck extends EventEmitter<DeckEvents> {
         keys: {
           get: (id) => this.vault.wallKey(id),
           set: (id, key) => this.vault.setWallKey(id, key),
+          waiting: (id) => this.vault.waitingWallKey(id),
+          hold: (id, key) => this.vault.setWallKey(id, key, true),
         },
+        pairByNumber,
         style: () => clockStyleOf(this.vault.settings.place),
       });
       this.host = new PluginHost({
@@ -611,7 +615,12 @@ export class Deck extends EventEmitter<DeckEvents> {
     return this.host.call('previewTheme', theme, options);
   }
 
+  pairWall(number: string, name: string, again: boolean): Pairing {
+    return this.hub.pair(number.replaceAll(/\s/g, ''), name, again);
+  }
+
   approveWall(id: string, name: string, explicitAddress?: string | null): void {
+    if (this.hub.pairsByNumber) throw new InputError('This server pairs a wall by its number.');
     const seen = this.hub.list().find((wall) => wall.id === id);
     let address: string | null;
     if (explicitAddress !== undefined) {
@@ -630,7 +639,7 @@ export class Deck extends EventEmitter<DeckEvents> {
     const record = this.access.wall(id);
     const lostKey = this.hub.lostKey(id);
     const moved = record !== undefined && !record.secured && record.address !== address;
-    if (lostKey || moved) this.hub.resetKey(id);
+    if (lostKey || moved || record === undefined) this.hub.resetKey(id);
     this.access.approveWall(
       id,
       name,

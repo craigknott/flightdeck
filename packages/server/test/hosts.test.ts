@@ -4,7 +4,9 @@ import {
   hasProxyHeaders,
   isAllowedDashboardHost,
   isAllowedWallHost,
+  isNamedHost,
   isPrivateIp,
+  namedHosts,
   isSameOrigin,
   normalizeAddress,
   parseHostHeader,
@@ -130,6 +132,42 @@ describe('host allowlists', () => {
     expect(isAllowedDashboardHost('evil.example.com')).toBe(false);
     expect(isAllowedDashboardHost('panel.example.com', ['panel.example.com'])).toBe(true);
     expect(isAllowedDashboardHost('evil.example.com:8771/x')).toBe(false);
+  });
+});
+
+describe('the name of a server that pairs by number', () => {
+  const names = ['K7M2Q9XW4D.example.com.', ' wall.example.com:8770 '];
+
+  it('is a name: an address, a link, and an empty entry name nothing', () => {
+    expect([...namedHosts(names)]).toEqual(['k7m2q9xw4d.example.com', 'wall.example.com']);
+    const none = [
+      '10.1.2.3',
+      '203.0.113.10:8770',
+      '[fd00::1]',
+      'fd00::1',
+      'https://wall.example.com',
+      ' ',
+      '',
+    ];
+    expect(namedHosts(none).size).toBe(0);
+    expect(namedHosts().size).toBe(0);
+  });
+
+  it('is the only thing a Host line may name', () => {
+    expect(isNamedHost('k7m2q9xw4d.example.com', names)).toBe(true);
+    expect(isNamedHost('K7M2Q9XW4D.EXAMPLE.COM.:8770', names)).toBe(true);
+    expect(isNamedHost('wall.example.com', names)).toBe(true);
+    expect(isNamedHost('other.example.com', names)).toBe(false);
+    expect(isNamedHost('example.com', names)).toBe(false);
+    expect(isNamedHost(undefined, names)).toBe(false);
+    expect(isNamedHost('', names)).toBe(false);
+    expect(isNamedHost('k7m2q9xw4d.example.com/x', names)).toBe(false);
+    for (const address of ['10.1.2.3', '127.0.0.1:8770', '203.0.113.10', '[::1]:8770', '[fd00::1]']) {
+      expect(isNamedHost(address, names)).toBe(false);
+      expect(isNamedHost(address, [...names, address])).toBe(false);
+    }
+    expect(isNamedHost('localhost', names)).toBe(false);
+    expect(isNamedHost('flightdeck.local', names)).toBe(false);
   });
 });
 

@@ -3,6 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { hostname } from 'node:os';
 import { createApi } from './api.ts';
 import { Deck } from './deck.ts';
+import { namedHosts } from './hosts.ts';
 import { discoveryState, interfacesFor, MdnsAdvertiser, mdnsHostLabel, privateInterfaces } from './mdns.ts';
 import { createWallServer } from './wall-server.ts';
 
@@ -26,8 +27,18 @@ export {
   normalizeAddress,
   parseHostHeader,
 } from './hosts.ts';
-export { pairingPicture, WallHub } from './hub.ts';
-export type { HubOptions, Light, WallCap, WallHello, WallInfo, WallKeys, WallReport } from './hub.ts';
+export { pairingPicture, waitingPicture, WallHub } from './hub.ts';
+export type {
+  HubOptions,
+  Light,
+  Pairing,
+  WaitingWalls,
+  WallCap,
+  WallHello,
+  WallInfo,
+  WallKeys,
+  WallReport,
+} from './hub.ts';
 export { AlreadyRunningError, lockFolder } from './lock.ts';
 export { flightdeckServiceType, MdnsAdvertiser } from './mdns.ts';
 export type { MdnsAdvertiserOptions, MdnsInterface, MdnsService } from './mdns.ts';
@@ -48,6 +59,7 @@ export interface StartServerOptions {
   readonly passwordCost?: number;
   readonly now?: () => number;
   readonly discovery?: boolean;
+  readonly pairByNumber?: boolean;
 }
 
 export interface RunningServer {
@@ -102,8 +114,12 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
     passwordCost,
     now,
     discovery = false,
+    pairByNumber = false,
   } = options;
-  const deck = new Deck({ dataDir, pluginsDir, streamOnly, passwordCost, now });
+  if (pairByNumber && namedHosts(allowedHosts).size === 0) {
+    throw new Error('Pairing by number needs the name of this server: give it with --allow-host.');
+  }
+  const deck = new Deck({ dataDir, pluginsDir, streamOnly, passwordCost, now, pairByNumber });
   const wallServer = createWallServer({ hub: deck.hub, firmware: deck.firmware, allowedHosts });
   const api = createApi({ deck, allowedHosts, dashboardDir });
   let advertiser: MdnsAdvertiser | undefined;

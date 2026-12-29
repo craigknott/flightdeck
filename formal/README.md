@@ -17,9 +17,9 @@ A result here is never "proved". It is "no violation within the bounds".
 **Tool:** TLA+ with the TLC checker, because the questions are about the order of events, stops of the server, and
 writes that fail.
 
-**The server does not have these rules yet.** The model was written against commit `4f73c3a`, before the code. The pull
-request that adds the rules to the wall hub must make the last column of the map below exact, and change the model in
-the same pull request when the code needs another order of steps.
+**Model and code.** The model was written against commit `4f73c3a`, before the code. The wall hub got the rules in the
+pull request after it, and the last column of the map below names the code as that pull request left it. A change to
+that code changes the model in the same pull request when the code needs another order of steps.
 
 ### Properties
 
@@ -128,26 +128,31 @@ The model keeps the work small in these ways. Each is a choice of the model, not
 One step of the model is one thing that the server does without a pause, or one thing that happens to it. `room` is
 the list of waiting connections, oldest first.
 
-| In the model | Rule | What it stands for | Code that carries it today |
+| In the model | Rule | What it stands for | Code that carries it |
 |---|---|---|---|
-| `OpenUnsigned` | 1, 3, 9 | A connection without a signature arrives and takes a waiting place; it says whether it can take a key | `Hub.connect`, `Hub.admits` (`packages/server/src/hub.ts:238`, `:733`) |
-| `Allocate` | 2, 4 | The oldest waiting connection that can take a key gets a number that no connection shows and that is not held back | `Hub.numberOf` (`hub.ts:744`), today one number for each id |
-| `Refill` | 4 | The ration allows numbers again | none yet |
-| `Close` | 2, 3 | A waiting connection ends (the wall left, or 15 minutes passed); its number is held back | the close handler in `Hub.connect` |
-| `Expire` | 2 | Ten minutes passed since a number's connection ended or the number was used | none yet |
-| `ServeUnsigned`, `TrustsUnsigned` | 1 | The server decides what a connection without a signature gets: nothing of the show | `Hub.trusts`, `Hub.expectedFirmware` (`hub.ts:623`, `:454`); `/alive` and `/firmware.bin` in `packages/server/src/wall-server.ts:425`, `:468` |
-| `Submit` | 5, 6, 10 | An owner types a number; for a wall that has a record, the owner confirmed "pair again" | `Deck.approveWall` (`packages/server/src/deck.ts:614`), today by id |
-| `Revoke` | 10 | The server closes the connection signed with the old key, forgets its session, and takes back its offer | sessions and offers in `Hub` (`hub.ts:467`, `:479`) |
-| `SaveKeyOk`, `SaveKeyLanded`, `SaveKeyFail` | 6, 10 | One write puts the new key, marked _waiting_, in the place of any older key; or the key is in the file but the write reports a failure, and the pairing ends without `K`; or the write fails and nothing changed | `Vault.setWallKey` (`packages/server/src/vault.ts:198`) |
-| `SaveRecOk`, `SaveRecLanded`, `SaveRecFail` | 6 | The record of a new wall is written; or the record is in the file but the write reports a failure, and the pairing ends without `K`; or it fails | `Access.approveWall`, `Access.write` (`packages/server/src/access.ts:260`, `:373`) |
-| `UndoKeyOk`, `UndoKeyFail` | 6 | After a failed record write the waiting key is taken out again; that write can fail too | `Vault.setWallKey(id, undefined)` |
-| `SendK` | 6, 8 | `K` goes down the connection whose number was typed, that connection is closed, and the number is used up; the wall keeps the key or not | `Hub.enrol` (`hub.ts:698`), today by address |
-| `WallSigns`, `IntruderSigns` | 7, 8 | A connection signs with the key in the file; a _waiting_ key becomes _in use_ in the same step | `Hub.challenge`, `Hub.enter`, `Hub.connect`, `Access.secureWall` (`hub.ts:200`, `:205`; `access.ts:287`) |
-| `SignRefused` | 7 | The write that marks a key _in use_ fails, and the connection is refused | none yet |
-| `MakeOffer` | 1 | The server offers firmware on a signed connection | `Hub.signedFirmware` (`hub.ts:467`) |
-| `CloseSigned` | | A signed connection ends; its session stays for later requests | the close handler in `Hub.connect` |
+| `OpenUnsigned` | 1, 3, 9 | A connection without a signature arrives and takes a waiting place; it says whether it can take a key | `Hub.connect`, `Hub.wait`; the ninth gets `undefined`, which the wall server answers with `503` |
+| `Allocate` | 2, 4 | The oldest waiting connection that can take a key gets a number that no connection shows and that is not held back | `Hub.allot`, `NumberBook.issue` |
+| `Refill` | 4 | The ration allows numbers again | `NumberBook.hasRation`; `Hub.tend` calls `Hub.allot` every second |
+| `Close` | 2, 3 | A waiting connection ends (the wall left, 15 minutes passed, or the hub stopped); its number is held back | `Hub.gone`, `Hub.leave`, `Hub.tend`, `Hub.stop`, `NumberBook.retire` |
+| `Expire` | 2 | Ten minutes passed since a number's connection ended or the number was used | `NumberBook.issue` gives no number that was retired in the last ten minutes |
+| `ServeUnsigned`, `TrustsUnsigned` | 1 | The server decides what a connection without a signature gets: nothing of the show | `Hub.connect` keeps such a connection out of the walls it knows, so `/alive`, `/button`, `/film`, and `/firmware.bin` find no wall |
+| `Submit` | 5, 6, 10 | An owner types a number; for a wall that has a record, the owner confirmed "pair again" | `Deck.pairWall`, `Hub.pair` |
+| `Revoke` | 10 | The server closes the connection signed with the old key, forgets its session, and takes back its offer | `Hub.revoke` |
+| `SaveKeyOk`, `SaveKeyLanded`, `SaveKeyFail` | 6, 10 | One write puts the new key, marked _waiting_, in the place of any older key; or the key is in the file but the write reports a failure, and the pairing ends without `K`; or the write fails and nothing changed | `keys.hold` in `Hub.pair`, which is `Vault.setWallKey` with `waiting` set |
+| `SaveRecOk`, `SaveRecLanded`, `SaveRecFail` | 6 | The record of a new wall is written; or the record is in the file but the write reports a failure, and the pairing ends without `K`; or it fails | `Hub.record`, `Access.recordWall`, which answers `saved`, `landed`, `absent`, or `unknown` |
+| `UndoKeyOk`, `UndoKeyFail` | 6 | After a failed record write the waiting key is taken out again; that write can fail too | `keys.set` in `Hub.record`, only after `Access.recordWall` answered `absent` |
+| `SendK` | 6, 8 | `K` goes down the connection whose number was typed, that connection is closed, and the number is used up; the wall keeps the key or not | the end of `Hub.pair` |
+| `WallSigns`, `IntruderSigns` | 7, 8 | A connection signs with the key in the file; a _waiting_ key becomes _in use_ in the same step | `Hub.challenge`, `Hub.enter`, `Hub.keyOf`, `Access.secureWall`, `Hub.settle` |
+| `SignRefused` | 7 | The write that marks a key _in use_ fails, and the connection is refused | `Hub.settle` answers `false` and `Hub.connect` gives no link |
+| `MakeOffer` | 1 | The server offers firmware on a signed connection | `Hub.offer` |
+| `CloseSigned` | | A signed connection ends; its session stays for later requests | `Hub.release` |
 | `ForgetKey` | | The wall loses its key (its flash was erased, or the owner made it forget) | firmware |
 | `Crash` | 6, 7 | The server stops at any point; files stay, everything else is gone | the process |
+
+`Hub` is `WallHub` in `packages/server/src/hub.ts`. `NumberBook`, `Deck`, `Vault`, and `Access` are in `numbers.ts`,
+`deck.ts`, `vault.ts`, and `access.ts` next to it, and the four paths are answered in `wall-server.ts`. The map names
+parts of the code and no line numbers, because lines move with every change; `scripts/model-map.test.ts` fails when
+a part that the map names is no longer in its file.
 
 The variables that only record history, for the properties: `hot` and `reused` (S2), `spent` and `wrongK` (S1), `badK`
 (S4), `signed` (S5), `lost`, `hadRec`, `hadKey`, and `recWrites` (S7), `leak` (S3), `excuse` (L2), `sent` and `kTo`
@@ -156,14 +161,37 @@ The variables that only record history, for the properties: `hot` and `reused` (
 **What the model asks of the code.** These hold in the model, and the code must keep them for the result to carry over:
 
 - The steps for one typed number (`Revoke`, the writes, `SendK`) run without a pause in which the server handles
-  anything else. Only a stop of the process comes between them. The file writes are synchronous today. `K` and the
-  close of its connection are decided in that same run, also when the bytes leave the socket later.
+  anything else. Only a stop of the process comes between them. `Hub.pair` is one synchronous call, and the file writes
+  in it are synchronous. `K` and the close of its connection are decided in that same call, also when the bytes leave
+  the socket later.
 - A signature is checked against the key that is in the file at that moment.
 - The key and its state (_waiting_ or _in use_) are one entry, written in one step.
-- `K` goes out only after the key and, for a new wall, the record were written without a reported failure. A write
-  that is in the file but reports a failure ends the pairing without `K`; the owner types the number again.
-- A record write that fails is looked at again before the key is taken out: the key is taken out only when the record
-  is surely not on the disk.
+- `K` goes out only after writes that last: the key, and for a new wall the record, were written and their folder was
+  synced in this pairing (`Vault.setWallKey` with `waiting` set throws otherwise; `Access.recordWall` answers `saved`
+  only then). Both files are in one folder, so the sync after a later write also covers an earlier one.
+- A write that is in the file but whose folder could not be synced ends the pairing without `K` (`SaveKeyLanded`,
+  `SaveRecLanded`). The memory of the server then holds what the file holds: the new waiting key, or the new record.
+  The owner types the number again; for a record that is there, that is "pair again", and it writes a new key.
+- A record write that fails is looked at again before the key is taken out (`Access.recordWall`, used by the pairing
+  only; every other write of `access.json` reports a failure as before). The key is taken out only when the file was
+  read and holds no record of that wall (`SaveRecFail`). When the file cannot be read, or holds another record of
+  that wall, the key stays and the pairing has failed; that needs two things to go wrong, which is outside the bound
+  of one failed write. The disk says that a file is not there only when the system reports exactly that
+  (`realDisk.read`); any other failure of the lookup is a failed read.
+- The model has no step that removes a wall. The code writes the removal of the record first and takes the key out
+  after it (`Access.removeWall` tells its listeners whether the write was saved, and the hub deletes the key only
+  then), so a stop between the two leaves a key without a record, never a record without its key. A key that such a
+  removal left behind is replaced by the next pairing, and at home it is deleted before the wall is approved afresh.
+- What the model cannot see is whether a write lasts through a power cut. `packages/server/test/hub-pairing.test.ts`
+  ("a disk that fails once in each of two tries") covers that: it makes each disk step of a pairing fail, before or
+  after the step, makes a second try fail the same way, loses what was not synced, and then requires that every record
+  has a key and that a key that reached a wall is the waiting key in the file. A second test ("a long run of pairings
+  and removals on a disk that fails now and then") draws pairings, removals, waits, and restarts from a fixed seed,
+  with a fault at a drawn disk step, and requires the same after every one of them.
+- One case stays as it was before this change. When the write of the key file fails and the file can then not be
+  read either, the server cannot tell what the file holds. The pairing has failed and no `K` went out. If the new key
+  did reach the file, the vault refuses every later write of that file (`ConflictError`) until the server starts
+  again and reads it.
 
 ### Results
 
@@ -243,8 +271,9 @@ and run against one property. The copies are not kept.
 ### What stays unverified
 
 - **The code.** The model shows that the rules fit together. Whether the server follows them is a matter for its
-  tests, which replay the orders that matter here (a stop at each write, a failed write, pairing again with an offer
-  out) against the real hub and the real files.
+  tests. `packages/server/test/hub-pairing.test.ts` replays the orders that matter here (a stop at each disk step of a
+  first pairing and of pairing again, a failed write of each kind, pairing again with an offer out) against the real
+  hub and the real files, and `wall-pairing.test.ts` does a pairing through the wall server.
 - **S3 is thin in the model.** The model states the rule "a connection without a signature gets nothing of the show"
   and shows that trust by record breaks it. That every path of the server keeps the rule (the stream, `/alive`,
   `/firmware.bin`, `/film`, reports, the button) is a matter for the tests.

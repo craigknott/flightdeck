@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { Access, AccessError, type Revocation, scope, ThrottledError } from '../src/access.ts';
-import { CrashDisk } from './support/crash-disk.ts';
+import { Crash, CrashDisk } from './support/crash-disk.ts';
 
 const [file, codeFile] = ['/data/access.json', '/data/setup-code.txt'];
 const [here, there] = ['192.0.2.1', '192.0.2.2'];
@@ -91,6 +91,81 @@ describe('walls', () => {
 
     access.approveWall('abcdef', 'Hall', null);
     expect(access.trustsWall('abcdef', '192.168.7.50')).toBe(true);
+  });
+
+  it('report a change as failed when the folder could not be synced, also when the bytes are there', () => {
+    access.approveWall('7803df', 'Kitchen', null);
+    disk.crashAfter(3);
+    expect(() => access.changeWall('7803df', { name: 'Hall' })).toThrow(Crash);
+    expect(() => access.approveWall('abcdef', 'Stairs', null)).toThrow(Crash);
+    expect(access.wall('7803df')?.name).toBe('Kitchen');
+    expect(access.wall('abcdef')).toBeUndefined();
+    disk.crashAfter(Number.POSITIVE_INFINITY);
+    disk = disk.restart('names');
+    expect(open().wall('7803df')?.name).toBe('Kitchen');
+  });
+
+  it('are gone from the disk before anybody hears of the removal', () => {
+    access.approveWall('7803df', 'Kitchen', null);
+    const onDisk: (boolean | undefined)[] = [];
+    access.on('revoked', () => onDisk.push(disk.read(file)?.includes('7803df')));
+    const seen = revocations();
+    access.removeWall('7803df');
+    expect(onDisk).toEqual([false]);
+    expect(seen).toEqual([{ kind: 'wall', id: '7803df', saved: true }]);
+  });
+
+  it('are gone at once when the removal cannot be written, and the listeners hear that it was not saved', () => {
+    access.approveWall('7803df', 'Kitchen', null);
+    const seen = revocations();
+    let changes = 0;
+    access.on('changed', () => (changes += 1));
+    disk.crashAfter(0);
+    expect(() => access.removeWall('7803df')).toThrow(Crash);
+    expect(access.wall('7803df')).toBeUndefined();
+    expect(seen).toEqual([{ kind: 'wall', id: '7803df', saved: false }]);
+    expect(changes).toBe(1);
+    disk.crashAfter(Number.POSITIVE_INFINITY);
+    expect(open().wall('7803df')?.name).toBe('Kitchen');
+  });
+
+  it('are recorded for a pairing as saved, as absent, or as unknown', () => {
+    const changes: number[] = [];
+    access.on('changed', () => changes.push(access.walls.length));
+    expect(access.recordWall('7803df', 'Kitchen')).toBe('saved');
+    expect(access.wall('7803df')).toMatchObject({
+      name: 'Kitchen',
+      address: null,
+      secured: true,
+      update: null,
+    });
+    disk.crashAfter(0);
+    expect(access.recordWall('abcdef', 'Hall')).toBe('absent');
+    expect(access.wall('abcdef')).toBeUndefined();
+    disk.crashAfter(3);
+    expect(access.recordWall('abcdef', 'Hall')).toBe('landed');
+    expect(access.wall('abcdef')).toMatchObject({ name: 'Hall' });
+    disk.cutPowerAfter(3);
+    expect(access.recordWall('000001', 'Stairs')).toBe('unknown');
+    expect(access.wall('000001')).toBeUndefined();
+    expect(changes).toEqual([1, 2]);
+  });
+
+  it('are not called absent while the disk holds any record of that wall, or a file that cannot be read', () => {
+    access.approveWall('7803df', 'Kitchen', null);
+    disk.crashAfter(0);
+    expect(() => access.removeWall('7803df')).toThrow(Crash);
+    expect(access.wall('7803df')).toBeUndefined();
+    expect(access.recordWall('7803df', 'Hall')).toBe('unknown');
+    expect(access.recordWall('abcdef', 'Stairs')).toBe('absent');
+    disk.crashAfter(Number.POSITIVE_INFINITY);
+    disk.create(file, '{ "version": 1, "walls": [');
+    disk.crashAfter(0);
+    expect(access.recordWall('abcdef', 'Stairs')).toBe('unknown');
+    disk.crashAfter(Number.POSITIVE_INFINITY);
+    disk.remove(file);
+    disk.crashAfter(0);
+    expect(access.recordWall('abcdef', 'Stairs')).toBe('absent');
   });
 });
 
