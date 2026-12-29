@@ -715,11 +715,22 @@ describe('front door', () => {
 
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
+      let settled = false;
       const hangPromise = hangingBrowser.get(door, callbackPathFromUrl(hangCallback));
-      await vi.advanceTimersByTimeAsync(10_000);
+      void hangPromise.then(() => {
+        settled = true;
+      });
+      await idp.waitForTokenRequest(2);
+      expect(idp.counts).toEqual({ discovery: 1, jwks: 0, authorize: 2, token: 2 });
+
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(settled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
       const hangFinish = await hangPromise;
       expect(hangFinish.status).toBe(400);
       expect(await hangFinish.text()).toContain('That did not work. Start again.');
+      expect(idp.counts).toEqual({ discovery: 1, jwks: 0, authorize: 2, token: 2 });
     } finally {
       vi.useRealTimers();
     }

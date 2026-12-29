@@ -255,15 +255,19 @@ describe('oidc client', () => {
   it('enforces the 10 second timeout on token fetches', async () => {
     const idp = await startStandInIdp();
     try {
+      const timeoutClient = createOidcClient({
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        allowLoopbackHttp: true,
+      });
+      await timeoutClient.discover();
+      expect(idp.counts).toEqual({ discovery: 1, jwks: 0, authorize: 0, token: 0 });
+
       idp.setMisbehavior({ tokenHang: true });
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       try {
-        const timeoutClient = createOidcClient({
-          issuer: idp.issuer,
-          clientId: idp.clientId,
-          clientSecret: idp.clientSecret,
-          allowLoopbackHttp: true,
-        });
+        let settled = false;
         const pending = timeoutClient.exchangeCode({
           code: 'code-1',
           redirectUri: 'https://app.example.com/callback',
@@ -271,8 +275,27 @@ describe('oidc client', () => {
           expectedNonce: 'nonce-1',
         });
         const assertion = expect(pending).rejects.toThrow(OidcError);
-        await vi.advanceTimersByTimeAsync(10_000);
+        void pending.then(
+          () => {
+            settled = true;
+          },
+          () => {
+            settled = true;
+          },
+        );
+
+        await idp.waitForTokenRequest(1);
+        expect(idp.tokenRequests).toHaveLength(1);
+        expect(idp.tokenRequests[0]?.code).toBe('code-1');
+        expect(idp.counts).toEqual({ discovery: 1, jwks: 0, authorize: 0, token: 1 });
+
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect(settled).toBe(false);
+
+        await vi.advanceTimersByTimeAsync(1);
         await assertion;
+        expect(settled).toBe(true);
+        expect(idp.counts).toEqual({ discovery: 1, jwks: 0, authorize: 0, token: 1 });
       } finally {
         vi.useRealTimers();
       }

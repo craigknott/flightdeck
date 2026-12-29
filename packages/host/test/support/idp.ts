@@ -102,6 +102,7 @@ export interface StandInIdp {
   readonly authorizeRequests: RecordedAuthorizeRequest[];
   readonly tokenRequests: RecordedTokenRequest[];
   readonly issuedTokens: string[];
+  waitForTokenRequest(expectedCount: number): Promise<void>;
   setAccount(account: IdpAccount): void;
   enqueueAccount(account: IdpAccount): void;
   setMisbehavior(behavior: IdpMisbehavior): void;
@@ -240,6 +241,7 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
   const authorizeRequests: RecordedAuthorizeRequest[] = [];
   const tokenRequests: RecordedTokenRequest[] = [];
   const issuedTokens: string[] = [];
+  const tokenWaiters: Array<{ readonly count: number; readonly resolve: () => void }> = [];
   const sockets = new Set<Socket>();
 
   let issuer = '';
@@ -445,6 +447,13 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
           codeVerifier: form.get('code_verifier') ?? undefined,
         };
         tokenRequests.push(recorded);
+        for (let index = tokenWaiters.length - 1; index >= 0; index -= 1) {
+          const waiter = tokenWaiters[index];
+          if (waiter !== undefined && counts.token >= waiter.count) {
+            tokenWaiters.splice(index, 1);
+            waiter.resolve();
+          }
+        }
 
         if (misbehavior.tokenHang) {
           return;
@@ -528,6 +537,14 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
     authorizeRequests,
     tokenRequests,
     issuedTokens,
+    waitForTokenRequest(expectedCount) {
+      if (counts.token >= expectedCount) {
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        tokenWaiters.push({ count: expectedCount, resolve });
+      });
+    },
     setAccount(account) {
       currentAccount = account;
     },
