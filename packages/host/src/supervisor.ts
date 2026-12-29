@@ -1,6 +1,7 @@
 import { chmodSync, mkdirSync } from 'node:fs';
 import { connect as tcpConnect } from 'node:net';
 import { join } from 'node:path';
+import { destroySocket } from './sockets.ts';
 import type { HomePorts, Launched, Launcher, Lookup, Route } from './types.ts';
 
 const probeIntervalMs = 200;
@@ -121,7 +122,7 @@ function defaultProbe(port: number, host: string): Promise<boolean> {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (!socket.destroyed) socket.destroy();
+      destroySocket(socket);
       resolve(ok);
     };
 

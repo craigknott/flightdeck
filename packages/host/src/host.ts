@@ -13,6 +13,7 @@ import {
 } from './front-door.ts';
 import { nodeLauncher } from './launcher.ts';
 import { closeRouter, createRouter, defaultRouterCloseTimeoutMs, isTrackedRouter } from './router.ts';
+import { destroySocket, hasSocketDestroyFailed, socketDestroyFailure } from './sockets.ts';
 import { createSupervisor, type HomeSupervisor, NoFreePortsError } from './supervisor.ts';
 import type { Directory, Sealer } from './types.ts';
 
@@ -288,19 +289,24 @@ export async function startHost(options: HostOptions): Promise<Host> {
         const socketWaits: Promise<void>[] = [];
         for (const socket of [...routerSockets]) {
           if (socket.closed) continue;
+          if (hasSocketDestroyFailed(socket)) {
+            const prev = socketDestroyFailure(socket);
+            if (prev !== undefined) {
+              failures.push(prev);
+            }
+            continue;
+          }
           const closed = new Promise<void>((resolveSocket) => {
             socket.once('close', () => resolveSocket());
           });
           if (!socket.destroyed) {
-            try {
-              socket.destroy();
-              socketWaits.push(closed);
-            } catch (cause) {
-              failures.push(cause);
+            const err = destroySocket(socket);
+            if (err !== undefined) {
+              failures.push(err);
+              continue;
             }
-          } else {
-            socketWaits.push(closed);
           }
+          socketWaits.push(closed);
         }
         if (socketWaits.length > 0) {
           let fallbackTimedOut = false;
@@ -442,11 +448,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
     });
     router.on('connection', (socket) => {
       if (closing) {
-        try {
-          socket.destroy();
-        } catch {
-          void 0;
-        }
+        destroySocket(socket);
         return;
       }
       if (router !== undefined && !isTrackedRouter(router)) {

@@ -1,6 +1,7 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { Socket } from 'node:net';
 import { StringDecoder } from 'node:string_decoder';
+import { destroySocket } from './sockets.ts';
 import type { Launch, Launched, Launcher } from './types.ts';
 
 const allowedEnvKeys = ['PATH', 'TZ', 'LANG', 'LC_ALL'] as const;
@@ -190,7 +191,9 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
         clearTimeout(killTimer);
         killTimer = undefined;
       }
-      child.stdin?.destroy();
+      if (child.stdin) {
+        destroySocket(child.stdin);
+      }
       resolveExited();
     };
 
@@ -200,7 +203,9 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
       }
     });
     child.once('exit', () => {
-      child.stdin?.destroy();
+      if (child.stdin) {
+        destroySocket(child.stdin);
+      }
     });
     child.on('close', finish);
 

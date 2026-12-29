@@ -1884,4 +1884,593 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     await closeRouter(routerB, { timeoutMs: 10_000 });
     expect(routerOpenConnections(routerB)).toBe(0);
   });
+
+  it('survives throwing destroy() on either end of a forwarded stream without uncaught exceptions, skips awaiting a throwing upstream, and stops the real CLI cleanly', async () => {
+    const uncaught: unknown[] = [];
+    const unhandled: unknown[] = [];
+    const onUncaught = (err: unknown) => {
+      uncaught.push(err);
+    };
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('uncaughtException', onUncaught);
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('uncaughtException', onUncaught);
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const extractPort = (args: readonly unknown[]): number | undefined => {
+      const first = args[0];
+      if (typeof first === 'number') return first;
+      if (Array.isArray(first)) {
+        const inner = first[0] as { readonly port?: unknown } | number | undefined;
+        if (typeof inner === 'number') return inner;
+        if (inner && typeof inner === 'object' && typeof inner.port === 'number') return inner.port;
+      }
+      if (first && typeof first === 'object') {
+        const port = (first as { readonly port?: unknown }).port;
+        if (typeof port === 'number') return port;
+      }
+      return undefined;
+    };
+
+    const upstreamSockets = new Set<Socket>();
+    const upstreamServer = createServer({ allowHalfOpen: true }, (sock) => {
+      upstreamSockets.add(sock);
+      sock.on('close', () => upstreamSockets.delete(sock));
+      sock.on('error', () => undefined);
+      let head = '';
+      let answered = false;
+      sock.on('data', (chunk: Buffer) => {
+        if (answered) return;
+        head += chunk.toString('latin1');
+        if (!head.includes('\r\n\r\n')) return;
+        answered = true;
+        sock.write('HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n\r\nready-forwarded\n');
+      });
+    });
+    await new Promise<void>((resolveListen) => upstreamServer.listen(0, '127.0.0.1', resolveListen));
+    onTestFinished(async () => {
+      for (const sock of upstreamSockets) {
+        sock.destroy();
+      }
+      if (upstreamServer.listening) {
+        await new Promise<void>((resolveClose) => upstreamServer.close(() => resolveClose()));
+      }
+    });
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+
+    const waitStreamReady = (client: Socket): Promise<void> =>
+      new Promise<void>((resolveReady, rejectReady) => {
+        let seen = '';
+        const timer = setTimeout(() => rejectReady(new Error('Timed out waiting for forwarded 200')), 10_000);
+        const onData = (chunk: Buffer) => {
+          seen += chunk.toString('latin1');
+          if (seen.includes('ready-forwarded\n')) {
+            clearTimeout(timer);
+            client.off('data', onData);
+            resolveReady();
+          }
+        };
+        client.on('data', onData);
+      });
+
+    const routerClientThrow = createRouter({
+      domain: 'example.test',
+      frontDoor: { name: 'app.example.test', port: upstreamPort },
+      lookup: () => ({ state: 'unknown' }),
+    });
+    await new Promise<void>((resolveListen) => routerClientThrow.listen(0, '127.0.0.1', resolveListen));
+    const acceptedClientsOne: Socket[] = [];
+    routerClientThrow.on('connection', (sock) => {
+      acceptedClientsOne.push(sock);
+    });
+
+    const clientOne = tcpConnect({
+      port: (routerClientThrow.address() as AddressInfo).port,
+      host: '127.0.0.1',
+    });
+    clientOne.on('error', () => undefined);
+    onTestFinished(() => {
+      clientOne.destroy();
+    });
+    await new Promise<void>((resolveConn, rejectConn) => {
+      clientOne.once('connect', () => resolveConn());
+      clientOne.once('error', rejectConn);
+    });
+    clientOne.write('GET /wall HTTP/1.0\r\nHost: app.example.test\r\n\r\n');
+    await waitStreamReady(clientOne);
+    expect(acceptedClientsOne).toHaveLength(1);
+    const acceptedClientOne = acceptedClientsOne[0]!;
+    const realAcceptedOneDestroy = acceptedClientOne.destroy.bind(acceptedClientOne);
+    onTestFinished(() => {
+      realAcceptedOneDestroy();
+    });
+    acceptedClientOne.destroy = () => {
+      throw new Error('forwarded-client-destroy-boom');
+    };
+
+    let clientThrowErr: unknown;
+    const clientThrowOutcome = await Promise.race([
+      closeRouter(routerClientThrow, { timeoutMs: 50 }).then(
+        () => 'resolved' as const,
+        (cause: unknown) => {
+          clientThrowErr = cause;
+          return 'rejected' as const;
+        },
+      ),
+      new Promise<'hung'>((resolveHung) => {
+        const timer = setTimeout(() => resolveHung('hung'), 500);
+        timer.unref?.();
+      }),
+    ]);
+    for (let turn = 0; turn < 4; turn += 1) {
+      await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+    }
+
+    expect(uncaught).toEqual([]);
+    expect(unhandled).toEqual([]);
+    expect(clientThrowOutcome).toBe('rejected');
+    expect(clientThrowErr).toBeInstanceOf(AggregateError);
+    const clientThrowMsgs = (clientThrowErr as AggregateError).errors.map((err: unknown) =>
+      err instanceof Error ? err.message : String(err),
+    );
+    expect(clientThrowMsgs).toContain('forwarded-client-destroy-boom');
+
+    clientOne.destroy();
+    realAcceptedOneDestroy();
+
+    const origConnect = Reflect.get(Socket.prototype, 'connect') as (
+      this: Socket,
+      ...args: unknown[]
+    ) => Socket;
+    const capturedUpstreamsTwo: Socket[] = [];
+    const seenConnect = new WeakSet<Socket>();
+    const connectSpy = vi.spyOn(Socket.prototype, 'connect').mockImplementation(function (
+      this: Socket,
+      ...args: unknown[]
+    ) {
+      if (extractPort(args) === upstreamPort && !seenConnect.has(this)) {
+        seenConnect.add(this);
+        capturedUpstreamsTwo.push(this);
+      }
+      return origConnect.apply(this, args);
+    });
+    onTestFinished(() => {
+      connectSpy.mockRestore();
+    });
+
+    const routerUpstreamThrow = createRouter({
+      domain: 'example.test',
+      frontDoor: { name: 'app.example.test', port: upstreamPort },
+      lookup: () => ({ state: 'unknown' }),
+    });
+    await new Promise<void>((resolveListen) => routerUpstreamThrow.listen(0, '127.0.0.1', resolveListen));
+
+    const clientTwo = tcpConnect({
+      port: (routerUpstreamThrow.address() as AddressInfo).port,
+      host: '127.0.0.1',
+    });
+    clientTwo.on('error', () => undefined);
+    onTestFinished(() => {
+      clientTwo.destroy();
+    });
+    await new Promise<void>((resolveConn, rejectConn) => {
+      clientTwo.once('connect', () => resolveConn());
+      clientTwo.once('error', rejectConn);
+    });
+    clientTwo.write('GET /wall HTTP/1.0\r\nHost: app.example.test\r\n\r\n');
+    await waitStreamReady(clientTwo);
+    connectSpy.mockRestore();
+
+    expect(capturedUpstreamsTwo).toHaveLength(1);
+    const capturedUpstreamTwo = capturedUpstreamsTwo[0]!;
+    const realUpstreamTwoDestroy = capturedUpstreamTwo.destroy.bind(capturedUpstreamTwo);
+    onTestFinished(() => {
+      realUpstreamTwoDestroy();
+    });
+    capturedUpstreamTwo.destroy = () => {
+      throw new Error('forwarded-upstream-destroy-boom');
+    };
+
+    let upstreamThrowErr: unknown;
+    const upstreamThrowOutcome = await Promise.race([
+      closeRouter(routerUpstreamThrow, { timeoutMs: 5_000 }).then(
+        () => 'resolved' as const,
+        (cause: unknown) => {
+          upstreamThrowErr = cause;
+          return 'rejected' as const;
+        },
+      ),
+      new Promise<'hung'>((resolveHung) => {
+        const timer = setTimeout(() => resolveHung('hung'), 400);
+        timer.unref?.();
+      }),
+    ]);
+    for (let turn = 0; turn < 4; turn += 1) {
+      await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+    }
+
+    expect(uncaught).toEqual([]);
+    expect(unhandled).toEqual([]);
+    expect(upstreamThrowOutcome).toBe('rejected');
+    expect(upstreamThrowErr).toBeInstanceOf(Error);
+    expect((upstreamThrowErr as Error).message).toBe('forwarded-upstream-destroy-boom');
+
+    realUpstreamTwoDestroy();
+
+    const runCliForwardedCase = async (poisonSide: 'client' | 'upstream'): Promise<void> => {
+      const cliRoot = makeTempDir();
+      const dataDir = join(cliRoot, `cli-forwarded-${poisonSide}`);
+      mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+      const secretFile = join(cliRoot, 'secret.txt');
+      writeFileSync(secretFile, 'cli-forwarded-destroy-secret\n', { mode: 0o600 });
+      chmodSync(secretFile, 0o600);
+
+      const seededHome = 'k7m2q9xw4d';
+      const directory = openDirectory(join(dataDir, 'directory.sqlite'), { draw: () => seededHome });
+      try {
+        directory.invite('owner@example.test', 1_000);
+        directory.admit(
+          {
+            issuer: 'https://accounts.example.test',
+            subject: `sub-fwd-${poisonSide}`,
+            email: 'owner@example.test',
+          },
+          1_000,
+        );
+      } finally {
+        directory.close();
+      }
+
+      const cliRange = await reserveFreePortRange(3);
+      const listenPort = cliRange.first;
+      const portFirst = cliRange.first + 1;
+      const frontDoorPortFile = join(cliRoot, 'front-door-port.txt');
+      const poisonTargetFile = join(cliRoot, 'poison-target.txt');
+      const preloadPath = join(cliRoot, `inject-forwarded-${poisonSide}.mjs`);
+
+      writeFileSync(
+        preloadPath,
+        [
+          "import { existsSync, readFileSync, writeFileSync } from 'node:fs';",
+          "import { Server as NetServer, Socket } from 'node:net';",
+          'const portFile = process.env.FRONT_DOOR_PORT_FILE;',
+          'const routerPort = Number(process.env.ROUTER_LISTEN_PORT);',
+          'const targetFile = process.env.POISON_TARGET_FILE;',
+          'const side = process.env.POISON_SIDE;',
+          'const origListen = NetServer.prototype.listen;',
+          'const origConnect = Socket.prototype.connect;',
+          'function pickPort(args) {',
+          '  const a = args[0];',
+          "  if (typeof a === 'number') return a;",
+          "  if (Array.isArray(a)) return typeof a[0] === 'number' ? a[0] : a[0]?.port;",
+          '  return a?.port;',
+          '}',
+          'NetServer.prototype.listen = function (...args) {',
+          '  if (args[0] === 0) {',
+          "    this.once('listening', () => {",
+          '      const addr = this.address();',
+          "      if (addr && typeof addr === 'object' && portFile) {",
+          '        writeFileSync(portFile, String(addr.port));',
+          '      }',
+          '    });',
+          '  } else if (args[0] === routerPort) {',
+          "    this.on('connection', (socket) => {",
+          "      if (side === 'client' && targetFile && existsSync(targetFile)) {",
+          '        socket.destroy = () => {',
+          "          throw new Error('injected forwarded client destroy exception');",
+          '        };',
+          '      }',
+          '    });',
+          '  }',
+          '  return origListen.apply(this, args);',
+          '};',
+          'Socket.prototype.connect = function (...args) {',
+          "  if (side === 'upstream' && targetFile && existsSync(targetFile)) {",
+          "    const wantPort = Number(readFileSync(targetFile, 'utf8').trim());",
+          '    if (pickPort(args) === wantPort) {',
+          '      this.destroy = () => {',
+          "        throw new Error('injected forwarded upstream destroy exception');",
+          '      };',
+          '    }',
+          '  }',
+          '  return origConnect.apply(this, args);',
+          '};',
+        ].join('\n'),
+      );
+
+      const homeDataDir = join(dataDir, 'homes', seededHome);
+      const child = spawn(
+        process.execPath,
+        [
+          '--import',
+          pathToFileURL(preloadPath).href,
+          hostCliPath,
+          'start',
+          '--data',
+          dataDir,
+          '--domain',
+          'example.test',
+          '--listen',
+          String(listenPort),
+          '--port-first',
+          String(portFirst),
+          '--port-count',
+          '2',
+          '--oidc-issuer',
+          'https://accounts.example.test',
+          '--oidc-client-id',
+          'client-1',
+          '--oidc-client-secret-file',
+          secretFile,
+        ],
+        {
+          env: {
+            PATH: process.env['PATH'] ?? '',
+            HOME: cliRoot,
+            FRONT_DOOR_PORT_FILE: frontDoorPortFile,
+            ROUTER_LISTEN_PORT: String(listenPort),
+            POISON_TARGET_FILE: poisonTargetFile,
+            POISON_SIDE: poisonSide,
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+
+      const trackedHomePids = new Set<number>();
+      onTestFinished(async () => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+          await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+        }
+        for (const pid of [...trackedHomePids, ...findHomePids(homeDataDir)]) {
+          try {
+            process.kill(pid, 'SIGKILL');
+          } catch {
+            void 0;
+          }
+        }
+      });
+
+      let stdout = '';
+      let stderr = '';
+      const waiters: Array<() => void> = [];
+      const wake = () => {
+        for (const fn of waiters.splice(0)) fn();
+      };
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+        wake();
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+        wake();
+      });
+
+      await new Promise<void>((resolveReady, rejectReady) => {
+        const timer = setTimeout(
+          () => rejectReady(new Error(`Timed out waiting for CLI ready:\n${stdout}\n${stderr}`)),
+          25_000,
+        );
+        const check = () => {
+          if (
+            stdout.includes('Flightdeck host is running.\n') &&
+            stdout.includes(`[${seededHome}] running on wall `)
+          ) {
+            clearTimeout(timer);
+            resolveReady();
+            return;
+          }
+          waiters.push(check);
+        };
+        check();
+      });
+
+      const portMatch = /running on wall (\d+), dashboard (\d+)/.exec(stdout);
+      expect(portMatch?.[1]).toBeDefined();
+      expect(portMatch?.[2]).toBeDefined();
+      const homeWallPort = Number(portMatch![1]);
+      const homeDashboardPort = Number(portMatch![2]);
+      const frontDoorPort = Number(readFileSync(frontDoorPortFile, 'utf8').trim());
+
+      const runningPids = findHomePids(homeDataDir);
+      expect(runningPids).toHaveLength(1);
+      const homePid = runningPids[0]!;
+      trackedHomePids.add(homePid);
+
+      writeFileSync(poisonTargetFile, String(homeWallPort));
+
+      const wallClient = tcpConnect({ port: listenPort, host: '127.0.0.1' });
+      wallClient.on('error', () => undefined);
+      onTestFinished(() => {
+        wallClient.destroy();
+      });
+      await new Promise<void>((resolveConn, rejectConn) => {
+        wallClient.once('connect', () => resolveConn());
+        wallClient.once('error', rejectConn);
+      });
+      wallClient.write(`GET /wall?id=aabbcc&v=0.6.0 HTTP/1.0\r\nHost: ${seededHome}.example.test\r\n\r\n`);
+      await new Promise<void>((resolveHttp200, rejectHttp200) => {
+        let received = '';
+        const timer = setTimeout(
+          () => rejectHttp200(new Error(`Timed out waiting for forwarded /wall 200: ${received}`)),
+          10_000,
+        );
+        const onData = (chunk: Buffer) => {
+          received += chunk.toString('latin1');
+          const split = received.indexOf('\r\n\r\n');
+          if (split >= 0 && /^HTTP\/1\.[01] 200\b/.test(received) && received.length > split + 4) {
+            clearTimeout(timer);
+            wallClient.off('data', onData);
+            resolveHttp200();
+          }
+        };
+        wallClient.on('data', onData);
+      });
+
+      const exitResult = await new Promise<{
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+      }>((resolveClose, rejectClose) => {
+        const timer = setTimeout(
+          () => rejectClose(new Error(`CLI did not exit on SIGTERM:\n${stdout}\n${stderr}`)),
+          15_000,
+        );
+        child.once('close', (code, signal) => {
+          clearTimeout(timer);
+          resolveClose({ code, signal });
+        });
+        child.kill('SIGTERM');
+      });
+
+      expect(exitResult).toEqual({ code: 1, signal: null });
+      expect(stderr).toBe('Failed to stop Flightdeck host cleanly.\n');
+      expect(isPidAlive(homePid)).toBe(false);
+      expect(findHomePids(homeDataDir)).toEqual([]);
+      await expectPortRefused(frontDoorPort);
+      await expectPortRefused(listenPort);
+      await expectPortRefused(homeWallPort);
+      await expectPortRefused(homeDashboardPort);
+    };
+
+    await runCliForwardedCase('client');
+    await runCliForwardedCase('upstream');
+  });
+
+  it('reports the real unclosed tracked connection count and states separately when the router listener close did not finish', async () => {
+    const routerZero = createRouter({
+      domain: 'example.test',
+      frontDoor: { name: 'app.example.test', port: 1 },
+      lookup: () => ({ state: 'unknown' }),
+    });
+    await new Promise<void>((resolveListen) => routerZero.listen(0, '127.0.0.1', resolveListen));
+
+    const origRouterZeroClose = routerZero.close.bind(routerZero);
+    routerZero.close = () => {
+      origRouterZeroClose();
+      return routerZero;
+    };
+    onTestFinished(async () => {
+      if (routerZero.listening) {
+        await new Promise<void>((resolveClose) => origRouterZeroClose(() => resolveClose()));
+      }
+    });
+
+    expect(routerOpenConnections(routerZero)).toBe(0);
+    await expect(closeRouter(routerZero, { timeoutMs: 40 })).rejects.toThrow(
+      'Router close timed out after 40ms with 0 unclosed connections; listener close did not finish.',
+    );
+    expect(routerOpenConnections(routerZero)).toBe(0);
+
+    const upstreamSockets = new Set<Socket>();
+    const upstreamServer = createServer({ allowHalfOpen: true }, (sock) => {
+      upstreamSockets.add(sock);
+      sock.on('close', () => upstreamSockets.delete(sock));
+      sock.on('error', () => undefined);
+      let head = '';
+      let answered = false;
+      sock.on('data', (chunk: Buffer) => {
+        if (answered) return;
+        head += chunk.toString('latin1');
+        if (!head.includes('\r\n\r\n')) return;
+        answered = true;
+        sock.write('HTTP/1.1 200 OK\r\n\r\nready-count\n');
+      });
+    });
+    await new Promise<void>((resolveListen) => upstreamServer.listen(0, '127.0.0.1', resolveListen));
+    onTestFinished(async () => {
+      for (const sock of upstreamSockets) {
+        sock.destroy();
+      }
+      if (upstreamServer.listening) {
+        await new Promise<void>((resolveClose) => upstreamServer.close(() => resolveClose()));
+      }
+    });
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+
+    const origConnect = Reflect.get(Socket.prototype, 'connect') as (
+      this: Socket,
+      ...args: unknown[]
+    ) => Socket;
+    const outboundSockets: Socket[] = [];
+    const seen = new WeakSet<Socket>();
+    const connectSpy = vi.spyOn(Socket.prototype, 'connect').mockImplementation(function (
+      this: Socket,
+      ...args: unknown[]
+    ) {
+      const first = args[0] as { readonly port?: unknown } | number | readonly unknown[] | undefined;
+      const port =
+        typeof first === 'number'
+          ? first
+          : Array.isArray(first)
+            ? typeof first[0] === 'number'
+              ? first[0]
+              : (first[0] as { readonly port?: number } | undefined)?.port
+            : (first as { readonly port?: number } | undefined)?.port;
+      if (port === upstreamPort && !seen.has(this)) {
+        seen.add(this);
+        outboundSockets.push(this);
+      }
+      return origConnect.apply(this, args);
+    });
+    onTestFinished(() => {
+      connectSpy.mockRestore();
+    });
+
+    const routerOne = createRouter({
+      domain: 'example.test',
+      frontDoor: { name: 'app.example.test', port: upstreamPort },
+      lookup: () => ({ state: 'unknown' }),
+    });
+    await new Promise<void>((resolveListen) => routerOne.listen(0, '127.0.0.1', resolveListen));
+
+    const client = tcpConnect({
+      port: (routerOne.address() as AddressInfo).port,
+      host: '127.0.0.1',
+    });
+    client.on('error', () => undefined);
+    onTestFinished(() => {
+      client.destroy();
+    });
+    await new Promise<void>((resolveConn, rejectConn) => {
+      client.once('connect', () => resolveConn());
+      client.once('error', rejectConn);
+    });
+    client.write('GET /stream HTTP/1.1\r\nHost: app.example.test\r\n\r\n');
+    await new Promise<void>((resolveReady, rejectReady) => {
+      let buf = '';
+      const timer = setTimeout(() => rejectReady(new Error('Timed out waiting for ready-count')), 10_000);
+      const onData = (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        if (buf.includes('ready-count\n')) {
+          clearTimeout(timer);
+          client.off('data', onData);
+          resolveReady();
+        }
+      };
+      client.on('data', onData);
+    });
+    connectSpy.mockRestore();
+
+    expect(outboundSockets).toHaveLength(1);
+    const outboundSocket = outboundSockets[0]!;
+    const origOutboundDestroy = outboundSocket._destroy.bind(outboundSocket);
+    let releaseOutbound: (() => void) | undefined;
+    outboundSocket._destroy = (err, cb) => {
+      releaseOutbound = () => origOutboundDestroy(err, cb);
+    };
+    onTestFinished(() => {
+      releaseOutbound?.();
+    });
+
+    await expect(closeRouter(routerOne, { timeoutMs: 40 })).rejects.toThrow(
+      'Router close timed out after 40ms with 1 unclosed connection.',
+    );
+    expect(routerOpenConnections(routerOne)).toBe(1);
+    releaseOutbound?.();
+    await vi.waitFor(() => expect(routerOpenConnections(routerOne)).toBe(0), { timeout: 5_000 });
+  });
 });

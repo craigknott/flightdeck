@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import type { AddressInfo, Socket } from 'node:net';
 import { parseHostHeader } from '@flightdeck/server';
 import { isName } from './names.ts';
 import { createOidcClient, pkceChallenge, safeEqualText } from './oidc.ts';
@@ -14,6 +14,7 @@ import {
   signInPage,
   startAgainPage,
 } from './pages.ts';
+import { destroySocket } from './sockets.ts';
 import type { Directory, Sealer } from './types.ts';
 
 export interface FrontDoorOptions {
@@ -795,7 +796,7 @@ export function createFrontDoorServer(frontDoor: FrontDoor): Server {
           const fallback = htmlResponse(400, startAgainPage());
           await writeOutgoingResponse(req, res, fallback);
         } else {
-          res.destroy();
+          destroySocket(res);
         }
       }
     })();
@@ -818,6 +819,13 @@ export function serveFrontDoor(
     return Promise.reject(makeAbortError());
   }
   const server = createFrontDoorServer(frontDoor);
+  const acceptedSockets = new Set<Socket>();
+  server.on('connection', (socket: Socket) => {
+    acceptedSockets.add(socket);
+    socket.once('close', () => {
+      acceptedSockets.delete(socket);
+    });
+  });
   return new Promise((resolve, reject) => {
     let settled = false;
     const closeQuietly = (done?: () => void) => {
@@ -826,7 +834,9 @@ export function serveFrontDoor(
         return;
       }
       server.close(() => done?.());
-      server.closeAllConnections();
+      for (const socket of [...acceptedSockets]) {
+        destroySocket(socket);
+      }
     };
     const onAbort = () => {
       if (settled) return;
@@ -868,7 +878,9 @@ export function serveFrontDoor(
             return;
           }
           server.close(() => resolveClose());
-          server.closeAllConnections();
+          for (const socket of [...acceptedSockets]) {
+            destroySocket(socket);
+          }
         });
       resolve({ server, port: boundPort, close });
     };
