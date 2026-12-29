@@ -3143,3 +3143,114 @@ test('pair by number: a late confirmation delivered after a lost wall removal do
     await server.close();
   }
 });
+
+test('pair by number: restart after an unsigned first pairing with secrets.json deleted reports No key and never Paired', async ({
+  page,
+}, testInfo) => {
+  const wallHost = 'k7m2q9xw4d.example.com';
+  const wallId = 'ab12cd';
+  const caps = 'state,btn,hmac';
+  const dataDir = mkdtempSync(join(tmpdir(), 'flightdeck-e2e-lost-secrets-'));
+  let activeServer: SpawnedServer | null = null;
+  const walls: SimWall[] = [];
+  const pageErrors: string[] = [];
+
+  page.on('pageerror', (error) => {
+    pageErrors.push(error.message);
+  });
+
+  const openWaiting = async (wallPort: number) => {
+    const wall = new SimWall(wallPort, wallId, '0.6.0');
+    wall.host = wallHost;
+    walls.push(wall);
+    const feed = await wall.open(caps);
+    await feed.until(() => feed.of('F').length >= 1);
+    const number = readWaitingNumber(pictureFromFrames(feed.of('F')));
+    if (!number) throw new Error('Could not read the pairing number from the waiting picture.');
+    return { wall, feed, number };
+  };
+
+  try {
+    await page.routeWebSocket('**/api/live', (ws) => {
+      void ws.close();
+    });
+
+    activeServer = await startFlightdeck(['--pair-by-number', '--allow-host', wallHost], {
+      dataDir,
+      keepDataDirOnClose: true,
+    });
+    const { apiPort, wallPort } = activeServer;
+    const baseUrl = `http://127.0.0.1:${apiPort}`;
+    const isMobile = testInfo.project.name === 'mobile';
+    const nav = page.locator(
+      isMobile ? 'nav[aria-label="Mobile navigation"]' : 'aside[aria-label="Main navigation"]',
+    );
+
+    const first = await openWaiting(wallPort);
+
+    await page.goto(baseUrl);
+    await page.getByLabel('Setup code').fill(activeServer.setupCode);
+    await page.getByLabel('New password').fill('flightdeck-test-pass-123');
+    await page.getByLabel('Confirm password').fill('flightdeck-test-pass-123');
+    await page.getByRole('button', { name: 'Finish setup' }).click();
+    await expect(page.getByRole('heading', { name: 'Live console' })).toBeVisible();
+
+    await nav.getByRole('button', { name: 'Walls' }).click();
+    await expect(page.getByRole('heading', { name: 'Walls', exact: true })).toBeVisible();
+    await page.getByLabel('Pairing number').fill(first.number);
+    await page.getByLabel('Wall name').fill('Office Wall');
+    await page.getByRole('button', { name: 'Pair wall' }).click();
+
+    const row = page.locator(`[data-wall-id="${wallId}"]`);
+    await expect(row.locator('[data-wall-pairing="waiting"]')).toHaveText('Waiting for the wall');
+
+    await first.feed.until(() => first.feed.ended);
+    expect(first.feed.of('K')).toHaveLength(1);
+
+    for (const wall of walls.splice(0)) wall.drop();
+    await activeServer.close();
+    activeServer = null;
+
+    const secretsFile = join(dataDir, 'secrets.json');
+    expect(existsSync(secretsFile)).toBe(true);
+    rmSync(secretsFile);
+    expect(existsSync(secretsFile)).toBe(false);
+
+    activeServer = await startFlightdeck(['--pair-by-number', '--allow-host', wallHost], {
+      dataDir,
+      apiPort,
+      wallPort,
+      keepDataDirOnClose: true,
+      expectSetupCode: false,
+    });
+
+    const refreshDone = page.waitForResponse(
+      (res) => new URL(res.url()).pathname === '/api/walls' && res.request().method() === 'GET',
+    );
+    await page.getByRole('button', { name: 'Refresh' }).click();
+    const refreshBody = (await (await refreshDone).json()) as {
+      readonly walls: readonly Record<string, unknown>[];
+    };
+    expect(refreshBody.walls).toMatchObject([
+      { id: wallId, name: 'Office Wall', secured: false, pairing: null, connected: false },
+    ]);
+
+    const apiWalls = await page.context().request.get(`${baseUrl}/api/walls`);
+    expect(apiWalls.status()).toBe(200);
+    expect(await apiWalls.json()).toMatchObject({
+      walls: [{ id: wallId, name: 'Office Wall', secured: false, pairing: null, connected: false }],
+    });
+
+    await expect(row.locator('[data-wall-pairing="no-key"]')).toHaveText('No key');
+    await expect(row.locator('[data-wall-pairing="paired"]')).toHaveCount(0);
+    await expect(row).not.toContainText('Paired');
+    await expect(row).not.toContainText('Connected');
+    await expect(page.locator('.view-wrap')).not.toContainText('Paired');
+    await expect(page.locator('.view-wrap')).not.toContainText('Connected');
+    expect(pageErrors).toEqual([]);
+  } finally {
+    for (const wall of walls) wall.drop();
+    await activeServer?.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
