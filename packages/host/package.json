@@ -10,6 +10,7 @@
     "flightdeck-host": "./src/cli.ts"
   },
   "dependencies": {
-    "@flightdeck/server": "workspace:*"
+    "@flightdeck/server": "workspace:*",
+    "jose": "^6.3.1"
   }
 }
