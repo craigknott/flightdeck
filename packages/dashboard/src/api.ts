@@ -30,12 +30,20 @@ export class ApiError extends Error {
   readonly status: number;
   readonly issues: readonly ConfigIssue[];
   readonly retryAfter: number | undefined;
+  readonly walls: WallsUpdate | undefined;
 
-  constructor(status: number, message: string, issues: readonly ConfigIssue[] = [], retryAfter?: number) {
+  constructor(
+    status: number,
+    message: string,
+    issues: readonly ConfigIssue[] = [],
+    retryAfter?: number,
+    walls?: WallsUpdate,
+  ) {
     super(message);
     this.status = status;
     this.issues = issues;
     this.retryAfter = retryAfter;
+    this.walls = walls;
   }
 }
 
@@ -98,7 +106,7 @@ async function request<T>(
     const issues = Array.isArray(obj['issues']) ? (obj['issues'] as ConfigIssue[]) : [];
     const retryRaw = response.headers.get('retry-after');
     const retryAfter = retryRaw && /^\d+$/.test(retryRaw) ? Number(retryRaw) : undefined;
-    throw new ApiError(response.status, message, issues, retryAfter);
+    throw new ApiError(response.status, message, issues, retryAfter, readWallsUpdate(parsed));
   }
   return parsed as T;
 }

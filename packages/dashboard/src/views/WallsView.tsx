@@ -148,6 +148,13 @@ export function WallsView({
         ? '1 wall waiting to pair.'
         : `${waiting.total} walls waiting to pair.`;
 
+  const reportFailure = (cause: unknown, fallback: string) => {
+    if (cause instanceof ApiError) {
+      if (cause.walls) onWallsChanged(cause.walls);
+      onError(cause.message, cause.status);
+    } else onError(fallback);
+  };
+
   const submitPair = async (number: string, name: string, again: boolean) => {
     setPairBusy(true);
     setPairError(null);
@@ -161,15 +168,17 @@ export function WallsView({
         typeof res.name === 'string'
       ) {
         setConfirmPair({ id: res.id, name: res.name, number, draftName: name });
+        onWallsChanged(res);
         return;
       }
       setConfirmPair(null);
       setPairNumber('');
       setPairName('');
-      onWallsChanged(res as WallsUpdate);
+      onWallsChanged(res);
     } catch (cause) {
       setConfirmPair(null);
       if (cause instanceof ApiError) {
+        if (cause.walls) onWallsChanged(cause.walls);
         if (cause.status === 400 || cause.status === 404 || cause.status === 429 || cause.status === 503) {
           setPairError(cause.message);
         } else {
@@ -212,8 +221,7 @@ export function WallsView({
       const res = await approveWall(wall.id, name, wall.address);
       onWallsChanged(res);
     } catch (cause) {
-      if (cause instanceof ApiError) onError(cause.message, cause.status);
-      else onError('Could not approve wall.');
+      reportFailure(cause, 'Could not approve wall.');
     } finally {
       setBusyId(null);
     }
@@ -227,8 +235,7 @@ export function WallsView({
       const res = await updateWall(wall.id, { name });
       onWallsChanged(res);
     } catch (cause) {
-      if (cause instanceof ApiError) onError(cause.message, cause.status);
-      else onError('Could not rename wall.');
+      reportFailure(cause, 'Could not rename wall.');
     } finally {
       setBusyId(null);
     }
@@ -241,8 +248,7 @@ export function WallsView({
       onWallsChanged(res);
       setLocationId(null);
     } catch (cause) {
-      if (cause instanceof ApiError) onError(cause.message, cause.status);
-      else onError('Could not save wall location.');
+      reportFailure(cause, 'Could not save wall location.');
     } finally {
       setLocationBusy(false);
     }
@@ -254,8 +260,7 @@ export function WallsView({
       const res = await updateWall(wall.id, { update: version });
       onWallsChanged(res);
     } catch (cause) {
-      if (cause instanceof ApiError) onError(cause.message, cause.status);
-      else onError('Could not schedule update.');
+      reportFailure(cause, 'Could not schedule update.');
     } finally {
       setBusyId(null);
     }
@@ -267,8 +272,7 @@ export function WallsView({
       const res = await dismissWall(wall.id);
       onWallsChanged(res);
     } catch (cause) {
-      if (cause instanceof ApiError) onError(cause.message, cause.status);
-      else onError('Could not dismiss wall.');
+      reportFailure(cause, 'Could not dismiss wall.');
     } finally {
       setBusyId(null);
     }
@@ -280,8 +284,7 @@ export function WallsView({
       const res = await removeWall(wall.id);
       onWallsChanged(res);
     } catch (cause) {
-      if (cause instanceof ApiError) onError(cause.message, cause.status);
-      else onError('Could not remove wall.');
+      reportFailure(cause, 'Could not remove wall.');
     } finally {
       setBusyId(null);
     }

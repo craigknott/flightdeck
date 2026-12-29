@@ -80,11 +80,20 @@ vi.mock('../src/api.ts', async () => {
     readonly issues: readonly never[];
     readonly retryAfter: number | undefined;
 
-    constructor(status: number, message: string, issues: readonly never[] = [], retryAfter?: number) {
+    readonly walls: WallsUpdate | undefined;
+
+    constructor(
+      status: number,
+      message: string,
+      issues: readonly never[] = [],
+      retryAfter?: number,
+      walls?: WallsUpdate,
+    ) {
       super(message);
       this.status = status;
       this.issues = issues;
       this.retryAfter = retryAfter;
+      this.walls = walls;
     }
   }
 
@@ -1597,12 +1606,16 @@ describe('App session isolation and full-load failure guards', () => {
       role: 'owner',
       sessionId: 'sess-confirm',
     });
-    state.pairWall.mockResolvedValueOnce({
+    state.pairWall.mockImplementationOnce(async () => ({
       ok: false,
       state: 'confirm',
       id: 'ab12cd',
       name: 'Office Wall',
-    });
+      walls: [waitingWall],
+      pairByNumber: true,
+      waiting: { total: 1, numbered: 1 },
+      wallsOrder: nextOrder(),
+    }));
 
     root.render(createElement(appComponent));
     await flushAll();
@@ -3078,5 +3091,235 @@ describe('App session isolation and full-load failure guards', () => {
     expect(state.wallsProps?.walls.map((wall) => wall.name)).toEqual(['Current Wall']);
     expect(state.wallsProps?.waiting).toEqual({ total: 1, numbered: 1 });
     expect(state.wallsProps?.pairByNumber).toBe(true);
+  });
+
+  it('shows the list of a failed second pairing without a live message, keeps its message, and refuses an older list in a later failure', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const page = container;
+    state.realWallsView = true;
+    const firmware: FirmwareStatus = { available: null, error: null };
+    const paired = makeWall('ab12cd', 'Office Wall');
+    const cut: WallInfo = { ...paired, connected: false, pairing: 'stalled' };
+    const oneWaiting: WaitingWalls = { total: 1, numbered: 1 };
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [paired],
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 500, n: 1 },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [paired],
+      firmware,
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 500, n: 2 },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-failed-second-pairing',
+    });
+    state.pairWall.mockImplementationOnce(async () => ({
+      ok: false,
+      state: 'confirm',
+      id: 'ab12cd',
+      name: 'Office Wall',
+      walls: [paired],
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 500, n: 3 },
+    }));
+    const notSaved = 'The pairing could not be saved. The number on the wall is still good—try again.';
+    state.pairWall.mockImplementationOnce(() =>
+      Promise.reject(
+        new apiErrorCtor(503, notSaved, [], undefined, {
+          walls: [cut],
+          pairByNumber: true,
+          waiting: oneWaiting,
+          wallsOrder: { start: 500, n: 4 },
+        }),
+      ),
+    );
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+    const getWallsBefore = state.getWalls.mock.calls.length;
+
+    const row = () => {
+      const found = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')[0];
+      if (!found) throw new Error('Expected the row of the wall');
+      return found;
+    };
+    const badges = () =>
+      findElements(row(), (el) => el.getAttribute('data-wall-pairing') !== null).map((el) => [
+        el.getAttribute('data-wall-pairing'),
+        el.textContent,
+      ]);
+    const alerts = () =>
+      findAlerts(page)
+        .map((alert) => alert.textContent)
+        .join('|');
+    const setInput = (el: FakeElement, next: string) => {
+      Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    };
+    const fillAndSubmit = async () => {
+      const form = findElements(page, (el) => el.tagName === 'FORM')[0];
+      const inputs = form ? findElements(form, (el) => el.tagName === 'INPUT') : [];
+      const numberInput = inputs[0];
+      const nameInput = inputs[1];
+      if (!form || !numberInput || !nameInput) throw new Error('Expected the pairing form');
+      setInput(numberInput, '592 814');
+      setInput(nameInput, 'Office Wall');
+      await flushAll();
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await flushAll();
+    };
+
+    expect(badges()).toEqual([['paired', 'Paired']]);
+    expect(row().textContent).toContain('Connected');
+
+    await fillAndSubmit();
+    expect(page.textContent).toContain('Office Wall already has an entry. Pair it again?');
+    expect(badges()).toEqual([['paired', 'Paired']]);
+
+    findButtonByText(page, 'Pair again').click();
+    await flushAll();
+
+    expect(state.pairWall).toHaveBeenCalledTimes(2);
+    expect(state.pairWall.mock.calls[1]?.[2]).toBe(true);
+    expect(badges()).toEqual([['stalled', 'Did not finish']]);
+    expect(row().textContent).not.toContain('Paired');
+    expect(row().textContent).not.toContain('Connected');
+    expect(alerts()).toContain(notSaved);
+    expect(state.wallsProps?.waiting).toEqual(oneWaiting);
+    expect(state.getWalls).toHaveBeenCalledTimes(getWallsBefore);
+
+    state.pairWall.mockImplementationOnce(() =>
+      Promise.reject(
+        new apiErrorCtor(
+          404,
+          'No waiting wall shows that number. Check the panel and try again.',
+          [],
+          undefined,
+          {
+            walls: [paired],
+            pairByNumber: true,
+            waiting: noWaiting,
+            wallsOrder: { start: 500, n: 3 },
+          },
+        ),
+      ),
+    );
+    await fillAndSubmit();
+    expect(state.pairWall).toHaveBeenCalledTimes(3);
+    expect(alerts()).toContain('No waiting wall shows that number.');
+    expect(badges()).toEqual([['stalled', 'Did not finish']]);
+    expect(state.wallsProps?.waiting).toEqual(oneWaiting);
+
+    state.pairWall.mockImplementationOnce(() => Promise.reject(new apiErrorCtor(503, 'The server is busy.')));
+    await fillAndSubmit();
+    expect(state.pairWall).toHaveBeenCalledTimes(4);
+    expect(alerts()).toContain('The server is busy.');
+    expect(alerts()).not.toContain('could not be read');
+    expect(badges()).toEqual([['stalled', 'Did not finish']]);
+  });
+
+  it('shows the list that a failed removal and a failed rename carry, together with the message of each', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const page = container;
+    state.realWallsView = true;
+    const firmware: FirmwareStatus = { available: null, error: null };
+    const first = makeWall('ab12cd', 'Office Wall');
+    const second = makeWall('ef34ab', 'Hall Wall');
+    let n = 2;
+    const failure = (message: string, walls: readonly WallInfo[]) => {
+      n += 1;
+      return Promise.reject(
+        new apiErrorCtor(500, message, [], undefined, {
+          walls,
+          pairByNumber: false,
+          waiting: noWaiting,
+          wallsOrder: { start: 700, n },
+        }),
+      );
+    };
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [first, second],
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 700, n: 1 },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [first, second],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 700, n: 2 },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-failed-changes',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+    const props = () => {
+      if (!state.wallsProps) throw new Error('Expected the walls view');
+      return state.wallsProps;
+    };
+    const names = () => props().walls.map((wall) => wall.name);
+    const alerts = () =>
+      findAlerts(page)
+        .map((alert) => alert.textContent)
+        .join('|');
+    const rowOf = (id: string) => {
+      const found = findElements(page, (el) => el.getAttribute('data-wall-id') === id)[0];
+      if (!found) throw new Error(`Expected the row of ${id}`);
+      return found;
+    };
+
+    state.removeWall.mockImplementationOnce(() => failure('Removal one failed.', [second]));
+    const originalConfirm = (globalThis as { confirm?: unknown }).confirm;
+    (globalThis as { confirm?: unknown }).confirm = () => true;
+    try {
+      findButtonByText(rowOf('ab12cd'), 'Remove').click();
+      await flushAll();
+    } finally {
+      (globalThis as { confirm?: unknown }).confirm = originalConfirm;
+    }
+    expect(state.removeWall).toHaveBeenCalledTimes(1);
+    expect(names()).toEqual(['Hall Wall']);
+    expect(alerts()).toContain('Removal one failed.');
+
+    const renamed: WallInfo = { ...second, name: 'Renamed Elsewhere' };
+    state.updateWall.mockImplementationOnce(() => failure('Rename failed.', [renamed]));
+    const renameInput = findElements(rowOf('ef34ab'), (el) => el.tagName === 'INPUT')[0];
+    if (!renameInput) throw new Error('Expected the rename input');
+    Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(renameInput, 'My Name');
+    renameInput.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    await flushAll();
+    findButtonByText(rowOf('ef34ab'), 'Rename').click();
+    await flushAll();
+    expect(state.updateWall).toHaveBeenCalledTimes(1);
+    expect(names()).toEqual(['Renamed Elsewhere']);
+    expect(alerts()).toContain('Rename failed.');
   });
 });

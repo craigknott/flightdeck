@@ -120,7 +120,12 @@ export type PairWallResponse =
       readonly state: 'sent';
       readonly id: string;
     } & WallsUpdate)
-  | { readonly ok: false; readonly state: 'confirm'; readonly id: string; readonly name: string };
+  | ({
+      readonly ok: false;
+      readonly state: 'confirm';
+      readonly id: string;
+      readonly name: string;
+    } & WallsUpdate);
 
 export interface LogEntry {
   readonly at: number;
