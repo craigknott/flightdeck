@@ -964,7 +964,69 @@ describe('createSupervisor', () => {
     expect(clock.pendingCount()).toBe(0);
   });
 
-  it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])(
+  it('stops a child that reported ready but did not answer the health check by the start-up deadline, and starts it again', async () => {
+    const clock = new FakeClock();
+    const fake = createFakeLauncher({ autoExitOnStop: false });
+    let healthy = false;
+    let probes = 0;
+
+    const supervisor = createSupervisor({
+      root: rootDir,
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: fake.launcher,
+      ports: { first: 36_000, count: 6 },
+      probe: () => {
+        probes += 1;
+        return Promise.resolve(healthy);
+      },
+      timers: clock.timers,
+      now: clock.now,
+    });
+    onTestFinished(() => {
+      fake.autoExitOnStop = true;
+      return supervisor.close();
+    });
+
+    supervisor.start('alpha');
+    await clock.advance(59_999);
+    expect(probes).toBeGreaterThan(100);
+    expect(fake.processes[0]!.stopCalls).toBe(0);
+    expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
+
+    await clock.advance(1);
+    expect(fake.processes[0]!.stopCalls).toBe(1);
+    const asked = probes;
+
+    await clock.advance(5_000);
+    expect(probes).toBe(asked);
+    expect(fake.processes).toHaveLength(1);
+
+    fake.processes[0]!.exit();
+    await flushMicrotasks();
+    await clock.advance(999);
+    expect(fake.processes).toHaveLength(1);
+    await clock.advance(1);
+    expect(fake.processes).toHaveLength(2);
+    expect(fake.maxConcurrentByHome('alpha')).toBe(1);
+
+    await clock.advance(30_000);
+    expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
+    healthy = true;
+    await clock.advance(200);
+    expect(supervisor.route('alpha')).toEqual({
+      state: 'running',
+      ports: fake.processes[1]!.launch.ports,
+    });
+
+    await clock.advance(120_000);
+    expect(fake.processes[1]!.stopCalls).toBe(0);
+    expect(fake.processes).toHaveLength(2);
+    expect(clock.pendingCount()).toBe(0);
+  });
+
+  it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648])(
     'refuses a start-up deadline of %s',
     (startupTimeoutMs) => {
       const fake = createFakeLauncher({ autoReady: false, autoExitOnStop: true });

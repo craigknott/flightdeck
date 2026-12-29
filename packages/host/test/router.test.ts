@@ -1916,7 +1916,7 @@ describe('host TCP router', () => {
     });
     expect(defaultRouter.maxConnections).toBe(4096);
 
-    for (const invalidLinger of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    for (const invalidLinger of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648]) {
       expect(() =>
         createRouter({
           domain: 'example.com',
@@ -2349,6 +2349,38 @@ describe('host TCP router', () => {
     }
   });
 
+  it('keeps an answer that is not written out yet when the client sends more than the router reads after its end', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { server, client, routerSide, answer, release } = await heldClient({ flushMs: 30_000 });
+      const received: Buffer[] = [];
+      client.on('data', (piece: Buffer) => received.push(piece));
+      const ended = new Promise<void>((resolve) => {
+        client.once('end', resolve);
+      });
+      const closed = new Promise<void>((resolve) => {
+        routerSide.once('close', () => resolve());
+      });
+
+      const before = routerSide.bytesRead;
+      client.write(Buffer.alloc(16_385, 0x61));
+      await waitForImmediateCondition(() => routerSide.bytesRead - before >= 16_385, 200_000);
+      await waitForImmediateCondition(() => routerSide.isPaused(), 200_000);
+      expect(routerSide.destroyed).toBe(false);
+      expect(received).toEqual([]);
+
+      release();
+      await ended;
+      expect(Buffer.concat(received).equals(answer)).toBe(true);
+
+      await closed;
+      expect(await getServerConnectionCount(server)).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('drops a client that does not take its answer within the flush time', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
@@ -2371,16 +2403,19 @@ describe('host TCP router', () => {
     }
   });
 
-  it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])('refuses a flush time of %s', (flushMs) => {
-    expect(() =>
-      createRouter({
-        domain: 'example.com',
-        frontDoor: { name: 'app.example.com', port: 1 },
-        lookup: () => ({ state: 'unknown' }),
-        flushMs,
-      }),
-    ).toThrow('Invalid router flush timeout.');
-  });
+  it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648])(
+    'refuses a flush time of %s',
+    (flushMs) => {
+      expect(() =>
+        createRouter({
+          domain: 'example.com',
+          frontDoor: { name: 'app.example.com', port: 1 },
+          lookup: () => ({ state: 'unknown' }),
+          flushMs,
+        }),
+      ).toThrow('Invalid router flush timeout.');
+    },
+  );
 
   it('delivers 8 MB in full to a reader that is slower than the linger time', async () => {
     const answer = answerOf(8 * 1024 * 1024);

@@ -6,6 +6,7 @@ import type { HomePorts, Launched, Launcher, Lookup, Route } from './types.ts';
 const probeIntervalMs = 200;
 const probeTimeoutMs = 2_000;
 const defaultStartupTimeoutMs = 60_000;
+const longestTimerMs = 2_147_483_647;
 const initialBackoffMs = 1_000;
 const maxBackoffMs = 30_000;
 const resetRunningMs = 60_000;
@@ -149,7 +150,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
   }
 
   const startupTimeoutMs = options.startupTimeoutMs ?? defaultStartupTimeoutMs;
-  if (!Number.isFinite(startupTimeoutMs) || startupTimeoutMs <= 0) {
+  if (!Number.isFinite(startupTimeoutMs) || startupTimeoutMs <= 0 || startupTimeoutMs > longestTimerMs) {
     throw new Error('Invalid supervisor startup timeout.');
   }
 
@@ -327,6 +328,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
           return;
         }
         if (ok) {
+          clearTimer(run.startupDeadlineTimer);
           home.ready = true;
           run.runningAt = now();
           writeLog(home.name, `running on wall ${run.ports.wall}, dashboard ${run.ports.dashboard}`);
@@ -445,7 +447,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
     };
 
     const failStartup = () => {
-      if (closed || run.ended || run.childReady || home.active !== run || home.desired !== 'running') {
+      if (closed || run.ended || home.ready || home.active !== run || home.desired !== 'running') {
         return;
       }
       stopRun(run, false);
@@ -455,7 +457,6 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
     scheduleTimer(run.startupDeadlineTimer, startupTimeoutMs, failStartup);
     launched.ready.then(
       () => {
-        clearTimer(run.startupDeadlineTimer);
         if (
           closed ||
           run.ended ||

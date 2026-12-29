@@ -20,6 +20,7 @@ const DEFAULT_LINGER_MS = 2000;
 const DEFAULT_MAX_CONNECTIONS = 4096;
 const CLIENT_KEEP_ALIVE_MS = 60_000;
 const MAX_LINGER_BYTES = 16_384;
+const LONGEST_TIMER_MS = 2_147_483_647;
 const DEFAULT_UPSTREAM_HOST = '127.0.0.1';
 
 const WALL_PATHS = new Set([
@@ -245,10 +246,14 @@ function handleConnection(
 
   const onLingerData = (chunk: Buffer) => {
     lingerBytes += chunk.length;
-    if (lingerBytes > MAX_LINGER_BYTES && !client.destroyed) {
+    if (lingerBytes <= MAX_LINGER_BYTES || client.destroyed) return;
+    if (client.writableFinished) {
       clearTimers();
       client.destroy();
+      return;
     }
+    client.off('data', onLingerData);
+    client.pause();
   };
 
   const endClient = (payload?: Buffer) => {
@@ -267,9 +272,13 @@ function handleConnection(
       }
       waitThenDrop(flushMs);
       client.once('finish', () => {
-        if (!client.destroyed) {
-          waitThenDrop(lingerMs);
+        if (client.destroyed) return;
+        if (lingerBytes > MAX_LINGER_BYTES) {
+          clearTimers();
+          client.destroy();
+          return;
         }
+        waitThenDrop(lingerMs);
       });
       if (!clientEnded) {
         client.on('data', onLingerData);
@@ -505,11 +514,11 @@ export function createRouter(options: RouterOptions): net.Server {
   const headTimeoutMs = options.headTimeoutMs ?? DEFAULT_HEAD_TIMEOUT_MS;
   const maxHeadBytes = options.maxHeadBytes ?? DEFAULT_MAX_HEAD_BYTES;
   const flushMs = options.flushMs ?? DEFAULT_FLUSH_MS;
-  if (!Number.isFinite(flushMs) || flushMs <= 0) {
+  if (!Number.isFinite(flushMs) || flushMs <= 0 || flushMs > LONGEST_TIMER_MS) {
     throw new Error('Invalid router flush timeout.');
   }
   const lingerMs = options.lingerMs ?? DEFAULT_LINGER_MS;
-  if (!Number.isFinite(lingerMs) || lingerMs <= 0) {
+  if (!Number.isFinite(lingerMs) || lingerMs <= 0 || lingerMs > LONGEST_TIMER_MS) {
     throw new Error('Invalid router linger timeout.');
   }
   const maxConnections = options.maxConnections ?? DEFAULT_MAX_CONNECTIONS;
