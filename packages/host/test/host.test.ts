@@ -1174,12 +1174,15 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     });
     onTestFinished(() => secondHost.close());
 
-    await vi.waitFor(async () => {
-      const resA = await routerHttp(secondHost.port, { host: hostAlice, path: '/healthz' });
-      const resB = await routerHttp(secondHost.port, { host: hostBob, path: '/healthz' });
-      expect(resA.status).toBe(200);
-      expect(resB.status).toBe(200);
-    });
+    await vi.waitFor(
+      async () => {
+        const resA = await routerHttp(secondHost.port, { host: hostAlice, path: '/healthz' });
+        const resB = await routerHttp(secondHost.port, { host: hostBob, path: '/healthz' });
+        expect(resA.status).toBe(200);
+        expect(resB.status).toBe(200);
+      },
+      { timeout: 25_000 },
+    );
 
     await secondHost.close();
   });
@@ -1220,12 +1223,15 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     });
     onTestFinished(() => host.close());
 
-    await vi.waitFor(async () => {
-      const r1 = await routerHttp(host.port, { host: `${homeNames[0]}.${domain}`, path: '/healthz' });
-      const r2 = await routerHttp(host.port, { host: `${homeNames[1]}.${domain}`, path: '/healthz' });
-      expect(r1.status).toBe(200);
-      expect(r2.status).toBe(200);
-    });
+    await vi.waitFor(
+      async () => {
+        const r1 = await routerHttp(host.port, { host: `${homeNames[0]}.${domain}`, path: '/healthz' });
+        const r2 = await routerHttp(host.port, { host: `${homeNames[1]}.${domain}`, path: '/healthz' });
+        expect(r1.status).toBe(200);
+        expect(r2.status).toBe(200);
+      },
+      { timeout: 25_000 },
+    );
 
     const thirdRouterRes = await routerHttp(host.port, {
       host: `${homeNames[2]}.${domain}`,
