@@ -62,6 +62,7 @@ async function startTestRouter(options: {
   readonly lookup: Lookup;
   readonly headTimeoutMs?: number;
   readonly maxHeadBytes?: number;
+  readonly flushMs?: number;
   readonly lingerMs?: number;
   readonly maxConnections?: number;
 }): Promise<{ readonly server: net.Server; readonly port: number }> {
@@ -71,6 +72,7 @@ async function startTestRouter(options: {
     lookup: options.lookup,
     headTimeoutMs: options.headTimeoutMs,
     maxHeadBytes: options.maxHeadBytes,
+    flushMs: options.flushMs,
     lingerMs: options.lingerMs,
     maxConnections: options.maxConnections,
   });
@@ -2210,5 +2212,206 @@ describe('host TCP router', () => {
     } finally {
       keepAliveSpy.mockRestore();
     }
+  });
+
+  const homeA: Lookup = (name) =>
+    name === 'homea' ? { state: 'running', ports: { wall: 0, dashboard: 0 } } : { state: 'unknown' };
+
+  function lookupAt(port: number): Lookup {
+    return (name) => {
+      const found = homeA(name);
+      return found.state === 'running' ? { state: 'running', ports: { wall: port, dashboard: port } } : found;
+    };
+  }
+
+  function holdWrites(socket: net.Socket): () => void {
+    const held: (() => void)[] = [];
+    socket._writev = undefined;
+    socket._write = (chunk: unknown, encoding, callback) => {
+      held.push(() => {
+        socket._write(chunk, encoding, callback);
+      });
+    };
+    return () => {
+      Reflect.deleteProperty(socket, '_write');
+      Reflect.deleteProperty(socket, '_writev');
+      for (const run of held.splice(0)) run();
+    };
+  }
+
+  function answerOf(bodySize: number): Buffer {
+    return Buffer.concat([
+      Buffer.from(
+        `HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${bodySize}\r\nConnection: close\r\n\r\n`,
+        'latin1',
+      ),
+      randomBytes(bodySize),
+    ]);
+  }
+
+  async function heldClient(options: { readonly flushMs?: number }): Promise<{
+    readonly server: net.Server;
+    readonly client: net.Socket;
+    readonly routerSide: net.Socket;
+    readonly answer: Buffer;
+    readonly release: () => void;
+  }> {
+    const answer = answerOf(20_000);
+    const home = await startStandIn((socket) => {
+      socket.once('data', () => {
+        socket.end(answer);
+      });
+    });
+    const { server, port } = await startTestRouter({
+      lingerMs: 2_000,
+      flushMs: options.flushMs,
+      lookup: lookupAt(home.port),
+    });
+    const accepted = new Promise<net.Socket>((resolve) => {
+      server.once('connection', resolve);
+    });
+    const client = trackClient(net.connect({ port, host: '127.0.0.1', allowHalfOpen: true }));
+    client.on('error', () => {});
+    const routerSide = await accepted;
+    const release = holdWrites(routerSide);
+    client.write('GET /firmware.bin HTTP/1.0\r\nHost: homea.example.com\r\n\r\n');
+    await waitForImmediateCondition(() => routerSide.writableEnded, 200_000);
+    return { server, client, routerSide, answer, release };
+  }
+
+  it('keeps a client whose answer is not written out yet past the linger time, and then delivers it in full', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { server, client, routerSide, answer, release } = await heldClient({ flushMs: 30_000 });
+      const received: Buffer[] = [];
+      client.on('data', (piece: Buffer) => received.push(piece));
+      const ended = new Promise<void>((resolve) => {
+        client.once('end', () => {
+          client.end();
+          resolve();
+        });
+      });
+
+      expect(routerSide.writableFinished).toBe(false);
+      expect(routerSide.writableLength).toBe(answer.length);
+
+      vi.advanceTimersByTime(12_000);
+      expect(routerSide.destroyed).toBe(false);
+      expect(received).toEqual([]);
+
+      const closed = new Promise<void>((resolve) => {
+        routerSide.once('close', () => resolve());
+      });
+      release();
+      await ended;
+
+      expect(Buffer.concat(received).equals(answer)).toBe(true);
+      await closed;
+      expect(await getServerConnectionCount(server)).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('counts the linger time only from the moment the answer was written out', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { server, client, routerSide, answer, release } = await heldClient({ flushMs: 30_000 });
+      let size = 0;
+      client.on('data', (piece: Buffer) => {
+        size += piece.length;
+      });
+      const all = new Promise<void>((resolve) => {
+        client.once('end', resolve);
+      });
+      const closed = new Promise<void>((resolve) => {
+        routerSide.once('close', () => resolve());
+      });
+
+      vi.advanceTimersByTime(29_000);
+      release();
+      await all;
+      expect(size).toBe(answer.length);
+      expect(routerSide.writableFinished).toBe(true);
+
+      vi.advanceTimersByTime(1_999);
+      expect(routerSide.destroyed).toBe(false);
+      expect(await getServerConnectionCount(server)).toBe(1);
+
+      vi.advanceTimersByTime(1);
+      expect(routerSide.destroyed).toBe(true);
+      await closed;
+      expect(await getServerConnectionCount(server)).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('drops a client that does not take its answer within the flush time', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { server, routerSide } = await heldClient({});
+      const closed = new Promise<void>((resolve) => {
+        routerSide.once('close', () => resolve());
+      });
+
+      vi.advanceTimersByTime(29_999);
+      expect(routerSide.destroyed).toBe(false);
+      expect(await getServerConnectionCount(server)).toBe(1);
+
+      vi.advanceTimersByTime(1);
+      expect(routerSide.destroyed).toBe(true);
+      await closed;
+      expect(await getServerConnectionCount(server)).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])('refuses a flush time of %s', (flushMs) => {
+    expect(() =>
+      createRouter({
+        domain: 'example.com',
+        frontDoor: { name: 'app.example.com', port: 1 },
+        lookup: () => ({ state: 'unknown' }),
+        flushMs,
+      }),
+    ).toThrow('Invalid router flush timeout.');
+  });
+
+  it('delivers 8 MB in full to a reader that is slower than the linger time', async () => {
+    const answer = answerOf(8 * 1024 * 1024);
+    const home = await startStandIn((socket) => {
+      socket.once('data', () => {
+        socket.end(answer);
+      });
+    });
+    const { server, port } = await startTestRouter({ lingerMs: 50, lookup: lookupAt(home.port) });
+    const client = trackClient(net.connect({ port, host: '127.0.0.1', allowHalfOpen: true }));
+    const hash = createHash('sha256');
+    let size = 0;
+    const started = Date.now();
+    await new Promise<void>((resolve, reject) => {
+      client.once('error', reject);
+      client.on('data', (piece: Buffer) => {
+        hash.update(piece);
+        size += piece.length;
+        client.pause();
+        setTimeout(() => client.resume(), 3);
+      });
+      client.once('end', () => {
+        client.end();
+        resolve();
+      });
+      client.write('GET /firmware.bin HTTP/1.0\r\nHost: homea.example.com\r\n\r\n');
+    });
+
+    expect(Date.now() - started).toBeGreaterThan(50);
+    expect(size).toBe(answer.length);
+    expect(hash.digest('hex')).toBe(createHash('sha256').update(answer).digest('hex'));
+    await waitForCondition(async () => (await getServerConnectionCount(server)) === 0);
   });
 });

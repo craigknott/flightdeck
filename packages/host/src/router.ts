@@ -7,6 +7,7 @@ export interface RouterOptions {
   readonly lookup: Lookup;
   readonly headTimeoutMs?: number;
   readonly maxHeadBytes?: number;
+  readonly flushMs?: number;
   readonly lingerMs?: number;
   readonly maxConnections?: number;
   readonly upstreamHost?: string;
@@ -14,6 +15,7 @@ export interface RouterOptions {
 
 const DEFAULT_HEAD_TIMEOUT_MS = 5000;
 const DEFAULT_MAX_HEAD_BYTES = 4096;
+const DEFAULT_FLUSH_MS = 30_000;
 const DEFAULT_LINGER_MS = 2000;
 const DEFAULT_MAX_CONNECTIONS = 4096;
 const CLIENT_KEEP_ALIVE_MS = 60_000;
@@ -182,6 +184,7 @@ function handleConnection(
   lookup: Lookup,
   headTimeoutMs: number,
   maxHeadBytes: number,
+  flushMs: number,
   lingerMs: number,
   upstreamHost: string,
 ): void {
@@ -230,6 +233,16 @@ function handleConnection(
     clearLingerTimer();
   };
 
+  const waitThenDrop = (ms: number) => {
+    clearLingerTimer();
+    lingerTimer = setTimeout(() => {
+      lingerTimer = undefined;
+      if (!client.destroyed) {
+        client.destroy();
+      }
+    }, ms);
+  };
+
   const onLingerData = (chunk: Buffer) => {
     lingerBytes += chunk.length;
     if (lingerBytes > MAX_LINGER_BYTES && !client.destroyed) {
@@ -252,12 +265,12 @@ function handleConnection(
         client.off('data', onClientData);
         onClientData = undefined;
       }
-      lingerTimer = setTimeout(() => {
-        lingerTimer = undefined;
+      waitThenDrop(flushMs);
+      client.once('finish', () => {
         if (!client.destroyed) {
-          client.destroy();
+          waitThenDrop(lingerMs);
         }
-      }, lingerMs);
+      });
       if (!clientEnded) {
         client.on('data', onLingerData);
         client.resume();
@@ -491,6 +504,10 @@ export function createRouter(options: RouterOptions): net.Server {
   const frontDoorPort = options.frontDoor.port;
   const headTimeoutMs = options.headTimeoutMs ?? DEFAULT_HEAD_TIMEOUT_MS;
   const maxHeadBytes = options.maxHeadBytes ?? DEFAULT_MAX_HEAD_BYTES;
+  const flushMs = options.flushMs ?? DEFAULT_FLUSH_MS;
+  if (!Number.isFinite(flushMs) || flushMs <= 0) {
+    throw new Error('Invalid router flush timeout.');
+  }
   const lingerMs = options.lingerMs ?? DEFAULT_LINGER_MS;
   if (!Number.isFinite(lingerMs) || lingerMs <= 0) {
     throw new Error('Invalid router linger timeout.');
@@ -510,6 +527,7 @@ export function createRouter(options: RouterOptions): net.Server {
       options.lookup,
       headTimeoutMs,
       maxHeadBytes,
+      flushMs,
       lingerMs,
       upstreamHost,
     );
