@@ -169,9 +169,17 @@ interface MatrixRow {
   readonly id: string;
   readonly seedHome: boolean;
   readonly expectHomeHealthyBeforeTrigger: boolean;
+  readonly expectFrontDoorBound?: boolean;
+  readonly cliArgs?: (info: {
+    readonly dataDir: string;
+    readonly listenPort: number;
+    readonly portFirst: number;
+    readonly secretFile: string;
+  }) => readonly string[];
   readonly waitEvent: 'running-and-home' | 'router-home-ready' | 'ready-flag' | 'self-exit';
   readonly signal: NodeJS.Signals | null;
   readonly fullPipe?: 'stdout' | 'stderr-unread' | 'stderr-drained';
+  readonly closedReader?: 'stdout' | 'stderr';
   readonly occupyRouterPort?: boolean;
   readonly expectedStatus: number;
   readonly expectedStderr: string | ((listenPort: number) => string);
@@ -460,6 +468,46 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
     expectedStderr: (listenPort) => `listen EADDRINUSE: address already in use 127.0.0.1:${listenPort}\n`,
     minElapsedMs: 0,
     maxElapsedMs: 12_000,
+  },
+  {
+    id: 'r5-finding-5-closed-stdout-homes',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: false,
+    expectFrontDoorBound: false,
+    cliArgs: ({ dataDir }) => ['homes', '--data', dataDir],
+    waitEvent: 'self-exit',
+    signal: null,
+    closedReader: 'stdout',
+    expectedStatus: 0,
+    expectedStderr: '',
+    minElapsedMs: 0,
+    maxElapsedMs: 10_000,
+  },
+  {
+    id: 'r5-finding-5-closed-stdout-start',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: true,
+    waitEvent: 'router-home-ready',
+    signal: 'SIGTERM',
+    closedReader: 'stdout',
+    expectedStatus: 0,
+    expectedStderr: '',
+    minElapsedMs: 0,
+    maxElapsedMs: 12_000,
+  },
+  {
+    id: 'r5-finding-5-closed-stderr-refused-start',
+    seedHome: false,
+    expectHomeHealthyBeforeTrigger: false,
+    expectFrontDoorBound: false,
+    cliArgs: ({ dataDir }) => ['start', '--data', dataDir],
+    waitEvent: 'self-exit',
+    signal: null,
+    closedReader: 'stderr',
+    expectedStatus: 1,
+    expectedStderr: '',
+    minElapsedMs: 0,
+    maxElapsedMs: 10_000,
   },
   {
     id: 'finding-2-delayed-front-door-throw',
@@ -980,37 +1028,69 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
     });
   }
 
+  let closedPipeWriteFd: number | undefined;
+  let closeClosedPipeWrite: (() => void) | undefined;
+  if (row.closedReader !== undefined) {
+    const fifoPath = join(root, `matrix-closed-${row.id}.fifo`);
+    execFileSync('mkfifo', [fifoPath]);
+    const readFd = openSync(fifoPath, constants.O_RDONLY | constants.O_NONBLOCK);
+    const writeFd = openSync(fifoPath, constants.O_WRONLY);
+    closeSync(readFd);
+    closedPipeWriteFd = writeFd;
+    let closed = false;
+    closeClosedPipeWrite = () => {
+      if (closed) return;
+      closed = true;
+      try {
+        closeSync(writeFd);
+      } catch {
+        void 0;
+      }
+    };
+    onTestFinished(closeClosedPipeWrite);
+  }
+
   const stdio: ['ignore', 'pipe' | number, 'pipe' | number] = [
     'ignore',
-    row.fullPipe === 'stdout' ? fullPipe!.writeFd : 'pipe',
-    row.fullPipe === 'stderr-unread' || row.fullPipe === 'stderr-drained' ? fullPipe!.writeFd : 'pipe',
+    row.fullPipe === 'stdout'
+      ? fullPipe!.writeFd
+      : row.closedReader === 'stdout'
+        ? closedPipeWriteFd!
+        : 'pipe',
+    row.fullPipe === 'stderr-unread' || row.fullPipe === 'stderr-drained'
+      ? fullPipe!.writeFd
+      : row.closedReader === 'stderr'
+        ? closedPipeWriteFd!
+        : 'pipe',
   ];
+
+  const resolvedCliArgs =
+    row.cliArgs !== undefined
+      ? row.cliArgs({ dataDir, listenPort, portFirst, secretFile })
+      : [
+          'start',
+          '--data',
+          dataDir,
+          '--domain',
+          'example.test',
+          '--listen',
+          String(listenPort),
+          '--port-first',
+          String(portFirst),
+          '--port-count',
+          '2',
+          '--oidc-issuer',
+          'https://accounts.example.test',
+          '--oidc-client-id',
+          'client-1',
+          '--oidc-client-secret-file',
+          secretFile,
+        ];
 
   let stopClockStart = Date.now();
   const child = spawn(
     process.execPath,
-    [
-      '--import',
-      pathToFileURL(preloadPath).href,
-      hostCliPath,
-      'start',
-      '--data',
-      dataDir,
-      '--domain',
-      'example.test',
-      '--listen',
-      String(listenPort),
-      '--port-first',
-      String(portFirst),
-      '--port-count',
-      '2',
-      '--oidc-issuer',
-      'https://accounts.example.test',
-      '--oidc-client-id',
-      'client-1',
-      '--oidc-client-secret-file',
-      secretFile,
-    ],
+    ['--import', pathToFileURL(preloadPath).href, hostCliPath, ...resolvedCliArgs],
     {
       env: {
         PATH: process.env['PATH'] ?? '',
@@ -1024,6 +1104,7 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
   if (fullPipe !== undefined) {
     fullPipe.closeWrite();
   }
+  closeClosedPipeWrite?.();
   if (child.pid !== undefined) {
     writeFileSync(join(root, 'host.pid'), String(child.pid));
   }
@@ -1141,14 +1222,22 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
     await new Promise<void>((resolveClose) => activeBlocker.close(() => resolveClose()));
   }
 
-  await vi.waitFor(() => expect(existsSync(frontDoorPortFile)).toBe(true), { timeout: 5_000 });
-  const frontDoorPort = Number(readFileSync(frontDoorPortFile, 'utf8').trim());
-  expect(frontDoorPort).toBeGreaterThan(0);
+  let frontDoorPort: number | undefined;
+  if (row.expectFrontDoorBound !== false) {
+    await vi.waitFor(() => expect(existsSync(frontDoorPortFile)).toBe(true), { timeout: 5_000 });
+    frontDoorPort = Number(readFileSync(frontDoorPortFile, 'utf8').trim());
+    expect(frontDoorPort).toBeGreaterThan(0);
+  } else {
+    expect(existsSync(frontDoorPortFile)).toBe(false);
+  }
 
   const expectedErrText =
     typeof row.expectedStderr === 'function' ? row.expectedStderr(listenPort) : row.expectedStderr;
 
   expect(exitOutcome).toEqual({ code: row.expectedStatus, signal: null });
+  if (row.closedReader === 'stderr') {
+    expect(stdout).toBe('');
+  }
   expect(stderr).not.toMatch(/^ {4}at /m);
   expect(stderr).toBe(expectedErrText);
 
@@ -1163,7 +1252,9 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
   );
 
   await expectPortRefused(listenPort);
-  await expectPortRefused(frontDoorPort);
+  if (frontDoorPort !== undefined) {
+    await expectPortRefused(frontDoorPort);
+  }
   await expectPortRefused(portFirst);
   await expectPortRefused(portFirst + 1);
 

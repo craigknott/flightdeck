@@ -608,36 +608,100 @@ export async function runMain(
 interface OutputStreamTracker {
   write(text: string): void;
   waitFlushed(): Promise<void>;
+  isDead(): boolean;
+  markDead(): void;
 }
 
-function trackOutputStream(stream: NodeJS.WriteStream): OutputStreamTracker {
+export interface ExitStreamLike {
+  readonly writableLength: number;
+  write(chunk: string, cb?: (error?: Error | null) => void): boolean;
+  on(event: 'error' | 'close', listener: (...args: unknown[]) => void): unknown;
+  once(event: 'error' | 'close', listener: (...args: unknown[]) => void): unknown;
+  off(event: 'error' | 'close', listener: (...args: unknown[]) => void): unknown;
+}
+
+export interface ExitTimerHandle {
+  unref?(): void;
+}
+
+export interface ExitProcessLike {
+  exitCode?: number | string | null;
+  on(
+    event: 'SIGTERM' | 'SIGINT' | 'uncaughtException' | 'unhandledRejection',
+    listener: (...args: unknown[]) => void,
+  ): unknown;
+  exit(code: number): void;
+}
+
+export interface ExitDeps {
+  readonly proc?: ExitProcessLike;
+  readonly stdout?: ExitStreamLike;
+  readonly stderr?: ExitStreamLike;
+  readonly setTimer?: (run: () => void, ms: number) => ExitTimerHandle;
+  readonly clearTimer?: (handle: ExitTimerHandle) => void;
+  readonly flushTimeoutMs?: number;
+  readonly killUnreaped?: () => void;
+}
+
+export interface ExitController {
+  readonly writeOut: (text: string) => void;
+  readonly writeDiagnostic: (text: string) => void;
+  readonly isFatalActive: () => boolean;
+  readonly setWatchdogOptions: (options: StopWatchdogOptions) => void;
+  readonly markStartCommand: () => void;
+  readonly beginStop: () => void;
+  readonly registerStop: (stop: () => void) => void;
+  readonly run: (execute: () => Promise<RunMainOutcome>) => Promise<void>;
+}
+
+function trackOutputStream(stream: ExitStreamLike): OutputStreamTracker {
+  let dead = false;
   let pendingWrites = 0;
+  const pendingFinishes = new Set<() => void>();
   const waiters = new Set<() => void>();
   const notify = () => {
-    if (pendingWrites === 0) {
+    if (dead || pendingWrites === 0) {
       for (const wake of [...waiters]) {
         wake();
       }
     }
   };
+  const markDead = () => {
+    if (dead) return;
+    dead = true;
+    for (const finishWrite of [...pendingFinishes]) {
+      finishWrite();
+    }
+    notify();
+  };
+  stream.on('error', markDead);
+
   return {
+    isDead: () => dead,
+    markDead,
     write(text: string) {
+      if (dead) return;
       pendingWrites += 1;
       let done = false;
       const finishWrite = () => {
         if (done) return;
         done = true;
+        pendingFinishes.delete(finishWrite);
         pendingWrites -= 1;
         notify();
       };
+      pendingFinishes.add(finishWrite);
       try {
-        stream.write(text, finishWrite);
+        stream.write(text, () => {
+          finishWrite();
+        });
       } catch {
+        markDead();
         finishWrite();
       }
     },
     waitFlushed(): Promise<void> {
-      if (pendingWrites === 0 && stream.writableLength === 0) {
+      if (dead || (pendingWrites === 0 && stream.writableLength === 0)) {
         return Promise.resolve();
       }
       return new Promise<void>((resolveFlushed) => {
@@ -647,12 +711,15 @@ function trackOutputStream(stream: NodeJS.WriteStream): OutputStreamTracker {
           if (settled) return;
           settled = true;
           waiters.delete(check);
-          stream.off('error', finish);
           stream.off('close', finish);
           resolveFlushed();
         };
         const check = () => {
           if (settled) return;
+          if (dead) {
+            finish();
+            return;
+          }
           if (pendingWrites > 0) return;
           if (stream.writableLength === 0) {
             finish();
@@ -663,17 +730,17 @@ function trackOutputStream(stream: NodeJS.WriteStream): OutputStreamTracker {
             try {
               stream.write('', () => {
                 markerPending = false;
-                if (pendingWrites === 0 && stream.writableLength === 0) {
+                if (dead || (pendingWrites === 0 && stream.writableLength === 0)) {
                   finish();
                 }
               });
             } catch {
+              markDead();
               finish();
             }
           }
         };
         waiters.add(check);
-        stream.once('error', finish);
         stream.once('close', finish);
         check();
       });
@@ -684,11 +751,13 @@ function trackOutputStream(stream: NodeJS.WriteStream): OutputStreamTracker {
 async function flushTrackedStreams(
   streams: readonly OutputStreamTracker[],
   timeoutMs: number,
+  setTimer: (run: () => void, ms: number) => ExitTimerHandle,
+  clearTimer: (handle: ExitTimerHandle) => void,
 ): Promise<boolean> {
   let timedOut = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timer: ExitTimerHandle | undefined;
   const deadline = new Promise<void>((resolveDeadline) => {
-    timer = setTimeout(() => {
+    timer = setTimer(() => {
       timer = undefined;
       timedOut = true;
       resolveDeadline();
@@ -698,7 +767,7 @@ async function flushTrackedStreams(
     await Promise.race([Promise.all(streams.map((item) => item.waitFlushed())), deadline]);
   } finally {
     if (timer !== undefined) {
-      clearTimeout(timer);
+      clearTimer(timer);
     }
   }
   return !timedOut;
@@ -713,46 +782,51 @@ function formatUnexpectedErrorLine(cause: unknown): string {
   return 'Flightdeck host stopped after an unexpected error: non-error value\n';
 }
 
-function isEntryPoint(): boolean {
-  const entry = process.argv[1];
-  if (entry === undefined) return false;
-  const resolved = resolve(entry);
-  if (!existsSync(resolved)) return false;
-  return realpathSync(resolved) === realpathSync(fileURLToPath(import.meta.url));
-}
+export function createExit(deps?: ExitDeps): ExitController {
+  const proc: ExitProcessLike = deps?.proc ?? process;
+  const stdout: ExitStreamLike = deps?.stdout ?? process.stdout;
+  const stderr: ExitStreamLike = deps?.stderr ?? process.stderr;
+  const setTimer = deps?.setTimer ?? ((run: () => void, ms: number): ExitTimerHandle => setTimeout(run, ms));
+  const clearTimer =
+    deps?.clearTimer ??
+    ((handle: ExitTimerHandle): void => {
+      clearTimeout(handle as ReturnType<typeof setTimeout>);
+    });
+  const flushTimeoutMs = deps?.flushTimeoutMs ?? defaultFlushTimeoutMs;
+  const killUnreaped = deps?.killUnreaped ?? killUnreapedChildren;
 
-if (isEntryPoint()) {
-  const stdoutTracker = trackOutputStream(process.stdout);
-  const stderrTracker = trackOutputStream(process.stderr);
-  const isStartCommand = process.argv[2] === 'start';
+  const stdoutTracker = trackOutputStream(stdout);
+  const stderrTracker = trackOutputStream(stderr);
 
-  let activeOptions: HostOptions | undefined;
+  let activeOptions: StopWatchdogOptions | undefined;
+  let isStartCommand = false;
   let fatalActive = false;
   let fatalStopTrigger: (() => void) | undefined;
   let watchdogStarted = false;
+  let mainSettled: Promise<void> = Promise.resolve();
 
   const startWatchdog = () => {
     if (watchdogStarted) return;
     watchdogStarted = true;
     const limitMs = stopWatchdogMs(activeOptions);
-    const timer = setTimeout(() => {
-      try {
-        process.stderr.write(`Flightdeck host did not stop within ${limitMs} ms.\n`);
-      } catch {
-        void 0;
+    const timer = setTimer(() => {
+      if (!stderrTracker.isDead()) {
+        try {
+          stderr.write(`Flightdeck host did not stop within ${limitMs} ms.\n`);
+        } catch {
+          stderrTracker.markDead();
+        }
       }
-      killUnreapedChildren();
-      process.exit(1);
+      killUnreaped();
+      proc.exit(1);
     }, limitMs);
-    timer.unref();
+    timer.unref?.();
   };
-
-  let mainSettled: Promise<void> = Promise.resolve();
 
   const onFatal = (cause: unknown) => {
     if (fatalActive) return;
     fatalActive = true;
-    process.exitCode = 1;
+    proc.exitCode = 1;
     startWatchdog();
     stderrTracker.write(formatUnexpectedErrorLine(cause));
     try {
@@ -762,59 +836,88 @@ if (isEntryPoint()) {
     }
     void (async () => {
       await mainSettled;
-      await flushTrackedStreams([stdoutTracker, stderrTracker], defaultFlushTimeoutMs);
+      await flushTrackedStreams([stdoutTracker, stderrTracker], flushTimeoutMs, setTimer, clearTimer);
       if (isStartCommand) {
-        killUnreapedChildren();
+        killUnreaped();
       }
-      process.exit(1);
+      proc.exit(1);
     })();
   };
 
-  process.on('uncaughtException', onFatal);
-  process.on('unhandledRejection', onFatal);
+  proc.on('uncaughtException', onFatal);
+  proc.on('unhandledRejection', onFatal);
 
-  const io: CliIo = {
-    out: (text) => {
+  return {
+    writeOut: (text) => {
       stdoutTracker.write(text);
     },
+    writeDiagnostic: (text) => {
+      stderrTracker.write(text);
+    },
+    isFatalActive: () => fatalActive,
+    setWatchdogOptions: (options) => {
+      activeOptions = options;
+    },
+    markStartCommand: () => {
+      isStartCommand = true;
+    },
+    beginStop: startWatchdog,
+    registerStop: (stop) => {
+      fatalStopTrigger = stop;
+    },
+    run: async (execute) => {
+      const mainPromise = execute();
+      mainSettled = mainPromise.then(
+        () => undefined,
+        () => undefined,
+      );
+      const { code, forceExit } = await mainPromise;
+      if (!fatalActive) {
+        proc.exitCode = code;
+      }
+      const flushed = await flushTrackedStreams(
+        [stdoutTracker, stderrTracker],
+        flushTimeoutMs,
+        setTimer,
+        clearTimer,
+      );
+      if (!fatalActive && (forceExit || !flushed)) {
+        if (isStartCommand && code !== 0) {
+          killUnreaped();
+        }
+        proc.exit(code);
+      }
+    },
+  };
+}
+
+function isEntryPoint(): boolean {
+  const entry = process.argv[1];
+  if (entry === undefined) return false;
+  const resolved = resolve(entry);
+  if (!existsSync(resolved)) return false;
+  return realpathSync(resolved) === realpathSync(fileURLToPath(import.meta.url));
+}
+
+if (isEntryPoint()) {
+  const exit = createExit();
+  if (process.argv[2] === 'start') {
+    exit.markStartCommand();
+  }
+  const io: CliIo = {
+    out: exit.writeOut,
     env: process.env,
     now: () => Date.now(),
   };
-
   const hooks: EntryPointHooks = {
     keepSignalsInstalled: true,
-    isFatalActive: () => fatalActive,
+    isFatalActive: exit.isFatalActive,
     onOptionsPrepared: (options) => {
-      activeOptions = options;
+      exit.markStartCommand();
+      exit.setWatchdogOptions(options);
     },
-    onStopBegin: startWatchdog,
-    registerFatalStop: (stop) => {
-      fatalStopTrigger = stop;
-    },
+    onStopBegin: exit.beginStop,
+    registerFatalStop: exit.registerStop,
   };
-
-  const mainPromise = runMainOutcome(
-    process.argv.slice(2),
-    io,
-    (text) => {
-      stderrTracker.write(text);
-    },
-    hooks,
-  );
-  mainSettled = mainPromise.then(
-    () => undefined,
-    () => undefined,
-  );
-  void mainPromise.then(async ({ code, forceExit }) => {
-    if (!fatalActive) {
-      process.exitCode = code;
-    }
-    const flushed = await flushTrackedStreams([stdoutTracker, stderrTracker], defaultFlushTimeoutMs);
-    if (!fatalActive && (forceExit || !flushed)) {
-      if (isStartCommand && code !== 0) {
-        killUnreapedChildren();
-      }
-      process.exit(code);
-    }
-  });
+  void exit.run(() => runMainOutcome(process.argv.slice(2), io, exit.writeDiagnostic, hooks));
 }

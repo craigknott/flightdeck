@@ -1,9 +1,13 @@
+import { EventEmitter } from 'node:events';
 import { execFileSync, spawn } from 'node:child_process';
 import {
   chmodSync,
+  closeSync,
+  constants,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -14,7 +18,14 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
-import { run, runMain } from '../src/cli.ts';
+import {
+  createExit,
+  type ExitProcessLike,
+  type ExitStreamLike,
+  type ExitTimerHandle,
+  run,
+  runMain,
+} from '../src/cli.ts';
 import { openDirectory } from '../src/directory.ts';
 import { assertPortFree, rawHttp10Get, reserveFreePortRange } from './support/harness.ts';
 
@@ -594,8 +605,21 @@ describe('the host command line', () => {
         'const targetPort = Number(process.env.HOLD_LISTEN_PORT);',
         'const gatePort = Number(process.env.HOLD_GATE_PORT);',
         'const origListen = Server.prototype.listen;',
+        'const origAbort = AbortController.prototype.abort;',
+        'let releaseHeldListen;',
+        'AbortController.prototype.abort = function (...args) {',
+        '  const res = origAbort.apply(this, args);',
+        '  if (releaseHeldListen) {',
+        '    const runRelease = releaseHeldListen;',
+        '    releaseHeldListen = undefined;',
+        '    setImmediate(runRelease);',
+        '  }',
+        '  return res;',
+        '};',
         'Server.prototype.listen = function (...args) {',
-        '  if (args[0] === targetPort) {',
+        '  if (args[0] === targetPort && !this._heldOnce) {',
+        '    this._heldOnce = true;',
+        '    releaseHeldListen = () => origListen.apply(this, args);',
         "    const s = connect(gatePort, '127.0.0.1', () => s.end('1'));",
         "    s.on('error', () => undefined);",
         '    return this;',
@@ -1027,4 +1051,294 @@ describe('the host command line', () => {
       }
     },
   );
+
+  it.skipIf(process.platform === 'win32')(
+    'preserves intended exit status, directory mutations, and clean stop when stdout or stderr is a pipe whose reader closed before launch',
+    async () => {
+      const root = temporaryFolder();
+      const dataDir = join(root, 'closed-reader-data');
+      const secretFile = join(root, 'closed-reader-secret.txt');
+      writeFileSync(secretFile, 'closed-reader-secret-value\n', { mode: 0o600 });
+      chmodSync(secretFile, 0o600);
+
+      let fifoCounter = 0;
+      const openReaderlessPipeWriteFd = (): { readonly writeFd: number; readonly closeWrite: () => void } => {
+        fifoCounter += 1;
+        const fifoPath = join(root, `closed-reader-${fifoCounter}.fifo`);
+        execFileSync('mkfifo', [fifoPath]);
+        const readFd = openSync(fifoPath, constants.O_RDONLY | constants.O_NONBLOCK);
+        const writeFd = openSync(fifoPath, constants.O_WRONLY);
+        closeSync(readFd);
+        let closed = false;
+        const closeWrite = () => {
+          if (closed) return;
+          closed = true;
+          try {
+            closeSync(writeFd);
+          } catch {
+            void 0;
+          }
+        };
+        onTestFinished(closeWrite);
+        return { writeFd, closeWrite };
+      };
+
+      const runSyncCliWithClosedStream = (
+        closedStream: 'stdout' | 'stderr',
+        args: readonly string[],
+      ): Promise<{
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+        readonly otherText: string;
+      }> => {
+        const pipe = openReaderlessPipeWriteFd();
+        return new Promise((resolveRun, rejectRun) => {
+          const child = spawn(process.execPath, [cliPath, ...args], {
+            env: { PATH: process.env['PATH'] ?? '', HOME: root },
+            stdio: [
+              'ignore',
+              closedStream === 'stdout' ? pipe.writeFd : 'pipe',
+              closedStream === 'stderr' ? pipe.writeFd : 'pipe',
+            ],
+          });
+          pipe.closeWrite();
+          let otherText = '';
+          const liveStream = closedStream === 'stdout' ? child.stderr : child.stdout;
+          liveStream?.on('data', (chunk: Buffer) => {
+            otherText += chunk.toString('utf8');
+          });
+          const timer = setTimeout(() => {
+            child.kill('SIGKILL');
+            rejectRun(new Error(`Closed-${closedStream} CLI hung for ${args.join(' ')}`));
+          }, 15_000);
+          child.once('close', (code, signal) => {
+            clearTimeout(timer);
+            resolveRun({ code, signal, otherText });
+          });
+        });
+      };
+
+      expect(await runSyncCliWithClosedStream('stdout', ['--help'])).toEqual({
+        code: 0,
+        signal: null,
+        otherText: '',
+      });
+
+      expect(
+        await runSyncCliWithClosedStream('stdout', ['invite', 'owner@example.test', '--data', dataDir]),
+      ).toEqual({
+        code: 0,
+        signal: null,
+        otherText: '',
+      });
+
+      const inspectAfterInvite = openDirectory(join(dataDir, 'directory.sqlite'));
+      try {
+        expect(inspectAfterInvite.invitations()).toEqual(['owner@example.test']);
+      } finally {
+        inspectAfterInvite.close();
+      }
+
+      expect(await runSyncCliWithClosedStream('stdout', ['invitations', '--data', dataDir])).toEqual({
+        code: 0,
+        signal: null,
+        otherText: '',
+      });
+
+      expect(
+        await runSyncCliWithClosedStream('stdout', ['uninvite', 'owner@example.test', '--data', dataDir]),
+      ).toEqual({
+        code: 0,
+        signal: null,
+        otherText: '',
+      });
+
+      const inspectAfterUninvite = openDirectory(join(dataDir, 'directory.sqlite'), {
+        draw: () => 'k7m2q9xw4d',
+      });
+      try {
+        expect(inspectAfterUninvite.invitations()).toEqual([]);
+        inspectAfterUninvite.invite('member@example.test', 1_000);
+        inspectAfterUninvite.admit(
+          {
+            issuer: 'https://accounts.example.test',
+            subject: 'sub-closed-reader',
+            email: 'member@example.test',
+          },
+          1_000,
+        );
+      } finally {
+        inspectAfterUninvite.close();
+      }
+
+      expect(await runSyncCliWithClosedStream('stdout', ['homes', '--data', dataDir])).toEqual({
+        code: 0,
+        signal: null,
+        otherText: '',
+      });
+
+      expect(await runSyncCliWithClosedStream('stderr', ['start', '--data', dataDir])).toEqual({
+        code: 1,
+        signal: null,
+        otherText: '',
+      });
+
+      const range = await reserveFreePortRange(3);
+      const startPipe = openReaderlessPipeWriteFd();
+      const startDataDir = join(root, 'closed-stdout-start-data');
+      const startChild = spawn(
+        process.execPath,
+        [
+          cliPath,
+          'start',
+          '--data',
+          startDataDir,
+          '--domain',
+          'example.test',
+          '--listen',
+          String(range.first),
+          '--port-first',
+          String(range.first + 1),
+          '--port-count',
+          '2',
+          '--oidc-issuer',
+          'https://accounts.example.test',
+          '--oidc-client-id',
+          'client-1',
+          '--oidc-client-secret-file',
+          secretFile,
+        ],
+        {
+          env: { PATH: process.env['PATH'] ?? '', HOME: root },
+          stdio: ['ignore', startPipe.writeFd, 'pipe'],
+        },
+      );
+      startPipe.closeWrite();
+      onTestFinished(async () => {
+        if (startChild.exitCode === null && startChild.signalCode === null) {
+          startChild.kill('SIGKILL');
+          await new Promise<void>((resolveExit) => startChild.once('exit', () => resolveExit()));
+        }
+      });
+      let startStderr = '';
+      startChild.stderr?.on('data', (chunk: Buffer) => {
+        startStderr += chunk.toString('utf8');
+      });
+
+      await vi.waitFor(
+        async () => {
+          const reply = await rawHttp10Get(range.first, '/healthz', 'missing.example.test');
+          expect(reply.statusLine).toContain('404');
+        },
+        { timeout: 15_000 },
+      );
+
+      const startExit = await new Promise<{
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+      }>((resolveClose, rejectClose) => {
+        const timer = setTimeout(() => rejectClose(new Error('Closed-stdout start hung on SIGTERM')), 15_000);
+        startChild.once('close', (code, signal) => {
+          clearTimeout(timer);
+          resolveClose({ code, signal });
+        });
+        startChild.kill('SIGTERM');
+      });
+
+      expect(startExit).toEqual({ code: 0, signal: null });
+      expect(startStderr).toBe('');
+      await assertPortFree(range.first);
+    },
+  );
+
+  it('rule E1 stand-in: installs permanent stream error handlers first, settles pending writes and flush immediately on error, drops later writes, and keeps intended status', async () => {
+    class FakeExitStream extends EventEmitter implements ExitStreamLike {
+      writableLength = 0;
+      readonly written: string[] = [];
+      readonly pendingCallbacks: Array<(error?: Error | null) => void> = [];
+      holdWrites = false;
+
+      write(chunk: string, cb?: (error?: Error | null) => void): boolean {
+        this.written.push(chunk);
+        if (this.holdWrites) {
+          this.writableLength += chunk.length;
+          if (cb !== undefined) {
+            this.pendingCallbacks.push(cb);
+          }
+          return false;
+        }
+        cb?.(null);
+        return true;
+      }
+    }
+
+    const procEmitter = new EventEmitter();
+    const exitedCodes: number[] = [];
+    const fakeProc: ExitProcessLike = {
+      exitCode: undefined,
+      on: (ev, listener) => procEmitter.on(ev, listener),
+      exit: (code) => {
+        exitedCodes.push(code);
+      },
+    };
+    const stdout = new FakeExitStream();
+    const stderr = new FakeExitStream();
+    const timers: Array<{
+      readonly ms: number;
+      readonly run: () => void;
+      unrefCount: number;
+      cleared: boolean;
+    }> = [];
+
+    const exit = createExit({
+      proc: fakeProc,
+      stdout,
+      stderr,
+      setTimer: (runTimer, ms) => {
+        const entry = { ms, run: runTimer, unrefCount: 0, cleared: false };
+        timers.push(entry);
+        const handle: ExitTimerHandle = {
+          unref: () => {
+            entry.unrefCount += 1;
+          },
+        };
+        return handle;
+      },
+      clearTimer: () => {
+        for (const entry of timers) {
+          entry.cleared = true;
+        }
+      },
+      flushTimeoutMs: 2_000,
+      killUnreaped: () => undefined,
+    });
+
+    expect(stdout.listenerCount('error')).toBe(1);
+    expect(stderr.listenerCount('error')).toBe(1);
+
+    stdout.holdWrites = true;
+    exit.writeOut('first-home-line\n');
+    expect(stdout.written).toEqual(['first-home-line\n']);
+
+    let runResolved = false;
+    const runPromise = exit
+      .run(async () => ({ code: 0, forceExit: false }))
+      .then(() => {
+        runResolved = true;
+      });
+    await Promise.resolve();
+    expect(runResolved).toBe(false);
+
+    const epipe = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+    stdout.emit('error', epipe);
+    await runPromise;
+
+    expect(runResolved).toBe(true);
+    expect(fakeProc.exitCode).toBe(0);
+    expect(exitedCodes).toEqual([]);
+    expect(stderr.written).toEqual([]);
+
+    exit.writeOut('dropped-after-dead\n');
+    expect(stdout.written).toEqual(['first-home-line\n']);
+  });
 });
