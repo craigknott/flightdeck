@@ -972,6 +972,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       this: NetServer,
       ...args: unknown[]
     ) => NetServer;
+    let releaseAbortedListen: (() => void) | undefined;
     let markRouterListenEntered!: () => void;
     const routerListenEntered = new Promise<void>((resolve) => {
       markRouterListenEntered = resolve;
@@ -981,6 +982,10 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       ...args: unknown[]
     ) {
       if (args[0] === rangeTwo.first) {
+        releaseAbortedListen = () => {
+          releaseAbortedListen = undefined;
+          origListen.apply(this, args);
+        };
         markRouterListenEntered();
         return this;
       }
@@ -1009,6 +1014,9 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     expect(abortedOriginalDirectory!.homes().map((home) => home.name)).toEqual([seededHome]);
 
     controller.abort();
+    setImmediate(() => {
+      releaseAbortedListen?.();
+    });
     await expect(startPromise).rejects.toMatchObject({ name: 'AbortError' });
     listenSpy.mockRestore();
 

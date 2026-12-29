@@ -1075,6 +1075,9 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     expect(doorWhileHeld.status).toBe(200);
 
     controller.abort();
+    setImmediate(() => {
+      releaseRouterListen?.();
+    });
     try {
       await expect(startPromise).rejects.toMatchObject({ name: 'AbortError' });
     } finally {
