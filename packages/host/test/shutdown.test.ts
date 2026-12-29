@@ -9,7 +9,16 @@ import type * as DirectoryModule from '../src/directory.ts';
 import type * as FrontDoorModule from '../src/front-door.ts';
 import type * as SupervisorModule from '../src/supervisor.ts';
 import { hasHostCleanupFailed } from '../src/host.ts';
-import { closeRouter, createRouter, openDirectory, routerOpenConnections, startHost } from '../src/index.ts';
+import {
+  closeRouter,
+  createRouter,
+  createSupervisor,
+  nodeLauncher,
+  NoFreePortsError,
+  openDirectory,
+  routerOpenConnections,
+  startHost,
+} from '../src/index.ts';
 import { rawHttp10Get, reserveFreePortRange } from './support/harness.ts';
 
 interface ShutdownSeamHooks {
@@ -4295,5 +4304,230 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         }
       }
     }
+  });
+
+  it('keeps exited pending and retains ports and stop failure across stopHome, supervisor.close(), and repeated host.close() until an unconfirmed child actually exits', async () => {
+    const root = makeTempDir();
+
+    const exitTriggers = new Map<string, () => void>();
+    const syncThrowSupervisor = createSupervisor({
+      root: join(root, 'sync-throw-sup'),
+      domain: 'example.test',
+      frontDoor: 'https://app.example.test',
+      ticketKey: 'ed25519-public-key',
+      ports: { first: 28_000, count: 4 },
+      probe: async () => true,
+      launcher: (launch) => {
+        let resolveExited!: () => void;
+        const exited = new Promise<void>((resolve) => {
+          resolveExited = resolve;
+        });
+        exitTriggers.set(launch.name, resolveExited);
+        return {
+          ready: Promise.resolve(),
+          exited,
+          stop(): Promise<void> {
+            throw new Error(`sync-stop-boom-${launch.name}`);
+          },
+        };
+      },
+    });
+
+    syncThrowSupervisor.start('alpha');
+    syncThrowSupervisor.start('beta');
+
+    await expect(syncThrowSupervisor.stop('alpha')).rejects.toThrow('sync-stop-boom-alpha');
+    expect(() => syncThrowSupervisor.start('gamma')).toThrow(NoFreePortsError);
+
+    let firstSupCloseErr: unknown;
+    try {
+      await syncThrowSupervisor.close();
+    } catch (cause) {
+      firstSupCloseErr = cause;
+    }
+    expect(firstSupCloseErr).toBeInstanceOf(AggregateError);
+    const firstSupMsgs = (firstSupCloseErr as AggregateError).errors.map((err: unknown) =>
+      err instanceof Error ? err.message : String(err),
+    );
+    expect(firstSupMsgs).toEqual(['sync-stop-boom-alpha', 'sync-stop-boom-beta']);
+
+    let secondSupCloseErr: unknown;
+    try {
+      await syncThrowSupervisor.close();
+    } catch (cause) {
+      secondSupCloseErr = cause;
+    }
+    expect(secondSupCloseErr).toBeInstanceOf(AggregateError);
+    const secondSupMsgs = (secondSupCloseErr as AggregateError).errors.map((err: unknown) =>
+      err instanceof Error ? err.message : String(err),
+    );
+    expect(secondSupMsgs).toEqual(['sync-stop-boom-alpha', 'sync-stop-boom-beta']);
+
+    exitTriggers.get('alpha')?.();
+    exitTriggers.get('beta')?.();
+    await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+    await expect(syncThrowSupervisor.close()).resolves.toBeUndefined();
+
+    const sigstopDataDir = join(root, 'sigstop-host');
+    mkdirSync(sigstopDataDir, { recursive: true, mode: 0o700 });
+    const seededHome = 'k7m2q9xw4d';
+    const seedDir = openDirectory(join(sigstopDataDir, 'directory.sqlite'), { draw: () => seededHome });
+    try {
+      seedDir.invite('owner@example.test', 1_000);
+      seedDir.admit(
+        { issuer: 'https://accounts.example.test', subject: 'sub-sigstop', email: 'owner@example.test' },
+        1_000,
+      );
+    } finally {
+      seedDir.close();
+    }
+
+    const range = await reserveFreePortRange(2);
+    const homeDataDir = join(sigstopDataDir, 'homes', seededHome);
+    const trackedPids = new Set<number>();
+    const reapStoppedHome = async (): Promise<void> => {
+      for (const pid of [...trackedPids, ...findHomePids(homeDataDir)]) {
+        try {
+          process.kill(pid, 'SIGCONT');
+        } catch {
+          void 0;
+        }
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          void 0;
+        }
+      }
+      await vi.waitFor(
+        () => {
+          for (const pid of trackedPids) {
+            expect(isPidAlive(pid)).toBe(false);
+          }
+          expect(findHomePids(homeDataDir)).toEqual([]);
+        },
+        { timeout: 10_000 },
+      );
+    };
+
+    const host = await startHost({
+      dataDir: sigstopDataDir,
+      domain: 'example.test',
+      ports: range,
+      childStopGraceMs: 100,
+      childPostKillTimeoutMs: 100,
+      oidc: {
+        issuer: 'https://accounts.example.test',
+        clientId: 'client-1',
+        clientSecret: 'secret-1',
+      },
+    });
+    onTestFinished(async () => {
+      await reapStoppedHome();
+      await host.close().catch(() => undefined);
+    });
+
+    await vi.waitFor(
+      async () => {
+        const res = await rawHttp10Get(host.port, '/healthz', `${seededHome}.example.test`);
+        expect(res.statusLine).toContain('200');
+      },
+      { timeout: 25_000 },
+    );
+
+    const pids = findHomePids(homeDataDir);
+    expect(pids).toHaveLength(1);
+    const homePid = pids[0]!;
+    trackedPids.add(homePid);
+
+    process.kill(homePid, 'SIGSTOP');
+
+    const origChildKill: (this: ChildProcess, signal?: NodeJS.Signals | number) => boolean = Reflect.get(
+      ChildProcess.prototype,
+      'kill',
+    );
+    const killSpy = vi.spyOn(ChildProcess.prototype, 'kill').mockImplementation(function (
+      this: ChildProcess,
+      signal?: NodeJS.Signals | number,
+    ) {
+      if (this.pid === homePid) {
+        throw new Error(`blocked-kill-${String(signal)}`);
+      }
+      return origChildKill.call(this, signal);
+    });
+    onTestFinished(() => {
+      killSpy.mockRestore();
+    });
+
+    await expect(host.stopHome(seededHome)).rejects.toThrow(/child stop.*k7m2q9xw4d.*timed out/i);
+    expect(isPidAlive(homePid)).toBe(true);
+
+    await expect(host.close()).rejects.toThrow(AggregateError);
+    expect(isPidAlive(homePid)).toBe(true);
+
+    await expect(host.close()).rejects.toThrow(AggregateError);
+    expect(isPidAlive(homePid)).toBe(true);
+
+    killSpy.mockRestore();
+    await reapStoppedHome();
+    expect(isPidAlive(homePid)).toBe(false);
+    await expect(host.close()).resolves.toBeUndefined();
+
+    const launcherScript = join(root, 'sleep-child.mjs');
+    writeFileSync(
+      launcherScript,
+      ["process.stdout.write('Flightdeck is running.\\n');", 'setInterval(() => {}, 1000);'].join('\n'),
+    );
+    const directLauncher = nodeLauncher({
+      cli: launcherScript,
+      command: (_launch, cli) => ({ file: process.execPath, args: [cli] }),
+      graceMs: 50,
+      postKillTimeoutMs: 50,
+    });
+    let spawnedChildPid: number | undefined;
+    const directKillSpy = vi.spyOn(ChildProcess.prototype, 'kill').mockImplementation(function (
+      this: ChildProcess,
+    ) {
+      spawnedChildPid = this.pid;
+      throw new Error('direct-kill-blocked');
+    });
+    onTestFinished(async () => {
+      directKillSpy.mockRestore();
+      if (spawnedChildPid !== undefined) {
+        try {
+          process.kill(spawnedChildPid, 'SIGCONT');
+        } catch {
+          void 0;
+        }
+        try {
+          process.kill(spawnedChildPid, 'SIGKILL');
+        } catch {
+          void 0;
+        }
+      }
+    });
+
+    const launched = directLauncher({
+      name: 'alpha',
+      dataDir: join(root, 'direct-home'),
+      origin: 'https://alpha.example.test',
+      frontDoor: 'https://app.example.test',
+      ticketKey: 'ed25519-public-key',
+      ports: { wall: 29_000, dashboard: 29_001 },
+    });
+    await launched.ready;
+    let exitedSettled = false;
+    void launched.exited.then(() => {
+      exitedSettled = true;
+    });
+
+    await expect(launched.stop()).rejects.toThrow(/timed out/);
+    expect(exitedSettled).toBe(false);
+
+    directKillSpy.mockRestore();
+    if (spawnedChildPid !== undefined) {
+      process.kill(spawnedChildPid, 'SIGKILL');
+    }
+    await launched.exited;
+    expect(exitedSettled).toBe(true);
   });
 });

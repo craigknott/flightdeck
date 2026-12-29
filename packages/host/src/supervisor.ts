@@ -1,7 +1,7 @@
 import { chmodSync, mkdirSync } from 'node:fs';
 import { connect as tcpConnect } from 'node:net';
 import { join } from 'node:path';
-import { destroySocket } from './sockets.ts';
+import { destroySocket, flattenCloseErrors, toCloseError } from './sockets.ts';
 import type { HomePorts, Launched, Launcher, Lookup, Route } from './types.ts';
 
 const probeIntervalMs = 200;
@@ -72,7 +72,7 @@ interface ActiveRun {
   runningAt: number | undefined;
   stopError: Error | undefined;
   stopSettlement: Promise<void> | undefined;
-  forceEnd: () => void;
+  stopFailed: Promise<never> | undefined;
 }
 
 interface HomeRecord {
@@ -281,10 +281,6 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     clearTimer(run.probeDeadlineTimer);
   }
 
-  function toError(cause: unknown): Error {
-    return cause instanceof Error ? cause : new Error(String(cause), { cause });
-  }
-
   function stopRun(run: ActiveRun, byOwner: boolean): void {
     cancelProbes(run);
     if (byOwner) {
@@ -292,26 +288,38 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     }
     if (run.stopRequested || run.ended) return;
     run.stopRequested = true;
+    let rejectStopFailed!: (cause: Error) => void;
+    run.stopFailed = new Promise<never>((_resolve, reject) => {
+      rejectStopFailed = reject;
+    });
+    run.stopFailed.catch(() => undefined);
     try {
       run.stopSettlement = Promise.resolve(run.launched.stop()).then(
         () => undefined,
         (cause: unknown) => {
-          run.stopError = toError(cause);
-          run.forceEnd();
+          const err = toCloseError(cause);
+          run.stopError = err;
+          rejectStopFailed(err);
         },
       );
     } catch (cause) {
-      run.stopError = toError(cause);
-      run.forceEnd();
+      const err = toCloseError(cause);
+      run.stopError = err;
+      rejectStopFailed(err);
       run.stopSettlement = Promise.resolve();
     }
   }
 
   async function waitRunStopped(run: ActiveRun): Promise<void> {
-    await Promise.all([run.done, run.stopSettlement]);
+    if (run.ended) return;
     if (run.stopError !== undefined) {
       throw run.stopError;
     }
+    if (run.stopFailed !== undefined) {
+      await Promise.race([Promise.all([run.done, run.stopSettlement]), run.stopFailed]);
+      return;
+    }
+    await Promise.all([run.done, run.stopSettlement]);
   }
 
   function scheduleRestart(home: HomeRecord, runningAt: number | undefined): void {
@@ -450,7 +458,7 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       runningAt: undefined,
       stopError: undefined,
       stopSettlement: undefined,
-      forceEnd: () => undefined,
+      stopFailed: undefined,
     };
 
     home.active = run;
@@ -510,7 +518,6 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       stopRun(run, false);
     };
 
-    run.forceEnd = onExit;
     launched.exited.then(onExit, onExit);
     scheduleTimer(run.startupDeadlineTimer, startupTimeoutMs, failStartup);
     launched.ready.then(
@@ -657,7 +664,13 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     const home = homes.get(name);
     if (!home) return { state: 'unknown' };
     if (home.desired !== 'running') return { state: 'stopped' };
-    if (home.ready && home.active && !home.active.ended && home.active.childReady) {
+    if (
+      home.ready &&
+      home.active &&
+      !home.active.ended &&
+      !home.active.stopRequested &&
+      home.active.childReady
+    ) {
       return { state: 'running', ports: home.active.ports };
     }
     return { state: 'starting' };
@@ -673,16 +686,17 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       }
       home.ready = false;
       clearTimer(home.restartTimer);
-      if (home.active) {
-        stopRun(home.active, true);
-        waits.push(waitRunStopped(home.active));
+      const active = home.active;
+      if (active) {
+        stopRun(active, true);
+        waits.push(waitRunStopped(active));
       }
     }
     const results = await Promise.allSettled(waits);
     const failures: Error[] = [];
     for (const result of results) {
       if (result.status === 'rejected') {
-        failures.push(toError(result.reason));
+        flattenCloseErrors(result.reason, failures);
       }
     }
     if (failures.length === 1) {

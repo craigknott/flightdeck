@@ -222,11 +222,11 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
       ready,
       exited,
       stop(): Promise<void> {
+        if (ended) {
+          return exited;
+        }
         if (stopOutcomePromise !== undefined) {
           return stopOutcomePromise;
-        }
-        if (ended) {
-          return stopError !== undefined ? Promise.reject(stopError) : exited;
         }
         stopping = true;
         resolveReady = undefined;
@@ -246,22 +246,14 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
           postKillTimer = setTimeout(() => {
             postKillTimer = undefined;
             if (ended) return;
-            ended = true;
             resolveReady = undefined;
             if (child.stdin) {
               destroySocket(child.stdin);
-            }
-            if (child.stdout) {
-              destroySocket(child.stdout);
-            }
-            if (child.stderr) {
-              destroySocket(child.stderr);
             }
             stopError = new Error(
               `Child stop for home "${launch.name}" timed out ${postKillTimeoutMs}ms after SIGKILL.`,
             );
             rejectStop(stopError);
-            resolveExited();
           }, postKillTimeoutMs);
         };
 

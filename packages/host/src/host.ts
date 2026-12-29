@@ -253,29 +253,47 @@ export async function startHost(options: HostOptions): Promise<Host> {
   let frontDoor: RunningFrontDoor | undefined;
   let frontDoorServer: FrontDoorServer | undefined;
   let router: NetServer | undefined;
+  let routerClosedCleanly = false;
+  let frontDoorStoppedCleanly = false;
+  let frontDoorServerClosedCleanly = false;
   const routerSockets = new Set<Socket>();
   const startupCleanupFailures: unknown[] = [];
+  const stickyCloseFailures: Error[] = [];
   let closing = false;
-  let closePromise: Promise<void> | undefined;
+  let completedCleanClose: Promise<void> | undefined;
+  let inFlightClose: Promise<void> | undefined;
 
   const close = (): Promise<void> => {
-    if (closePromise !== undefined) return closePromise;
+    if (completedCleanClose !== undefined) return completedCleanClose;
+    if (inFlightClose !== undefined) return inFlightClose;
     closing = true;
-    closePromise = (async () => {
+    const currentClose = (async () => {
       const failures: Error[] = [];
+      const seenFailures = new Set<Error>();
       const pushFailure = (cause: unknown): void => {
-        flattenCloseErrors(cause, failures);
+        const flat: Error[] = [];
+        flattenCloseErrors(cause, flat);
+        for (const item of flat) {
+          if (!seenFailures.has(item)) {
+            seenFailures.add(item);
+            failures.push(item);
+          }
+        }
       };
       for (const item of startupCleanupFailures) {
+        pushFailure(item);
+      }
+      for (const item of stickyCloseFailures) {
         pushFailure(item);
       }
 
       const closeDeadlineAt = Date.now() + closeTimeoutMs;
       const remainingCloseMs = (): number => Math.max(0, closeDeadlineAt - Date.now());
 
-      if (router !== undefined) {
+      if (router !== undefined && !routerClosedCleanly) {
         try {
           await closeRouter(router, { timeoutMs: remainingCloseMs() });
+          routerClosedCleanly = true;
         } catch (cause) {
           pushFailure(cause);
         }
@@ -288,7 +306,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
           if (hasSocketDestroyFailed(socket)) {
             const prev = socketDestroyFailure(socket);
             if (prev !== undefined) {
-              failures.push(prev);
+              pushFailure(prev);
             }
             continue;
           }
@@ -298,7 +316,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
           if (!socket.destroyed) {
             const err = destroySocket(socket);
             if (err !== undefined) {
-              failures.push(err);
+              pushFailure(err);
               continue;
             }
           }
@@ -323,7 +341,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
           }
           if (fallbackTimedOut && routerSockets.size > 0) {
             const unclosed = routerSockets.size;
-            failures.push(
+            pushFailure(
               new Error(
                 `Host router socket close timed out with ${unclosed} unclosed connection${unclosed === 1 ? '' : 's'}.`,
               ),
@@ -337,7 +355,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
       };
 
       const runFrontDoorStop = async (): Promise<void> => {
-        if (frontDoor === undefined) return;
+        if (frontDoor === undefined || frontDoorStoppedCleanly) return;
         const budget = remainingCloseMs();
         const pending = Promise.resolve().then(() => frontDoor!.stop({ timeoutMs: budget }));
         let timedOut = false;
@@ -360,12 +378,19 @@ export async function startHost(options: HostOptions): Promise<Host> {
           pending.catch(() => undefined);
           throw new Error(`Front door stop timed out after ${budget}ms.`);
         }
+        frontDoorStoppedCleanly = true;
+      };
+
+      const runFrontDoorServerClose = async (): Promise<void> => {
+        if (frontDoorServer === undefined || frontDoorServerClosedCleanly) return;
+        await frontDoorServer.close({ timeoutMs: remainingCloseMs() });
+        frontDoorServerClosedCleanly = true;
       };
 
       const results = await Promise.allSettled([
         runStep(() => supervisor?.close()),
         runFrontDoorStop(),
-        runStep(() => frontDoorServer?.close({ timeoutMs: remainingCloseMs() })),
+        runFrontDoorServerClose(),
       ]);
       for (const result of results) {
         if (result.status === 'rejected') {
@@ -378,7 +403,12 @@ export async function startHost(options: HostOptions): Promise<Host> {
         try {
           directory.close();
         } catch (cause) {
-          pushFailure(cause);
+          const dirErrors: Error[] = [];
+          flattenCloseErrors(cause, dirErrors);
+          for (const err of dirErrors) {
+            stickyCloseFailures.push(err);
+            pushFailure(err);
+          }
         }
       }
 
@@ -388,7 +418,18 @@ export async function startHost(options: HostOptions): Promise<Host> {
         });
       }
     })();
-    return closePromise;
+
+    inFlightClose = currentClose;
+    void currentClose.then(
+      () => {
+        completedCleanClose = currentClose;
+        inFlightClose = undefined;
+      },
+      () => {
+        inFlightClose = undefined;
+      },
+    );
+    return currentClose;
   };
 
   try {
