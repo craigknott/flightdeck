@@ -606,6 +606,140 @@ describe('tickets and TicketGate', () => {
     ).not.toThrow();
   });
 
+  it('reports a clock that went back by more than five seconds once for each time it does so', () => {
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const t0 = startedAt + 10_000;
+    let now = t0;
+    let reports = 0;
+    const gate = new TicketGate({
+      key: publicKey,
+      home,
+      startedAt,
+      now: () => now,
+      onClockBehind: () => {
+        reports += 1;
+      },
+    });
+    const show = (at: number) => gate.accept(sealTicket(makeClaims({}, at), privateKey), bind);
+    const other = generateKeyPairSync('ed25519');
+
+    expect(show(t0)).toBeDefined();
+    now = t0 - 5000;
+    expect(show(t0)).toBeDefined();
+    expect(reports).toBe(0);
+
+    now = t0 - 5001;
+    expect(gate.accept('x', bind)).toBeUndefined();
+    expect(gate.accept(sealTicket(makeClaims({}, t0), other.privateKey), bind)).toBeUndefined();
+    expect(
+      gate.accept(sealTicket(makeClaims({ home: 'other.example.com' }, t0), privateKey), bind),
+    ).toBeUndefined();
+    expect(reports).toBe(0);
+    expect(show(t0)).toBeDefined();
+    expect(reports).toBe(1);
+    now = t0 - 86_400_000;
+    expect(show(t0)).toBeDefined();
+    expect(show(t0 - 86_400_000)).toBeUndefined();
+    expect(reports).toBe(1);
+
+    now = t0;
+    expect(show(t0)).toBeDefined();
+    expect(reports).toBe(1);
+    now = t0 - 6000;
+    expect(show(t0)).toBeDefined();
+    expect(reports).toBe(2);
+  });
+
+  it('keeps working when the report of a clock that went back throws', () => {
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const t0 = startedAt + 10_000;
+    let now = t0;
+    const gate = new TicketGate({
+      key: publicKey,
+      home,
+      startedAt,
+      now: () => now,
+      onClockBehind: () => {
+        throw new Error('log is full');
+      },
+    });
+    const first = makeClaims({}, t0);
+    expect(gate.accept(sealTicket(first, privateKey), bind)).toEqual(first);
+    now = t0 - 60_000;
+    const second = makeClaims({}, t0);
+    const secondTicket = sealTicket(second, privateKey);
+    expect(gate.accept(secondTicket, bind)).toEqual(second);
+    expect(gate.accept(secondTicket, bind)).toBeUndefined();
+  });
+
+  it('never takes one ticket twice in random orders of use, clock steps, restarts, and failed writes', () => {
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const file = '/data/tickets.json';
+    const steps = [1, 1000, 5000, 30_000, 61_000, 66_000];
+    let taken = 0;
+    let restarts = 0;
+    for (let run = 0; run < 12; run += 1) {
+      let seed = run * 7919 + 13;
+      const pick = (below: number): number => {
+        seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+        return Math.floor(seed / 256) % below;
+      };
+      const stored = new Map<string, string>();
+      let failing = false;
+      const disk = {
+        read: (path: string) => stored.get(path),
+        create: (path: string, text: string) => {
+          if (failing) throw new Error('The disk is full.');
+          stored.set(path, text);
+        },
+        sync: () => undefined,
+        rename: (from: string, to: string) => {
+          const text = stored.get(from);
+          if (text === undefined) throw new Error('Nothing to rename.');
+          stored.set(to, text);
+          stored.delete(from);
+        },
+        syncFolder: () => undefined,
+        remove: (path: string) => {
+          stored.delete(path);
+        },
+      };
+      let now = startedAt;
+      const open = () => new TicketGate({ key: publicKey, home, startedAt: now, now: () => now, file, disk });
+      let gate = open();
+      const made: { readonly text: string; uses: number }[] = [];
+      for (let step = 0; step < 4000; step += 1) {
+        const what = pick(1000);
+        if (what < 300) {
+          made.push({ text: sealTicket(makeClaims({}, now + pick(9000) - 4000), privateKey), uses: 0 });
+        } else if (what < 700) {
+          const ticket = made[Math.max(0, made.length - 1 - pick(Math.min(made.length, 60) + 1))];
+          if (!ticket) continue;
+          const withBind = pick(4) !== 0;
+          failing = pick(50) === 0;
+          const accepted = gate.accept(ticket.text, withBind ? bind : undefined);
+          failing = false;
+          if (accepted) {
+            ticket.uses += 1;
+            taken += 1;
+            if (ticket.uses > 1) throw new Error(`Run ${run}, step ${step}: one ticket was taken twice.`);
+          }
+        } else if (what < 830) {
+          now += steps[pick(steps.length)] ?? 0;
+        } else if (what < 900) {
+          now -= steps[pick(steps.length)] ?? 0;
+        } else if (what < 905) {
+          now += pick(2) === 0 ? 86_400_000 : -86_400_000;
+        } else if (what < 960) {
+          gate = open();
+          restarts += 1;
+        }
+      }
+    }
+    expect(taken).toBeGreaterThan(500);
+    expect(restarts).toBeGreaterThan(500);
+  });
+
   it('accepts only canonical 16-byte base64url ticket ids and uses up nothing on malformed ids', () => {
     const { publicKey, privateKey } = generateKeyPairSync('ed25519');
     const now = startedAt + 1000;

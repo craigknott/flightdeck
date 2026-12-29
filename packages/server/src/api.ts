@@ -39,7 +39,7 @@ import {
 } from './hosts.ts';
 import type { WallInfo } from './hub.ts';
 import { BusyError } from './password.ts';
-import { bindOf, TicketGate, ticketKeyFrom } from './ticket.ts';
+import { bindOf, type TicketClaims, TicketGate, ticketKeyFrom } from './ticket.ts';
 import { ConflictError, SecretUseError } from './vault.ts';
 
 export interface HostedOptions {
@@ -99,6 +99,7 @@ export interface ApiHandle {
 const defaultSessionCookieName = 'fd_session';
 const hostedSessionCookieName = '__Host-fd-session';
 const hostedSignInCookieName = '__Host-fd-signin';
+const signInValuePattern = /^[A-Za-z0-9_-]{43}$/;
 const signInMaxAge = 600;
 const sessionMaxAge = 90 * 86_400;
 const maxJsonBytes = 1024 * 1024;
@@ -524,6 +525,11 @@ export function createApi({
         now: clock,
         file: join(deck.folder.path, 'tickets.json'),
         disk,
+        onClockBehind: () => {
+          deck.note(
+            'The clock of this machine went back by more than 5 seconds. Sign-in may fail until the clock passes the time it had before.',
+          );
+        },
       })
     : undefined;
   const checkDashboardHost = (rawHost: string | undefined): boolean =>
@@ -692,7 +698,9 @@ export function createApi({
 
   if (parsedHosted && ticketGate) {
     app.get('/auth/sign-in', (c) => {
-      const nonce = randomBytes(32).toString('base64url');
+      const kept = getCookie(c, hostedSignInCookieName);
+      const nonce =
+        kept !== undefined && signInValuePattern.test(kept) ? kept : randomBytes(32).toString('base64url');
       setCookie(c, hostedSignInCookieName, nonce, {
         path: '/',
         secure: true,
@@ -707,23 +715,25 @@ export function createApi({
 
     app.get('/auth/ticket', (c) => {
       const signInValue = getCookie(c, hostedSignInCookieName);
+      c.header('Cache-Control', 'no-store');
+      c.header('Referrer-Policy', 'no-referrer');
+      c.header('Content-Security-Policy', ticketPageCsp);
+      const tickets = c.req.queries('t') ?? [];
+      const bind = signInValue !== undefined && signInValue.length > 0 ? bindOf(signInValue) : undefined;
+      let claims: TicketClaims | undefined;
+      for (const rawTicket of tickets) {
+        const accepted = rawTicket.length > 0 ? ticketGate.accept(rawTicket, bind) : undefined;
+        if (tickets.length === 1) claims = accepted;
+      }
+      if (!claims) {
+        return c.html(ticketRefusedHtml, 403);
+      }
       deleteCookie(c, hostedSignInCookieName, {
         path: '/',
         secure: true,
         httpOnly: true,
         sameSite: 'Lax',
       });
-      c.header('Cache-Control', 'no-store');
-      c.header('Referrer-Policy', 'no-referrer');
-      c.header('Content-Security-Policy', ticketPageCsp);
-      const tickets = c.req.queries('t');
-      const rawTicket = tickets?.length === 1 ? tickets[0] : undefined;
-      const bind = signInValue !== undefined && signInValue.length > 0 ? bindOf(signInValue) : undefined;
-      const claims =
-        rawTicket !== undefined && rawTicket.length > 0 ? ticketGate.accept(rawTicket, bind) : undefined;
-      if (!claims) {
-        return c.html(ticketRefusedHtml, 403);
-      }
       const secret = deck.access.createSession(c.req.header('user-agent') ?? 'Browser');
       setSessionCookie(c, secret);
       return c.html(ticketAcceptedHtml, 200);

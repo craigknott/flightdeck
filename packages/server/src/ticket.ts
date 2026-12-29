@@ -19,6 +19,7 @@ export interface TicketGateOptions {
   readonly now: () => number;
   readonly file?: string;
   readonly disk?: Disk;
+  readonly onClockBehind?: () => void;
 }
 
 const ed25519SpkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
@@ -190,6 +191,8 @@ export class TicketGate {
   private readonly seen = new Map<string, number>();
   private highestNow: number;
   private floor = 0;
+  private readonly onClockBehind: (() => void) | undefined;
+  private clockBehind = false;
 
   constructor(options: TicketGateOptions) {
     if (options.key.type !== 'public' || options.key.asymmetricKeyType !== 'ed25519') {
@@ -200,6 +203,7 @@ export class TicketGate {
     this.startedAt = options.startedAt;
     this.now = options.now;
     this.highestNow = this.now();
+    this.onClockBehind = options.onClockBehind;
     this.file = options.file;
     this.disk = options.disk ?? realDisk;
     if (this.file !== undefined) {
@@ -221,8 +225,16 @@ export class TicketGate {
 
   private currentTime(): number {
     const current = this.now();
-    if (current > this.highestNow) {
+    if (current >= this.highestNow) {
       this.highestNow = current;
+      this.clockBehind = false;
+    } else if (!this.clockBehind && this.highestNow - current > maxFutureSkewMs) {
+      this.clockBehind = true;
+      try {
+        this.onClockBehind?.();
+      } catch {
+        return this.highestNow;
+      }
     }
     return this.highestNow;
   }

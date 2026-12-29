@@ -884,7 +884,7 @@ describe('hosted passwordless authentication and ticket hand-over', () => {
       );
       const cookies = setCookiesOf(res.headers).map(parseCookieLine);
       expect(cookies.find((entry) => entry.name === '__Host-fd-session')).toBeUndefined();
-      expect(cookies.find((entry) => entry.name === '__Host-fd-signin')?.attrs.get('max-age')).toBe('0');
+      expect(cookies.find((entry) => entry.name === '__Host-fd-signin')).toBeUndefined();
       const html = res.body.toString('utf8');
       expect(html).toContain('href="/auth/sign-in"');
       expect(html).not.toContain(usedTicket);
@@ -995,6 +995,119 @@ describe('hosted passwordless authentication and ticket hand-over', () => {
       },
     );
     assertRefused(preRestartRes, preRestartTicket, 0);
+  });
+
+  it('keeps a sign-in in progress when something else opens the sign-in addresses of the home', async () => {
+    const server = await startHosted();
+    const signInCookieOf = (res: Awaited<ReturnType<typeof sendHttp>>) =>
+      setCookiesOf(res.headers)
+        .map(parseCookieLine)
+        .find((entry) => entry.name === '__Host-fd-signin');
+
+    const start = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost });
+    const first = signInCookieOf(start);
+    if (!first) throw new Error('Expected sign-in cookie');
+    expect(first.value).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    const cookie = `__Host-fd-signin=${first.value}`;
+    const bindInLocation = (res: Awaited<ReturnType<typeof sendHttp>>) =>
+      new URL(String(res.headers['location'])).searchParams.get('bind');
+    expect(bindInLocation(start)).toBe(bindOf(first.value));
+
+    for (const path of ['/auth/ticket', '/auth/ticket?t=', '/auth/ticket?t=x', '/auth/ticket?t=a.b']) {
+      const strayed = await sendHttp(server.apiPort, 'GET', path, { Host: homeHost, Cookie: cookie });
+      expect(strayed.status, path).toBe(403);
+      expect(signInCookieOf(strayed), path).toBeUndefined();
+    }
+
+    const again = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost, Cookie: cookie });
+    expect(again.status).toBe(302);
+    const kept = signInCookieOf(again);
+    expect(kept?.value).toBe(first.value);
+    expect(kept?.attrs.get('max-age')).toBe('600');
+    expect(kept?.attrs.get('secure')).toBe(true);
+    expect(kept?.attrs.get('httponly')).toBe(true);
+    expect(kept?.attrs.get('samesite')).toBe('Lax');
+    expect(kept?.attrs.get('path')).toBe('/');
+    expect(kept?.attrs.has('domain')).toBe(false);
+    expect(bindInLocation(again)).toBe(bindOf(first.value));
+
+    for (const odd of ['x', 'a'.repeat(42), 'a'.repeat(44), `${'a'.repeat(42)}.`, '']) {
+      const fresh = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', {
+        Host: homeHost,
+        Cookie: `__Host-fd-signin=${odd}`,
+      });
+      const made = signInCookieOf(fresh);
+      expect(made?.value, odd).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(made?.value, odd).not.toBe(odd);
+      expect(bindInLocation(fresh), odd).toBe(bindOf(made?.value ?? ''));
+    }
+
+    const finish = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(makeTicket(first.value))}`,
+      { Host: homeHost, Cookie: cookie },
+    );
+    expect(finish.status).toBe(200);
+    expect(signInCookieOf(finish)?.attrs.get('max-age')).toBe('0');
+    expect(server.deck.access.sessions).toHaveLength(1);
+  });
+
+  it('uses up every ticket of an address that carries more than one, and gives no session for it', async () => {
+    const server = await startHosted();
+    const start = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost });
+    const signIn = setCookiesOf(start.headers)
+      .map(parseCookieLine)
+      .find((entry) => entry.name === '__Host-fd-signin');
+    if (!signIn) throw new Error('Expected sign-in cookie');
+    const headers = { Host: homeHost, Cookie: `__Host-fd-signin=${signIn.value}` };
+    const show = (query: string) => sendHttp(server.apiPort, 'GET', `/auth/ticket?${query}`, headers);
+    const t = (ticket: string) => `t=${encodeURIComponent(ticket)}`;
+
+    const one = makeTicket(signIn.value);
+    const two = makeTicket(signIn.value);
+    const three = makeTicket(signIn.value);
+    const four = makeTicket(signIn.value);
+    const control = makeTicket(signIn.value);
+
+    expect((await show(`${t(one)}&${t(two)}`)).status).toBe(403);
+    expect((await show(`${t(three)}&t=x`)).status).toBe(403);
+    expect((await show(`t=&${t(four)}`)).status).toBe(403);
+    expect(server.deck.access.sessions).toHaveLength(0);
+    for (const used of [one, two, three, four]) {
+      expect((await show(t(used))).status).toBe(403);
+    }
+    expect(server.deck.access.sessions).toHaveLength(0);
+
+    expect((await show(t(control))).status).toBe(200);
+    expect(server.deck.access.sessions).toHaveLength(1);
+  });
+
+  it('writes one line to the log when the clock of the machine went back by more than five seconds', async () => {
+    const server = await startHosted();
+    const clockLines = () =>
+      server.deck.logs().filter((entry) => entry.message.includes('clock of this machine went back'));
+    const start = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost });
+    const signIn = setCookiesOf(start.headers)
+      .map(parseCookieLine)
+      .find((entry) => entry.name === '__Host-fd-signin');
+    if (!signIn) throw new Error('Expected sign-in cookie');
+    const headers = { Host: homeHost, Cookie: `__Host-fd-signin=${signIn.value}` };
+    const show = (ticket: string) =>
+      sendHttp(server.apiPort, 'GET', `/auth/ticket?t=${encodeURIComponent(ticket)}`, headers);
+
+    expect((await show(makeTicket(signIn.value))).status).toBe(200);
+    expect(clockLines()).toHaveLength(0);
+
+    currentNow -= 5001;
+    expect((await show('x')).status).toBe(403);
+    expect(clockLines()).toHaveLength(0);
+    await show(makeTicket(signIn.value));
+    await show(makeTicket(signIn.value));
+    expect(clockLines()).toHaveLength(1);
+    const line = JSON.stringify(clockLines());
+    expect(line).not.toContain(signIn.value);
+    expect(line).not.toContain('someone@example.com');
   });
 
   it('burns an eligible ticket presented without a cookie or with a wrong cookie so the right cookie cannot use it afterwards', async () => {
