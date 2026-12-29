@@ -2266,4 +2266,81 @@ describe('the host command line', () => {
     expect(fakeProc.exitCode).toBe(1);
     expect(exitedCodes).toEqual([1]);
   });
+
+  it('rule D6: handles null-prototype synchronous throws from abortController.abort and startHost without stranding or crashing String(cause)', async () => {
+    const root = temporaryFolder();
+    const secretFile = join(root, 'f8-secret.txt');
+    writeFileSync(secretFile, 'f8-secret\n', { mode: 0o600 });
+    chmodSync(secretFile, 0o600);
+    const range = await reserveFreePortRange(3);
+
+    const origAbort: (this: AbortController, reason?: unknown) => void = Reflect.get(
+      AbortController.prototype,
+      'abort',
+    );
+    const origListen = Reflect.get(NetServer.prototype, 'listen') as (
+      this: NetServer,
+      ...args: unknown[]
+    ) => NetServer;
+
+    const abortSpy = vi.spyOn(AbortController.prototype, 'abort').mockImplementation(function (
+      this: AbortController,
+      reason?: unknown,
+    ) {
+      origAbort.call(this, reason);
+      throw Object.create(null);
+    });
+    const listenSpy = vi.spyOn(NetServer.prototype, 'listen').mockImplementation(function (
+      this: NetServer,
+      ...args: unknown[]
+    ) {
+      if (args[0] === range.first) {
+        queueMicrotask(() => {
+          process.emit('SIGTERM', 'SIGTERM');
+        });
+      }
+      return origListen.apply(this, args);
+    });
+    onTestFinished(() => {
+      abortSpy.mockRestore();
+      listenSpy.mockRestore();
+    });
+
+    let errText = '';
+    const code = await runMain(
+      [
+        'start',
+        '--data',
+        join(root, 'f8-data'),
+        '--domain',
+        'example.test',
+        '--listen',
+        String(range.first),
+        '--port-first',
+        String(range.first + 1),
+        '--port-count',
+        '2',
+        '--oidc-issuer',
+        'https://accounts.example.test',
+        '--oidc-client-id',
+        'client-1',
+        '--oidc-client-secret-file',
+        secretFile,
+      ],
+      {
+        out: () => undefined,
+        env: {},
+        now: () => Date.now(),
+      },
+      (t) => {
+        errText += t;
+      },
+    );
+
+    abortSpy.mockRestore();
+    listenSpy.mockRestore();
+
+    expect(code).toBe(1);
+    expect(errText).toBe('Failed to stop Flightdeck host cleanly.\n');
+  });
 });

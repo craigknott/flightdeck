@@ -136,7 +136,11 @@ function makeAbortError(): Error {
 }
 
 function isAbortError(cause: unknown): boolean {
-  return cause instanceof Error && cause.name === 'AbortError';
+  try {
+    return cause instanceof Error && cause.name === 'AbortError';
+  } catch {
+    return false;
+  }
 }
 
 function listenNetServer(
@@ -674,7 +678,16 @@ export async function startHost(options: HostOptions): Promise<Host> {
         }
         throw closeCause;
       }
-      const startMessage = cause instanceof Error ? cause.message : String(cause);
+      let startMessage = 'Host startup failed.';
+      try {
+        if (cause instanceof Error && typeof cause.message === 'string' && cause.message.length > 0) {
+          startMessage = cause.message;
+        } else if (typeof cause === 'string' && cause.length > 0) {
+          startMessage = cause;
+        }
+      } catch {
+        startMessage = 'Host startup failed.';
+      }
       const rawCleanupErrors: Error[] = [];
       flattenCloseErrors(closeCause, rawCleanupErrors);
       const cleanupErrors = rawCleanupErrors.filter((item) => item !== cause);

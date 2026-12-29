@@ -460,7 +460,11 @@ export function run(argv: readonly string[], io: CliIo): number {
 }
 
 function isAbortError(cause: unknown): boolean {
-  return cause instanceof Error && cause.name === 'AbortError';
+  try {
+    return cause instanceof Error && cause.name === 'AbortError';
+  } catch {
+    return false;
+  }
 }
 
 const cleanStopFailureLine = 'Failed to stop Flightdeck host cleanly.\n';
@@ -527,30 +531,33 @@ async function runMainOutcome(
   let resolveStopSignal: (() => void) | undefined;
   let closePromise: Promise<void> | undefined;
 
-  const callHostClose = (activeHost: Host): Promise<void> => {
-    try {
-      return Promise.resolve(activeHost.close());
-    } catch (cause) {
-      return Promise.reject(cause instanceof Error ? cause : new Error(String(cause), { cause }));
-    }
+  const rejectWithValue = async (value: unknown): Promise<void> => {
+    throw value;
+  };
+
+  const callHostClose = async (activeHost: Host): Promise<void> => {
+    await activeHost.close();
   };
 
   const triggerStop = () => {
     if (stopping) return;
     stopping = true;
     hooks?.onStopBegin();
-    if (host !== undefined) {
-      closePromise = callHostClose(host);
-      closePromise.catch(() => undefined);
-      resolveStopSignal?.();
-    } else {
-      try {
-        abortController.abort();
-      } catch (cause) {
-        abortCallFailed = true;
-        closePromise = Promise.reject(cause instanceof Error ? cause : new Error(String(cause), { cause }));
+    try {
+      if (host !== undefined) {
+        closePromise = callHostClose(host);
         closePromise.catch(() => undefined);
+      } else {
+        try {
+          abortController.abort();
+        } catch (cause) {
+          abortCallFailed = true;
+          closePromise = rejectWithValue(cause);
+          closePromise.catch(() => undefined);
+        }
       }
+    } finally {
+      resolveStopSignal?.();
     }
   };
   hooks?.registerStop(triggerStop);
