@@ -14,6 +14,16 @@ const dashboardDir = join(repoRoot, 'packages', 'dashboard', 'dist');
 const homeHost = 'k7m2q9xw4d.example.com';
 const homeOrigin = `https://${homeHost}`;
 const frontDoorOrigin = 'https://app.example.com';
+const htmlType = 'text/html; charset=utf-8';
+
+function movePage(target: string): string {
+  const escaped = target
+    .replaceAll('&', '&amp;')
+    .replaceAll('"', '&quot;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;');
+  return `<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${escaped}">`;
+}
 
 function forwardToHome(
   apiPort: number,
@@ -147,6 +157,15 @@ test('hosted dashboard shows single Sign in button, completes ticket sign-in, an
         forwardedHeaders,
         postBuf,
       );
+      const location = upstream.headers['location'];
+      if (upstream.status === 302 && location !== undefined) {
+        const headers: Record<string, string> = { 'cache-control': 'no-store' };
+        if (upstream.headers['set-cookie'] !== undefined) {
+          headers['set-cookie'] = upstream.headers['set-cookie'];
+        }
+        await route.fulfill({ status: 200, headers, contentType: htmlType, body: movePage(location) });
+        return;
+      }
       await route.fulfill({
         status: upstream.status,
         headers: upstream.headers,
@@ -173,8 +192,10 @@ test('hosted dashboard shows single Sign in button, completes ticket sign-in, an
         privateKey,
       );
       await route.fulfill({
-        status: 302,
-        headers: { Location: `${homeOrigin}/auth/ticket?t=${encodeURIComponent(ticket)}` },
+        status: 200,
+        headers: { 'cache-control': 'no-store' },
+        contentType: htmlType,
+        body: movePage(`${homeOrigin}/auth/ticket?t=${encodeURIComponent(ticket)}`),
       });
     });
 
