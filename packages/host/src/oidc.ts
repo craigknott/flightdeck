@@ -51,6 +51,7 @@ export interface OidcClient {
 }
 
 const discoveryTtlMs = 3_600_000;
+const jwksTtlMs = 3_600_000;
 const jwksRefreshCooldownMs = 60_000;
 const defaultTimeoutMs = 10_000;
 const defaultMaxResponseBytes = 1_048_576;
@@ -64,6 +65,7 @@ type LocalJwkSet = ReturnType<typeof createLocalJWKSet>;
 type VerifyOutcome =
   | { readonly status: 'ok'; readonly payload: JWTPayload }
   | { readonly status: 'no_key' }
+  | { readonly status: 'bad_signature' }
   | { readonly status: 'invalid' };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -187,9 +189,9 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
 
   let cachedDiscovery: { readonly value: OidcDiscovery; readonly fetchedAt: number } | undefined;
   let pendingDiscovery: Promise<OidcDiscovery> | undefined;
-  let cachedJwks: { readonly uri: string; readonly set: LocalJwkSet } | undefined;
+  let cachedJwks: { readonly uri: string; readonly set: LocalJwkSet; readonly fetchedAt: number } | undefined;
   let pendingJwks: Promise<LocalJwkSet> | undefined;
-  let lastUnknownKidRefreshAt: number | undefined;
+  let lastJwksRefreshAt: number | undefined;
 
   const fetchJson = async (url: string, init: RequestInit): Promise<unknown> => {
     const controller = new AbortController();
@@ -287,7 +289,7 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
     };
     if (cachedJwks && cachedJwks.uri !== jwksUrl) {
       cachedJwks = undefined;
-      lastUnknownKidRefreshAt = undefined;
+      lastJwksRefreshAt = undefined;
     }
     cachedDiscovery = { value: discovery, fetchedAt: now() };
     return discovery;
@@ -319,7 +321,7 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
         if (!localSet) {
           throw new OidcError('OIDC JWKS invalid');
         }
-        cachedJwks = { uri: jwksUri, set: localSet };
+        cachedJwks = { uri: jwksUri, set: localSet, fetchedAt: now() };
         return localSet;
       })().finally(() => {
         if (pendingJwks === current) {
@@ -351,6 +353,9 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
       if (cause instanceof errors.JWKSNoMatchingKey) {
         return { status: 'no_key' };
       }
+      if (cause instanceof errors.JWSSignatureVerificationFailed) {
+        return { status: 'bad_signature' };
+      }
       return { status: 'invalid' };
     }
   };
@@ -369,7 +374,7 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
     const discovery = await discover();
     let fetchedInThisCall = false;
     let activeSet: LocalJwkSet;
-    if (!cachedJwks || cachedJwks.uri !== discovery.jwksUri) {
+    if (!cachedJwks || cachedJwks.uri !== discovery.jwksUri || now() - cachedJwks.fetchedAt >= jwksTtlMs) {
       fetchedInThisCall = true;
       activeSet = await loadJwks(discovery.jwksUri);
     } else {
@@ -378,12 +383,12 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
 
     let currentTimeMs = now();
     let outcome = await tryVerifyJwt(idToken, activeSet, currentTimeMs);
-    if (outcome.status === 'no_key') {
+    if (outcome.status === 'no_key' || outcome.status === 'bad_signature') {
       if (fetchedInThisCall) {
         if (header.kid !== undefined) {
-          lastUnknownKidRefreshAt = now();
+          lastJwksRefreshAt = now();
         }
-        throw new OidcError('Unknown ID token signing key');
+        throw new OidcError('ID token verification failed');
       }
       const checkTime = now();
       if (header.kid !== undefined) {
@@ -392,10 +397,10 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
           currentTimeMs = now();
           outcome = await tryVerifyJwt(idToken, refreshedSet, currentTimeMs);
         } else if (
-          lastUnknownKidRefreshAt === undefined ||
-          checkTime - lastUnknownKidRefreshAt >= jwksRefreshCooldownMs
+          lastJwksRefreshAt === undefined ||
+          checkTime - lastJwksRefreshAt >= jwksRefreshCooldownMs
         ) {
-          lastUnknownKidRefreshAt = checkTime;
+          lastJwksRefreshAt = checkTime;
           const refreshedSet = await loadJwks(discovery.jwksUri);
           currentTimeMs = now();
           outcome = await tryVerifyJwt(idToken, refreshedSet, currentTimeMs);

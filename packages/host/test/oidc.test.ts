@@ -66,6 +66,106 @@ describe('oidc client', () => {
     }
   });
 
+  it('expires cached JWKS after one hour and refreshes at most once per minute when a cached kid fails signature check', async () => {
+    let clock = 1_700_000_000_000;
+    const idp = await startStandInIdp({ now: () => clock });
+    try {
+      const client = createOidcClient({
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        now: () => clock,
+        allowLoopbackHttp: true,
+      });
+
+      const mintForNow = async (nonce: string) => {
+        const nowSeconds = Math.floor(clock / 1000);
+        return await idp.mintCustomToken({
+          iss: idp.issuer,
+          aud: idp.clientId,
+          sub: 'person-1',
+          email: 'someone@example.com',
+          email_verified: true,
+          nonce,
+          iat: nowSeconds,
+          exp: nowSeconds + 300,
+        });
+      };
+
+      await client.verifyIdToken(await mintForNow('n1'), 'n1');
+      expect(idp.counts.discovery).toBe(1);
+      expect(idp.counts.jwks).toBe(1);
+
+      clock += 3_599_999;
+      await client.verifyIdToken(await mintForNow('n2'), 'n2');
+      expect(idp.counts.discovery).toBe(1);
+      expect(idp.counts.jwks).toBe(1);
+
+      clock += 1;
+      const [ttlA, ttlB] = await Promise.all([
+        client.verifyIdToken(await mintForNow('n2a'), 'n2a'),
+        client.verifyIdToken(await mintForNow('n2b'), 'n2b'),
+      ]);
+      expect(ttlA.subject).toBe('person-1');
+      expect(ttlB.subject).toBe('person-1');
+      expect(idp.counts.discovery).toBe(2);
+      expect(idp.counts.jwks).toBe(2);
+
+      await idp.rotateKey({ kid: 'key-1', keepPrevious: false });
+      clock += 3_600_000;
+      const afterOneHour = await client.verifyIdToken(await mintForNow('n3'), 'n3');
+      expect(afterOneHour.subject).toBe('person-1');
+      expect(idp.counts.discovery).toBe(3);
+      expect(idp.counts.jwks).toBe(3);
+
+      await idp.rotateKey({ kid: 'key-1', keepPrevious: false });
+      clock += 24 * 3_600_000;
+      const afterTwentyFiveHours = await client.verifyIdToken(await mintForNow('n4'), 'n4');
+      expect(afterTwentyFiveHours.subject).toBe('person-1');
+      expect(idp.counts.discovery).toBe(4);
+      expect(idp.counts.jwks).toBe(4);
+
+      await idp.rotateKey({ kid: 'key-1', keepPrevious: false });
+      clock += 10_000;
+      const healedSameKid = await client.verifyIdToken(await mintForNow('n5'), 'n5');
+      expect(healedSameKid.subject).toBe('person-1');
+      expect(idp.counts.jwks).toBe(5);
+
+      await idp.rotateKey({ kid: 'key-1', keepPrevious: false });
+      clock += 15_000;
+      await expect(client.verifyIdToken(await mintForNow('n5-cooldown'), 'n5-cooldown')).rejects.toThrow(
+        OidcError,
+      );
+      expect(idp.counts.jwks).toBe(5);
+
+      clock += 45_000;
+      const healedAfterCooldown = await client.verifyIdToken(await mintForNow('n6'), 'n6');
+      expect(healedAfterCooldown.subject).toBe('person-1');
+      expect(idp.counts.jwks).toBe(6);
+
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        clock += 5_000;
+        const badSigSameKid = await idp.mintCustomToken(
+          {
+            iss: idp.issuer,
+            aud: idp.clientId,
+            sub: 'person-1',
+            email: 'someone@example.com',
+            email_verified: true,
+            nonce: `bad-${attempt}`,
+            iat: Math.floor(clock / 1000),
+            exp: Math.floor(clock / 1000) + 300,
+          },
+          { kid: 'key-1', useUnpublishedKey: true },
+        );
+        await expect(client.verifyIdToken(badSigSameKid, `bad-${attempt}`)).rejects.toThrow(OidcError);
+      }
+      expect(idp.counts.jwks).toBe(6);
+    } finally {
+      await idp.close();
+    }
+  });
+
   it('enforces the 1 MB size limit and 10 second timeout on discovery, JWKS, and token fetches', async () => {
     const idp = await startStandInIdp();
     try {
