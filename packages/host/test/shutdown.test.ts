@@ -1337,12 +1337,23 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       };
     };
 
+    const domainPlaceholder = '__LONG_DOMAIN_PLACEHOLDER__';
+    const longDomainLength = 180_000;
+    const longDomain = 'a'.repeat(longDomainLength);
+    const expectedLongDomainError = `Invalid host domain "${longDomain}".\n`;
     const domainGate = await openGate();
     const domainPreloadPath = join(root, 'domain-stderr-gate.mjs');
     writeFileSync(
       domainPreloadPath,
       [
         "import { connect } from 'node:net';",
+        `const placeholder = ${JSON.stringify(domainPlaceholder)};`,
+        `const replacement = 'a'.repeat(${longDomainLength});`,
+        'for (let i = 0; i < process.argv.length; i += 1) {',
+        '  if (process.argv[i] === placeholder) {',
+        '    process.argv[i] = replacement;',
+        '  }',
+        '}',
         'const gatePort = Number(process.env.STDERR_GATE_PORT);',
         'const origWrite = process.stderr.write.bind(process.stderr);',
         'let notified = false;',
@@ -1358,43 +1369,45 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       ].join('\n'),
     );
 
-    const longDomain = 'a'.repeat(180_000);
-    const expectedLongDomainError = `Invalid host domain "${longDomain}".\n`;
     const rangeOne = await reserveFreePortRange(3);
+    const domainSpawnArgs = [
+      '--import',
+      pathToFileURL(domainPreloadPath).href,
+      hostCliPath,
+      'start',
+      '--data',
+      join(root, 'long-domain-data'),
+      '--domain',
+      domainPlaceholder,
+      '--listen',
+      String(rangeOne.first),
+      '--port-first',
+      String(rangeOne.first + 1),
+      '--port-count',
+      '2',
+      '--oidc-issuer',
+      'https://accounts.example.test',
+      '--oidc-client-id',
+      'client-1',
+      '--oidc-client-secret-file',
+      secretFile,
+    ];
+    const domainSpawnEnv: Record<string, string> = {
+      PATH: process.env['PATH'] ?? '',
+      HOME: root,
+      STDERR_GATE_PORT: String(domainGate.port),
+    };
+    for (const arg of domainSpawnArgs) {
+      expect(Buffer.byteLength(arg, 'utf8')).toBeLessThan(1_024);
+    }
+    for (const [key, val] of Object.entries(domainSpawnEnv)) {
+      expect(Buffer.byteLength(`${key}=${val}`, 'utf8')).toBeLessThan(65_536);
+    }
 
-    const domainChild = spawn(
-      process.execPath,
-      [
-        '--import',
-        pathToFileURL(domainPreloadPath).href,
-        hostCliPath,
-        'start',
-        '--data',
-        join(root, 'long-domain-data'),
-        '--domain',
-        longDomain,
-        '--listen',
-        String(rangeOne.first),
-        '--port-first',
-        String(rangeOne.first + 1),
-        '--port-count',
-        '2',
-        '--oidc-issuer',
-        'https://accounts.example.test',
-        '--oidc-client-id',
-        'client-1',
-        '--oidc-client-secret-file',
-        secretFile,
-      ],
-      {
-        env: {
-          PATH: process.env['PATH'] ?? '',
-          HOME: root,
-          STDERR_GATE_PORT: String(domainGate.port),
-        },
-        stdio: ['ignore', 'pipe', 'pipe'],
-      },
-    );
+    const domainChild = spawn(process.execPath, domainSpawnArgs, {
+      env: domainSpawnEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
     onTestFinished(async () => {
       if (domainChild.exitCode === null && domainChild.signalCode === null) {
         domainChild.kill('SIGKILL');
@@ -1437,7 +1450,9 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
 
     const stopGate = await openGate();
     const rangeTwo = await reserveFreePortRange(3);
-    const fillerLength = 262_144;
+    const minFillerLength = 262_144;
+    const maxFillerLength = 2_097_152;
+    const fillerStep = 65_536;
     const stopPreloadPath = join(root, 'stop-stderr-backpressure.mjs');
     writeFileSync(
       stopPreloadPath,
@@ -1445,7 +1460,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         "import { connect, Server as NetServer } from 'node:net';",
         'const gatePort = Number(process.env.STDERR_GATE_PORT);',
         'const routerPort = Number(process.env.ROUTER_LISTEN_PORT);',
-        `const filler = 'x'.repeat(${fillerLength});`,
+        `const block = 'x'.repeat(${fillerStep});`,
         'const origListen = NetServer.prototype.listen;',
         'const origClose = NetServer.prototype.close;',
         'const origWrite = process.stderr.write.bind(process.stderr);',
@@ -1461,7 +1476,12 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         'NetServer.prototype.close = function (...args) {',
         '  if (this === routerServer && !failedOnce) {',
         '    failedOnce = true;',
-        '    origWrite(filler);',
+        '    let written = 0;',
+        '    let keepGoing = true;',
+        `    while (written < ${minFillerLength} || (keepGoing && written < ${maxFillerLength})) {`,
+        '      keepGoing = origWrite(block);',
+        '      written += block.length;',
+        '    }',
         "    throw new Error('injected backpressured router close exception');",
         '  }',
         '  return origClose.apply(this, args);',
@@ -1559,10 +1579,14 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       });
     });
 
+    const stopFailureLine = 'Failed to stop Flightdeck host cleanly.\n';
     const receivedStopErr = Buffer.concat(stopErrChunks).toString('utf8');
     expect(stopExit).toEqual({ code: 1, signal: null });
-    expect(receivedStopErr.endsWith('Failed to stop Flightdeck host cleanly.\n')).toBe(true);
-    expect(receivedStopErr.length).toBe(fillerLength + 'Failed to stop Flightdeck host cleanly.\n'.length);
+    expect(receivedStopErr.endsWith(stopFailureLine)).toBe(true);
+    const fillerPart = receivedStopErr.slice(0, receivedStopErr.length - stopFailureLine.length);
+    expect(fillerPart.length).toBeGreaterThanOrEqual(minFillerLength);
+    expect(fillerPart.length % fillerStep).toBe(0);
+    expect(/^x+$/.test(fillerPart)).toBe(true);
     await expectPortRefused(rangeTwo.first);
   });
 

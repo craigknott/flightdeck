@@ -1770,6 +1770,16 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
   });
 
   it('prevents router and front-door listeners from sharing a port when both are explicit or when either port is chosen', async () => {
+    const pickSecondLoopbackHost = (): Promise<string> =>
+      new Promise((resolveHost) => {
+        const probe = new NetServer();
+        probe.once('error', () => resolveHost('127.0.0.2'));
+        probe.listen(0, '::1', () => {
+          probe.close(() => resolveHost('::1'));
+        });
+      });
+
+    const secondLoopback = await pickSecondLoopbackHost();
     const range = await reserveFreePortRange(6);
     const homeRange = { first: range.first, count: 2 };
     const portA = range.first + 2;
@@ -1780,7 +1790,7 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
       dataDir: equalExplicitDir,
       domain,
       listen: portA,
-      listenHost: '::1',
+      listenHost: secondLoopback,
       frontDoorPort: portA,
       ports: homeRange,
       oidc: {
@@ -1897,7 +1907,7 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
         dataDir: join(rootDir, 'chosen-router-retry'),
         domain,
         listen: 0,
-        listenHost: '::1',
+        listenHost: secondLoopback,
         frontDoorPort: 0,
         ports: homeRange,
         oidc: {
@@ -1913,7 +1923,7 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
       expect(started.port).toBe(portB);
 
       const landing = await routerHttp(started.port, {
-        connectHost: '::1',
+        connectHost: secondLoopback,
         host: frontDoorHost,
         path: '/',
       });
@@ -1941,7 +1951,7 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
         dataDir: join(rootDir, 'chosen-router-exhausted'),
         domain,
         listen: 0,
-        listenHost: '::1',
+        listenHost: secondLoopback,
         frontDoorPort: portA,
         ports: homeRange,
         oidc: {
@@ -1961,8 +1971,8 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     expect((routerCollideErr as ListenerPortRangeError).listener).toBe('router');
     expect(chosenRouterExhaustedQueue.attempts()).toBe(8);
     await expectPortRefused(portA);
-    await expectPortRefused(portA, '::1');
-    await expectPortRefused(portB, '::1');
+    await expectPortRefused(portA, secondLoopback);
+    await expectPortRefused(portB, secondLoopback);
   });
 
   it('rejects with AbortError and leaves no port open when aborted during close of the eighth port-0 candidate for either listener', async () => {
