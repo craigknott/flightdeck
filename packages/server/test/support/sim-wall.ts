@@ -129,6 +129,12 @@ export class SimWall {
           if (!parsed) return;
           pending = parsed.status === (this.single ? 101 : 200) ? parsed.rest : Buffer.alloc(0);
           const heard: Heard[] = [];
+          const summaryOf = (): string => {
+            const counts = new Map<string, number>();
+            for (const { kind } of heard) counts.set(kind, (counts.get(kind) ?? 0) + 1);
+            const parts = [...counts].map(([kind, count]) => `${kind}:${count}`);
+            return `${parts.length > 0 ? parts.join(' ') : 'none'}, ended=${feed?.ended === true}`;
+          };
           feed = {
             status: parsed.status,
             headers: parsed.headers,
@@ -137,9 +143,13 @@ export class SimWall {
             tags,
             ended: false,
             of: (kind) => heard.filter((message) => message.kind === kind).map(({ body }) => body),
-            until: (check, patience = 10_000) =>
-              new Promise<void>((done, fail) => {
-                const timer = setTimeout(() => fail(new Error('The wall waited too long.')), patience);
+            until: (check, patience = 10_000) => {
+              const timeout = new Error('The wall waited too long.');
+              return new Promise<void>((done, fail) => {
+                const timer = setTimeout(() => {
+                  timeout.message = `The wall waited too long. (${summaryOf()})`;
+                  fail(timeout);
+                }, patience);
                 const look = () => {
                   if (!check()) {
                     waiting.push(look);
@@ -149,7 +159,8 @@ export class SimWall {
                   done();
                 };
                 look();
-              }),
+              });
+            },
             close: () =>
               new Promise<void>((done) => {
                 if (socket.destroyed) done();
