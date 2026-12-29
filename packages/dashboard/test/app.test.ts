@@ -10,6 +10,7 @@ import {
   type dismissWall as RealDismissWall,
   type isConsistentPairWallAnswer,
   type pairWall as RealPairWall,
+  type readFirmwareStatus,
   type readPairWallResponse,
   type removeWall as RealRemoveWall,
   type unreadableAnswerMessage,
@@ -95,6 +96,7 @@ vi.mock('../src/api.ts', async () => {
   const actual = await vi.importActual<{
     readonly ApiError: typeof ApiError;
     readonly isConsistentPairWallAnswer: typeof isConsistentPairWallAnswer;
+    readonly readFirmwareStatus: typeof readFirmwareStatus;
     readonly readPairWallResponse: typeof readPairWallResponse;
     readonly readWallsUpdate: typeof readWallsUpdate;
     readonly unreadableAnswerMessage: typeof unreadableAnswerMessage;
@@ -136,6 +138,7 @@ vi.mock('../src/api.ts', async () => {
     ApiError: actual.ApiError,
     LiveSocket: MockLiveSocket,
     isConsistentPairWallAnswer: actual.isConsistentPairWallAnswer,
+    readFirmwareStatus: actual.readFirmwareStatus,
     readPairWallResponse: actual.readPairWallResponse,
     readWallsUpdate: actual.readWallsUpdate,
     unreadableAnswerMessage: actual.unreadableAnswerMessage,
@@ -4513,6 +4516,179 @@ describe('App session isolation and full-load failure guards', () => {
       }
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps the last good firmware, applies the good wall list, does not finish the firmware guard, and stays silent on quiet reads while reporting once on manual refresh and full load when firmware cannot be read', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const page = container;
+    state.realWallsView = true;
+
+    const goodFirmware: FirmwareStatus = {
+      available: { version: '0.6.1', sha256: 'abc123def456', size: 204_800 },
+      error: null,
+    };
+    const baseWall: WallInfo = {
+      ...makeWall('ab12cd', 'Office Wall'),
+      version: '0.6.0',
+    };
+    let n = 10;
+    const nextOrder500 = (): WallsOrder => {
+      n += 1;
+      return { start: 2100, n };
+    };
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware: goodFirmware,
+      walls: [baseWall],
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: nextOrder500(),
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [baseWall],
+      firmware: goodFirmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: nextOrder500(),
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-bad-firmware',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+
+    expect(page.textContent).toContain('Staged firmware 0.6.1');
+    expect(page.textContent).toContain('Update to 0.6.1');
+
+    const badFirmwares: readonly { readonly name: string; readonly value: unknown }[] = [
+      { name: 'empty object', value: {} },
+      { name: 'array', value: [] },
+      { name: 'null', value: null },
+      { name: 'offer is array', value: { available: [], error: null } },
+      {
+        name: 'offer missing version',
+        value: { available: { sha256: 'abc123', size: 204_800 }, error: null },
+      },
+      {
+        name: 'offer missing sha256',
+        value: { available: { version: '0.6.2', size: 204_800 }, error: null },
+      },
+      {
+        name: 'offer missing size',
+        value: { available: { version: '0.6.2', sha256: 'abc123' }, error: null },
+      },
+    ];
+
+    const setInput = (el: FakeElement, next: string) => {
+      Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    };
+    const alerts = () => findAlerts(page).map((el) => el.textContent);
+
+    for (const bad of badFirmwares) {
+      let rejectHeldRefresh!: (reason: unknown) => void;
+      state.getWalls.mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectHeldRefresh = reject;
+          }),
+      );
+      findButtonByText(page, 'Refresh').click();
+      await flushMicrotasks();
+
+      const quietWall: WallInfo = { ...baseWall, name: `Quiet ${bad.name}` };
+      state.updateWall.mockImplementationOnce(() => Promise.reject(new apiErrorCtor(502, 'Rename 502.')));
+      state.getWalls.mockImplementationOnce(async () => ({
+        walls: [quietWall],
+        firmware: bad.value as FirmwareStatus,
+        pairByNumber: false,
+        waiting: noWaiting,
+        wallsOrder: nextOrder500(),
+      }));
+
+      const row = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')[0]!;
+      const input = findElements(row, (el) => el.tagName === 'INPUT')[0]!;
+      setInput(input, 'Try Rename');
+      await flushAll();
+      findButtonByText(row, 'Rename').click();
+      await flushAll();
+
+      expect(state.wallsProps?.unsure, `quiet ${bad.name} cleared mark`).toBe(false);
+      expect(findElements(page, (el) => el.tagName === 'H1')[0]?.textContent).toBe('Walls');
+      expect(page.textContent).toContain(`Quiet ${bad.name}`);
+      expect(page.textContent).toContain('Staged firmware 0.6.1');
+      expect(page.textContent).toContain('Update to 0.6.1');
+      expect(alerts()).toHaveLength(1);
+      expect(alerts()[0]).toContain('Rename 502.');
+      expect(alerts()[0]).not.toContain('could not be read');
+
+      rejectHeldRefresh(new apiErrorCtor(503, 'Concurrent manual refresh failed.'));
+      await flushAll();
+      expect(alerts()).toHaveLength(1);
+      expect(alerts()[0]).toContain('Concurrent manual refresh failed.');
+
+      findButtonByText(page, 'Dismiss').click();
+      await flushAll();
+      expect(alerts()).toHaveLength(0);
+
+      const manualWall: WallInfo = { ...baseWall, name: `Manual ${bad.name}` };
+      state.getWalls.mockImplementationOnce(async () => ({
+        walls: [manualWall],
+        firmware: bad.value as FirmwareStatus,
+        pairByNumber: false,
+        waiting: noWaiting,
+        wallsOrder: nextOrder500(),
+      }));
+      findButtonByText(page, 'Refresh').click();
+      await flushAll();
+
+      expect(findElements(page, (el) => el.tagName === 'H1')[0]?.textContent).toBe('Walls');
+      expect(page.textContent).toContain(`Manual ${bad.name}`);
+      expect(page.textContent).toContain('Staged firmware 0.6.1');
+      expect(alerts()).toHaveLength(1);
+      expect(alerts()[0]).toContain('could not be read');
+
+      state.wallsProps?.onError('Conflict before reload.', 409);
+      await flushAll();
+      const loadWall: WallInfo = { ...baseWall, name: `FullLoad ${bad.name}` };
+      state.getState.mockImplementationOnce(async () => ({
+        ...makeEngineState(),
+        revision: `r-${n}`,
+        panel: { width: 128, height: 64 },
+        firmware: goodFirmware,
+        walls: [loadWall],
+        pairByNumber: false,
+        waiting: noWaiting,
+        wallsOrder: nextOrder500(),
+      }));
+      state.getWalls.mockImplementationOnce(async () => ({
+        walls: [loadWall],
+        firmware: bad.value as FirmwareStatus,
+        pairByNumber: false,
+        waiting: noWaiting,
+        wallsOrder: nextOrder500(),
+      }));
+      findButtonByText(page, 'Reload latest').click();
+      await flushAll();
+
+      expect(findElements(page, (el) => el.tagName === 'H1')[0]?.textContent).toBe('Walls');
+      expect(page.textContent).toContain(`FullLoad ${bad.name}`);
+      expect(page.textContent).toContain('Staged firmware 0.6.1');
+      expect(alerts()).toHaveLength(1);
+      expect(alerts()[0]).toContain('could not be read');
+
+      findButtonByText(page, 'Dismiss').click();
+      await flushAll();
     }
   });
 });

@@ -10,9 +10,11 @@ import {
   listMedia,
   LiveSocket,
   patchSettings,
+  readFirmwareStatus,
   readWallsUpdate,
   setUnauthorizedHandler,
   signOut,
+  unreadableAnswerMessage,
   uploadMedia,
 } from './api.ts';
 import { AuthGate } from './components/AuthGate.tsx';
@@ -288,16 +290,16 @@ export function App() {
       });
       const wallsTask = getWalls().then((res) => {
         if (isSameSession() && applyWallsList(res, 'quiet', askedWalls)) {
-          const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
-          firmwareGuardRef.current = firmwareApplied.state;
-          if (
-            firmwareApplied.accepted &&
-            typeof res === 'object' &&
-            res !== null &&
-            typeof res.firmware === 'object' &&
-            res.firmware !== null
-          ) {
-            setFirmware(res.firmware);
+          const nextFirmware =
+            typeof res === 'object' && res !== null
+              ? readFirmwareStatus((res as { readonly firmware?: unknown }).firmware)
+              : undefined;
+          if (nextFirmware) {
+            const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
+            firmwareGuardRef.current = firmwareApplied.state;
+            if (firmwareApplied.accepted) {
+              setFirmware(nextFirmware);
+            }
           }
         }
         return res;
@@ -360,8 +362,22 @@ export function App() {
       if (mediaApplied.accepted) setMedia(mediaRes.media);
       setSnapshotVersion((prev) => prev + 1);
       setBanner(null);
-      if (!readWallsUpdate(stateRes) || !readWallsUpdate(wallsRes)) {
+      const wallsReadable = Boolean(readWallsUpdate(stateRes) && readWallsUpdate(wallsRes));
+      const wallsFirmware =
+        typeof wallsRes === 'object' && wallsRes !== null
+          ? readFirmwareStatus((wallsRes as { readonly firmware?: unknown }).firmware)
+          : undefined;
+      const stateFirmware =
+        typeof stateRes === 'object' && stateRes !== null
+          ? readFirmwareStatus((stateRes as { readonly firmware?: unknown }).firmware)
+          : undefined;
+      if (!wallsReadable) {
         reportError(invalidWallsMessage);
+      } else if (
+        (!wallsFirmware || !stateFirmware) &&
+        !isGuardedReadSuperseded(firmwareGuardRef.current, firmwareRead.token)
+      ) {
+        reportError(unreadableAnswerMessage);
       }
       return { accepted: true, mismatchedPlugins: applied.mismatchedPlugins, cancelled: false };
     },
@@ -464,16 +480,18 @@ export function App() {
         const res = await getWalls();
         if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
         if (!applyWallsList(res, quiet ? 'quiet' : 'http', askedWalls)) return;
+        const nextFirmware =
+          typeof res === 'object' && res !== null
+            ? readFirmwareStatus((res as { readonly firmware?: unknown }).firmware)
+            : undefined;
+        if (!nextFirmware) {
+          if (!quiet) reportError(unreadableAnswerMessage);
+          return;
+        }
         const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
         firmwareGuardRef.current = firmwareApplied.state;
-        if (
-          firmwareApplied.accepted &&
-          typeof res === 'object' &&
-          res !== null &&
-          typeof res.firmware === 'object' &&
-          res.firmware !== null
-        ) {
-          setFirmware(res.firmware);
+        if (firmwareApplied.accepted) {
+          setFirmware(nextFirmware);
         }
       } catch (cause) {
         if (!authRef.current || startedAuthSession !== authSessionRef.current) return;

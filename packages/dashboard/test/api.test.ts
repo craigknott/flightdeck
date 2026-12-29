@@ -5,6 +5,7 @@ import {
   dismissWall,
   isConsistentPairWallAnswer,
   pairWall,
+  readFirmwareStatus,
   readPairWallResponse,
   readWallsUpdate,
   removeWall,
@@ -346,5 +347,41 @@ describe('the check of a successful wall change answer', () => {
     expect(readPairWallResponse(confirmPresent, { again: false })).toEqual(confirmPresent);
     expect(readPairWallResponse(confirmPresent, { again: true })).toBeUndefined();
     expect(readPairWallResponse(confirmMissingWall, { again: false })).toBeUndefined();
+  });
+});
+
+describe('the check of firmware status', () => {
+  it('accepts null and whole firmware offers and rejects malformed values', () => {
+    expect(readFirmwareStatus({ available: null, error: null })).toEqual({ available: null, error: null });
+    expect(readFirmwareStatus({ available: null, error: 'Bad archive' })).toEqual({
+      available: null,
+      error: 'Bad archive',
+    });
+    const offer = { version: '0.6.1', sha256: 'abc123def456', size: 204_800 };
+    expect(readFirmwareStatus({ available: offer, error: null })).toEqual({ available: offer, error: null });
+
+    for (const bad of [
+      null,
+      undefined,
+      {},
+      [],
+      '0.6.1',
+      { available: null },
+      { error: null },
+      { available: null, error: 7 },
+      { available: null, error: {} },
+      { available: [], error: null },
+      { available: {}, error: null },
+      { available: { sha256: 'abc', size: 100 }, error: null },
+      { available: { version: '0.6.1', size: 100 }, error: null },
+      { available: { version: '0.6.1', sha256: 'abc' }, error: null },
+      { available: { version: '', sha256: 'abc', size: 100 }, error: null },
+      { available: { version: '0.6.1', sha256: '', size: 100 }, error: null },
+      { available: { version: '0.6.1', sha256: 'abc', size: -1 }, error: null },
+      { available: { version: '0.6.1', sha256: 'abc', size: 1.5 }, error: null },
+      { available: { version: '0.6.1', sha256: 'abc', size: Number.NaN }, error: null },
+    ]) {
+      expect(readFirmwareStatus(bad), JSON.stringify(bad)).toBeUndefined();
+    }
   });
 });

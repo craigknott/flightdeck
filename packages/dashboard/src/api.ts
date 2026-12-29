@@ -4,6 +4,7 @@ import type {
   ConfigIssue,
   DisplaySettings,
   EngineState,
+  FirmwareOffer,
   FirmwareStatus,
   LiveConnection,
   LiveHandlers,
@@ -392,6 +393,41 @@ function isWallInfo(value: unknown): value is WallInfo {
   if (theme !== null && theme !== 'stored' && theme !== 'streamed') return false;
   if (pairing !== null && pairing !== 'waiting' && pairing !== 'stalled') return false;
   return Array.isArray(caps) && caps.every((cap) => typeof cap === 'string');
+}
+
+function readFirmwareOffer(value: unknown): FirmwareOffer | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const obj = value as Record<string, unknown>;
+  const version = obj['version'];
+  const sha256 = obj['sha256'];
+  const size = obj['size'];
+  if (
+    typeof version !== 'string' ||
+    version.length === 0 ||
+    typeof sha256 !== 'string' ||
+    sha256.length === 0 ||
+    typeof size !== 'number' ||
+    !Number.isSafeInteger(size) ||
+    size < 0
+  ) {
+    return undefined;
+  }
+  return { version, sha256, size };
+}
+
+export function readFirmwareStatus(value: unknown): FirmwareStatus | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const obj = value as Record<string, unknown>;
+  if (!('available' in obj) || !('error' in obj)) return undefined;
+  const rawError = obj['error'];
+  if (rawError !== null && typeof rawError !== 'string') return undefined;
+  const rawAvailable = obj['available'];
+  if (rawAvailable === null) {
+    return { available: null, error: rawError };
+  }
+  const available = readFirmwareOffer(rawAvailable);
+  if (!available) return undefined;
+  return { available, error: rawError };
 }
 
 export function readWallsUpdate(value: unknown): WallsUpdate | undefined {
