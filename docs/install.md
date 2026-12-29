@@ -242,7 +242,7 @@ What the front end must do for wall requests to port `8770`:
 How pairing works:
 
 1. Hold the wall's button for three seconds, join `Flightdeck-Setup`, and enter `https://k7m2q9xw4d.example.com` under
-   **More**.
+   **More**. If the wall was paired before, also tick **Pair with the server again** under **More**.
 2. The wall connects over TLS and shows a 6-digit number on its panel for that one connection. If a firmware update is
    still in its 5-minute trial, the panel asks you to wait first, then connects again by itself and gets a number when
    the trial settles.
