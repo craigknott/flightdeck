@@ -344,8 +344,7 @@ describe('hosted start-up options and CLI validation', () => {
       '--hosted',
       '--front-door',
       frontDoorOrigin,
-      '--ticket-key',
-      validKey,
+      `--ticket-key=${validKey}`,
     ]);
     expect(missingOriginCli.status).toBe(1);
     expect(missingOriginCli.stderr).toMatch(/--origin/);
@@ -357,8 +356,7 @@ describe('hosted start-up options and CLI validation', () => {
       '--hosted',
       '--origin',
       homeOrigin,
-      '--ticket-key',
-      validKey,
+      `--ticket-key=${validKey}`,
     ]);
     expect(missingFrontDoorCli.status).toBe(1);
     expect(missingFrontDoorCli.stderr).toMatch(/--front-door/);
@@ -385,8 +383,7 @@ describe('hosted start-up options and CLI validation', () => {
       `http://${homeHost}`,
       '--front-door',
       frontDoorOrigin,
-      '--ticket-key',
-      validKey,
+      `--ticket-key=${validKey}`,
     ]);
     expect(badSchemeCli.status).toBe(1);
     expect(badSchemeCli.stderr).toMatch(/https:\/\//);
@@ -400,8 +397,7 @@ describe('hosted start-up options and CLI validation', () => {
       `${homeOrigin}/extra`,
       '--front-door',
       frontDoorOrigin,
-      '--ticket-key',
-      validKey,
+      `--ticket-key=${validKey}`,
     ]);
     expect(badPathCli.status).toBe(1);
     expect(badPathCli.stderr).toMatch(/path/);
@@ -415,8 +411,7 @@ describe('hosted start-up options and CLI validation', () => {
       `${homeOrigin}:9443`,
       '--front-door',
       frontDoorOrigin,
-      '--ticket-key',
-      validKey,
+      `--ticket-key=${validKey}`,
     ]);
     expect(badPortCli.status).toBe(1);
     expect(badPortCli.stderr).toMatch(/port/);
@@ -443,7 +438,7 @@ describe('hosted start-up options and CLI validation', () => {
     for (const flag of [
       ['--origin', homeOrigin],
       ['--front-door', frontDoorOrigin],
-      ['--ticket-key', validKey],
+      [`--ticket-key=${validKey}`],
     ] as const) {
       const res = runCli(['start', '--data', dataDir, ...flag]);
       expect(res.status).toBe(1);
@@ -466,6 +461,112 @@ describe('hosted start-up options and CLI validation', () => {
     expect(help.stdout).toContain('--origin <https://name>');
     expect(help.stdout).toContain('--front-door <https://name>');
     expect(help.stdout).toContain('--ticket-key <text>');
+  });
+
+  it('starts from the CLI with a valid Ed25519 public key beginning with "-" in both flag forms and rejects missing values', async () => {
+    const dashPrefixedPublicKey = '-dpp1f_5nKomET8jC9E6GToh-4MllCk1LoABHiCTlSw';
+
+    const missingTrailingValue = runCli([
+      'start',
+      '--data',
+      dataDir,
+      '--hosted',
+      '--origin',
+      homeOrigin,
+      '--front-door',
+      frontDoorOrigin,
+      '--ticket-key',
+    ]);
+    expect(missingTrailingValue.status).toBe(1);
+    expect(missingTrailingValue.stderr).toMatch(/--ticket-key/);
+
+    const missingBeforeNextFlag = runCli([
+      'start',
+      '--data',
+      dataDir,
+      '--hosted',
+      '--origin',
+      homeOrigin,
+      '--front-door',
+      frontDoorOrigin,
+      '--ticket-key',
+      '--no-mdns',
+    ]);
+    expect(missingBeforeNextFlag.status).toBe(1);
+    expect(missingBeforeNextFlag.stderr).toMatch(/--ticket-key/);
+
+    const forms: readonly (readonly string[])[] = [
+      ['--origin', homeOrigin, '--front-door', frontDoorOrigin, '--ticket-key', dashPrefixedPublicKey],
+      [`--origin=${homeOrigin}`, `--front-door=${frontDoorOrigin}`, `--ticket-key=${dashPrefixedPublicKey}`],
+    ];
+
+    for (const [idx, hostedFlags] of forms.entries()) {
+      const cliData = join(rootDir, `dash-key-cli-${idx}`);
+      const child = spawn(
+        process.execPath,
+        [
+          cliPath,
+          'start',
+          '--data',
+          cliData,
+          '--plugins',
+          pluginsDir,
+          '--dashboard',
+          dashboardDir,
+          '--host',
+          '127.0.0.1',
+          '--port',
+          '0',
+          '--wall-host',
+          '127.0.0.1',
+          '--wall-port',
+          '0',
+          '--hosted',
+          ...hostedFlags,
+        ],
+        {
+          env: { PATH: process.env['PATH'] ?? '', HOME: rootDir },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+
+      let stdout = '';
+      let stderr = '';
+      const port = await new Promise<number>((resolveReady, rejectReady) => {
+        const timer = setTimeout(
+          () => rejectReady(new Error(`CLI timed out:\nstdout:\n${stdout}\nstderr:\n${stderr}`)),
+          15_000,
+        );
+        child.stdout?.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString('utf8');
+          const match = /Dashboard:\s+http:\/\/127\.0\.0\.1:(\d+)/.exec(stdout);
+          if (match?.[1] && stdout.includes('Data dir:')) {
+            clearTimeout(timer);
+            resolveReady(Number(match[1]));
+          }
+        });
+        child.stderr?.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString('utf8');
+        });
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          rejectReady(new Error(`CLI exited early (${code}):\nstderr:\n${stderr}`));
+        });
+      });
+
+      try {
+        const statusRes = await sendHttp(port, 'GET', '/api/auth/status', { Host: homeHost });
+        expect(statusRes.status).toBe(200);
+        expect(JSON.parse(statusRes.body.toString('utf8'))).toMatchObject({ hosted: true });
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          await new Promise<void>((resolveExit) => {
+            child.once('exit', () => resolveExit());
+            child.kill('SIGTERM');
+          });
+        }
+      }
+    }
   });
 });
 

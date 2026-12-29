@@ -65,27 +65,61 @@ function formatUrlHost(host: string): string {
   return host;
 }
 
+const cliOptions = {
+  data: { type: 'string' },
+  port: { type: 'string' },
+  host: { type: 'string' },
+  'wall-port': { type: 'string' },
+  'wall-host': { type: 'string' },
+  'no-mdns': { type: 'boolean' },
+  'allow-host': { type: 'string', multiple: true },
+  dashboard: { type: 'string' },
+  plugins: { type: 'string' },
+  'stream-only': { type: 'boolean' },
+  'pair-by-number': { type: 'boolean' },
+  hosted: { type: 'boolean' },
+  origin: { type: 'string' },
+  'front-door': { type: 'string' },
+  'ticket-key': { type: 'string' },
+  help: { type: 'boolean', short: 'h' },
+} as const;
+
+const joinedHostedFlags = new Set(['--origin', '--front-door', '--ticket-key']);
+const knownLongFlags = new Set(Object.keys(cliOptions).map((name) => `--${name}`));
+
+function isKnownCliFlag(arg: string): boolean {
+  if (arg === '--' || arg === '-h') return true;
+  const eq = arg.indexOf('=');
+  const head = eq >= 0 ? arg.slice(0, eq) : arg;
+  return knownLongFlags.has(head);
+}
+
+function normalizeCliArgs(argv: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index]!;
+    if (arg === '--') {
+      out.push(...argv.slice(index));
+      break;
+    }
+    if (joinedHostedFlags.has(arg)) {
+      const next = argv[index + 1];
+      if (next !== undefined && !isKnownCliFlag(next)) {
+        out.push(`${arg}=${next}`);
+        index += 1;
+        continue;
+      }
+    }
+    out.push(arg);
+  }
+  return out;
+}
+
 async function main(): Promise<void> {
   const { values, positionals } = parseArgs({
+    args: normalizeCliArgs(process.argv.slice(2)),
     allowPositionals: true,
-    options: {
-      data: { type: 'string' },
-      port: { type: 'string' },
-      host: { type: 'string' },
-      'wall-port': { type: 'string' },
-      'wall-host': { type: 'string' },
-      'no-mdns': { type: 'boolean' },
-      'allow-host': { type: 'string', multiple: true },
-      dashboard: { type: 'string' },
-      plugins: { type: 'string' },
-      'stream-only': { type: 'boolean' },
-      'pair-by-number': { type: 'boolean' },
-      hosted: { type: 'boolean' },
-      origin: { type: 'string' },
-      'front-door': { type: 'string' },
-      'ticket-key': { type: 'string' },
-      help: { type: 'boolean', short: 'h' },
-    },
+    options: cliOptions,
   });
 
   if (values.help) {
