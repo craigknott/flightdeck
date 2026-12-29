@@ -1,0 +1,188 @@
+import { createHash, createPublicKey, type KeyObject, sign, timingSafeEqual, verify } from 'node:crypto';
+
+export interface TicketClaims {
+  readonly v: 1;
+  readonly home: string;
+  readonly iss: string;
+  readonly sub: string;
+  readonly email: string;
+  readonly bind: string;
+  readonly id: string;
+  readonly at: number;
+}
+
+export interface TicketGateOptions {
+  readonly key: KeyObject;
+  readonly home: string;
+  readonly startedAt: number;
+  readonly now: () => number;
+}
+
+const ed25519SpkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
+const ed25519PublicBytes = 32;
+const ed25519SignatureBytes = 64;
+const maxTicketLength = 2048;
+const maxFutureSkewMs = 5000;
+const maxTicketAgeMs = 60_000;
+const maxRememberedIds = 10_000;
+const base64UrlPattern = /^[A-Za-z0-9_-]+$/;
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+const claimKeys = ['v', 'home', 'iss', 'sub', 'email', 'bind', 'id', 'at'] as const;
+
+function constantTimeSame(left: string, right: string): boolean {
+  const a = Buffer.from(left, 'utf8');
+  const b = Buffer.from(right, 'utf8');
+  if (a.byteLength !== b.byteLength) {
+    timingSafeEqual(a, a);
+    return false;
+  }
+  return timingSafeEqual(a, b);
+}
+
+function parseClaims(raw: unknown): TicketClaims | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const keys = Object.keys(raw);
+  if (keys.length !== claimKeys.length) return undefined;
+  for (const key of claimKeys) {
+    if (!Object.hasOwn(raw, key)) return undefined;
+  }
+  const record = raw as Record<string, unknown>;
+  if (record['v'] !== 1) return undefined;
+  const home = record['home'];
+  const iss = record['iss'];
+  const sub = record['sub'];
+  const email = record['email'];
+  const bind = record['bind'];
+  const id = record['id'];
+  const at = record['at'];
+  if (
+    typeof home !== 'string' ||
+    home.length === 0 ||
+    typeof iss !== 'string' ||
+    iss.length === 0 ||
+    typeof sub !== 'string' ||
+    sub.length === 0 ||
+    typeof email !== 'string' ||
+    email.length === 0 ||
+    typeof bind !== 'string' ||
+    bind.length === 0 ||
+    typeof id !== 'string' ||
+    id.length === 0 ||
+    typeof at !== 'number' ||
+    !Number.isFinite(at)
+  ) {
+    return undefined;
+  }
+  return { v: 1, home, iss, sub, email, bind, id, at };
+}
+
+export function sealTicket(claims: TicketClaims, privateKey: KeyObject): string {
+  const payload = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
+  const signature = sign(null, Buffer.from(payload, 'ascii'), privateKey).toString('base64url');
+  return `${payload}.${signature}`;
+}
+
+export function ticketKeyFrom(text: string): KeyObject {
+  if (typeof text !== 'string' || !base64UrlPattern.test(text)) {
+    throw new Error('Invalid ticket public key: expected base64url text.');
+  }
+  const raw = Buffer.from(text, 'base64url');
+  if (raw.byteLength !== ed25519PublicBytes || raw.toString('base64url') !== text) {
+    throw new Error('Invalid ticket public key: expected 32 raw Ed25519 bytes.');
+  }
+  try {
+    return createPublicKey({
+      key: Buffer.concat([ed25519SpkiPrefix, raw]),
+      format: 'der',
+      type: 'spki',
+    });
+  } catch (cause) {
+    throw new Error('Invalid ticket public key.', { cause });
+  }
+}
+
+export function ticketKeyText(publicKey: KeyObject): string {
+  if (publicKey.type !== 'public' || publicKey.asymmetricKeyType !== 'ed25519') {
+    throw new Error('Expected an Ed25519 public key.');
+  }
+  const der = publicKey.export({ format: 'der', type: 'spki' });
+  if (
+    der.byteLength !== ed25519SpkiPrefix.byteLength + ed25519PublicBytes ||
+    !der.subarray(0, ed25519SpkiPrefix.byteLength).equals(ed25519SpkiPrefix)
+  ) {
+    throw new Error('Unexpected Ed25519 public key encoding.');
+  }
+  return der.subarray(ed25519SpkiPrefix.byteLength).toString('base64url');
+}
+
+export function bindOf(cookieValue: string): string {
+  return createHash('sha256').update(cookieValue, 'utf8').digest('base64url');
+}
+
+export class TicketGate {
+  private readonly key: KeyObject;
+  private readonly home: string;
+  private readonly startedAt: number;
+  private readonly now: () => number;
+  private readonly seen = new Map<string, number>();
+
+  constructor(options: TicketGateOptions) {
+    if (options.key.type !== 'public' || options.key.asymmetricKeyType !== 'ed25519') {
+      throw new Error('TicketGate requires an Ed25519 public key.');
+    }
+    this.key = options.key;
+    this.home = options.home;
+    this.startedAt = options.startedAt;
+    this.now = options.now;
+  }
+
+  accept(ticket: string, bind: string): TicketClaims | undefined {
+    if (typeof ticket !== 'string' || typeof bind !== 'string') return undefined;
+    if (bind.length === 0 || ticket.length === 0 || ticket.length > maxTicketLength) return undefined;
+    const dot = ticket.indexOf('.');
+    if (dot <= 0 || ticket.indexOf('.', dot + 1) !== -1) return undefined;
+    const payloadPart = ticket.slice(0, dot);
+    const signaturePart = ticket.slice(dot + 1);
+    if (!base64UrlPattern.test(payloadPart) || !base64UrlPattern.test(signaturePart)) {
+      return undefined;
+    }
+    const signature = Buffer.from(signaturePart, 'base64url');
+    if (signature.byteLength !== ed25519SignatureBytes || signature.toString('base64url') !== signaturePart) {
+      return undefined;
+    }
+    const payloadBytes = Buffer.from(payloadPart, 'base64url');
+    if (payloadBytes.toString('base64url') !== payloadPart) {
+      return undefined;
+    }
+    let verified: boolean;
+    try {
+      verified = verify(null, Buffer.from(payloadPart, 'ascii'), this.key, signature);
+    } catch {
+      return undefined;
+    }
+    if (!verified) return undefined;
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(utf8Decoder.decode(payloadBytes)) as unknown;
+    } catch {
+      return undefined;
+    }
+    const claims = parseClaims(parsedJson);
+    if (!claims) return undefined;
+    if (claims.home !== this.home) return undefined;
+    if (!constantTimeSame(claims.bind, bind)) return undefined;
+    const currentNow = this.now();
+    if (claims.at > currentNow + maxFutureSkewMs) return undefined;
+    if (currentNow - claims.at > maxTicketAgeMs) return undefined;
+    if (claims.at < this.startedAt) return undefined;
+    for (const [seenId, seenAt] of this.seen) {
+      if (currentNow - seenAt > maxTicketAgeMs) {
+        this.seen.delete(seenId);
+      }
+    }
+    if (this.seen.has(claims.id)) return undefined;
+    if (this.seen.size >= maxRememberedIds) return undefined;
+    this.seen.set(claims.id, claims.at);
+    return claims;
+  }
+}

@@ -1,3 +1,4 @@
+import { type KeyObject, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { extname, join, sep } from 'node:path';
@@ -28,15 +29,62 @@ import {
   wallLocation,
 } from './access.ts';
 import { ConfigValidationError, type Deck, maxMediaBytes, rgb565ToPng, type SettingsPatch } from './deck.ts';
-import { isAllowedDashboardHost, isSameOrigin, normalizeAddress } from './hosts.ts';
+import {
+  isAllowedDashboardHost,
+  isHostedDashboardHost,
+  isSameOrigin,
+  normalizeAddress,
+  parseHttpsOrigin,
+} from './hosts.ts';
 import type { WallInfo } from './hub.ts';
 import { BusyError } from './password.ts';
+import { bindOf, TicketGate, ticketKeyFrom } from './ticket.ts';
 import { ConflictError, SecretUseError } from './vault.ts';
+
+export interface HostedOptions {
+  readonly origin: string;
+  readonly frontDoor: string;
+  readonly ticketKey: string;
+}
+
+export interface ValidatedHosted {
+  readonly origin: string;
+  readonly host: string;
+  readonly homeLabel: string;
+  readonly frontDoor: string;
+  readonly key: KeyObject;
+}
+
+export function validateHostedOptions(hosted: HostedOptions): ValidatedHosted {
+  if (!hosted.origin) {
+    throw new Error('Hosted mode requires an origin (https://<hostname>).');
+  }
+  if (!hosted.frontDoor) {
+    throw new Error('Hosted mode requires a frontDoor address (https://<hostname>).');
+  }
+  if (!hosted.ticketKey) {
+    throw new Error('Hosted mode requires a ticketKey.');
+  }
+  const origin = parseHttpsOrigin(hosted.origin, 'origin');
+  const frontDoor = parseHttpsOrigin(hosted.frontDoor, 'front door');
+  const key = ticketKeyFrom(hosted.ticketKey);
+  const homeLabel = origin.host.split('.')[0] ?? origin.host;
+  return {
+    origin: origin.origin,
+    host: origin.host,
+    homeLabel,
+    frontDoor: frontDoor.origin,
+    key,
+  };
+}
 
 export interface ApiOptions {
   readonly deck: Deck;
   readonly allowedHosts?: readonly string[];
   readonly dashboardDir?: string;
+  readonly hosted?: HostedOptions;
+  readonly startedAt?: number;
+  readonly now?: () => number;
 }
 
 export interface ApiHandle {
@@ -46,7 +94,10 @@ export interface ApiHandle {
   readonly close: () => Promise<void>;
 }
 
-const sessionCookieName = 'fd_session';
+const defaultSessionCookieName = 'fd_session';
+const hostedSessionCookieName = '__Host-fd-session';
+const hostedSignInCookieName = '__Host-fd-signin';
+const signInMaxAge = 600;
 const sessionMaxAge = 90 * 86_400;
 const maxJsonBytes = 1024 * 1024;
 const maxWsClients = 20;
@@ -78,6 +129,51 @@ const staticTypes: Readonly<Record<string, string>> = {
 
 const dashboardCsp =
   "default-src 'self'; img-src 'self' data: blob: https://tile.openstreetmap.org; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'";
+
+const ticketPageCsp =
+  "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'";
+
+const ticketAcceptedHtml = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="refresh" content="0;url=/" />
+    <title>Flightdeck</title>
+    <style>
+      body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #090a0d; color: #edf0f6; font-family: system-ui, sans-serif; }
+      a { color: #f5a623; }
+    </style>
+  </head>
+  <body>
+    <p><a href="/">Continue to Flightdeck</a></p>
+  </body>
+</html>
+`;
+
+const ticketRefusedHtml = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sign-in failed — Flightdeck</title>
+    <style>
+      body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #090a0d; color: #edf0f6; font-family: system-ui, sans-serif; padding: 24px; }
+      main { max-width: 360px; background: #111319; border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 10px; padding: 24px; }
+      h1 { margin: 0 0 8px; font-size: 20px; }
+      p { margin: 0 0 18px; color: #9aa3b2; font-size: 14px; }
+      a { display: inline-block; padding: 8px 14px; border-radius: 6px; background: #f5a623; color: #111317; font-weight: 600; text-decoration: none; font-size: 13px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Sign-in did not work</h1>
+      <p>That sign-in link could not be used. Start a new sign-in to continue.</p>
+      <a href="/auth/sign-in">Sign in again</a>
+    </main>
+  </body>
+</html>
+`;
 
 class HttpError extends Error {
   override readonly name = 'HttpError';
@@ -217,6 +313,7 @@ const displayPatchBody = z
   .strict();
 
 const cookieAuthRoutes = new Set(['/api/auth/setup', '/api/auth/login', '/api/auth/logout']);
+const disabledHostedAuthPaths = new Set(['/api/auth/setup', '/api/auth/login', '/api/auth/password']);
 
 function accessErrorStatus(message: string): 400 | 401 | 409 {
   if (/already has a password/i.test(message)) return 409;
@@ -326,25 +423,6 @@ function isSecureRequest(c: Context<{ Bindings: HttpBindings }>): boolean {
   }
 }
 
-function setSessionCookie(c: Context<{ Bindings: HttpBindings }>, secret: string): void {
-  setCookie(c, sessionCookieName, secret, {
-    httpOnly: true,
-    sameSite: 'Strict',
-    path: '/',
-    maxAge: sessionMaxAge,
-    secure: isSecureRequest(c),
-  });
-}
-
-function clearSessionCookie(c: Context<{ Bindings: HttpBindings }>): void {
-  deleteCookie(c, sessionCookieName, {
-    httpOnly: true,
-    sameSite: 'Strict',
-    path: '/',
-    secure: isSecureRequest(c),
-  });
-}
-
 function publicToken(token: Deck['access']['tokens'][number]) {
   return {
     id: token.id,
@@ -421,7 +499,49 @@ function writeUpgradeError(socket: Duplex, status: number, text: string): void {
   socket.destroy();
 }
 
-export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): ApiHandle {
+export function createApi({
+  deck,
+  allowedHosts,
+  dashboardDir,
+  hosted,
+  startedAt,
+  now,
+}: ApiOptions): ApiHandle {
+  const parsedHosted = hosted ? validateHostedOptions(hosted) : undefined;
+  const clock = now ?? Date.now;
+  const activeSessionCookieName = parsedHosted ? hostedSessionCookieName : defaultSessionCookieName;
+  const ticketGate = parsedHosted
+    ? new TicketGate({
+        key: parsedHosted.key,
+        home: parsedHosted.host,
+        startedAt: startedAt ?? clock(),
+        now: clock,
+      })
+    : undefined;
+  const checkDashboardHost = (rawHost: string | undefined): boolean =>
+    parsedHosted
+      ? isHostedDashboardHost(rawHost, parsedHosted.host)
+      : isAllowedDashboardHost(rawHost, allowedHosts);
+
+  const setSessionCookie = (c: Context<{ Bindings: HttpBindings }>, secret: string): void => {
+    setCookie(c, activeSessionCookieName, secret, {
+      httpOnly: true,
+      sameSite: 'Strict',
+      path: '/',
+      maxAge: sessionMaxAge,
+      secure: parsedHosted !== undefined || isSecureRequest(c),
+    });
+  };
+
+  const clearSessionCookie = (c: Context<{ Bindings: HttpBindings }>): void => {
+    deleteCookie(c, activeSessionCookieName, {
+      httpOnly: true,
+      sameSite: 'Strict',
+      path: '/',
+      secure: parsedHosted !== undefined || isSecureRequest(c),
+    });
+  };
+
   const app = new Hono<{ Bindings: HttpBindings }>();
   const shutdownController = new AbortController();
   const readRequestJson = (
@@ -438,7 +558,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
       const token = deck.access.token(secret);
       return token ? { kind: 'token', token } : 'invalid';
     }
-    const cookie = getCookie(c, sessionCookieName);
+    const cookie = getCookie(c, activeSessionCookieName);
     if (!cookie) return undefined;
     const session = deck.access.session(cookie);
     return session ? { kind: 'owner', session } : undefined;
@@ -470,7 +590,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
   };
 
   app.use('*', async (c, next) => {
-    if (!isAllowedDashboardHost(c.req.header('host'), allowedHosts)) {
+    if (!checkDashboardHost(c.req.header('host'))) {
       return c.json({ error: 'This host name is not allowed.' }, 403);
     }
     c.header('X-Content-Type-Options', 'nosniff');
@@ -485,6 +605,9 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
   });
 
   app.use('/api/*', async (c, next) => {
+    if (parsedHosted && disabledHostedAuthPaths.has(c.req.path)) {
+      return c.json({ error: 'Not found.' }, 404);
+    }
     const method = c.req.method;
     if (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
       const secret = bearerSecret(c.req.header('authorization'));
@@ -499,6 +622,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
           origin: c.req.header('origin'),
           referer: c.req.header('referer'),
           secFetchSite: c.req.header('sec-fetch-site'),
+          expectedOrigin: parsedHosted?.origin,
         });
         if (!same) {
           return c.json({ error: 'Requests that make changes must come from Flightdeck itself.' }, 403);
@@ -549,11 +673,59 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
     return c.json({ error: 'Something went wrong.' }, 500);
   });
 
+  if (parsedHosted && ticketGate) {
+    app.get('/auth/sign-in', (c) => {
+      const nonce = randomBytes(32).toString('base64url');
+      setCookie(c, hostedSignInCookieName, nonce, {
+        path: '/',
+        secure: true,
+        httpOnly: true,
+        sameSite: 'Lax',
+        maxAge: signInMaxAge,
+      });
+      c.header('Cache-Control', 'no-store');
+      const target = `${parsedHosted.frontDoor}/sign-in?home=${encodeURIComponent(parsedHosted.homeLabel)}&bind=${encodeURIComponent(bindOf(nonce))}`;
+      return c.redirect(target, 302);
+    });
+
+    app.get('/auth/ticket', (c) => {
+      const signInValue = getCookie(c, hostedSignInCookieName);
+      deleteCookie(c, hostedSignInCookieName, {
+        path: '/',
+        secure: true,
+        httpOnly: true,
+        sameSite: 'Lax',
+      });
+      c.header('Cache-Control', 'no-store');
+      c.header('Referrer-Policy', 'no-referrer');
+      c.header('Content-Security-Policy', ticketPageCsp);
+      const tickets = c.req.queries('t');
+      const rawTicket = tickets?.length === 1 ? tickets[0] : undefined;
+      const claims =
+        signInValue !== undefined && signInValue.length > 0 && rawTicket !== undefined && rawTicket.length > 0
+          ? ticketGate.accept(rawTicket, bindOf(signInValue))
+          : undefined;
+      if (!claims) {
+        return c.html(ticketRefusedHtml, 403);
+      }
+      const secret = deck.access.createSession(c.req.header('user-agent') ?? 'Browser');
+      setSessionCookie(c, secret);
+      return c.html(ticketAcceptedHtml, 200);
+    });
+
+    app.all('/auth/*', (c) => {
+      c.header('Cache-Control', 'no-store');
+      c.header('Referrer-Policy', 'no-referrer');
+      return c.text('Not found.', 404);
+    });
+  }
+
   app.get('/api/auth/status', (c) => {
     const caller = authenticate(c);
     const active = caller !== undefined && caller !== 'invalid' ? caller : undefined;
     return c.json({
-      setupRequired: deck.access.setupCode !== undefined,
+      hosted: parsedHosted !== undefined,
+      setupRequired: parsedHosted === undefined && deck.access.setupCode !== undefined,
       authenticated: active !== undefined,
       role: active?.kind === 'owner' ? 'owner' : active?.kind === 'token' ? active.token.scope : null,
       sessionId: active?.kind === 'owner' ? active.session.id : null,
@@ -1216,7 +1388,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
       writeUpgradeError(socket, 404, 'Not Found');
       return;
     }
-    if (!isAllowedDashboardHost(req.headers.host, allowedHosts)) {
+    if (!checkDashboardHost(req.headers.host)) {
       writeUpgradeError(socket, 403, 'Forbidden');
       return;
     }
@@ -1243,7 +1415,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
       }
       caller = { kind: 'token', token };
     } else {
-      const cookie = readCookieValue(req.headers.cookie, sessionCookieName);
+      const cookie = readCookieValue(req.headers.cookie, activeSessionCookieName);
       if (!cookie) {
         writeUpgradeError(socket, 401, 'Unauthorized');
         return;
@@ -1258,6 +1430,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
         origin: req.headers.origin,
         secFetchSite:
           typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'] : undefined,
+        expectedOrigin: parsedHosted?.origin,
       });
       if (!same) {
         writeUpgradeError(socket, 403, 'Forbidden');

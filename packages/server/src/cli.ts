@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Access } from './access.ts';
 import { openDataFolder, realDisk } from './disk.ts';
-import { startServer } from './index.ts';
+import { type HostedOptions, startServer, validateHostedOptions } from './index.ts';
 import { lockFolder } from './lock.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
@@ -29,12 +29,18 @@ Options:
   --allow-host <name>  Extra allowed Host header (repeatable, env: FLIGHTDECK_ALLOW_HOSTS)
   --dashboard <dir>    Built dashboard folder (env: FLIGHTDECK_DASHBOARD)
   --plugins <dir>      Built-in plugins folder (env: FLIGHTDECK_PLUGINS)
-  --stream-only        Stream every page as pictures, even to walls that can draw some
-                       pages themselves (env: FLIGHTDECK_STREAM_ONLY=1)
-  --pair-by-number     For a server behind a TLS front end: a wall gets its key only when
-                       you type the number on its panel, and nothing is trusted by its
-                       address. Needs --allow-host (env: FLIGHTDECK_PAIR_BY_NUMBER=1)
-  -h, --help           Show this help
+  --stream-only               Stream every page as pictures, even to walls that can draw some
+                              pages themselves (env: FLIGHTDECK_STREAM_ONLY=1)
+  --pair-by-number            For a server behind a TLS front end: a wall gets its key only
+                              when you type the number on its panel, and nothing is trusted
+                              by its address. Needs --allow-host
+                              (env: FLIGHTDECK_PAIR_BY_NUMBER=1)
+  --hosted                    Run as a hosted home behind a front door; pairs walls by number
+                              (env: FLIGHTDECK_HOSTED=1)
+  --origin <https://name>     Public origin of this hosted home (env: FLIGHTDECK_ORIGIN)
+  --front-door <https://name> Public address of the front door (env: FLIGHTDECK_FRONT_DOOR)
+  --ticket-key <text>         Public key for sign-in tickets (env: FLIGHTDECK_TICKET_KEY)
+  -h, --help                  Show this help
 `;
 
 function parsePort(raw: string, label: string): number {
@@ -74,6 +80,10 @@ async function main(): Promise<void> {
       plugins: { type: 'string' },
       'stream-only': { type: 'boolean' },
       'pair-by-number': { type: 'boolean' },
+      hosted: { type: 'boolean' },
+      origin: { type: 'string' },
+      'front-door': { type: 'string' },
+      'ticket-key': { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -124,6 +134,39 @@ async function main(): Promise<void> {
   const streamOnly = values['stream-only'] ?? process.env['FLIGHTDECK_STREAM_ONLY'] === '1';
   const pairByNumber = values['pair-by-number'] ?? process.env['FLIGHTDECK_PAIR_BY_NUMBER'] === '1';
 
+  const envHosted = process.env['FLIGHTDECK_HOSTED'];
+  if (envHosted !== undefined && envHosted !== '' && envHosted !== '0' && envHosted !== '1') {
+    throw new Error(`Invalid FLIGHTDECK_HOSTED "${envHosted}". Use 1 to enable hosted mode.`);
+  }
+  const isHosted = values.hosted === true || envHosted === '1';
+  const hasOrigin = values.origin !== undefined || (process.env['FLIGHTDECK_ORIGIN'] ?? '') !== '';
+  const hasFrontDoor =
+    values['front-door'] !== undefined || (process.env['FLIGHTDECK_FRONT_DOOR'] ?? '') !== '';
+  const hasTicketKey =
+    values['ticket-key'] !== undefined || (process.env['FLIGHTDECK_TICKET_KEY'] ?? '') !== '';
+
+  let hosted: HostedOptions | undefined;
+  if (!isHosted) {
+    if (hasOrigin || hasFrontDoor || hasTicketKey) {
+      throw new Error('--origin, --front-door, and --ticket-key require --hosted.');
+    }
+  } else {
+    const origin = values.origin ?? process.env['FLIGHTDECK_ORIGIN'] ?? '';
+    const frontDoor = values['front-door'] ?? process.env['FLIGHTDECK_FRONT_DOOR'] ?? '';
+    const ticketKey = values['ticket-key'] ?? process.env['FLIGHTDECK_TICKET_KEY'] ?? '';
+    if (origin.length === 0) {
+      throw new Error('--hosted requires --origin <https://name> (or FLIGHTDECK_ORIGIN).');
+    }
+    if (frontDoor.length === 0) {
+      throw new Error('--hosted requires --front-door <https://name> (or FLIGHTDECK_FRONT_DOOR).');
+    }
+    if (ticketKey.length === 0) {
+      throw new Error('--hosted requires --ticket-key <text> (or FLIGHTDECK_TICKET_KEY).');
+    }
+    validateHostedOptions({ origin, frontDoor, ticketKey });
+    hosted = { origin, frontDoor, ticketKey };
+  }
+
   const running = await startServer({
     dataDir,
     pluginsDir,
@@ -136,6 +179,7 @@ async function main(): Promise<void> {
     discovery,
     streamOnly,
     pairByNumber,
+    hosted,
   });
 
   let closing = false;

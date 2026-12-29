@@ -38,6 +38,39 @@ export interface ParsedHost {
   readonly port: string | null;
 }
 
+export interface ParsedHttpsOrigin {
+  readonly origin: string;
+  readonly host: string;
+}
+
+export function parseHttpsOrigin(raw: string, label = 'origin'): ParsedHttpsOrigin {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.trim() !== raw || hasControlChars(raw)) {
+    throw new Error(`Invalid ${label} "${raw}": use https://<hostname> with nothing after the host name.`);
+  }
+  const prefix = 'https://';
+  if (!raw.toLowerCase().startsWith(prefix)) {
+    throw new Error(`Invalid ${label} "${raw}": ${label} must start with https://.`);
+  }
+  const rest = raw.slice(prefix.length);
+  if (rest.length === 0 || /[/?#@:\\]/.test(rest)) {
+    throw new Error(`Invalid ${label} "${raw}": use https://<hostname> without a path, port, or user.`);
+  }
+  const host = rest.toLowerCase();
+  if (host.length > 253 || isIP(host) !== 0 || !hostnamePattern.test(host)) {
+    throw new Error(`Invalid ${label} "${raw}": expected a valid host name.`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(`https://${host}`);
+  } catch (cause) {
+    throw new Error(`Invalid ${label} "${raw}": expected a valid https:// host name.`, { cause });
+  }
+  if (parsed.hostname !== host || parsed.origin !== `https://${host}`) {
+    throw new Error(`Invalid ${label} "${raw}": expected a valid https:// host name.`);
+  }
+  return { origin: `https://${host}`, host };
+}
+
 function hasControlChars(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
@@ -187,14 +220,59 @@ export function isAllowedDashboardHost(rawHost: string | undefined, extra?: read
   return normalizeAllowedHosts(extra).has(parsed.host);
 }
 
+export function isHostedDashboardHost(rawHost: string | undefined, expectedHost: string): boolean {
+  if (!rawHost || rawHost.trim().endsWith('.')) return false;
+  const parsed = parseHostHeader(rawHost);
+  if (!parsed || parsed.port !== null) return false;
+  return parsed.host === expectedHost;
+}
+
 export interface SameOriginInput {
   readonly host: string | undefined;
   readonly origin: string | undefined;
   readonly referer?: string | undefined;
   readonly secFetchSite?: string | undefined;
+  readonly expectedOrigin?: string | undefined;
 }
 
-export function isSameOrigin({ host, origin, referer, secFetchSite }: SameOriginInput): boolean {
+export function isSameOrigin({
+  host,
+  origin,
+  referer,
+  secFetchSite,
+  expectedOrigin,
+}: SameOriginInput): boolean {
+  if (expectedOrigin !== undefined) {
+    let expectedUrl: URL;
+    try {
+      expectedUrl = new URL(expectedOrigin);
+    } catch {
+      return false;
+    }
+    if (!isHostedDashboardHost(host, expectedUrl.hostname)) return false;
+    const site = secFetchSite?.trim().toLowerCase();
+    if (site !== undefined && site.length > 0 && site !== 'same-origin') return false;
+    if (origin !== undefined) {
+      const trimmed = origin.trim();
+      if (trimmed.length === 0 || trimmed.toLowerCase() === 'null') return false;
+      let originUrl: URL;
+      try {
+        originUrl = new URL(trimmed);
+      } catch {
+        return false;
+      }
+      return originUrl.origin === expectedUrl.origin && trimmed.toLowerCase() === expectedUrl.origin;
+    }
+    const fallback = referer?.trim();
+    if (!fallback || fallback.toLowerCase() === 'null') return false;
+    let refererUrl: URL;
+    try {
+      refererUrl = new URL(fallback);
+    } catch {
+      return false;
+    }
+    return refererUrl.origin === expectedUrl.origin;
+  }
   const parsedHost = parseHostHeader(host);
   if (!parsedHost) return false;
   const site = secFetchSite?.trim().toLowerCase();

@@ -116,6 +116,7 @@ export interface DeckOptions {
   readonly now?: () => number;
   readonly passwordCost?: number;
   readonly pairByNumber?: boolean;
+  readonly hosted?: boolean;
 }
 
 export interface PreviewOptions {
@@ -294,10 +295,18 @@ export class Deck extends EventEmitter<DeckEvents> {
   private queue: Promise<void> = Promise.resolve();
   private pressedAt = Number.NEGATIVE_INFINITY;
 
-  constructor({ dataDir, pluginsDir, streamOnly, now = Date.now, passwordCost, pairByNumber }: DeckOptions) {
+  constructor({
+    dataDir,
+    pluginsDir,
+    streamOnly,
+    now = Date.now,
+    passwordCost,
+    pairByNumber,
+    hosted = false,
+  }: DeckOptions) {
     super();
     this.now = now;
-    this.folder = openDataFolder(dataDir);
+    this.folder = openDataFolder(dataDir, { createPluginsDir: !hosted });
     this.unlockFolder = lockFolder(this.folder.path, this.folder.lock);
     try {
       this.isFresh = realDisk.read(this.folder.settings) === undefined;
@@ -314,6 +323,7 @@ export class Deck extends EventEmitter<DeckEvents> {
         disk: realDisk,
         now,
         cost: passwordCost,
+        hosted,
       });
       this.firmware = new FirmwareStore(this.folder.firmware);
       this.hub = new WallHub({
@@ -333,12 +343,15 @@ export class Deck extends EventEmitter<DeckEvents> {
         style: () => clockStyleOf(this.vault.settings.place),
       });
       this.host = new PluginHost({
-        folders: [
-          { path: pluginsDir, builtIn: true },
-          { path: this.folder.plugins, builtIn: false },
-        ],
+        folders: hosted
+          ? [{ path: pluginsDir, builtIn: true }]
+          : [
+              { path: pluginsDir, builtIn: true },
+              { path: this.folder.plugins, builtIn: false },
+            ],
         store: this.folder.store,
         media: this.folder.media,
+        publicOnly: hosted,
       });
       this.relay = new Relay(this.host, this.hub);
     } catch (cause) {

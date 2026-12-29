@@ -68,7 +68,11 @@ export interface DataFolder {
   readonly firmware: string;
 }
 
-export function openDataFolder(path: string): DataFolder {
+export interface OpenDataFolderOptions {
+  readonly createPluginsDir?: boolean;
+}
+
+export function openDataFolder(path: string, options: OpenDataFolderOptions = {}): DataFolder {
   const folder: DataFolder = {
     path,
     settings: join(path, 'settings.json'),
@@ -81,7 +85,11 @@ export function openDataFolder(path: string): DataFolder {
     plugins: join(path, 'plugins'),
     firmware: join(path, 'firmware'),
   };
-  for (const inner of [path, folder.media, folder.plugins, folder.firmware]) {
+  const folders =
+    options.createPluginsDir === false
+      ? [path, folder.media, folder.firmware]
+      : [path, folder.media, folder.plugins, folder.firmware];
+  for (const inner of folders) {
     mkdirSync(inner, { recursive: true, mode: 0o700 });
   }
   return folder;

@@ -90,6 +90,7 @@ export interface AccessOptions {
   readonly disk: Disk;
   readonly now?: () => number;
   readonly cost?: number;
+  readonly hosted?: boolean;
 }
 
 const day = 86_400_000;
@@ -116,6 +117,7 @@ export class Access extends EventEmitter<{ revoked: [Revocation]; changed: [] }>
   private readonly options: AccessOptions;
   private readonly now: () => number;
   private readonly cost: number;
+  private readonly hosted: boolean;
   private readonly tries: Throttle;
   private readonly allTries: Throttle;
   private file: AccessFile;
@@ -123,15 +125,16 @@ export class Access extends EventEmitter<{ revoked: [Revocation]; changed: [] }>
 
   constructor(options: AccessOptions) {
     super();
-    const { disk, file, now = Date.now, cost = 2 ** 17 } = options;
+    const { disk, file, now = Date.now, cost = 2 ** 17, hosted = false } = options;
     this.options = options;
     this.now = now;
     this.cost = cost;
+    this.hosted = hosted;
     this.tries = new Throttle({ free: 5, first: 5000, longest: 15 * 60_000 }, now);
     this.allTries = new Throttle({ free: 60, first: 1000, longest: 60_000 }, now);
     const text = disk.read(file);
     this.file = text === undefined ? this.empty() : this.parse(text);
-    if (this.file.password === null) {
+    if (!hosted && this.file.password === null) {
       this.code = newCode();
       replaceFile(disk, options.codeFile, `${this.code}\n`);
     }
@@ -154,6 +157,7 @@ export class Access extends EventEmitter<{ revoked: [Revocation]; changed: [] }>
   }
 
   async setUp(code: string, password: string, label: string, client: string): Promise<string> {
+    if (this.hosted) throw new AccessError('Passwords are not used in a hosted home.');
     const wanted = this.code;
     if (wanted === undefined) throw new AccessError('Flightdeck already has a password. Sign in instead.');
     this.checkTries(client);
@@ -172,11 +176,17 @@ export class Access extends EventEmitter<{ revoked: [Revocation]; changed: [] }>
   }
 
   async signIn(password: string, label: string, client: string): Promise<string> {
+    if (this.hosted) throw new AccessError('Passwords are not used in a hosted home.');
     await this.checkPassword(password, client);
     return this.startSession(label);
   }
 
+  createSession(label: string): string {
+    return this.startSession(label);
+  }
+
   async changePassword(before: string, after: string, keep: string, client: string): Promise<void> {
+    if (this.hosted) throw new AccessError('Passwords are not used in a hosted home.');
     await this.checkPassword(before, client);
     const password = await this.newPassword(after);
     const leaving = this.file.sessions.filter(({ id }) => id !== keep);
