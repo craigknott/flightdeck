@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Access } from '../src/access.ts';
 import { type Pairing, WallHub, type WallHello, waitingPicture } from '../src/hub.ts';
 import { NumberBook } from '../src/numbers.ts';
-import { Vault } from '../src/vault.ts';
+import { ConflictError, Vault } from '../src/vault.ts';
 import { signTarget } from '../src/wall-auth.ts';
 import { cardMessage, type ClockStyle, type FirmwareOffer } from '../src/wire.ts';
 import { Crash, CrashDisk, type Loss } from './support/crash-disk.ts';
@@ -848,6 +848,47 @@ describe('pairing a wall again', () => {
     expect(hub.pair(numberOn(again.wall) ?? '', 'Hall', true)).toEqual({ state: 'sent', id });
   });
 
+  it('says at once that a pairing did not finish when a later one put its key in the file and failed', () => {
+    for (const [step, pairing] of [
+      [0, 'waiting'],
+      [3, 'stalled'],
+    ] as const) {
+      const { disk, vault, hub, join, numberOn } = setUp();
+      const first = join();
+      vi.advanceTimersByTime(100);
+      hub.pair(numberOn(first.wall) ?? '', 'Hall', false);
+      const sent = keyOn(first.wall)?.toString('hex');
+      expect(hub.list()[0]?.pairing).toBe('waiting');
+      const second = join();
+      vi.advanceTimersByTime(100);
+      disk.failOnce(step, 'before');
+      expect(hub.pair(numberOn(second.wall) ?? '', 'Hall', true)).toEqual({ state: 'failed' });
+      expect(second.wall.of('K')).toEqual([]);
+      expect(vault.waitingWallKey(id) === sent).toBe(pairing === 'waiting');
+      expect(hub.list()[0]?.pairing).toBe(pairing);
+    }
+  });
+
+  it('sends no key when the key file can be neither synced nor read, and writes no key until it starts again', () => {
+    const { disk, vault, hub, join, numberOn } = setUp();
+    const { wall } = join();
+    vi.advanceTimersByTime(100);
+    disk.failOnce(2, 'after');
+    disk.blind = files.secrets;
+    disk.glimpses = 1;
+    expect(hub.pair(numberOn(wall) ?? '', 'Hall', false)).toEqual({ state: 'failed' });
+    disk.blind = undefined;
+    expect(disk.log).toEqual(['create secrets.json.new', 'sync secrets.json.new', 'rename secrets.json.new']);
+    expect(wall.of('K')).toEqual([]);
+    expect(vault.waitingWallKey(id)).toBeUndefined();
+    expect(() => vault.setWallKey('ffeedd', 'ab'.repeat(32))).toThrow(ConflictError);
+    for (const loss of losses) {
+      const after = setUp({ disk: disk.restart(loss) });
+      expect(after.access.wall(id)).toBeUndefined();
+      expect(() => after.vault.setWallKey('ffeedd', 'ab'.repeat(32))).not.toThrow();
+    }
+  });
+
   it('sends no key while the new key is in the file but its folder could not be synced', () => {
     const { disk, vault, hub, join, numberOn, sign, key } = paired();
     const again = join();
@@ -909,9 +950,15 @@ describe('a disk that fails once in each of two tries', () => {
     'leaves no record without a key, and sends no key that the files could lose (%s lost)',
     (loss) => {
       let sends = 0;
+      let written = 0;
       for (const start of ['new', 'paired'] as const) {
         const steps = start === 'new' ? 8 : 4;
-        for (const blind of [undefined, files.access, files.secrets]) {
+        for (const [blind, glimpses] of [
+          [undefined, 0],
+          [files.access, 0],
+          [files.secrets, 0],
+          [files.secrets, 1],
+        ] as const) {
           for (let first = 0; first <= steps; first += 1) {
             for (const when of times) {
               for (let second = 0; second <= steps; second += 1) {
@@ -923,8 +970,12 @@ describe('a disk that fails once in each of two tries', () => {
                 const number = run.numberOn(guest.wall) ?? '';
                 run.disk.failOnce(first, when);
                 run.disk.blind = blind;
+                run.disk.glimpses = glimpses;
+                const logged = run.disk.log.length;
                 run.hub.pair(number, 'Hall', true);
+                if (glimpses > 0) written += run.disk.log.length - logged;
                 run.disk.blind = undefined;
+                run.disk.glimpses = 0;
                 run.disk.failOnce(second, when === 'before' && second % 2 === 0 ? 'after' : 'before');
                 if (!keyOn(guest.wall)) run.hub.pair(number, 'Hall', true);
                 run.disk.failOnce();
@@ -943,6 +994,7 @@ describe('a disk that fails once in each of two tries', () => {
         }
       }
       expect(sends).toBeGreaterThan(100);
+      expect(written).toBeGreaterThan(100);
     },
   );
 });

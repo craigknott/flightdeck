@@ -176,7 +176,8 @@ The variables that only record history, for the properties: `hot` and `reused` (
   only; every other write of `access.json` reports a failure as before). The key is taken out only when the file was
   read and holds no record of that wall (`SaveRecFail`). When the file cannot be read, or holds another record of
   that wall, the key stays and the pairing has failed; that needs two things to go wrong, which is outside the bound
-  of one failed write.
+  of one failed write. The disk says that a file is not there only when the system reports exactly that
+  (`realDisk.read`); any other failure of the lookup is a failed read.
 - The model has no step that removes a wall. The code writes the removal of the record first and takes the key out
   after it (`Access.removeWall` tells its listeners whether the write was saved, and the hub deletes the key only
   then), so a stop between the two leaves a key without a record, never a record without its key. A key that such a

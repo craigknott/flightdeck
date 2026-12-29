@@ -359,9 +359,11 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (wall && !again) return { state: 'confirm', id, name: wall.name };
     if (wall) this.revoke(id);
     const key = newWallKey();
+    const held = keys.waiting?.(id);
     try {
       keys.hold(id, key);
     } catch {
+      if (keys.waiting?.(id) !== held) this.keySent.delete(id);
       note?.('A wall was not paired: its key could not be saved in secrets.json.');
       this.changed();
       return { state: 'failed' };

@@ -20,6 +20,7 @@ export class CrashDisk implements Disk {
   private fault: { readonly at: number; readonly when: 'before' | 'after' } | undefined;
   private taken = 0;
   blind: string | undefined;
+  glimpses = 0;
   readonly log: string[] = [];
 
   crashAfter(steps: number): void {
@@ -45,7 +46,10 @@ export class CrashDisk implements Disk {
 
   read(path: string): string | undefined {
     if (this.dark) throw new Crash('The power is out.');
-    if (this.blind === path) throw new Error('The disk could not be read.');
+    if (this.blind === path) {
+      if (this.glimpses === 0) throw new Error('The disk could not be read.');
+      this.glimpses -= 1;
+    }
     return this.names.get(path)?.text;
   }
 
