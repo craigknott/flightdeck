@@ -2812,4 +2812,71 @@ describe('front door', () => {
       vi.useRealTimers();
     }
   });
+
+  it('answers 503 with the no-room page, clears the cookie, seals no ticket, and remembers the state when maxHomes is reached', async () => {
+    idp.setMisbehavior({ tokenReuseCodes: true });
+    const firstHome = fixtureHomes.first;
+    const secondHome = fixtureHomes.second;
+    const directory = new MemoryDirectory({ homeNames: [firstHome, secondHome] });
+    directory.invite('first@example.test', clock);
+    directory.invite('second@example.test', clock);
+    const { seal, sealed } = makeTestSealer();
+
+    const door = createFrontDoor({
+      origin,
+      domain,
+      issuer: idp.issuer,
+      clientId: idp.clientId,
+      clientSecret: idp.clientSecret,
+      directory,
+      seal,
+      maxHomes: 1,
+      now: () => clock,
+      allowLoopbackHttp: true,
+    });
+
+    idp.setAccount({ sub: 'sub-first', email: 'first@example.test', emailVerified: true });
+    const browser1 = new BrowserSession();
+    const start1 = await browser1.get(door, `/sign-in?home=${firstHome}&bind=${sampleBind}`);
+    const cb1 = callbackPathFromUrl(await authorizeAtIdp(start1.headers.get('location') ?? ''));
+    const finish1 = await browser1.get(door, cb1);
+    expect(finish1.status).toBe(302);
+    expect(sealed).toHaveLength(1);
+    expect(directory.homes()).toHaveLength(1);
+
+    idp.setAccount({ sub: 'sub-second', email: 'second@example.test', emailVerified: true });
+    const browser2 = new BrowserSession();
+    const start2 = await browser2.get(door, `/sign-in?home=${secondHome}&bind=${secondBind}`);
+    const savedCookie2 = browser2.cookieValue ?? '';
+    expect(savedCookie2.length).toBeGreaterThan(0);
+    const cb2 = callbackPathFromUrl(await authorizeAtIdp(start2.headers.get('location') ?? ''));
+
+    const tokensBeforeSecond = idp.counts.token;
+    const finish2 = await browser2.get(door, cb2);
+    expect(finish2.status).toBe(503);
+    expectSecurityHeaders(finish2.headers);
+    expect(finish2.headers.get('cache-control')).toBe('no-store');
+    expect(finish2.headers.get('set-cookie')).toBe(
+      '__Host-fd-door=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0',
+    );
+    expect(browser2.cookieValue).toBeUndefined();
+    const html2 = await finish2.text();
+    expect(html2).toContain(
+      'This Flightdeck service has no room for a new home right now. Your invitation is kept. Try again later.',
+    );
+    expect(sealed).toHaveLength(1);
+    expect(directory.homes()).toHaveLength(1);
+    expect(directory.invitations()).toEqual(['second@example.test']);
+    expect(idp.counts.token).toBe(tokensBeforeSecond + 1);
+
+    const replay2 = await door.handle(
+      new Request(`${origin}${cb2}`, {
+        method: 'GET',
+        headers: { cookie: `__Host-fd-door=${savedCookie2}` },
+      }),
+    );
+    expect(replay2.status).toBe(400);
+    expect(idp.counts.token).toBe(tokensBeforeSecond + 1);
+    expect(sealed).toHaveLength(1);
+  });
 });

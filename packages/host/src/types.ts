@@ -23,11 +23,16 @@ export interface Admission {
   readonly created: boolean;
 }
 
+export interface AdmissionLimits {
+  readonly maxHomes?: number;
+}
+
 export interface Directory {
   invite(email: string, now: number): boolean;
   uninvite(email: string): boolean;
   invitations(): readonly string[];
   admit(person: Person, now: number): Admission | undefined;
+  admit(person: Person, now: number, limits?: AdmissionLimits): Admission | 'full' | undefined;
   account(issuer: string, subject: string): Account | undefined;
   homeOf(accountId: number): Home | undefined;
   membersOf(home: string): readonly Account[];

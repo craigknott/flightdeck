@@ -9,6 +9,7 @@ import {
   homeStartingPage,
   methodNotAllowedPage,
   noInvitationPage,
+  noRoomPage,
   notFoundPage,
   signInPage,
   startAgainPage,
@@ -25,6 +26,7 @@ export interface FrontDoorOptions {
   readonly seal: Sealer;
   readonly ready?: (home: string) => Promise<boolean>;
   readonly readyTimeoutMs?: number;
+  readonly maxHomes?: number;
   readonly cookieKey?: Uint8Array;
   readonly maxExchanges?: number;
   readonly maxRememberedStates?: number;
@@ -205,6 +207,11 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
   const readyTimeoutMs = options.readyTimeoutMs ?? defaultReadyTimeoutMs;
   if (!Number.isFinite(readyTimeoutMs) || readyTimeoutMs <= 0 || readyTimeoutMs > longestTimerMs) {
     throw new Error('Invalid front door readyTimeoutMs');
+  }
+
+  const maxHomes = options.maxHomes;
+  if (maxHomes !== undefined && (!Number.isSafeInteger(maxHomes) || maxHomes < 0)) {
+    throw new Error('Invalid front door maxHomes');
   }
 
   const maxRememberedStates = options.maxRememberedStates ?? defaultMaxRememberedStates;
@@ -514,14 +521,19 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
         activeExchanges -= 1;
       }
 
-      const admission = directory.admit(
-        {
-          issuer: verified.issuer,
-          subject: verified.subject,
-          email: verified.email,
-        },
-        admittedAt,
-      );
+      const person = {
+        issuer: verified.issuer,
+        subject: verified.subject,
+        email: verified.email,
+      };
+      const admission =
+        maxHomes === undefined
+          ? directory.admit(person, admittedAt)
+          : directory.admit(person, admittedAt, { maxHomes });
+
+      if (admission === 'full') {
+        return htmlResponse(503, noRoomPage(), { 'Set-Cookie': clearDoorCookieHeader });
+      }
 
       if (!admission) {
         return htmlResponse(403, noInvitationPage(), { 'Set-Cookie': clearDoorCookieHeader });

@@ -2,7 +2,7 @@ import { chmodSync, closeSync, constants, lstatSync, openSync, type Stats, statS
 import { basename, dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { drawName } from './names.ts';
-import type { Account, Admission, Directory, Home, Person } from './types.ts';
+import type { Account, Admission, AdmissionLimits, Directory, Home, Person } from './types.ts';
 
 export interface DirectoryOptions {
   readonly draw?: () => string;
@@ -210,6 +210,7 @@ export function openDirectory(file: string, options?: DirectoryOptions): Directo
        ORDER BY a.id ASC`,
     ),
     listHomes: database.prepare('SELECT name, created_at FROM homes ORDER BY created_at ASC, name ASC'),
+    countHomes: database.prepare('SELECT COUNT(*) AS count FROM homes'),
     findHome: database.prepare('SELECT name, created_at FROM homes WHERE name = ?'),
     addHome: database.prepare('INSERT INTO homes (name, created_at) VALUES (?, ?)'),
     addMembership: database.prepare('INSERT INTO memberships (home, account_id) VALUES (?, ?)'),
@@ -235,6 +236,64 @@ export function openDirectory(file: string, options?: DirectoryOptions): Directo
     throw new Error(`Could not find a free home name after ${maxNameAttempts} tries.`);
   }
 
+  function admit(person: Person, now: number): Admission | undefined;
+  function admit(person: Person, now: number, limits?: AdmissionLimits): Admission | 'full' | undefined;
+  function admit(person: Person, now: number, limits?: AdmissionLimits): Admission | 'full' | undefined {
+    const maxHomes = limits?.maxHomes;
+    if (maxHomes !== undefined && (!Number.isSafeInteger(maxHomes) || maxHomes < 0)) {
+      throw new Error('Invalid maxHomes limit.');
+    }
+    return transact(database, () => {
+      const claimed = claimedEmail(person.email);
+      const existing = statements.findAccount.get(person.issuer, person.subject);
+      if (existing !== undefined) {
+        const account = toAccount(existing);
+        const email = claimed ?? account.email;
+        statements.updateAccount.run(email, now, account.id);
+        const homeRow = statements.homeOf.get(account.id);
+        if (homeRow === undefined) {
+          throw new Error(`Account ${account.id} has no home.`);
+        }
+        return {
+          account: { ...account, email, lastUsedAt: now },
+          home: toHome(homeRow),
+          created: false,
+        };
+      }
+
+      const email = claimed;
+      if (email === undefined || statements.hasInvite.get(email) === undefined) {
+        return undefined;
+      }
+
+      if (maxHomes !== undefined) {
+        const countRow = statements.countHomes.get();
+        if (Number(countRow?.['count'] ?? 0) >= maxHomes) {
+          return 'full';
+        }
+      }
+
+      const name = pickFreeName();
+      statements.removeInvite.run(email);
+      const inserted = statements.addAccount.run(person.issuer, person.subject, email, now, now);
+      const id = Number(inserted.lastInsertRowid);
+      statements.addHome.run(name, now);
+      statements.addMembership.run(name, id);
+      return {
+        account: {
+          id,
+          issuer: person.issuer,
+          subject: person.subject,
+          email,
+          createdAt: now,
+          lastUsedAt: now,
+        },
+        home: { name, createdAt: now },
+        created: true,
+      };
+    });
+  }
+
   return {
     invite: (email, now) => {
       const clean = normalizeEmail(email);
@@ -256,49 +315,7 @@ export function openDirectory(file: string, options?: DirectoryOptions): Directo
 
     invitations: () => statements.listInvites.all().map((row) => String(row['email'])),
 
-    admit: (person: Person, now: number): Admission | undefined =>
-      transact(database, () => {
-        const claimed = claimedEmail(person.email);
-        const existing = statements.findAccount.get(person.issuer, person.subject);
-        if (existing !== undefined) {
-          const account = toAccount(existing);
-          const email = claimed ?? account.email;
-          statements.updateAccount.run(email, now, account.id);
-          const homeRow = statements.homeOf.get(account.id);
-          if (homeRow === undefined) {
-            throw new Error(`Account ${account.id} has no home.`);
-          }
-          return {
-            account: { ...account, email, lastUsedAt: now },
-            home: toHome(homeRow),
-            created: false,
-          };
-        }
-
-        const email = claimed;
-        if (email === undefined || statements.hasInvite.get(email) === undefined) {
-          return undefined;
-        }
-
-        const name = pickFreeName();
-        statements.removeInvite.run(email);
-        const inserted = statements.addAccount.run(person.issuer, person.subject, email, now, now);
-        const id = Number(inserted.lastInsertRowid);
-        statements.addHome.run(name, now);
-        statements.addMembership.run(name, id);
-        return {
-          account: {
-            id,
-            issuer: person.issuer,
-            subject: person.subject,
-            email,
-            createdAt: now,
-            lastUsedAt: now,
-          },
-          home: { name, createdAt: now },
-          created: true,
-        };
-      }),
+    admit,
 
     account: (issuer, subject) => {
       const row = statements.findAccount.get(issuer, subject);

@@ -14,6 +14,10 @@ const maxProbeBytes = 8_192;
 const homeNamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const okStatusPattern = /^HTTP\/1\.[01] 200(?:\s|$)/;
 
+export class NoFreePortsError extends Error {
+  override readonly name = 'NoFreePortsError';
+}
+
 export interface SupervisorOptions {
   readonly root: string;
   readonly domain: string;
@@ -30,6 +34,7 @@ export interface SupervisorOptions {
 
 export interface Supervisor {
   start(name: string): void;
+  park(name: string): void;
   stop(name: string): Promise<void>;
   remove(name: string): Promise<void>;
   waitReady(name: string, timeoutMs?: number): Promise<boolean>;
@@ -233,7 +238,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
         return candidate;
       }
     }
-    throw new Error('No free ports in supervisor range.');
+    throw new NoFreePortsError('No free ports in supervisor range.');
   }
 
   function allocatePorts(): HomePorts {
@@ -512,7 +517,9 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
     }
     const alreadyOccupiesPair = existing !== undefined && existing.active !== undefined;
     if (!alreadyOccupiesPair && occupiedPairs() >= maxPairs) {
-      throw new Error(`No free port pair in range ${first}..${first + count - 1} for home "${name}".`);
+      throw new NoFreePortsError(
+        `No free port pair in range ${first}..${first + count - 1} for home "${name}".`,
+      );
     }
     const home: HomeRecord = existing ?? {
       name,
@@ -538,6 +545,22 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
       }
       throw cause;
     }
+  }
+
+  function park(name: string): void {
+    if (closed) return;
+    if (!homeNamePattern.test(name)) {
+      throw new Error(`Invalid home name "${name}".`);
+    }
+    if (homes.has(name)) return;
+    homes.set(name, {
+      name,
+      desired: 'stopped',
+      ready: false,
+      nextWaitMs: initialBackoffMs,
+      restartTimer: { active: false, id: undefined },
+      active: undefined,
+    });
   }
 
   function stop(name: string): Promise<void> {
@@ -628,5 +651,5 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
     await Promise.all(waits);
   }
 
-  return { start, stop, remove, waitReady, route, close };
+  return { start, park, stop, remove, waitReady, route, close };
 }

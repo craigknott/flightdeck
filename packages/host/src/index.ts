@@ -29,6 +29,7 @@ export {
 export type {
   Account,
   Admission,
+  AdmissionLimits,
   Directory,
   Home,
   HomePorts,

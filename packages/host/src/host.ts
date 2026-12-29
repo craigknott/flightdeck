@@ -8,7 +8,7 @@ import { openDirectory } from './directory.ts';
 import { createFrontDoor, type FrontDoorServer, serveFrontDoor } from './front-door.ts';
 import { nodeLauncher } from './launcher.ts';
 import { createRouter } from './router.ts';
-import { createSupervisor, type Supervisor } from './supervisor.ts';
+import { createSupervisor, NoFreePortsError, type Supervisor } from './supervisor.ts';
 import type { Directory, Sealer } from './types.ts';
 
 export interface HostOidcOptions {
@@ -49,6 +49,21 @@ function hasControlChars(value: string): boolean {
     if (code <= 0x1f || code === 0x7f) return true;
   }
   return false;
+}
+
+function safeLog(log: ((home: string, line: string) => void) | undefined, home: string, line: string): void {
+  if (!log) return;
+  try {
+    const out: unknown = log(home, line);
+    if (out !== null && (typeof out === 'object' || typeof out === 'function') && 'then' in out) {
+      const then = (out as { then?: unknown }).then;
+      if (typeof then === 'function') {
+        void Promise.resolve(out).catch(() => undefined);
+      }
+    }
+  } catch {
+    void 0;
+  }
 }
 
 export function validateHostDomain(domain: string): void {
@@ -299,6 +314,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
       clientSecret: options.oidc.clientSecret,
       directory: activeDirectory,
       seal,
+      maxHomes: Math.floor(count / 2),
       readyTimeoutMs,
       allowLoopbackHttp: options.allowLoopbackHttp,
       ready: async (homeName) => {
@@ -329,7 +345,16 @@ export async function startHost(options: HostOptions): Promise<Host> {
 
     for (const home of activeDirectory.homes()) {
       throwIfAborted();
-      activeSupervisor.start(home.name);
+      try {
+        activeSupervisor.start(home.name);
+      } catch (cause) {
+        if (cause instanceof NoFreePortsError) {
+          activeSupervisor.park(home.name);
+          safeLog(options.log, home.name, 'no free ports');
+          continue;
+        }
+        throw cause;
+      }
     }
 
     throwIfAborted();

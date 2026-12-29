@@ -94,3 +94,11 @@ export function homeStartingPage(): string {
     action: { href: '/sign-in', label: 'Try again' },
   });
 }
+
+export function noRoomPage(): string {
+  return renderPage({
+    title: 'No room right now',
+    heading:
+      'This Flightdeck service has no room for a new home right now. Your invitation is kept. Try again later.',
+  });
+}

@@ -1,5 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { type AddressInfo, connect as tcpConnect, Server as NetServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -1041,5 +1049,188 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     } finally {
       reopened.close();
     }
+  });
+
+  it('refuses a third invited person with 503 keeping two homes and the invitation across restart when given four home ports', async () => {
+    const range = await reserveFreePortRange(4);
+    const firstHost = await startHost({
+      dataDir,
+      domain,
+      ports: range,
+      oidc: {
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+      },
+      allowLoopbackHttp: true,
+    });
+    onTestFinished(() => firstHost.close());
+
+    inviteEmail(dataDir, 'alice@example.test');
+    inviteEmail(dataDir, 'bob@example.test');
+    inviteEmail(dataDir, 'carol@example.test');
+
+    idp.setAccount({ sub: 'sub-alice', email: 'alice@example.test', emailVerified: true });
+    const jarAlice = new CookieJar();
+    const { home: homeAlice, homeHost: hostAlice } = await signInFromFrontDoor(firstHost.port, jarAlice);
+
+    idp.setAccount({ sub: 'sub-bob', email: 'bob@example.test', emailVerified: true });
+    const jarBob = new CookieJar();
+    const { home: homeBob, homeHost: hostBob } = await signInFromFrontDoor(firstHost.port, jarBob);
+
+    idp.setAccount({ sub: 'sub-carol', email: 'carol@example.test', emailVerified: true });
+    const jarCarol = new CookieJar();
+    const startCarol = await routerHttp(firstHost.port, {
+      host: frontDoorHost,
+      path: '/sign-in',
+      jar: jarCarol,
+    });
+    expect(startCarol.status).toBe(302);
+    const cbCarol = await authorizeAtStandIn(String(startCarol.headers['location'] ?? ''));
+    const finishCarol = await routerHttp(firstHost.port, {
+      host: frontDoorHost,
+      path: `${cbCarol.pathname}${cbCarol.search}`,
+      jar: jarCarol,
+    });
+    expect(finishCarol.status).toBe(503);
+    expect(finishCarol.body).toContain(
+      'This Flightdeck service has no room for a new home right now. Your invitation is kept. Try again later.',
+    );
+
+    await firstHost.close();
+
+    const checkDir = openDirectory(join(dataDir, 'directory.sqlite'));
+    try {
+      expect(
+        checkDir
+          .homes()
+          .map((home) => home.name)
+          .toSorted(),
+      ).toEqual([homeAlice, homeBob].toSorted());
+      expect(checkDir.invitations()).toEqual(['carol@example.test']);
+    } finally {
+      checkDir.close();
+    }
+
+    const secondHost = await startHost({
+      dataDir,
+      domain,
+      ports: range,
+      oidc: {
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+      },
+      allowLoopbackHttp: true,
+    });
+    onTestFinished(() => secondHost.close());
+
+    await vi.waitFor(async () => {
+      const resA = await routerHttp(secondHost.port, { host: hostAlice, path: '/healthz' });
+      const resB = await routerHttp(secondHost.port, { host: hostBob, path: '/healthz' });
+      expect(resA.status).toBe(200);
+      expect(resB.status).toBe(200);
+    });
+
+    await secondHost.close();
+  });
+
+  it('starts two homes and leaves a pre-existing third home stopped with 503 and one log line when only four home ports exist', async () => {
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    const homeNames = ['k7m2q9xw4d', 'm3n4p5q6r7', 'p3n8r5tv6y'];
+    let idx = 0;
+    const seededDir = openDirectory(join(dataDir, 'directory.sqlite'), {
+      draw: () => homeNames[idx++] ?? 'w4x7z2bc8f',
+    });
+    try {
+      seededDir.invite('one@example.test', 1_000);
+      seededDir.invite('two@example.test', 1_100);
+      seededDir.invite('three@example.test', 1_200);
+      seededDir.admit({ issuer: idp.issuer, subject: 'sub-1', email: 'one@example.test' }, 1_000);
+      seededDir.admit({ issuer: idp.issuer, subject: 'sub-2', email: 'two@example.test' }, 1_100);
+      seededDir.admit({ issuer: idp.issuer, subject: 'sub-3', email: 'three@example.test' }, 1_200);
+    } finally {
+      seededDir.close();
+    }
+
+    const logs: Array<{ readonly home: string; readonly line: string }> = [];
+    const range = await reserveFreePortRange(4);
+    const host = await startHost({
+      dataDir,
+      domain,
+      ports: range,
+      oidc: {
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+      },
+      allowLoopbackHttp: true,
+      log: (home, line) => {
+        logs.push({ home, line });
+      },
+    });
+    onTestFinished(() => host.close());
+
+    await vi.waitFor(async () => {
+      const r1 = await routerHttp(host.port, { host: `${homeNames[0]}.${domain}`, path: '/healthz' });
+      const r2 = await routerHttp(host.port, { host: `${homeNames[1]}.${domain}`, path: '/healthz' });
+      expect(r1.status).toBe(200);
+      expect(r2.status).toBe(200);
+    });
+
+    const thirdRouterRes = await routerHttp(host.port, {
+      host: `${homeNames[2]}.${domain}`,
+      path: '/healthz',
+    });
+    expect(thirdRouterRes.status).toBe(503);
+
+    const thirdLogs = logs.filter((entry) => entry.home === homeNames[2]);
+    expect(thirdLogs).toHaveLength(1);
+    expect(thirdLogs[0]?.line).toMatch(/port/i);
+
+    idp.setAccount({ sub: 'sub-3', email: 'three@example.test', emailVerified: true });
+    const jarThree = new CookieJar();
+    const startThree = await routerHttp(host.port, {
+      host: frontDoorHost,
+      path: '/sign-in',
+      jar: jarThree,
+    });
+    expect(startThree.status).toBe(302);
+    const cbThree = await authorizeAtStandIn(String(startThree.headers['location'] ?? ''));
+    const finishThree = await routerHttp(host.port, {
+      host: frontDoorHost,
+      path: `${cbThree.pathname}${cbThree.search}`,
+      jar: jarThree,
+    });
+    expect(finishThree.status).toBe(503);
+    expect(finishThree.body).toContain('Your home is starting');
+
+    await host.close();
+
+    const blockedDataDir = join(rootDir, 'blocked-homes-data');
+    mkdirSync(blockedDataDir, { recursive: true, mode: 0o700 });
+    const blockedDir = openDirectory(join(blockedDataDir, 'directory.sqlite'), {
+      draw: () => 'k7m2q9xw4d',
+    });
+    try {
+      blockedDir.invite('one@example.test', 1_000);
+      blockedDir.admit({ issuer: idp.issuer, subject: 'sub-1', email: 'one@example.test' }, 1_000);
+    } finally {
+      blockedDir.close();
+    }
+    writeFileSync(join(blockedDataDir, 'homes'), 'not-a-folder');
+    await expect(
+      startHost({
+        dataDir: blockedDataDir,
+        domain,
+        ports: range,
+        oidc: {
+          issuer: idp.issuer,
+          clientId: idp.clientId,
+          clientSecret: idp.clientSecret,
+        },
+        allowLoopbackHttp: true,
+      }),
+    ).rejects.toThrow();
   });
 });
