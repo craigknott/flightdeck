@@ -6467,4 +6467,99 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     await expect(failedSpawn.exited).resolves.toBeUndefined();
     await expect(failedSpawn.stop()).resolves.toBeUndefined();
   });
+
+  it('bounds custom launcher stop in supervisor.close when exited settles before a permanently pending stop and cancels deadline across both settlement orders', async () => {
+    const root = makeTempDir();
+
+    for (const exitTiming of ['immediate-in-stop', 'async-before-deadline'] as const) {
+      let resolveExited!: () => void;
+      let timerHandle: ReturnType<typeof setTimeout> | undefined;
+      onTestFinished(() => {
+        if (timerHandle !== undefined) clearTimeout(timerHandle);
+      });
+      const sup = createSupervisor({
+        root: join(root, `f6-hung-${exitTiming}`),
+        domain: 'example.test',
+        frontDoor: 'https://app.example.test',
+        ticketKey: 'ed25519-public-key',
+        ports: { first: 29_430, count: 2 },
+        probe: async () => true,
+        launcher: () => ({
+          ready: Promise.resolve(),
+          exited: new Promise<void>((resolve) => {
+            resolveExited = resolve;
+          }),
+          stop: () => {
+            if (exitTiming === 'immediate-in-stop') {
+              resolveExited();
+            } else {
+              timerHandle = setTimeout(() => {
+                resolveExited();
+              }, 10);
+            }
+            return new Promise<void>(() => undefined);
+          },
+        }),
+      });
+      sup.start('alpha');
+
+      const outcome = await Promise.race([
+        sup.close({ timeoutMs: 40 }).then(
+          () => 'resolved' as const,
+          (err: unknown) => err,
+        ),
+        new Promise<'hung'>((resolveHung) => {
+          setTimeout(() => resolveHung('hung'), 300);
+        }),
+      ]);
+      expect(outcome, exitTiming).toBeInstanceOf(Error);
+      expect((outcome as Error).message, exitTiming).toMatch(
+        /Child stop for home "alpha" timed out after 40ms/,
+      );
+    }
+
+    for (const order of ['stop-then-exit', 'exit-then-stop'] as const) {
+      let resolveExited!: () => void;
+      let resolveStop!: () => void;
+      let stopSettled = false;
+      let exitedSettled = false;
+      const sup = createSupervisor({
+        root: join(root, `f6-order-${order}`),
+        domain: 'example.test',
+        frontDoor: 'https://app.example.test',
+        ticketKey: 'ed25519-public-key',
+        ports: { first: 29_434, count: 2 },
+        probe: async () => true,
+        launcher: () => ({
+          ready: Promise.resolve(),
+          exited: new Promise<void>((resolve) => {
+            resolveExited = () => {
+              exitedSettled = true;
+              resolve();
+            };
+          }),
+          stop: () => {
+            const p = new Promise<void>((resolve) => {
+              resolveStop = () => {
+                stopSettled = true;
+                resolve();
+              };
+            });
+            if (order === 'stop-then-exit') {
+              resolveStop();
+              setImmediate(() => resolveExited());
+            } else {
+              resolveExited();
+              setImmediate(() => resolveStop());
+            }
+            return p;
+          },
+        }),
+      });
+      sup.start('beta');
+      await expect(sup.close({ timeoutMs: 200 })).resolves.toBeUndefined();
+      expect(stopSettled, order).toBe(true);
+      expect(exitedSettled, order).toBe(true);
+    }
+  });
 });

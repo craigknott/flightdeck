@@ -439,7 +439,7 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       if (initialErr !== undefined) {
         throw initialErr;
       }
-      if (run.ended) return;
+      if (run.ended && run.stopSettlement === undefined) return;
       if (run.stopFailed !== undefined) {
         await Promise.race([Promise.all([run.done, run.stopSettlement]), run.stopFailed]);
         const settledErr = readStopError();
@@ -463,7 +463,6 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
             const deadline = new Promise<never>((_resolveDeadline, rejectDeadline) => {
               timer = setTimeout(() => {
                 timer = undefined;
-                if (run.ended) return;
                 const timeoutErr = new Error(
                   `Child stop for home "${homeName}" timed out after ${childStopBudgetMs}ms.`,
                 );
