@@ -21,6 +21,7 @@ export interface TicketGateOptions {
 const ed25519SpkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
 const ed25519PublicBytes = 32;
 const ed25519SignatureBytes = 64;
+const ticketIdBytes = 16;
 const maxTicketLength = 2048;
 const maxFutureSkewMs = 5000;
 const maxTicketAgeMs = 60_000;
@@ -37,6 +38,12 @@ function constantTimeSame(left: string, right: string): boolean {
     return false;
   }
   return timingSafeEqual(a, b);
+}
+
+function isCanonicalTicketId(value: string): boolean {
+  if (!base64UrlPattern.test(value)) return false;
+  const raw = Buffer.from(value, 'base64url');
+  return raw.byteLength === ticketIdBytes && raw.toString('base64url') === value;
 }
 
 function parseClaims(raw: unknown): TicketClaims | undefined {
@@ -67,7 +74,7 @@ function parseClaims(raw: unknown): TicketClaims | undefined {
     typeof bind !== 'string' ||
     bind.length === 0 ||
     typeof id !== 'string' ||
-    id.length === 0 ||
+    !isCanonicalTicketId(id) ||
     typeof at !== 'number' ||
     !Number.isFinite(at)
   ) {

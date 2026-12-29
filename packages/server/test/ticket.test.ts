@@ -14,6 +14,12 @@ const cookieValue = 'browser-signin-cookie-value';
 const bind = bindOf(cookieValue);
 const startedAt = Date.parse('2026-12-28T12:00:00Z');
 
+function ticketIdFor(counter: number): string {
+  const bytes = Buffer.alloc(16);
+  bytes.writeUInt32BE(counter >>> 0, 12);
+  return bytes.toString('base64url');
+}
+
 function makeClaims(overrides: Partial<TicketClaims> = {}, at = startedAt + 1000): TicketClaims {
   return {
     v: 1,
@@ -240,16 +246,55 @@ describe('tickets and TicketGate', () => {
     const gate = new TicketGate({ key: publicKey, home, startedAt, now: () => now });
 
     for (let i = 0; i < 10_000; i += 1) {
-      const claims = makeClaims({ id: `id-${i}` }, now);
+      const claims = makeClaims({ id: ticketIdFor(i) }, now);
       expect(gate.accept(sealTicket(claims, privateKey), bind)).toEqual(claims);
     }
 
-    const overflow = makeClaims({ id: 'id-overflow' }, now);
+    const overflow = makeClaims({ id: ticketIdFor(10_000) }, now);
     expect(gate.accept(sealTicket(overflow, privateKey), bind)).toBeUndefined();
 
     now += 60_001;
-    const afterExpiry = makeClaims({ id: 'id-after-expiry' }, now);
+    const afterExpiry = makeClaims({ id: ticketIdFor(10_001) }, now);
     expect(gate.accept(sealTicket(afterExpiry, privateKey), bind)).toEqual(afterExpiry);
+  });
+
+  it('accepts only canonical 16-byte base64url ticket ids and uses up nothing on malformed ids', () => {
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const now = startedAt + 1000;
+    const gate = new TicketGate({ key: publicKey, home, startedAt, now: () => now });
+
+    const canonicalZeroId = Buffer.alloc(16, 0).toString('base64url');
+    const nonCanonicalZeroId = `${canonicalZeroId.slice(0, -1)}B`;
+    const highBytes = Buffer.from('fbfefbfefbfefbfefbfefbfefbfefbfe', 'hex');
+    const plainBase64NoPad = highBytes.toString('base64').replace(/=+$/, '');
+    const canonicalHighId = highBytes.toString('base64url');
+
+    const badIds = [
+      Buffer.alloc(15, 1).toString('base64url'),
+      canonicalZeroId.slice(0, 21),
+      Buffer.alloc(17, 1).toString('base64url'),
+      `${canonicalZeroId}A`,
+      `${canonicalZeroId}==`,
+      `${canonicalZeroId}=`,
+      plainBase64NoPad,
+      nonCanonicalZeroId,
+    ];
+
+    for (const badId of badIds) {
+      const badTicket = sealTicket(makeClaims({ id: badId }, now), privateKey);
+      expect(gate.accept(badTicket, bind)).toBeUndefined();
+    }
+
+    const validZero = makeClaims({ id: canonicalZeroId }, now);
+    expect(gate.accept(sealTicket(validZero, privateKey), bind)).toEqual(validZero);
+
+    const validHigh = makeClaims({ id: canonicalHighId }, now);
+    expect(gate.accept(sealTicket(validHigh, privateKey), bind)).toEqual(validHigh);
+
+    for (let i = 1; i <= 9998; i += 1) {
+      const claims = makeClaims({ id: ticketIdFor(i) }, now);
+      expect(gate.accept(sealTicket(claims, privateKey), bind)).toEqual(claims);
+    }
   });
 
   it('round-trips Ed25519 public keys with ticketKeyText and ticketKeyFrom and throws on invalid text', () => {
