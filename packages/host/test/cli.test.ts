@@ -969,4 +969,62 @@ describe('the host command line', () => {
       expect(err).toBe('');
     }
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'refuses secret files with setuid (04600) or sticky (01600) bits set',
+    async () => {
+      const root = temporaryFolder();
+      const secretValue = 'special-bits-secret-marker-8d1e';
+      const range = await reserveFreePortRange(3);
+
+      for (const mode of [0o4600, 0o1600]) {
+        const fileName = `secret-${mode.toString(8)}.txt`;
+        const filePath = join(root, fileName);
+        writeFileSync(filePath, `${secretValue}\n`, { mode: 0o600 });
+        chmodSync(filePath, mode);
+        expect(statSync(filePath).mode & 0o7777).toBe(mode);
+
+        let out = '';
+        let err = '';
+        const code = await runMain(
+          [
+            'start',
+            '--data',
+            join(root, `data-${mode.toString(8)}`),
+            '--domain',
+            'example.test',
+            '--listen',
+            String(range.first),
+            '--port-first',
+            String(range.first + 1),
+            '--port-count',
+            '2',
+            '--oidc-issuer',
+            'https://accounts.example.test',
+            '--oidc-client-id',
+            'client-1',
+            '--oidc-client-secret-file',
+            filePath,
+          ],
+          {
+            out: (text) => {
+              out += text;
+              if (out.includes('Flightdeck host is running.\n')) {
+                process.listeners('SIGTERM').at(-1)?.('SIGTERM');
+              }
+            },
+            env: {},
+            now: () => Date.now(),
+          },
+          (text) => {
+            err += text;
+          },
+        );
+        expect(code).toBe(1);
+        expect(out).toBe('');
+        expect(err).toBe(`The OIDC client secret file ${fileName} must have mode 0600.\n`);
+        expect(err).not.toContain(secretValue);
+      }
+    },
+  );
 });

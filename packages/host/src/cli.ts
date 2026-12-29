@@ -118,7 +118,7 @@ function readSecretFile(rawPath: string): string {
       `The OIDC client secret file ${basename(filePath)} must be a plain file of this user under one name.`,
     );
   }
-  if ((before.mode & 0o777) !== 0o600) {
+  if ((before.mode & 0o7777) !== 0o600) {
     throw new Error(`The OIDC client secret file ${basename(filePath)} must have mode 0600.`);
   }
   const noFollow = 'O_NOFOLLOW' in constants ? constants.O_NOFOLLOW : 0;
@@ -136,7 +136,7 @@ function readSecretFile(rawPath: string): string {
       after.nlink !== 1 ||
       after.dev !== before.dev ||
       after.ino !== before.ino ||
-      (after.mode & 0o777) !== 0o600
+      (after.mode & 0o7777) !== 0o600
     ) {
       throw new Error(
         `The OIDC client secret file ${basename(filePath)} must be a plain file of this user with mode 0600.`,
