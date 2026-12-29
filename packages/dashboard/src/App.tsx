@@ -36,6 +36,7 @@ import {
   emptyWallsOrderState,
   finishGuardedRead,
   isActiveSession,
+  isCurrentPairFeedbackStart,
   isFreshWallChangeList,
   isGuardedReadOutdated,
   isGuardedReadSuperseded,
@@ -695,10 +696,13 @@ export function App() {
           if (authSessionRef.current !== startedAuthSession) return;
           setPairBusyCount((prev) => (prev > 1 ? prev - 1 : 0));
         },
-        setConfirm: (prompt: PairConfirmPrompt | null) => {
+        setConfirm: (prompt: PairConfirmPrompt | null, start?: number | null) => {
           if (!authRef.current || authSessionRef.current !== startedAuthSession) return;
           if (prompt === null) {
-            setPairConfirm(null);
+            if (start !== undefined && !isCurrentPairFeedbackStart(start, wallsOrderRef.current)) return;
+            setPairConfirm((prev) =>
+              prev !== null && start !== undefined && prev.start !== start ? prev : null,
+            );
             return;
           }
           if (wallsUnsureRef.current || !pairByNumberRef.current) return;
@@ -713,7 +717,7 @@ export function App() {
         },
         setBannerError: (message: string, status: number | undefined, start: number | null) => {
           if (!authRef.current || authSessionRef.current !== startedAuthSession) return;
-          if (start !== null && wallsOrderRef.current !== null && wallsOrderRef.current.start !== start) {
+          if (!isCurrentPairFeedbackStart(start, wallsOrderRef.current)) {
             return;
           }
           errorSeqRef.current += 1;

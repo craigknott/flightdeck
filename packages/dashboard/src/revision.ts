@@ -23,6 +23,21 @@ export function isFreshWallChangeList(asked: WallsRequestMark, incoming: WallsOr
   return takeWallsList(asked.order, incoming);
 }
 
+export function pairFeedbackStart(
+  validatedAnswerOrder: WallsOrder | null | undefined,
+  issuedOrder: WallsOrder | null | undefined,
+  fallbackStart: number | null = null,
+): number | null {
+  return validatedAnswerOrder?.start ?? issuedOrder?.start ?? fallbackStart;
+}
+
+export function isCurrentPairFeedbackStart(
+  feedbackStart: number | null,
+  currentOrder: WallsOrder | null,
+): boolean {
+  return feedbackStart === null || currentOrder === null || currentOrder.start === feedbackStart;
+}
+
 export function isActiveSession(
   authenticated: boolean,
   capturedSession: number,
