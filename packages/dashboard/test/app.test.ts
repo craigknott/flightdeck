@@ -2952,10 +2952,13 @@ describe('App session isolation and full-load failure guards', () => {
     await approve('aa11bb', 'First Wall');
     expect(container.textContent).toContain('First Wall');
 
+    state.getWalls.mockImplementationOnce(() => Promise.reject(new apiErrorCtor(503, 'Refresh failed.')));
     await approve('cc22dd', 'Second Wall');
     expect(state.approveWall).toHaveBeenCalledTimes(2);
     expect(bannerText()).toContain('Approval refused.');
-    expect(state.getWalls).toHaveBeenCalledTimes(getWallsBeforeApprovals);
+    expect(bannerText()).not.toContain('Refresh failed.');
+    expect(state.getWalls).toHaveBeenCalledTimes(getWallsBeforeApprovals + 1);
+    expect(state.wallsProps?.unsure).toBe(true);
   });
 
   it('forgets a huge wall order on sign-out so the next session shows its first list', async () => {
@@ -3230,7 +3233,199 @@ describe('App session isolation and full-load failure guards', () => {
     expect(state.pairWall).toHaveBeenCalledTimes(4);
     expect(alerts()).toContain('The server is busy.');
     expect(alerts()).not.toContain('could not be read');
+    expect(state.getWalls).toHaveBeenCalledTimes(getWallsBefore + 1);
+    expect(state.wallsProps?.unsure).toBe(false);
     expect(badges()).toEqual([['stalled', 'Did not finish']]);
+  });
+
+  it('shows no state of a wall after a second pairing without an answer, until a list that was asked for afterwards arrives', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const page = container;
+    state.realWallsView = true;
+    const firmware: FirmwareStatus = { available: null, error: null };
+    const paired = makeWall('ab12cd', 'Office Wall');
+    const waitingWall: WallInfo = { ...paired, connected: false, pairing: 'waiting' };
+    const oneWaiting: WaitingWalls = { total: 1, numbered: 1 };
+    const listOf = (wall: WallInfo, n: number, waiting: WaitingWalls = noWaiting): WallsResponse => ({
+      walls: [wall],
+      firmware,
+      pairByNumber: true,
+      waiting,
+      wallsOrder: { start: 900, n },
+    });
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      ...listOf(paired, 1, oneWaiting),
+    }));
+    state.getWalls.mockImplementation(async () => listOf(paired, 2, oneWaiting));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-no-answer',
+    });
+    state.pairWall.mockImplementationOnce(async () => ({
+      ok: false,
+      state: 'confirm',
+      id: 'ab12cd',
+      name: 'Office Wall',
+      walls: [paired],
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 900, n: 3 },
+    }));
+    state.pairWall.mockImplementationOnce(() => Promise.reject(new TypeError('Failed to fetch')));
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+    const socket = state.sockets.at(-1);
+    if (!socket) throw new Error('Expected the live socket');
+
+    const row = () => {
+      const found = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')[0];
+      if (!found) throw new Error('Expected the row of the wall');
+      return found;
+    };
+    const badges = () =>
+      findElements(row(), (el) => el.getAttribute('data-wall-pairing') !== null).map((el) => [
+        el.getAttribute('data-wall-pairing'),
+        el.textContent,
+      ]);
+    const notKnown = [['unknown', 'Not known']];
+    const notices = () => findElements(page, (el) => el.getAttribute('data-walls-unsure') !== null).length;
+    const alerts = () =>
+      findAlerts(page)
+        .map((alert) => alert.textContent)
+        .join('|');
+    const setInput = (el: FakeElement, next: string) => {
+      Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    };
+    const rename = async (name: string) => {
+      const input = findElements(row(), (el) => el.tagName === 'INPUT')[0];
+      if (!input) throw new Error('Expected the rename input');
+      setInput(input, name);
+      await flushAll();
+      findButtonByText(row(), 'Rename').click();
+      await flushAll();
+    };
+    const refreshFails = () =>
+      state.getWalls.mockImplementationOnce(() => Promise.reject(new apiErrorCtor(503, 'Refresh failed.')));
+
+    const form = findElements(page, (el) => el.tagName === 'FORM')[0];
+    const inputs = form ? findElements(form, (el) => el.tagName === 'INPUT') : [];
+    const numberInput = inputs[0];
+    const nameInput = inputs[1];
+    if (!form || !numberInput || !nameInput) throw new Error('Expected the pairing form');
+    setInput(numberInput, '592 814');
+    setInput(nameInput, 'Office Wall');
+    await flushAll();
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushAll();
+    expect(page.textContent).toContain('Office Wall already has an entry. Pair it again?');
+    expect(badges()).toEqual([['paired', 'Paired']]);
+
+    let releaseHeld!: (res: WallsResponse) => void;
+    state.getWalls.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseHeld = resolve;
+        }),
+    );
+    findButtonByText(page, 'Refresh').click();
+    await flushMicrotasks();
+    const readsBefore = state.getWalls.mock.calls.length;
+
+    refreshFails();
+    findButtonByText(page, 'Pair again').click();
+    await flushAll();
+
+    expect(state.pairWall).toHaveBeenCalledTimes(2);
+    expect(state.getWalls).toHaveBeenCalledTimes(readsBefore + 1);
+    expect(badges()).toEqual(notKnown);
+    expect(row().textContent).not.toContain('Paired');
+    expect(row().textContent).not.toContain('Connected');
+    expect(notices()).toBe(1);
+    expect(page.textContent).toContain('The number of waiting walls is not known.');
+    expect(page.textContent).not.toContain('1 wall waiting to pair.');
+    expect(alerts()).toContain('Could not pair wall.');
+    expect(alerts()).not.toContain('Refresh failed.');
+
+    releaseHeld(listOf({ ...paired, name: 'Held Before' }, 9, oneWaiting));
+    await flushAll();
+    expect(state.wallsProps?.walls.map((wall) => wall.name)).toEqual(['Held Before']);
+    expect(badges()).toEqual(notKnown);
+    expect(notices()).toBe(1);
+
+    socket.handlers.onWalls?.([{ ...paired, name: 'Old Socket' }], {
+      wallsOrder: { start: 900, n: 10 },
+      pairByNumber: true,
+      waiting: oneWaiting,
+    });
+    await flushAll();
+    expect(state.wallsProps?.walls.map((wall) => wall.name)).toEqual(['Old Socket']);
+    expect(badges()).toEqual(notKnown);
+    expect(alerts()).toContain('Could not pair wall.');
+
+    state.getWalls.mockImplementationOnce(async () => listOf(waitingWall, 11));
+    findButtonByText(page, 'Refresh').click();
+    await flushAll();
+    expect(badges()).toEqual([['waiting', 'Waiting for the wall']]);
+    expect(notices()).toBe(0);
+    expect(page.textContent).toContain('No walls waiting to pair.');
+
+    state.updateWall.mockImplementationOnce(() => Promise.reject(new apiErrorCtor(502, 'Bad gateway.')));
+    refreshFails();
+    await rename('First Try');
+    expect(badges()).toEqual(notKnown);
+    expect(notices()).toBe(1);
+    expect(alerts()).toContain('Bad gateway.');
+    expect(alerts()).not.toContain('Refresh failed.');
+
+    state.updateWall.mockImplementationOnce(async () => ({
+      ok: true,
+      walls: [{ ...waitingWall, name: 'Second Try' }],
+      pairByNumber: true,
+      waiting: noWaiting,
+      wallsOrder: { start: 900, n: 12 },
+    }));
+    await rename('Second Try');
+    expect(state.wallsProps?.walls.map((wall) => wall.name)).toEqual(['Second Try']);
+    expect(badges()).toEqual([['waiting', 'Waiting for the wall']]);
+    expect(notices()).toBe(0);
+
+    state.updateWall.mockImplementationOnce(() => Promise.reject(new TypeError('Failed to fetch')));
+    refreshFails();
+    await rename('Third Try');
+    expect(badges()).toEqual(notKnown);
+
+    socket.handlers.onWalls?.([waitingWall], {
+      wallsOrder: { start: 900, n: 13 },
+      pairByNumber: true,
+      waiting: noWaiting,
+    });
+    await flushAll();
+    expect(badges()).toEqual(notKnown);
+
+    socket.handlers.onConnection?.('reconnecting');
+    socket.handlers.onConnection?.('live');
+    socket.handlers.onState?.(makeEngineState(), {
+      walls: [paired],
+      wallsOrder: { start: 900, n: 14 },
+      pairByNumber: true,
+      waiting: noWaiting,
+      epoch: 'e0',
+      version: 1,
+    });
+    await flushAll();
+    expect(badges()).toEqual([['paired', 'Paired']]);
+    expect(row().textContent).toContain('Connected');
+    expect(notices()).toBe(0);
   });
 
   it('shows the list that a failed removal and a failed rename carry, together with the message of each', async () => {

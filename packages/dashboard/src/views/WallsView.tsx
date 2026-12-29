@@ -58,8 +58,11 @@ export interface WallsViewProps {
   readonly firmware: FirmwareStatus;
   readonly pairByNumber: boolean;
   readonly waiting: WaitingWalls;
+  readonly unsure: boolean;
   readonly sharedPlace: LocationDraft;
-  readonly onWallsChanged: (update: WallsUpdate) => void;
+  readonly wallsMark: () => number;
+  readonly onWallsChanged: (update: WallsUpdate, asked?: number) => void;
+  readonly onOutcomeUnknown: () => void;
   readonly onRefresh: () => void;
   readonly onOpenSharedPlace: () => void;
   readonly onError: (message: string, status?: number) => void;
@@ -116,8 +119,11 @@ export function WallsView({
   firmware,
   pairByNumber,
   waiting,
+  unsure,
   sharedPlace,
+  wallsMark,
   onWallsChanged,
+  onOutcomeUnknown,
   onRefresh,
   onOpenSharedPlace,
   onError,
@@ -141,23 +147,29 @@ export function WallsView({
   const pending = pairByNumber ? [] : walls.filter((wall) => !wall.approved);
   const approved = walls.filter((wall) => wall.approved);
   const unnumbered = Math.max(0, waiting.total - waiting.numbered);
-  const waitingSummary =
-    waiting.total === 0
+  const waitingSummary = unsure
+    ? 'The number of waiting walls is not known.'
+    : waiting.total === 0
       ? 'No walls waiting to pair.'
       : waiting.total === 1
         ? '1 wall waiting to pair.'
         : `${waiting.total} walls waiting to pair.`;
 
-  const reportFailure = (cause: unknown, fallback: string) => {
-    if (cause instanceof ApiError) {
-      if (cause.walls) onWallsChanged(cause.walls);
-      onError(cause.message, cause.status);
-    } else onError(fallback);
+  const takeFailure = (cause: unknown, asked: number) => {
+    if (cause instanceof ApiError && cause.walls) onWallsChanged(cause.walls, asked);
+    else onOutcomeUnknown();
+  };
+
+  const reportFailure = (cause: unknown, fallback: string, asked: number) => {
+    takeFailure(cause, asked);
+    if (cause instanceof ApiError) onError(cause.message, cause.status);
+    else onError(fallback);
   };
 
   const submitPair = async (number: string, name: string, again: boolean) => {
     setPairBusy(true);
     setPairError(null);
+    const asked = wallsMark();
     try {
       const res = await pairWall(number, name, again);
       if (
@@ -168,17 +180,17 @@ export function WallsView({
         typeof res.name === 'string'
       ) {
         setConfirmPair({ id: res.id, name: res.name, number, draftName: name });
-        onWallsChanged(res);
+        onWallsChanged(res, asked);
         return;
       }
       setConfirmPair(null);
       setPairNumber('');
       setPairName('');
-      onWallsChanged(res);
+      onWallsChanged(res, asked);
     } catch (cause) {
       setConfirmPair(null);
+      takeFailure(cause, asked);
       if (cause instanceof ApiError) {
-        if (cause.walls) onWallsChanged(cause.walls);
         if (cause.status === 400 || cause.status === 404 || cause.status === 429 || cause.status === 503) {
           setPairError(cause.message);
         } else {
@@ -217,11 +229,12 @@ export function WallsView({
   const handleApprove = async (wall: WallInfo) => {
     const name = (nameDrafts[wall.id] ?? wall.name ?? 'FlightWall').trim() || 'FlightWall';
     setBusyId(wall.id);
+    const asked = wallsMark();
     try {
       const res = await approveWall(wall.id, name, wall.address);
-      onWallsChanged(res);
+      onWallsChanged(res, asked);
     } catch (cause) {
-      reportFailure(cause, 'Could not approve wall.');
+      reportFailure(cause, 'Could not approve wall.', asked);
     } finally {
       setBusyId(null);
     }
@@ -231,11 +244,12 @@ export function WallsView({
     const name = (nameDrafts[wall.id] ?? wall.name ?? '').trim();
     if (!name) return;
     setBusyId(wall.id);
+    const asked = wallsMark();
     try {
       const res = await updateWall(wall.id, { name });
-      onWallsChanged(res);
+      onWallsChanged(res, asked);
     } catch (cause) {
-      reportFailure(cause, 'Could not rename wall.');
+      reportFailure(cause, 'Could not rename wall.', asked);
     } finally {
       setBusyId(null);
     }
@@ -243,12 +257,13 @@ export function WallsView({
 
   const handleSaveLocation = async (id: string, location: Coordinates | null) => {
     setLocationBusy(true);
+    const asked = wallsMark();
     try {
       const res = await updateWall(id, { location });
-      onWallsChanged(res);
+      onWallsChanged(res, asked);
       setLocationId(null);
     } catch (cause) {
-      reportFailure(cause, 'Could not save wall location.');
+      reportFailure(cause, 'Could not save wall location.', asked);
     } finally {
       setLocationBusy(false);
     }
@@ -256,11 +271,12 @@ export function WallsView({
 
   const handleOfferUpdate = async (wall: WallInfo, version: string | null) => {
     setBusyId(wall.id);
+    const asked = wallsMark();
     try {
       const res = await updateWall(wall.id, { update: version });
-      onWallsChanged(res);
+      onWallsChanged(res, asked);
     } catch (cause) {
-      reportFailure(cause, 'Could not schedule update.');
+      reportFailure(cause, 'Could not schedule update.', asked);
     } finally {
       setBusyId(null);
     }
@@ -268,11 +284,12 @@ export function WallsView({
 
   const handleDismiss = async (wall: WallInfo) => {
     setBusyId(wall.id);
+    const asked = wallsMark();
     try {
       const res = await dismissWall(wall.id);
-      onWallsChanged(res);
+      onWallsChanged(res, asked);
     } catch (cause) {
-      reportFailure(cause, 'Could not dismiss wall.');
+      reportFailure(cause, 'Could not dismiss wall.', asked);
     } finally {
       setBusyId(null);
     }
@@ -280,11 +297,12 @@ export function WallsView({
 
   const handleRemove = async (wall: WallInfo) => {
     setBusyId(wall.id);
+    const asked = wallsMark();
     try {
       const res = await removeWall(wall.id);
-      onWallsChanged(res);
+      onWallsChanged(res, asked);
     } catch (cause) {
-      reportFailure(cause, 'Could not remove wall.');
+      reportFailure(cause, 'Could not remove wall.', asked);
     } finally {
       setBusyId(null);
     }
@@ -309,6 +327,15 @@ export function WallsView({
         </div>
       </header>
 
+      {unsure && (
+        <div className="alert-banner warn" role="status" data-walls-unsure="true">
+          <span>
+            A change got no answer from the server, so this list may be out of date. Press Refresh to read it
+            again.
+          </span>
+        </div>
+      )}
+
       {firmware.error && (
         <div className="alert-banner warn">
           <span>Firmware folder issue: {firmware.error}</span>
@@ -328,14 +355,16 @@ export function WallsView({
         <section className="pane" style={{ paddingTop: 0 }}>
           <h3 className="section-title">
             <span>Pair a wall</span>
-            <span className={`badge${waiting.total > 0 ? ' amber' : ''}`}>{waiting.total}</span>
+            <span className={`badge${!unsure && waiting.total > 0 ? ' amber' : ''}`}>
+              {unsure ? '?' : waiting.total}
+            </span>
           </h3>
           <div className="pane-surface" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               <p className="field-desc" style={{ color: 'var(--text)' }}>
                 {waitingSummary}
               </p>
-              {unnumbered > 0 && (
+              {!unsure && unnumbered > 0 && (
                 <p className="field-desc">
                   {unnumbered === 1
                     ? '1 wall is waiting for a number and will get one soon.'
@@ -493,8 +522,9 @@ export function WallsView({
               const canOffer = firmware.available !== null && wall.version !== firmware.available.version;
               const isQueued = firmware.available !== null && wall.update === firmware.available.version;
               const link = linkLabel(wall);
-              const dotClass =
-                pairByNumber && wall.pairing === 'waiting'
+              const dotClass = unsure
+                ? ''
+                : pairByNumber && wall.pairing === 'waiting'
                   ? 'amber'
                   : pairByNumber && wall.pairing === 'stalled'
                     ? 'red'
@@ -507,7 +537,15 @@ export function WallsView({
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                       <span className={`dot ${dotClass}`} />
                       <strong style={{ fontSize: 15 }}>{wall.name ?? wall.id}</strong>
-                      {pairByNumber ? (
+                      {unsure ? (
+                        <span
+                          className="badge"
+                          title="A change got no answer from the server. Press Refresh."
+                          data-wall-pairing="unknown"
+                        >
+                          Not known
+                        </span>
+                      ) : pairByNumber ? (
                         wall.pairing === 'waiting' ? (
                           <span className="badge amber" data-wall-pairing="waiting">
                             Waiting for the wall

@@ -55,8 +55,11 @@ describe('WallsView', () => {
         firmware,
         pairByNumber: true,
         waiting: { total: 3, numbered: 1 },
+        unsure: false,
         sharedPlace,
+        wallsMark: () => 0,
         onWallsChanged: vi.fn(),
+        onOutcomeUnknown: vi.fn(),
         onRefresh: vi.fn(),
         onOpenSharedPlace: vi.fn(),
         onError: vi.fn(),
@@ -80,8 +83,11 @@ describe('WallsView', () => {
         firmware,
         pairByNumber: false,
         waiting: { total: 0, numbered: 0 },
+        unsure: false,
         sharedPlace,
+        wallsMark: () => 0,
         onWallsChanged: vi.fn(),
+        onOutcomeUnknown: vi.fn(),
         onRefresh: vi.fn(),
         onOpenSharedPlace: vi.fn(),
         onError: vi.fn(),
@@ -104,8 +110,11 @@ describe('WallsView', () => {
         firmware,
         pairByNumber: true,
         waiting: { total: 0, numbered: 0 },
+        unsure: false,
         sharedPlace,
+        wallsMark: () => 0,
         onWallsChanged: vi.fn(),
+        onOutcomeUnknown: vi.fn(),
         onRefresh: vi.fn(),
         onOpenSharedPlace: vi.fn(),
         onError: vi.fn(),
@@ -133,8 +142,11 @@ describe('WallsView', () => {
         firmware,
         pairByNumber: true,
         waiting: { total: 0, numbered: 0 },
+        unsure: false,
         sharedPlace,
+        wallsMark: () => 0,
         onWallsChanged: vi.fn(),
+        onOutcomeUnknown: vi.fn(),
         onRefresh: vi.fn(),
         onOpenSharedPlace: vi.fn(),
         onError: vi.fn(),
@@ -148,4 +160,54 @@ describe('WallsView', () => {
     expect(html).not.toContain('This wall proves who it is with its own key.');
     expect(html.toLowerCase()).not.toContain('paired');
   });
+
+  it.each([true, false])(
+    'shows no state of any wall and no count while the list is not known (pairByNumber %s)',
+    (pairByNumber) => {
+      const html = renderToStaticMarkup(
+        createElement(WallsView, {
+          walls: [
+            makeWall({ id: '111111', name: 'One', pairing: 'waiting', connected: false }),
+            makeWall({ id: '222222', name: 'Two', pairing: 'stalled', connected: false }),
+            makeWall({ id: '333333', name: 'Three', pairing: null, connected: true }),
+            makeWall({ id: '444444', name: 'Four', pairing: null, connected: false, secured: false }),
+          ],
+          firmware,
+          pairByNumber,
+          waiting: { total: 3, numbered: 1 },
+          unsure: true,
+          sharedPlace,
+          wallsMark: () => 0,
+          onWallsChanged: vi.fn(),
+          onOutcomeUnknown: vi.fn(),
+          onRefresh: vi.fn(),
+          onOpenSharedPlace: vi.fn(),
+          onError: vi.fn(),
+        }),
+      );
+
+      expect(html).toContain('data-walls-unsure="true"');
+      expect(html).toContain('this list may be out of date');
+      expect(html.split('data-wall-pairing="unknown"')).toHaveLength(5);
+      expect(html.split('>Not known<')).toHaveLength(5);
+      for (const gone of [
+        '>Paired<',
+        '>Connected<',
+        '>Offline<',
+        '>Waiting for the wall<',
+        '>Did not finish<',
+        '>No key<',
+        'data-wall-link=',
+        'data-wall-pairing="paired"',
+        'dot green',
+        'dot amber',
+        'dot red',
+        'walls waiting to pair.',
+        'waiting for a number',
+      ]) {
+        expect(html).not.toContain(gone);
+      }
+      if (pairByNumber) expect(html).toContain('The number of waiting walls is not known.');
+    },
+  );
 });

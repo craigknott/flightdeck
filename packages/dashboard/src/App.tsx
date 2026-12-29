@@ -121,6 +121,9 @@ export function App() {
   const authCheckRunnerRef = useRef<AuthCheckRunner | null>(null);
   const fullLoadSeqRef = useRef(0);
   const wallsOrderRef = useRef<WallsOrderState>(emptyWallsOrderState());
+  const [wallsUnsure, setWallsUnsure] = useState(false);
+  const unsureMarkRef = useRef(0);
+  const liveAskedRef = useRef(0);
   const firmwareGuardRef = useRef(createStaleGuard());
   const mediaGuardRef = useRef(createStaleGuard());
   const isAuthenticated = auth?.authenticated === true && !signingOut && !signingOutRef.current;
@@ -172,12 +175,13 @@ export function App() {
   );
 
   const applyWallsList = useCallback(
-    (raw: unknown, source: 'http' | 'live') => {
+    (raw: unknown, source: 'http' | 'live', asked?: number) => {
       const next = readWallsUpdate(raw);
       if (!next) {
         if (source === 'http') reportError(invalidWallsMessage);
         return;
       }
+      if (asked === unsureMarkRef.current) setWallsUnsure(false);
       if (!takeWallsList(wallsOrderRef.current, next.wallsOrder)) return;
       wallsOrderRef.current = next.wallsOrder;
       setWalls(next.walls);
@@ -209,6 +213,7 @@ export function App() {
     syncRunnerRef.current?.cancel();
     fullLoadSeqRef.current += 1;
     wallsOrderRef.current = emptyWallsOrderState();
+    setWallsUnsure(false);
     firmwareGuardRef.current = recordGuardedWrite(firmwareGuardRef.current);
     mediaGuardRef.current = recordGuardedWrite(mediaGuardRef.current);
     setEngineState(null);
@@ -261,6 +266,7 @@ export function App() {
       const startedEpochSeq = dashboardRef.current.snapshot.epochSeq;
       const startedStatusSeq = dashboardRef.current.statusSeq;
       const startedAuthSession = authSessionRef.current;
+      const askedWalls = unsureMarkRef.current;
       const myLoadSeq = assignedLoadSeq ?? fullLoadSeqRef.current + 1;
       if (assignedLoadSeq === undefined) {
         fullLoadSeqRef.current = myLoadSeq;
@@ -343,8 +349,8 @@ export function App() {
       if (mediaApplied.accepted) setMedia(mediaRes.media);
       setSnapshotVersion((prev) => prev + 1);
       setBanner(null);
-      applyWallsList(stateRes, 'http');
-      applyWallsList(wallsRes, 'http');
+      applyWallsList(stateRes, 'http', askedWalls);
+      applyWallsList(wallsRes, 'http', askedWalls);
       return { accepted: true, mismatchedPlugins: applied.mismatchedPlugins, cancelled: false };
     },
     [updateDashboard, applyWallsList],
@@ -436,36 +442,50 @@ export function App() {
     setPrefillToken(null);
   }, []);
 
-  const refreshWalls = useCallback(async () => {
-    const startedAuthSession = authSessionRef.current;
-    const firmwareRead = beginGuardedRead(firmwareGuardRef.current);
-    firmwareGuardRef.current = firmwareRead.state;
-    try {
-      const res = await getWalls();
-      if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
-      applyWallsList(res, 'http');
-      const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
-      firmwareGuardRef.current = firmwareApplied.state;
-      if (firmwareApplied.accepted && typeof res === 'object' && res !== null && res.firmware) {
-        setFirmware(res.firmware);
+  const refreshWalls = useCallback(
+    async (quiet = false) => {
+      const startedAuthSession = authSessionRef.current;
+      const askedWalls = unsureMarkRef.current;
+      const firmwareRead = beginGuardedRead(firmwareGuardRef.current);
+      firmwareGuardRef.current = firmwareRead.state;
+      try {
+        const res = await getWalls();
+        if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
+        applyWallsList(res, 'http', askedWalls);
+        const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
+        firmwareGuardRef.current = firmwareApplied.state;
+        if (firmwareApplied.accepted && typeof res === 'object' && res !== null && res.firmware) {
+          setFirmware(res.firmware);
+        }
+      } catch (cause) {
+        if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
+        if (isGuardedReadSuperseded(firmwareGuardRef.current, firmwareRead.token)) {
+          return;
+        }
+        if (quiet) return;
+        if (cause instanceof ApiError) reportError(cause.message, cause.status);
+        else reportError('Could not refresh walls.');
       }
-    } catch (cause) {
-      if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
-      if (isGuardedReadSuperseded(firmwareGuardRef.current, firmwareRead.token)) {
-        return;
-      }
-      if (cause instanceof ApiError) reportError(cause.message, cause.status);
-      else reportError('Could not refresh walls.');
-    }
-  }, [applyWallsList, reportError]);
+    },
+    [applyWallsList, reportError],
+  );
 
   const handleWallsChanged = useCallback(
-    (next: WallsUpdate) => {
+    (next: WallsUpdate, asked?: number) => {
       if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
-      applyWallsList(next, 'http');
+      applyWallsList(next, 'http', asked);
     },
     [sessionToken, applyWallsList],
   );
+
+  const handleOutcomeUnknown = useCallback(() => {
+    if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
+    unsureMarkRef.current += 1;
+    setWallsUnsure(true);
+    void refreshWalls(true);
+  }, [sessionToken, refreshWalls]);
+
+  const readWallsMark = useCallback(() => unsureMarkRef.current, []);
 
   const checkAuth = useCallback(async () => {
     await authCheckRunnerRef.current?.run();
@@ -497,6 +517,7 @@ export function App() {
       return;
     }
 
+    liveAskedRef.current = unsureMarkRef.current;
     const live = new LiveSocket({
       onState: (nextState, extra) => {
         setEngineState(nextState);
@@ -506,7 +527,7 @@ export function App() {
           extra.waiting !== undefined ||
           extra.pairByNumber !== undefined
         ) {
-          applyWallsList(extra, 'live');
+          applyWallsList(extra, 'live', liveAskedRef.current);
         }
         mutateDashboard((prev) =>
           applyServerStateSnapshot(prev, {
@@ -525,6 +546,7 @@ export function App() {
             waiting: extra?.waiting,
           },
           'live',
+          liveAskedRef.current,
         );
       },
       onDisplay: (update) => {
@@ -538,7 +560,12 @@ export function App() {
           const next = [...prev, entry];
           return next.length > 500 ? next.slice(-500) : next;
         }),
-      onConnection: (status) => setConnection(status),
+      onConnection: (status) => {
+        if (status === 'connecting' || status === 'reconnecting') {
+          liveAskedRef.current = unsureMarkRef.current;
+        }
+        setConnection(status);
+      },
       onRevoked: () => {
         socketRef.current = null;
         if (signingOutRef.current) return;
@@ -894,8 +921,11 @@ export function App() {
                 firmware={firmware}
                 pairByNumber={pairByNumber}
                 waiting={waitingWalls}
+                unsure={wallsUnsure}
                 sharedPlace={settings.place}
+                wallsMark={readWallsMark}
                 onWallsChanged={handleWallsChanged}
+                onOutcomeUnknown={handleOutcomeUnknown}
                 onRefresh={() => void refreshWalls()}
                 onOpenSharedPlace={() => {
                   setSettingsSubTab('general');
