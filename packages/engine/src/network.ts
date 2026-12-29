@@ -1,3 +1,4 @@
+import type { Socket as DgramSocket } from 'node:dgram';
 import { lookup as resolve } from 'node:dns';
 import { BlockList, isIP, type LookupFunction } from 'node:net';
 import { Agent, fetch as send } from 'undici';
@@ -82,4 +83,46 @@ export function createRequester(lookup: typeof resolve = resolve): Requester {
     any: new Agent({ connect: { lookup } }),
   };
   return async (url, init, reach) => await send(url, { ...init, dispatcher: agents[reach] });
+}
+
+export function installDatagramGuard(target: Pick<DgramSocket, 'connect' | 'send' | 'addMembership'>): void {
+  const datagramRefusal = (host: string): NodeJS.ErrnoException => {
+    const refusal: NodeJS.ErrnoException = new Error(
+      `${host} leads to an address that a hosted home may not reach over UDP`,
+    );
+    refusal.code = 'EHOMEADDRESS';
+    return refusal;
+  };
+
+  target.connect = function (
+    this: DgramSocket,
+    _port: number,
+    address?: string | (() => void),
+    _callback?: () => void,
+  ) {
+    const host = typeof address === 'string' && address.length > 0 ? address : '127.0.0.1';
+    const refusal = datagramRefusal(host);
+    queueMicrotask(() => {
+      this.emit('error', refusal);
+    });
+  };
+
+  target.send = function (this: DgramSocket, ...args: readonly unknown[]) {
+    const sliced = typeof args[1] === 'number' && typeof args[2] === 'number';
+    const addrArg = sliced ? args[4] : args[2];
+    const host = typeof addrArg === 'string' && addrArg.length > 0 ? addrArg : '127.0.0.1';
+    const refusal = datagramRefusal(host);
+    const cbArg = args.find(
+      (arg): arg is (error: Error | null, bytes: number) => void => typeof arg === 'function',
+    );
+    if (cbArg !== undefined) {
+      queueMicrotask(() => cbArg(refusal, 0));
+    } else {
+      queueMicrotask(() => this.emit('error', refusal));
+    }
+  };
+
+  target.addMembership = function (multicastAddress: string) {
+    throw datagramRefusal(multicastAddress);
+  };
 }

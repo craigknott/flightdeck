@@ -8,7 +8,7 @@ import { definePlugin, z } from '@flightdeck/sdk';
 import sharp from 'sharp';
 import { afterEach, describe, expect, it, onTestFinished } from 'vitest';
 import { PluginHost } from '../src/host.ts';
-import { createRequester, reachOf } from '../src/network.ts';
+import { createRequester, installDatagramGuard, reachOf } from '../src/network.ts';
 import { hostPlugin } from '../src/testing.ts';
 import { settingsOf, temporaryFolder } from './helpers.ts';
 import { write } from './plugin-files.ts';
@@ -306,5 +306,312 @@ export default definePlugin({
     await expect(
       localHost.call('act', 'udpprobe/ping', { host: '127.0.0.1', port: udpPort }, 'dashboard'),
     ).resolves.toEqual({ sent: true, code: null });
+  });
+
+  it('refuses every UDP send form, connect target, and membership in a publicOnly worker thread while leaving non-hosted workers untouched', async () => {
+    const udpListener = createSocket('udp4');
+    const received: string[] = [];
+    udpListener.on('message', (msg) => received.push(msg.toString('utf8')));
+    await new Promise<void>((resolveBind) => udpListener.bind(0, '127.0.0.1', () => resolveBind()));
+    onTestFinished(() => void udpListener.close());
+    const udpPort = udpListener.address().port;
+
+    const pluginCode = `import { createSocket } from 'node:dgram';
+import { definePlugin, z } from '@flightdeck/sdk';
+
+export default definePlugin({
+  sdk: 1,
+  id: 'udpprobe',
+  name: 'UDP Probe',
+  summary: 'Tests UDP socket guard in worker thread.',
+  icon: 'wifi',
+  category: 'tools',
+  network: ['home', '*'],
+  credits: [{ name: 'Example', url: 'https://example.com' }],
+  config: z.object({}),
+  setup: (wall) => {
+    wall.screen('main', {
+      name: 'Main',
+      samples: [{ name: 'Default', data: 1 }],
+      items: () => [{ id: '1', data: 1 }],
+      render: (canvas) => { canvas.text('udp', 2, 10); },
+    });
+    wall.action('probe-send', {
+      name: 'Probe send',
+      input: z.object({
+        mode: z.enum([
+          'unconnected-cb',
+          'unconnected-nocb',
+          'unconnected-slice-cb',
+          'unconnected-slice-nocb',
+          'connected-cb',
+          'connected-nocb',
+          'connected-slice-cb',
+          'connected-slice-nocb',
+        ]),
+        host: z.string().optional(),
+        port: z.number(),
+      }),
+      run: ({ mode, host, port }) =>
+        new Promise((resolve) => {
+          const sock = createSocket('udp4');
+          const buf = Buffer.from('blocked-packet');
+          let settled = false;
+          const finish = (sent: boolean, via: string, code: string | null) => {
+            if (settled) return;
+            settled = true;
+            try { sock.close(); } catch {}
+            resolve({ sent, via, code });
+          };
+          sock.on('error', (err) => {
+            if (mode.startsWith('connected-') && !readyForConnectedSend) return;
+            finish(false, 'error', (err as NodeJS.ErrnoException).code ?? err.message);
+          });
+          let readyForConnectedSend = false;
+          if (mode === 'unconnected-cb') {
+            sock.send(buf, port, host, (err) =>
+              finish(!err, 'callback', err ? ((err as NodeJS.ErrnoException).code ?? err.message) : null),
+            );
+          } else if (mode === 'unconnected-nocb') {
+            sock.send(buf, port, host);
+          } else if (mode === 'unconnected-slice-cb') {
+            sock.send(buf, 0, buf.length, port, host, (err) =>
+              finish(!err, 'callback', err ? ((err as NodeJS.ErrnoException).code ?? err.message) : null),
+            );
+          } else if (mode === 'unconnected-slice-nocb') {
+            sock.send(buf, 0, buf.length, port, host);
+          } else if (mode === 'connected-cb') {
+            readyForConnectedSend = true;
+            sock.send(buf, (err) =>
+              finish(!err, 'callback', err ? ((err as NodeJS.ErrnoException).code ?? err.message) : null),
+            );
+          } else if (mode === 'connected-nocb') {
+            readyForConnectedSend = true;
+            sock.send(buf);
+          } else if (mode === 'connected-slice-cb') {
+            readyForConnectedSend = true;
+            sock.send(buf, 0, buf.length, (err) =>
+              finish(!err, 'callback', err ? ((err as NodeJS.ErrnoException).code ?? err.message) : null),
+            );
+          } else if (mode === 'connected-slice-nocb') {
+            readyForConnectedSend = true;
+            sock.send(buf, 0, buf.length);
+          }
+        }),
+    });
+    wall.action('probe-connect', {
+      name: 'Probe connect',
+      input: z.object({ host: z.string().optional(), port: z.number(), withCallback: z.boolean() }),
+      run: ({ host, port, withCallback }) =>
+        new Promise((resolve) => {
+          const sock = createSocket('udp4');
+          let settled = false;
+          const finish = (connected: boolean, code: string | null) => {
+            if (settled) return;
+            settled = true;
+            try { sock.close(); } catch {}
+            resolve({ connected, code });
+          };
+          sock.on('error', (err) => {
+            finish(false, (err as NodeJS.ErrnoException).code ?? err.message);
+          });
+          if (host !== undefined && withCallback) {
+            sock.connect(port, host, () => finish(true, null));
+          } else if (host !== undefined) {
+            sock.on('connect', () => finish(true, null));
+            sock.connect(port, host);
+          } else if (withCallback) {
+            sock.connect(port, () => finish(true, null));
+          } else {
+            sock.on('connect', () => finish(true, null));
+            sock.connect(port);
+          }
+        }),
+    });
+    wall.action('probe-membership', {
+      name: 'Probe membership',
+      input: z.object({ group: z.string() }),
+      run: ({ group }) => {
+        const sock = createSocket('udp4');
+        try {
+          sock.addMembership(group);
+          return { joined: true, code: null };
+        } catch (err) {
+          return { joined: false, code: (err as NodeJS.ErrnoException).code ?? (err as Error).message };
+        } finally {
+          sock.close();
+        }
+      },
+    });
+  },
+});
+`;
+
+    const folder = temporaryFolder();
+    write(folder, 'udpprobe', pluginCode);
+    const config = {
+      settings: settingsOf({
+        plugins: { udpprobe: { on: true } },
+        playlist: [{ id: '1', screen: 'udpprobe/main', seconds: 5 }],
+        display: { theme: 'none' },
+      }),
+      secrets: {},
+    };
+
+    const hostedData = temporaryFolder();
+    const hostedHost = new PluginHost({
+      folders: [{ path: folder, builtIn: true }],
+      store: join(hostedData, 'store.db'),
+      media: hostedData,
+      publicOnly: true,
+    });
+    hostsToStop.push(hostedHost);
+    await hostedHost.start(config);
+
+    for (const target of ['127.0.0.1', '8.8.8.8', '239.255.255.250', 'example.com']) {
+      const targetPort = target === '127.0.0.1' ? udpPort : 1900;
+      await expect(
+        hostedHost.call(
+          'act',
+          'udpprobe/probe-send',
+          { mode: 'unconnected-cb', host: target, port: targetPort },
+          'dashboard',
+        ),
+      ).resolves.toEqual({ sent: false, via: 'callback', code: 'EHOMEADDRESS' });
+      await expect(
+        hostedHost.call(
+          'act',
+          'udpprobe/probe-send',
+          { mode: 'unconnected-nocb', host: target, port: targetPort },
+          'dashboard',
+        ),
+      ).resolves.toEqual({ sent: false, via: 'error', code: 'EHOMEADDRESS' });
+      await expect(
+        hostedHost.call(
+          'act',
+          'udpprobe/probe-send',
+          { mode: 'unconnected-slice-cb', host: target, port: targetPort },
+          'dashboard',
+        ),
+      ).resolves.toEqual({ sent: false, via: 'callback', code: 'EHOMEADDRESS' });
+      await expect(
+        hostedHost.call(
+          'act',
+          'udpprobe/probe-send',
+          { mode: 'unconnected-slice-nocb', host: target, port: targetPort },
+          'dashboard',
+        ),
+      ).resolves.toEqual({ sent: false, via: 'error', code: 'EHOMEADDRESS' });
+    }
+
+    await expect(
+      hostedHost.call('act', 'udpprobe/probe-send', { mode: 'connected-cb', port: udpPort }, 'dashboard'),
+    ).resolves.toEqual({ sent: false, via: 'callback', code: 'EHOMEADDRESS' });
+    await expect(
+      hostedHost.call('act', 'udpprobe/probe-send', { mode: 'connected-nocb', port: udpPort }, 'dashboard'),
+    ).resolves.toEqual({ sent: false, via: 'error', code: 'EHOMEADDRESS' });
+    await expect(
+      hostedHost.call(
+        'act',
+        'udpprobe/probe-send',
+        { mode: 'connected-slice-cb', port: udpPort },
+        'dashboard',
+      ),
+    ).resolves.toEqual({ sent: false, via: 'callback', code: 'EHOMEADDRESS' });
+    await expect(
+      hostedHost.call(
+        'act',
+        'udpprobe/probe-send',
+        { mode: 'connected-slice-nocb', port: udpPort },
+        'dashboard',
+      ),
+    ).resolves.toEqual({ sent: false, via: 'error', code: 'EHOMEADDRESS' });
+
+    for (const host of ['8.8.8.8', '127.0.0.1', 'example.com', undefined]) {
+      const targetPort = host === '127.0.0.1' || host === undefined ? udpPort : 53;
+      for (const withCallback of [true, false]) {
+        await expect(
+          hostedHost.call(
+            'act',
+            'udpprobe/probe-connect',
+            { ...(host !== undefined ? { host } : {}), port: targetPort, withCallback },
+            'dashboard',
+          ),
+        ).resolves.toEqual({ connected: false, code: 'EHOMEADDRESS' });
+      }
+    }
+
+    await expect(
+      hostedHost.call('act', 'udpprobe/probe-membership', { group: '239.255.255.250' }, 'dashboard'),
+    ).resolves.toEqual({ joined: false, code: 'EHOMEADDRESS' });
+
+    const preConnected = createSocket('udp4');
+    onTestFinished(() => {
+      try {
+        preConnected.close();
+      } catch {
+        void 0;
+      }
+    });
+    await new Promise<void>((resolveConnect) =>
+      preConnected.connect(udpPort, '127.0.0.1', () => resolveConnect()),
+    );
+    installDatagramGuard(preConnected);
+    const payload = Buffer.from('connected-blocked');
+
+    const connectedCbErr = await new Promise<NodeJS.ErrnoException | null>((resolveCb) => {
+      preConnected.send(payload, (err) => resolveCb(err));
+    });
+    expect(connectedCbErr?.code).toBe('EHOMEADDRESS');
+
+    const connectedSliceCbErr = await new Promise<NodeJS.ErrnoException | null>((resolveCb) => {
+      preConnected.send(payload, 0, payload.length, (err) => resolveCb(err));
+    });
+    expect(connectedSliceCbErr?.code).toBe('EHOMEADDRESS');
+
+    const connectedEventErr = once(preConnected, 'error') as Promise<[NodeJS.ErrnoException]>;
+    preConnected.send(payload);
+    expect((await connectedEventErr)[0].code).toBe('EHOMEADDRESS');
+
+    const connectedSliceEventErr = once(preConnected, 'error') as Promise<[NodeJS.ErrnoException]>;
+    preConnected.send(payload, 0, payload.length);
+    expect((await connectedSliceEventErr)[0].code).toBe('EHOMEADDRESS');
+    preConnected.close();
+
+    const fence = createSocket('udp4');
+    onTestFinished(() => {
+      try {
+        fence.close();
+      } catch {
+        void 0;
+      }
+    });
+    const fenceArrived = once(udpListener, 'message');
+    fence.send(Buffer.from('fence'), udpPort, '127.0.0.1');
+    await fenceArrived;
+    fence.close();
+    expect(received).toEqual(['fence']);
+
+    const localData = temporaryFolder();
+    const localHost = new PluginHost({
+      folders: [{ path: folder, builtIn: true }],
+      store: join(localData, 'store.db'),
+      media: localData,
+      publicOnly: false,
+    });
+    hostsToStop.push(localHost);
+    await localHost.start(config);
+
+    const localArrived = once(udpListener, 'message');
+    await expect(
+      localHost.call(
+        'act',
+        'udpprobe/probe-send',
+        { mode: 'unconnected-cb', host: '127.0.0.1', port: udpPort },
+        'dashboard',
+      ),
+    ).resolves.toEqual({ sent: true, via: 'callback', code: null });
+    await localArrived;
+    expect(received).toEqual(['fence', 'blocked-packet']);
   });
 });
