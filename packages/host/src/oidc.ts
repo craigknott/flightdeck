@@ -123,6 +123,9 @@ function readProtectedHeader(idToken: string): { readonly alg: string; readonly 
   if (header.alg !== 'RS256' && header.alg !== 'ES256') {
     return undefined;
   }
+  if (header.crit !== undefined) {
+    return undefined;
+  }
   const kid = typeof header.kid === 'string' && header.kid.length > 0 ? header.kid : undefined;
   return { alg: header.alg, kid };
 }
@@ -436,6 +439,14 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
       throw new OidcError('ID token issue time invalid');
     }
     if (
+      payload.nbf !== undefined &&
+      (typeof payload.nbf !== 'number' ||
+        !Number.isFinite(payload.nbf) ||
+        payload.nbf > nowSeconds + clockSkewSeconds)
+    ) {
+      throw new OidcError('ID token not yet valid');
+    }
+    if (
       typeof payload.nonce !== 'string' ||
       payload.nonce.length === 0 ||
       !safeEqualText(payload.nonce, expectedNonce)
@@ -449,7 +460,7 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
     ) {
       throw new OidcError('ID token subject invalid');
     }
-    if (typeof payload.email !== 'string' || payload.email.length === 0) {
+    if (typeof payload.email !== 'string' || payload.email.trim().length === 0) {
       throw new OidcError('ID token email invalid');
     }
     if (payload.email_verified !== true) {

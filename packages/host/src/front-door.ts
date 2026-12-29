@@ -45,7 +45,7 @@ const doorCookieName = '__Host-fd-door';
 const doorCookieMaxAgeSeconds = 600;
 const pendingLifetimeMs = 600_000;
 const maxPendingEntries = 10_000;
-const maxCookieValueLength = 256;
+const maxCookieHeaderLength = 8192;
 const maxCodeLength = 4096;
 const bindPattern = /^[A-Za-z0-9_-]{43}$/;
 const domainPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
@@ -71,8 +71,9 @@ function buildSetDoorCookie(value: string): string {
 
 const clearDoorCookieHeader = `${doorCookieName}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`;
 
-function readDoorCookies(cookieHeader: string | null): readonly string[] {
+function readDoorCookies(cookieHeader: string | null): readonly string[] | 'oversize' {
   if (!cookieHeader) return [];
+  if (cookieHeader.length > maxCookieHeaderLength) return 'oversize';
   const matches: string[] = [];
   for (const part of cookieHeader.split(';')) {
     const equals = part.indexOf('=');
@@ -233,9 +234,12 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
       return htmlResponse(400, startAgainPage());
     }
 
-    for (const previousCookie of readDoorCookies(request.headers.get('cookie'))) {
-      if (previousCookie.length > 0 && previousCookie.length <= maxCookieValueLength) {
-        pending.delete(sha256Hex(previousCookie));
+    const previousCookies = readDoorCookies(request.headers.get('cookie'));
+    if (previousCookies !== 'oversize') {
+      for (const previousCookie of previousCookies) {
+        if (bindPattern.test(previousCookie)) {
+          pending.delete(sha256Hex(previousCookie));
+        }
       }
     }
 
@@ -262,16 +266,19 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
 
   const handleCallback = async (request: Request, url: URL): Promise<Response> => {
     const cookies = readDoorCookies(request.headers.get('cookie'));
+    if (cookies === 'oversize') {
+      return failCallback();
+    }
     if (cookies.length !== 1) {
       for (const value of cookies) {
-        if (value.length > 0 && value.length <= maxCookieValueLength) {
+        if (bindPattern.test(value)) {
           pending.delete(sha256Hex(value));
         }
       }
       return failCallback();
     }
     const cookieValue = cookies[0];
-    if (cookieValue === undefined || cookieValue.length === 0 || cookieValue.length > maxCookieValueLength) {
+    if (cookieValue === undefined || !bindPattern.test(cookieValue)) {
       return failCallback();
     }
 
@@ -358,11 +365,14 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
     }
 
     const headerHost = request.headers.get('host');
-    const candidateHost = headerHost ?? url.host;
-    if (candidateHost.toLowerCase() !== expectedHost) {
+    if (url.host.toLowerCase() !== expectedHost) {
       return htmlResponse(404, notFoundPage());
     }
-    if (headerHost === null && url.protocol !== originUrl.protocol) {
+    if (headerHost !== null) {
+      if (headerHost.toLowerCase() !== expectedHost) {
+        return htmlResponse(404, notFoundPage());
+      }
+    } else if (url.protocol !== originUrl.protocol) {
       return htmlResponse(404, notFoundPage());
     }
 
@@ -435,11 +445,19 @@ function buildIncomingRequest(req: IncomingMessage): Request {
   const authorityHost = parsedHost.host.includes(':') ? `[${parsedHost.host}]` : parsedHost.host;
   const authority = parsedHost.port === null ? authorityHost : `${authorityHost}:${parsedHost.port}`;
   const rawUrl = req.url ?? '';
-  if (!rawUrl.startsWith('/') || rawUrl.startsWith('//')) {
+  if (rawUrl.includes('#')) {
+    return new Request(`https://${authority}/_invalid`, { method, headers });
+  }
+  const queryStart = rawUrl.indexOf('?');
+  const rawPath = queryStart >= 0 ? rawUrl.slice(0, queryStart) : rawUrl;
+  if (rawPath !== '/' && rawPath !== '/sign-in' && rawPath !== '/callback') {
     return new Request(`https://${authority}/_invalid`, { method, headers });
   }
   try {
     const fullUrl = new URL(rawUrl, `https://${authority}`);
+    if (fullUrl.host.toLowerCase() !== authority.toLowerCase() || fullUrl.pathname !== rawPath) {
+      return new Request(`https://${authority}/_invalid`, { method, headers });
+    }
     return new Request(fullUrl, { method, headers });
   } catch {
     return new Request(`https://${authority}/_invalid`, { method, headers });

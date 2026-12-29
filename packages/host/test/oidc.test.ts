@@ -1,3 +1,4 @@
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { describe, expect, it, vi } from 'vitest';
 import { createOidcClient, isAllowedOidcUrl, OidcError, pkceChallenge } from '../src/oidc.ts';
 import { startStandInIdp } from './support/idp.ts';
@@ -405,5 +406,129 @@ describe('oidc client', () => {
     expect(pkceChallenge('dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk')).toBe(
       'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
     );
+  });
+
+  it('refuses tokens missing exp, iat, sub, aud, or iss, tokens with future nbf, HTTP redirects, and kids naming keys of incompatible types or uses', async () => {
+    const clock = 1_700_000_000_000;
+    const nowSeconds = Math.floor(clock / 1000);
+    const idp = await startStandInIdp({ now: () => clock, initialAlg: 'ES256' });
+
+    try {
+      const makeClient = () =>
+        createOidcClient({
+          issuer: idp.issuer,
+          clientId: idp.clientId,
+          clientSecret: idp.clientSecret,
+          now: () => clock,
+          allowLoopbackHttp: true,
+        });
+
+      const baseClaims = () => ({
+        iss: idp.issuer,
+        aud: idp.clientId,
+        sub: 'person-1',
+        email: 'someone@example.com',
+        email_verified: true,
+        nonce: 'nonce-req',
+        iat: nowSeconds,
+        exp: nowSeconds + 300,
+      });
+
+      const client = makeClient();
+      for (const requiredClaim of ['exp', 'iat', 'sub', 'aud', 'iss'] as const) {
+        const claims: Record<string, unknown> = { ...baseClaims() };
+        delete claims[requiredClaim];
+        const missingToken = await idp.mintCustomToken(claims);
+        await expect(client.verifyIdToken(missingToken, 'nonce-req')).rejects.toThrow(OidcError);
+      }
+
+      const futureNbfToken = await idp.mintCustomToken({
+        ...baseClaims(),
+        nbf: nowSeconds + 61,
+      });
+      await expect(client.verifyIdToken(futureNbfToken, 'nonce-req')).rejects.toThrow(OidcError);
+
+      const withinSlackNbfToken = await idp.mintCustomToken({
+        ...baseClaims(),
+        nbf: nowSeconds + 30,
+      });
+      await expect(client.verifyIdToken(withinSlackNbfToken, 'nonce-req')).resolves.toMatchObject({
+        subject: 'person-1',
+      });
+
+      const rsaPair = await generateKeyPair('RS256');
+      const rsaJwk = await exportJWK(rsaPair.publicKey);
+      rsaJwk.kid = 'rsa-kid';
+      rsaJwk.use = 'sig';
+      rsaJwk.alg = 'RS256';
+
+      const p384Pair = await generateKeyPair('ES384');
+      const p384Jwk = await exportJWK(p384Pair.publicKey);
+      p384Jwk.kid = 'p384-kid';
+      p384Jwk.use = 'sig';
+
+      const edPair = await generateKeyPair('EdDSA');
+      const edJwk = await exportJWK(edPair.publicKey);
+      edJwk.kid = 'okp-kid';
+      edJwk.use = 'sig';
+
+      const encPair = await generateKeyPair('ES256');
+      const encJwk = await exportJWK(encPair.publicKey);
+      encJwk.kid = 'enc-kid';
+      encJwk.use = 'enc';
+
+      const octJwk = { kty: 'oct', kid: 'oct-kid', k: 'c2VjcmV0LWtleS1tYXRlcmlhbC0xMjM0NTY3ODkw' };
+
+      idp.setMisbehavior({
+        jwksExtraKeys: [rsaJwk, p384Jwk, edJwk, encJwk, octJwk],
+      });
+
+      const typeClient = makeClient();
+      const esTokenNamingRsaKid = await idp.mintCustomToken(baseClaims(), { kid: 'rsa-kid' });
+      await expect(typeClient.verifyIdToken(esTokenNamingRsaKid, 'nonce-req')).rejects.toThrow(OidcError);
+
+      const rsTokenNamingEcKid = await new SignJWT(baseClaims())
+        .setProtectedHeader({ alg: 'RS256', kid: 'key-1', typ: 'JWT' })
+        .sign(rsaPair.privateKey);
+      await expect(typeClient.verifyIdToken(rsTokenNamingEcKid, 'nonce-req')).rejects.toThrow(OidcError);
+
+      const esTokenNamingP384Kid = await idp.mintCustomToken(baseClaims(), { kid: 'p384-kid' });
+      await expect(typeClient.verifyIdToken(esTokenNamingP384Kid, 'nonce-req')).rejects.toThrow(OidcError);
+
+      const esTokenNamingOkpKid = await idp.mintCustomToken(baseClaims(), { kid: 'okp-kid' });
+      await expect(typeClient.verifyIdToken(esTokenNamingOkpKid, 'nonce-req')).rejects.toThrow(OidcError);
+
+      const edTokenNamingOkpKid = await new SignJWT(baseClaims())
+        .setProtectedHeader({ alg: 'EdDSA', kid: 'okp-kid', typ: 'JWT' })
+        .sign(edPair.privateKey);
+      await expect(typeClient.verifyIdToken(edTokenNamingOkpKid, 'nonce-req')).rejects.toThrow(OidcError);
+
+      const esTokenNamingOctKid = await idp.mintCustomToken(baseClaims(), { kid: 'oct-kid' });
+      await expect(typeClient.verifyIdToken(esTokenNamingOctKid, 'nonce-req')).rejects.toThrow(OidcError);
+
+      const esTokenSignedWithEncKey = await new SignJWT(baseClaims())
+        .setProtectedHeader({ alg: 'ES256', kid: 'enc-kid', typ: 'JWT' })
+        .sign(encPair.privateKey);
+      await expect(typeClient.verifyIdToken(esTokenSignedWithEncKey, 'nonce-req')).rejects.toThrow(OidcError);
+
+      idp.setMisbehavior({ discoveryRedirectTo: `${idp.issuer}/other` });
+      await expect(makeClient().discover()).rejects.toThrow(OidcError);
+
+      idp.setMisbehavior({ jwksRedirectTo: `${idp.issuer}/other` });
+      const validToken = await idp.mintCustomToken(baseClaims());
+      await expect(makeClient().verifyIdToken(validToken, 'nonce-req')).rejects.toThrow(OidcError);
+
+      idp.setMisbehavior({ tokenRedirectTo: `${idp.issuer}/other` });
+      await expect(
+        makeClient().exchangeCode({
+          code: 'code-1',
+          redirectUri: 'https://app.example.com/callback',
+          codeVerifier: 'v'.repeat(43),
+          expectedNonce: 'nonce-req',
+        }),
+      ).rejects.toThrow(OidcError);
+    } finally {
+      await idp.close();
+    }
   });
 });

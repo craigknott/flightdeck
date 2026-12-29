@@ -30,13 +30,17 @@ export interface IdpMisbehavior {
   readonly discoveryJwksUri?: string;
   readonly discoveryTargetBytes?: number;
   readonly discoveryChunked?: boolean;
+  readonly discoveryRedirectTo?: string;
   readonly jwksStatus?: number;
   readonly jwksTargetBytes?: number;
   readonly jwksChunked?: boolean;
+  readonly jwksRedirectTo?: string;
+  readonly jwksExtraKeys?: readonly Record<string, unknown>[];
   readonly tokenStatus?: number;
   readonly tokenHang?: boolean;
   readonly tokenTargetBytes?: number;
   readonly tokenChunked?: boolean;
+  readonly tokenRedirectTo?: string;
   readonly tokenSignWithUnpublishedKey?: boolean;
   readonly tokenAlgNone?: boolean;
   readonly tokenHs256WithPublicKey?: 'spki' | 'jwk';
@@ -330,6 +334,11 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
 
       if (req.method === 'GET' && url.pathname === '/.well-known/openid-configuration') {
         counts.discovery += 1;
+        if (misbehavior.discoveryRedirectTo !== undefined) {
+          res.writeHead(302, { location: misbehavior.discoveryRedirectTo });
+          res.end();
+          return;
+        }
         if (misbehavior.discoveryStatus !== undefined && misbehavior.discoveryStatus !== 200) {
           sendJson(res, misbehavior.discoveryStatus, { error: 'discovery_failed' });
           return;
@@ -356,6 +365,11 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
 
       if (req.method === 'GET' && url.pathname === '/jwks') {
         counts.jwks += 1;
+        if (misbehavior.jwksRedirectTo !== undefined) {
+          res.writeHead(302, { location: misbehavior.jwksRedirectTo });
+          res.end();
+          return;
+        }
         if (misbehavior.jwksStatus !== undefined && misbehavior.jwksStatus !== 200) {
           sendJson(res, misbehavior.jwksStatus, { error: 'jwks_failed' });
           return;
@@ -364,7 +378,7 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
           res,
           200,
           {
-            keys: publishedKeys.map((entry) => entry.publicJwk),
+            keys: [...publishedKeys.map((entry) => entry.publicJwk), ...(misbehavior.jwksExtraKeys ?? [])],
           },
           {
             targetBytes: misbehavior.jwksTargetBytes,
@@ -456,6 +470,11 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
         }
 
         if (misbehavior.tokenHang) {
+          return;
+        }
+        if (misbehavior.tokenRedirectTo !== undefined) {
+          res.writeHead(302, { location: misbehavior.tokenRedirectTo });
+          res.end();
           return;
         }
         if (misbehavior.tokenStatus !== undefined && misbehavior.tokenStatus !== 200) {
