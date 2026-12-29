@@ -539,7 +539,9 @@ export function App() {
             ? readFirmwareStatus((res as { readonly firmware?: unknown }).firmware)
             : undefined;
         if (!nextFirmware) {
-          if (!quiet) reportError(unreadableAnswerMessage);
+          if (!quiet && !isGuardedReadOutdated(firmwareGuardRef.current, firmwareRead.token)) {
+            reportError(unreadableAnswerMessage);
+          }
           return;
         }
         const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);

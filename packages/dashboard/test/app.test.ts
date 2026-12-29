@@ -4789,6 +4789,45 @@ describe('App session isolation and full-load failure guards', () => {
     resolveHeldStateLogs({ logs: [] });
     await flushAll();
     expect(alerts()).toHaveLength(0);
+
+    const newerGoodFirmware: FirmwareStatus = {
+      available: { version: '0.6.2', sha256: 'def456abc123', size: 205_000 },
+      error: null,
+    };
+    const firstManualOrder = nextOrder500();
+    const secondManualOrder = nextOrder500();
+    let resolveFirstManualRefresh!: (res: WallsResponse) => void;
+    state.getWalls.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFirstManualRefresh = resolve;
+        }),
+    );
+    findButtonByText(page, 'Refresh').click();
+    await flushAll();
+
+    state.getWalls.mockImplementationOnce(async () => ({
+      walls: [baseWall],
+      firmware: newerGoodFirmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: secondManualOrder,
+    }));
+    findButtonByText(page, 'Refresh').click();
+    await flushAll();
+    expect(page.textContent).toContain('Staged firmware 0.6.2');
+    expect(alerts()).toHaveLength(0);
+
+    resolveFirstManualRefresh({
+      walls: [baseWall],
+      firmware: {} as FirmwareStatus,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: firstManualOrder,
+    });
+    await flushAll();
+    expect(alerts()).toHaveLength(0);
+    expect(page.textContent).toContain('Staged firmware 0.6.2');
   });
 
   it('drops a late pairing confirmation and stale per-wall view state after the wall is removed or the outcome becomes unknown', async () => {
