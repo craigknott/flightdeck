@@ -20,6 +20,57 @@ describe('oidc client', () => {
       expect(isAllowedOidcUrl('http://127.0.0.1:8080/authorize', true, { allowQuery: true })).toBe(true);
       expect(isAllowedOidcUrl('http://idp.example.com/authorize', true, { allowQuery: true })).toBe(false);
 
+      for (const acceptedIssuer of [
+        'https://accounts.example.test',
+        'https://accounts.example.test/realms/main',
+      ]) {
+        expect(isAllowedOidcUrl(acceptedIssuer, false, { allowQuery: false })).toBe(true);
+      }
+      for (const acceptedLoopbackIssuer of ['http://127.0.0.1:8080', 'http://127.0.0.1:8080/realms/main']) {
+        expect(isAllowedOidcUrl(acceptedLoopbackIssuer, true, { allowQuery: false })).toBe(true);
+      }
+
+      for (const refusedIssuer of [
+        'https:example.test',
+        'https://',
+        'https:///realms/main',
+        'https://example.test?',
+        'https://example.test?x=1',
+        'https://example.test#',
+        'https://example.test#frag',
+        'https://user:pass@example.test',
+        'https://user@example.test',
+        'https://@example.test',
+        'https://:@example.test',
+        'https://EXAMPLE.TEST',
+        'HTTPS://example.test',
+        'https://example.test:443',
+        'https://example.test:',
+        'https://example.test\\idp',
+        'https://ex%61mple.test',
+        ' https://example.test',
+        'https://example.test ',
+      ]) {
+        expect(isAllowedOidcUrl(refusedIssuer, false, { allowQuery: false })).toBe(false);
+        expect(() =>
+          createOidcClient({
+            issuer: refusedIssuer,
+            clientId: 'client-1',
+            clientSecret: 'secret-1',
+          }),
+        ).toThrow(OidcError);
+      }
+
+      for (const refusedLoopback of [
+        'http:127.0.0.1:8080',
+        'http://127.0.0.1:8080?',
+        'http://127.0.0.1:8080#',
+        'http://@127.0.0.1:8080',
+        'http://127.0.0.1:80',
+      ]) {
+        expect(isAllowedOidcUrl(refusedLoopback, true, { allowQuery: false })).toBe(false);
+      }
+
       idp.setMisbehavior({
         discoveryTokenEndpoint: 'http://idp.example.com/token',
       });

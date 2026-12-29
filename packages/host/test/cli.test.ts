@@ -875,4 +875,98 @@ describe('the host command line', () => {
     expect(process.listenerCount('SIGINT')).toBe(baseSigintCount);
     failCloseSpy.mockRestore();
   });
+
+  it('refuses malformed --oidc-issuer values and accepts https issuers with and without a path', async () => {
+    const root = temporaryFolder();
+    const secretValue = 'issuer-check-secret-marker-4c2a';
+    const range = await reserveFreePortRange(3);
+
+    const argsForIssuer = (issuer: string, dataDir: string) => [
+      'start',
+      '--data',
+      dataDir,
+      '--domain',
+      'example.test',
+      '--listen',
+      String(range.first),
+      '--port-first',
+      String(range.first + 1),
+      '--port-count',
+      '2',
+      '--oidc-issuer',
+      issuer,
+      '--oidc-client-id',
+      'client-1',
+    ];
+
+    const refusedIssuers = [
+      'https:example.test',
+      'https://',
+      'https:///idp',
+      'https://example.test?',
+      'https://example.test?a=1',
+      'https://example.test#',
+      'https://example.test#frag',
+      'https://user:pass@example.test',
+      'https://@example.test',
+      'https://EXAMPLE.TEST',
+      'HTTPS://example.test',
+      'https://example.test:443',
+      'https://example.test:',
+      'https://example.test\\idp',
+      'http://127.0.0.1:8080',
+    ];
+
+    for (const badIssuer of refusedIssuers) {
+      let out = '';
+      let err = '';
+      const code = await runMain(
+        argsForIssuer(badIssuer, join(root, 'refused-data')),
+        {
+          out: (text) => {
+            out += text;
+            if (out.includes('Flightdeck host is running.\n')) {
+              process.listeners('SIGTERM').at(-1)?.('SIGTERM');
+            }
+          },
+          env: { FLIGHTDECK_HOST_OIDC_CLIENT_SECRET: secretValue },
+          now: () => Date.now(),
+        },
+        (text) => {
+          err += text;
+        },
+      );
+      expect(code, badIssuer).toBe(1);
+      expect(out, badIssuer).toBe('');
+      expect(err, badIssuer).toBe(
+        'Invalid --oidc-issuer: expected an https:// URL without query or credentials.\n',
+      );
+      expect(err).not.toContain(secretValue);
+    }
+
+    for (const [index, goodIssuer] of [
+      'https://accounts.example.test',
+      'https://accounts.example.test/realms/main',
+    ].entries()) {
+      let out = '';
+      let err = '';
+      const running = runMain(
+        argsForIssuer(goodIssuer, join(root, `accepted-${index}`)),
+        {
+          out: (text) => {
+            out += text;
+          },
+          env: { FLIGHTDECK_HOST_OIDC_CLIENT_SECRET: secretValue },
+          now: () => Date.now(),
+        },
+        (text) => {
+          err += text;
+        },
+      );
+      await vi.waitFor(() => expect(out).toBe('Flightdeck host is running.\n'));
+      process.listeners('SIGTERM').at(-1)?.('SIGTERM');
+      expect(await running).toBe(0);
+      expect(err).toBe('');
+    }
+  });
 });

@@ -89,18 +89,66 @@ export function pkceChallenge(verifier: string): string {
   return createHash('sha256').update(verifier, 'ascii').digest('base64url');
 }
 
+function hasDisallowedUrlChars(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
 export function isAllowedOidcUrl(
   raw: string,
   allowLoopbackHttp: boolean,
   options: { readonly allowQuery: boolean },
 ): boolean {
+  if (raw.length === 0 || hasDisallowedUrlChars(raw)) {
+    return false;
+  }
+  if (raw.includes('#')) {
+    return false;
+  }
+  if (!options.allowQuery && raw.includes('?')) {
+    return false;
+  }
+  let schemePrefix: 'https://' | 'http://';
+  if (raw.startsWith('https://')) {
+    schemePrefix = 'https://';
+  } else if (allowLoopbackHttp && raw.startsWith('http://')) {
+    schemePrefix = 'http://';
+  } else {
+    return false;
+  }
+
+  const afterScheme = raw.slice(schemePrefix.length);
+  let authorityEnd = afterScheme.length;
+  const slashIndex = afterScheme.indexOf('/');
+  if (slashIndex >= 0 && slashIndex < authorityEnd) {
+    authorityEnd = slashIndex;
+  }
+  const queryIndex = afterScheme.indexOf('?');
+  if (queryIndex >= 0 && queryIndex < authorityEnd) {
+    authorityEnd = queryIndex;
+  }
+  const rawAuthority = afterScheme.slice(0, authorityEnd);
+  if (rawAuthority.length === 0 || rawAuthority.includes('@')) {
+    return false;
+  }
+  const rawOrigin = `${schemePrefix}${rawAuthority}`;
+
   let parsed: URL;
   try {
     parsed = new URL(raw);
   } catch {
     return false;
   }
-  if (parsed.username !== '' || parsed.password !== '' || parsed.hash !== '') {
+  if (
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.hash !== '' ||
+    parsed.hostname.length === 0 ||
+    parsed.origin !== rawOrigin
+  ) {
     return false;
   }
   if (!options.allowQuery && parsed.search !== '') {
