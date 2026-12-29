@@ -39,6 +39,7 @@ On first start, Flightdeck prints a **one-time setup code** in the terminal. Ope
 | `--dashboard <dir>` | `FLIGHTDECK_DASHBOARD` | `packages/dashboard/dist` |
 | `--plugins <dir>` | `FLIGHTDECK_PLUGINS` | `plugins/` |
 | `--stream-only` | `FLIGHTDECK_STREAM_ONLY=1` | off: walls that can draw simple pages do so |
+| `--pair-by-number` | `FLIGHTDECK_PAIR_BY_NUMBER=1` | off: behind a TLS front end, pair only by a typed number (needs `--allow-host`) |
 
 ## Install with Docker
 
@@ -209,20 +210,62 @@ Presence webhooks away from home without exposing ports on your router:
 ## A wall that reaches its server over TLS
 
 A wall with firmware 0.5.0 or newer can use a server that is not on its network, at an address like
-`https://wall.example.com`. You need a name with a certificate from Let's Encrypt or Google Trust Services, and a front end that
-ends TLS and passes the bytes on to the wall port unchanged, such as the `tls` handler of Fly.io, `stunnel`, or an nginx
-`stream` block. A web proxy adds headers or answers by itself, and the wall port refuses that.
-
-1. Pair the wall at home first, so that it has its key. The server that the wall uses later must have the same data folder.
-   **Do not leave such a front end open to the internet while you pair a wall:** a wall without a key is only recognized by
-   its address, and every wall behind the front end has the same one.
-2. Allow the name: `--allow-host wall.example.com` or `FLIGHTDECK_ALLOW_HOSTS=wall.example.com`.
-3. Hold the wall's button for three seconds, join `Flightdeck-Setup`, and type `https://wall.example.com` under **More**.
-   Without a port the wall uses 443. The page closes, and the wall shows the server's page. When it cannot reach the
-   server, it opens `Flightdeck-Setup` again.
+`https://k7m2q9xw4d.example.com`. You need a name with a certificate from Let's Encrypt or Google Trust Services, and a
+front end that ends TLS and passes the bytes on to the wall port unchanged, such as the `tls` handler of Fly.io,
+`stunnel`, or an nginx `stream` block. Without a port in the address, the wall uses `443`. Its setup page closes before
+the wall tries an `https://` address and opens again if the server does not answer.
 
 An older firmware cannot use such an address. Change the wall back to its address at home before you put one on. The
 [design notes](design.md#a-server-behind-tls) say what the wall checks.
+
+## One home behind a TLS front end
+
+When a TLS front end can be reached from outside your home network, every wall arrives at Flightdeck from the front
+end's own address. Start the container with `--pair-by-number` and `--allow-host k7m2q9xw4d.example.com` (or set
+`FLIGHTDECK_PAIR_BY_NUMBER=1` and `FLIGHTDECK_ALLOW_HOSTS=k7m2q9xw4d.example.com`, plus `FLIGHTDECK_MDNS=0` when local
+discovery is not needed). With `--pair-by-number`, Flightdeck refuses to start unless `--allow-host` names the server.
+
+What the front end must do for wall requests to port `8770`:
+
+- End TLS for `k7m2q9xw4d.example.com` with a certificate from Let's Encrypt or Google Trust Services.
+- Pass the bytes of each wall connection unchanged in both directions, without buffering, chunked encoding, or changing
+  the `Host` header.
+- Pass the `101 Switching Protocols` reply for `Upgrade: flightdeck-wall`, and pass the raw stream and signed lines that
+  follow it.
+- Add no proxy header (such as `Forwarded`, `X-Forwarded-For`, or `Via`) and no CORS or `Sec-Fetch-Site` header to wall
+  requests. The wall server refuses requests with any of those headers (`403`), so an HTTP reverse proxy does not work.
+- Reach the wall server from a private network address. The wall server refuses non-private source addresses (`403`),
+  and in this mode it accepts only the configured name in `Host`, not an IP address or local name.
+
+How pairing works:
+
+1. Hold the wall's button for three seconds, join `Flightdeck-Setup`, and enter `https://k7m2q9xw4d.example.com` under
+   **More**.
+2. The wall connects over TLS and shows a 6-digit number on its panel for that one connection. If a firmware update is
+   still in its 5-minute trial, the panel asks you to wait first, then connects again by itself and gets a number when
+   the trial settles.
+3. Open the dashboard and type that number and a name. There is no list of waiting walls and no **Approve** button. The
+   server sends a key down that connection and closes it. The wall saves the key, reconnects within seconds, and signs
+   in. Only after that signed connection arrives is the wall paired and shown your pages.
+4. If a wall's ID already has a record (for example after its flash was erased, or if power failed before it saved the
+   key), typing its new number names the wall and asks you to confirm first. Confirming closes any connection on the old
+   key, takes back any pending update offer there, and sends a new key. A requested firmware update is offered only
+   after the wall signs with the new key.
+
+What these rules promise, and what they do not:
+
+- Nothing is trusted by network address. An unsigned connection gets only the time, a dim light, and the waiting page.
+  It never gets a page of the show, a card, a theme, or firmware, and its reports and button presses are dropped.
+- Up to eight unsigned connections can wait side by side without replacing one another (the ninth gets `503` and the
+  wall retries by itself). Numbers are rationed to 600 in ten minutes, and a used or ended number is not given out again
+  for ten minutes while the server stays up. The key reaches only the connection that showed the typed number.
+- The server cannot check that you read the number off your own panel. A mistyped digit meets at most eight live numbers
+  in a million. If it matches a stranger's waiting connection, that connection holds a key and receives your pages until
+  you see your own wall still waiting and remove the entry in the dashboard. A server restart also clears its memory of
+  used and ended numbers (at most 600 in a million, while a wall can briefly keep showing its old number until it
+  reconnects).
+
+Without `--pair-by-number`, a server at home behaves exactly as before.
 
 ## Data folder, backups, and upgrades
 

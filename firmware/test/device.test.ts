@@ -17,8 +17,10 @@ import type { Film } from '../../packages/engine/src/index.ts';
 import { Access } from '../../packages/server/src/access.ts';
 import type { Disk } from '../../packages/server/src/disk.ts';
 import { FirmwareStore, minFirmwareOfferBytes } from '../../packages/server/src/firmware.ts';
-import { pairingPicture, WallHub } from '../../packages/server/src/hub.ts';
+import { pairingPicture, waitingPicture, WallHub } from '../../packages/server/src/hub.ts';
 import { buildReply, parseQuery } from '../../packages/server/src/mdns.ts';
+import { NumberBook } from '../../packages/server/src/numbers.ts';
+import { Vault } from '../../packages/server/src/vault.ts';
 import { createWallServer } from '../../packages/server/src/wall-server.ts';
 import {
   cardMessage,
@@ -28,8 +30,10 @@ import {
   offerMessage,
   pictureBytes,
   pictureMessage,
+  smallestPictureMessage,
   timeMessage,
 } from '../../packages/server/src/wire.ts';
+import { type Feed, rawGet, SimWall } from '../../packages/server/test/support/sim-wall.ts';
 import { clockCard, weatherCard } from '../../packages/server/test/support/wall.ts';
 import {
   buildDevice,
@@ -170,7 +174,7 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
 
   const program = (version = settled) => programs.get(version) ?? '';
   const flash = () => flashOf(program(), state);
-  const first = (at: Station) => at.hub.list()[0];
+  const first = (at: Pick<Station, 'hub'>) => at.hub.list()[0];
   const streams = () => wires.asked.filter((each) => each.target.startsWith('/wall?'));
   const besidesReports = () => wires.paths().filter((path) => !path.startsWith('/alive'));
 
@@ -298,7 +302,7 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
     expect(Math.max(0, ...walls.map((wall) => wall.state.gap))).toBeLessThan(watchdog);
   });
 
-  function offer(at: Station, version: string, fill: number): Buffer {
+  function offer(at: Pick<Station, 'files'>, version: string, fill: number): Buffer {
     const bytes = image(fill);
     writeFileSync(join(at.files, 'VERSION'), `${version}\n`);
     writeFileSync(join(at.files, 'firmware.bin'), bytes);
@@ -2104,6 +2108,631 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
       expect(wall.state.gap).toBeLessThan(watchdog);
       expect(wall.state.gap).toBeGreaterThan(second);
       expect(wires.paths()).toEqual([]);
+    });
+  });
+
+  describe.skipIf(!isSafe)('when the server pairs walls by number', () => {
+    const guestCaps = 'rle,state,btn,hmac,card,fade';
+
+    interface HostedStation extends Door {
+      readonly wallPort: number;
+      readonly access: Access;
+      readonly vault: Vault;
+      readonly hub: WallHub;
+      readonly firmware: FirmwareStore;
+      readonly files: string;
+      readonly notes: string[];
+      readonly issued: string[];
+    }
+
+    let hosted: HostedStation;
+    let intruders: SimWall[];
+    let stations: HostedStation[];
+
+    async function hostedStation(
+      name = 'hosted',
+      options: { readonly most?: number; readonly draw?: () => number } = {},
+    ): Promise<HostedStation> {
+      const files = join(folder, name);
+      mkdirSync(files);
+      const disk = memoryDisk();
+      const access = new Access({
+        file: '/access.json',
+        codeFile: '/code.txt',
+        disk,
+        now: () => clock,
+      });
+      const vault = new Vault({ settings: '/settings.json', secrets: '/secrets.json' }, disk);
+      const firmware = new FirmwareStore(files);
+      const notes: string[] = [];
+      const issued: string[] = [];
+      const book = new NumberBook({ now: () => clock, most: options.most, draw: options.draw });
+      const issue = book.issue.bind(book);
+      book.issue = () => {
+        const number = issue();
+        if (number !== undefined) issued.push(number);
+        return number;
+      };
+      const hub = new WallHub({
+        access,
+        timezone: () => 'America/Chicago',
+        firmware: () => firmware.current(),
+        now: () => clock,
+        note: (message) => notes.push(message),
+        keys: {
+          get: (wall) => vault.wallKey(wall),
+          set: (wall, key) => {
+            if (key !== undefined) secrets.add(key);
+            vault.setWallKey(wall, key);
+          },
+          waiting: (wall) => vault.waitingWallKey(wall),
+          hold: (wall, key) => {
+            secrets.add(key);
+            vault.setWallKey(wall, key, true);
+          },
+        },
+        pairByNumber: true,
+        numbers: book,
+      });
+      const shown = vi.spyOn(hub, 'show');
+      let asked = false;
+      hub.on('changed', () => {
+        const page = asked || !hub.audience.cards ? undefined : shown.mock.lastCall?.[0];
+        asked = hub.audience.cards;
+        hub.answer(hub.audience);
+        if (page) hub.show(page);
+      });
+      hub.start();
+      closers.push(() => {
+        hub.stop();
+        return Promise.resolve();
+      });
+      const server = createWallServer({ hub, firmware, allowedHosts: [safeName] });
+      const front = await open(server);
+      const { port: wallPort } = server.address() as AddressInfo;
+      const created: HostedStation = {
+        ...front,
+        wallPort,
+        access,
+        vault,
+        hub,
+        firmware,
+        files,
+        notes,
+        issued,
+      };
+      stations.push(created);
+      return created;
+    }
+
+    const aim = (at: Door) => keep(program(), state, { ssid: 'home', tower: at.address });
+
+    const newIntruder = (at: HostedStation = hosted, wallId = id): SimWall => {
+      const intruder = new SimWall(at.wallPort, wallId, settled);
+      intruder.host = safeName;
+      intruder.single = true;
+      intruders.push(intruder);
+      return intruder;
+    };
+
+    const shownOn = async (feed: Feed) => {
+      await feed.until(() => feed.of('F').length + feed.of('R').length >= 1);
+    };
+
+    const numberOnWall = (wall: Wall, at: HostedStation = hosted): string | undefined =>
+      at.issued.find((number) => wall.state.panel === sum(waitingPicture(number, true)));
+
+    const numberOnFeed = (feed: Feed, at: HostedStation = hosted): string | undefined => {
+      const last = feed.heard.findLast(({ kind }) => kind === 'R' || kind === 'F');
+      if (!last) return undefined;
+      return at.issued.find((number) => {
+        const expected = smallestPictureMessage(undefined, waitingPicture(number, true));
+        return expected !== undefined && last.body.equals(expected.subarray(3));
+      });
+    };
+
+    beforeEach(async () => {
+      intruders = [];
+      stations = [];
+      hosted = await hostedStation();
+    });
+
+    afterEach(async () => {
+      for (const intruder of intruders.splice(0)) intruder.drop();
+      for (const wall of walls) await wall.off();
+      const logged = Buffer.concat([
+        ...walls.map((wall) => wall.printed),
+        Buffer.from(existsSync(state) ? JSON.stringify(flash()) : ''),
+        Buffer.from(stations.flatMap((each) => each.notes).join('\n')),
+      ]);
+      for (const key of secrets) {
+        expect(logged.includes(key)).toBe(false);
+        expect(logged.includes(key.toUpperCase())).toBe(false);
+        expect(logged.includes(Buffer.from(key, 'hex'))).toBe(false);
+      }
+    });
+
+    it('pairs a wall by its number next to an intruder under the same id', async () => {
+      offer(hosted, newer, 0x41);
+      aim(hosted);
+      hosted.hub.show(green);
+      const wall = await boot(true);
+      await pass(wall, 3 * second);
+      const wallNumber = numberOnWall(wall);
+      expect(wallNumber).toMatch(/^\d{6}$/);
+      expect(wall.state.panel).toBe(sum(waitingPicture(wallNumber ?? '', true)));
+
+      const intruder = newIntruder();
+      const theirs = await intruder.open(guestCaps);
+      await shownOn(theirs);
+      const intruderNumber = numberOnFeed(theirs);
+      expect(intruderNumber).toMatch(/^\d{6}$/);
+      expect(intruderNumber).not.toBe(wallNumber);
+      expect(hosted.hub.waiting).toEqual({ total: 2, numbered: 2 });
+      expect(wall.state.panel).toBe(sum(waitingPicture(wallNumber ?? '', true)));
+
+      expect(hosted.hub.pair(wallNumber ?? '', 'Office', false)).toEqual({ state: 'sent', id });
+      expect(first(hosted)).toMatchObject({ id, name: 'Office', connected: false, pairing: 'waiting' });
+
+      await pass(wall, 3 * second);
+      const key = hosted.vault.wallKey(id) ?? '';
+      expect(key).toMatch(/^[0-9a-f]{64}$/);
+      expect(hosted.vault.waitingWallKey(id)).toBeUndefined();
+      expect(flash().kept).toMatchObject({
+        key: { bytes: 32, sum: sum(Buffer.from(key, 'hex')) },
+        proven: 1,
+        tower: hosted.address,
+      });
+      expect(first(hosted)).toMatchObject({
+        id,
+        name: 'Office',
+        approved: true,
+        secured: true,
+        connected: true,
+        pairing: null,
+      });
+      expect(wall.state.panel).toBe(sum(green));
+
+      hosted.hub.show(blue);
+      await until(() => (first(hosted)?.pictures ?? 0) >= 2, 'for the second page to leave the server');
+      await pass(wall, second);
+      expect(wall.state.panel).toBe(sum(blue));
+
+      hosted.hub.setFilm(liveFilm(1, 30));
+      hosted.hub.showCard(clockCard({ until: clock + 10 * minute }));
+      await pass(wall, second);
+
+      expect(theirs.ended).toBe(false);
+      expect(hosted.hub.waiting).toEqual({ total: 1, numbered: 1 });
+      expect(theirs.of('K')).toEqual([]);
+      expect(theirs.of('P')).toEqual([]);
+      expect(theirs.of('N')).toEqual([]);
+      expect(theirs.of('D')).toEqual([]);
+      expect(theirs.of('G')).toEqual([]);
+      expect(theirs.of('U')).toEqual([]);
+      expect(theirs.of('S')).toEqual([]);
+      expect(theirs.of('F').length + theirs.of('R').length).toBe(1);
+      expect((await rawGet(hosted.wallPort, '/firmware.bin', [], safeName)).status).toBe(403);
+    });
+
+    it('keeps the wall waiting when the intruder number is typed, stalls after two minutes, and pairs after removal', async () => {
+      aim(hosted);
+      hosted.hub.show(green);
+      const wall = await boot(true);
+      await pass(wall, 3 * second);
+      const wallNumber = numberOnWall(wall);
+      expect(wallNumber).toMatch(/^\d{6}$/);
+
+      const intruder = newIntruder();
+      const theirs = await intruder.open(guestCaps);
+      await shownOn(theirs);
+      const intruderNumber = numberOnFeed(theirs);
+      expect(intruderNumber).toMatch(/^\d{6}$/);
+      expect(intruderNumber).not.toBe(wallNumber);
+
+      expect(hosted.hub.pair(intruderNumber ?? '', 'Wrong', false)).toEqual({ state: 'sent', id });
+      await theirs.until(() => theirs.ended);
+      const leakedToIntruder = theirs.of('K')[0];
+      expect(leakedToIntruder).toHaveLength(32);
+      expect(first(hosted)).toMatchObject({ id, name: 'Wrong', connected: false, pairing: 'waiting' });
+      expect(wall.state.panel).toBe(sum(waitingPicture(wallNumber ?? '', true)));
+      expect(flash().kept).not.toHaveProperty('key');
+
+      await pass(wall, 2 * minute - second, 5 * second);
+      expect(first(hosted)?.pairing).toBe('waiting');
+      expect(wall.state.panel).toBe(sum(waitingPicture(wallNumber ?? '', true)));
+
+      await pass(wall, 2 * second);
+      expect(first(hosted)).toMatchObject({ id, name: 'Wrong', connected: false, pairing: 'stalled' });
+      expect(wall.state.panel).toBe(sum(waitingPicture(wallNumber ?? '', true)));
+      expect(flash().kept).not.toHaveProperty('key');
+
+      hosted.access.removeWall(id);
+      expect(hosted.hub.list()).toEqual([]);
+      expect(hosted.vault.waitingWallKey(id)).toBeUndefined();
+
+      expect(hosted.hub.pair(wallNumber ?? '', 'Office', false)).toEqual({ state: 'sent', id });
+      await pass(wall, 3 * second);
+      expect(first(hosted)).toMatchObject({
+        id,
+        name: 'Office',
+        secured: true,
+        connected: true,
+        pairing: null,
+      });
+      expect(wall.state.panel).toBe(sum(green));
+
+      const lateIntruder = newIntruder();
+      lateIntruder.key = leakedToIntruder;
+      expect((await lateIntruder.open(guestCaps)).status).toBe(401);
+    });
+
+    it('waits out an intruder that drops and fills all eight places, and never gets an ended number within ten minutes', async () => {
+      const rigged: number[] = [];
+      let nextFresh = 100_000;
+      const crowded = await hostedStation('crowded', {
+        most: 20,
+        draw: () => {
+          const forced = rigged.shift();
+          if (forced !== undefined) return forced;
+          const drawn = nextFresh;
+          nextFresh += 1;
+          return drawn;
+        },
+      });
+      crowded.hub.show(green);
+      const ended = new Set<string>();
+      const recentEnded: string[] = [];
+
+      for (let count = 0; count < 8; count += 1) {
+        const feed = await newIntruder(crowded).open(guestCaps);
+        await shownOn(feed);
+        ended.add(numberOnFeed(feed, crowded) ?? '');
+        await feed.close();
+      }
+      await until(() => crowded.hub.waiting.total === 0, 'for the first dropped connections to clear');
+
+      clock += 2 * minute;
+      vi.advanceTimersByTime(2 * minute);
+
+      for (let count = 0; count < 4; count += 1) {
+        const feed = await newIntruder(crowded).open(guestCaps);
+        await shownOn(feed);
+        const number = numberOnFeed(feed, crowded) ?? '';
+        ended.add(number);
+        recentEnded.push(number);
+        await feed.close();
+      }
+      await until(() => crowded.hub.waiting.total === 0, 'for the recent dropped connections to clear');
+
+      const held: Feed[] = [];
+      for (let count = 0; count < 8; count += 1) {
+        const feed = await newIntruder(crowded).open(guestCaps);
+        await shownOn(feed);
+        held.push(feed);
+      }
+      expect(crowded.hub.waiting).toEqual({ total: 8, numbered: 8 });
+
+      aim(crowded);
+      const wall = await boot(true);
+      await pass(wall, 15 * second);
+      expect(wires.paths(crowded.port)).toEqual(['/wall 503', '/wall 503']);
+      expect(wall.state.panel).toBe(
+        awayScreen(program(), 'Server busy', `${safeName}:${crowded.port}`, 'Looking for Flightdeck'),
+      );
+
+      const freed = held.shift();
+      const freedNumber = freed ? (numberOnFeed(freed, crowded) ?? '') : '';
+      ended.add(freedNumber);
+      recentEnded.push(freedNumber);
+      await freed?.close();
+      await until(() => crowded.hub.waiting.total === 7, 'for one waiting place to open');
+
+      rigged.push(...recentEnded.map(Number));
+      await pass(wall, 20 * second);
+      expect(crowded.hub.waiting).toEqual({ total: 8, numbered: 7 });
+      expect(wall.state.panel).toBe(sum(waitingPicture(undefined, true)));
+      expect(numberOnWall(wall, crowded)).toBeUndefined();
+
+      await pass(wall, 7 * minute + 30 * second, 5 * second);
+      expect(rigged).toEqual([]);
+      const wallNumber = numberOnWall(wall, crowded);
+      expect(wallNumber).toBe('100020');
+      expect(ended.has(wallNumber ?? '')).toBe(false);
+      expect(wall.state.panel).toBe(sum(waitingPicture(wallNumber ?? '', true)));
+
+      expect(crowded.hub.pair(wallNumber ?? '', 'Office', false)).toEqual({ state: 'sent', id });
+      await pass(wall, 3 * second);
+      expect(first(crowded)).toMatchObject({
+        id,
+        name: 'Office',
+        secured: true,
+        connected: true,
+        pairing: null,
+      });
+      expect(wall.state.panel).toBe(sum(green));
+    });
+
+    it('gives a wall on trial firmware no number until its trial settles, then gets one by itself', async () => {
+      await install();
+      keep(program(), state, { tower: hosted.address });
+      hosted.hub.show(green);
+
+      const wall = await boot();
+      await pass(wall, 3 * second);
+      expect(flash().records[1]).toMatchObject({ state: 'pending', slot: 1 });
+      expect(wires.last('/wall', hosted.port)?.target).toMatch(/&caps=rle,state,card,fade$/);
+      expect(hosted.hub.waiting).toEqual({ total: 1, numbered: 0 });
+      expect(numberOnWall(wall)).toBeUndefined();
+      expect(wall.state.panel).toBe(sum(waitingPicture(undefined, false)));
+
+      await pass(wall, 292 * second, 5 * second);
+      expect(flash().records[1]).toMatchObject({ state: 'pending', slot: 1 });
+      expect(hosted.hub.waiting).toEqual({ total: 1, numbered: 0 });
+      expect(wall.state.panel).toBe(sum(waitingPicture(undefined, false)));
+
+      await pass(wall, 15 * second);
+      expect(flash().records[1]).toMatchObject({ state: 'valid', slot: 1 });
+      expect(wires.last('/wall', hosted.port)?.target).toContain('&caps=rle,state,btn,hmac,card,fade');
+      expect(hosted.hub.waiting).toEqual({ total: 1, numbered: 1 });
+      const wallNumber = numberOnWall(wall);
+      expect(wallNumber).toMatch(/^\d{6}$/);
+      expect(wall.state.panel).toBe(sum(waitingPicture(wallNumber ?? '', true)));
+
+      expect(hosted.hub.pair(wallNumber ?? '', 'Office', false)).toEqual({ state: 'sent', id });
+      await pass(wall, 3 * second);
+      expect(first(hosted)).toMatchObject({
+        id,
+        version: newer,
+        secured: true,
+        connected: true,
+        pairing: null,
+      });
+      expect(wall.state.panel).toBe(sum(green));
+    });
+
+    it('asks to confirm when power was cut after K left and before the wall saved it, then pairs', async () => {
+      aim(hosted);
+      hosted.hub.show(green);
+      const wall = await boot(true);
+      await pass(wall, 3 * second);
+      const firstNumber = numberOnWall(wall);
+      expect(firstNumber).toMatch(/^\d{6}$/);
+
+      expect(hosted.hub.pair(firstNumber ?? '', 'Office', false)).toEqual({ state: 'sent', id });
+      const lostKey = hosted.vault.waitingWallKey(id) ?? '';
+      expect(lostKey).toMatch(/^[0-9a-f]{64}$/);
+      await pass(wall, 1, 1);
+      await wall.off();
+      expect(flash().kept).not.toHaveProperty('key');
+      expect(first(hosted)).toMatchObject({ id, name: 'Office', connected: false, pairing: 'waiting' });
+
+      const again = await boot(true);
+      await pass(again, 3 * second);
+      const secondNumber = numberOnWall(again);
+      expect(secondNumber).toMatch(/^\d{6}$/);
+      expect(secondNumber).not.toBe(firstNumber);
+      expect(again.state.panel).toBe(sum(waitingPicture(secondNumber ?? '', true)));
+      expect(first(hosted)).toMatchObject({ id, connected: false, pairing: 'waiting' });
+
+      await pass(again, 2 * minute, 5 * second);
+      expect(first(hosted)).toMatchObject({ id, connected: false, pairing: 'stalled' });
+      expect(again.state.panel).toBe(sum(waitingPicture(secondNumber ?? '', true)));
+
+      expect(hosted.hub.pair(secondNumber ?? '', 'Office', false)).toEqual({
+        state: 'confirm',
+        id,
+        name: 'Office',
+      });
+      expect(flash().kept).not.toHaveProperty('key');
+
+      expect(hosted.hub.pair(secondNumber ?? '', 'Office', true)).toEqual({ state: 'sent', id });
+      await pass(again, 3 * second);
+      const savedKey = hosted.vault.wallKey(id) ?? '';
+      expect(savedKey).toMatch(/^[0-9a-f]{64}$/);
+      expect(savedKey).not.toBe(lostKey);
+      expect(first(hosted)).toMatchObject({
+        id,
+        name: 'Office',
+        secured: true,
+        connected: true,
+        pairing: null,
+      });
+      expect(again.state.panel).toBe(sum(green));
+    });
+
+    it('pairs a wall again after its NVS was erased, keeps its record, and refuses the old key', async () => {
+      aim(hosted);
+      hosted.hub.show(green);
+      const original = await boot(true);
+      await pass(original, 3 * second);
+      expect(hosted.hub.pair(numberOnWall(original) ?? '', 'Office', false)).toEqual({ state: 'sent', id });
+      await pass(original, 3 * second);
+      const oldKey = hosted.vault.wallKey(id) ?? '';
+      expect(oldKey).toMatch(/^[0-9a-f]{64}$/);
+      hosted.access.changeWall(id, { location: { latitude: 41.88, longitude: -87.63 } });
+      await original.off();
+
+      const stale = newIntruder();
+      stale.key = Buffer.from(oldKey, 'hex');
+      const staleFeed = await stale.open(guestCaps);
+      await staleFeed.until(() => staleFeed.of('A').length === 1);
+
+      rmSync(state);
+      aim(hosted);
+      expect(flash().kept).not.toHaveProperty('key');
+
+      const erased = await boot(true);
+      await pass(erased, 3 * second);
+      const newNumber = numberOnWall(erased);
+      expect(newNumber).toMatch(/^\d{6}$/);
+      expect(erased.state.panel).toBe(sum(waitingPicture(newNumber ?? '', true)));
+      expect(first(hosted)).toMatchObject({
+        id,
+        name: 'Office',
+        approved: true,
+        secured: true,
+        pairing: null,
+        location: { latitude: 41.88, longitude: -87.63 },
+      });
+
+      expect(hosted.hub.pair(newNumber ?? '', 'Other', false)).toEqual({
+        state: 'confirm',
+        id,
+        name: 'Office',
+      });
+      expect(staleFeed.ended).toBe(false);
+
+      expect(hosted.hub.pair(newNumber ?? '', 'Other', true)).toEqual({ state: 'sent', id });
+      await staleFeed.until(() => staleFeed.ended);
+      await pass(erased, 3 * second);
+      const newKey = hosted.vault.wallKey(id) ?? '';
+      expect(newKey).toMatch(/^[0-9a-f]{64}$/);
+      expect(newKey).not.toBe(oldKey);
+      expect(first(hosted)).toMatchObject({
+        id,
+        name: 'Office',
+        secured: true,
+        connected: true,
+        pairing: null,
+        location: { latitude: 41.88, longitude: -87.63 },
+      });
+      expect(erased.state.panel).toBe(sum(green));
+
+      expect((await stale.get(`/alive?id=${id}&rssi=-55&heap=120000&low=100000`)).status).toBe(401);
+      expect((await stale.get(`/button?id=${id}&e=1`)).status).toBe(401);
+      const replay = newIntruder();
+      replay.key = Buffer.from(oldKey, 'hex');
+      expect((await replay.open(guestCaps)).status).toBe(401);
+    });
+
+    it('pairs a wall first and offers a requested firmware update only after it signed with the new key', async () => {
+      const bytes = offer(hosted, newer, 0x5a);
+      hosted.hub.show(green);
+      const oldKey = sum(Buffer.from('an earlier key before flash was erased'));
+      secrets.add(oldKey);
+      hosted.vault.setWallKey(id, oldKey);
+      hosted.access.approveWall(id, 'Office', null, true, newer);
+
+      const oldClient = newIntruder();
+      oldClient.key = Buffer.from(oldKey, 'hex');
+      const oldFeed = await oldClient.open(guestCaps);
+      await oldFeed.until(() => oldClient.unsealed(oldFeed).some(({ kind }) => kind === 'U'));
+      expect(hosted.hub.signedFirmware(id)).toMatchObject({ version: newer });
+
+      aim(hosted);
+      const wall = await boot(true);
+      await pass(wall, 3 * second);
+      const wallNumber = numberOnWall(wall);
+      expect(wallNumber).toMatch(/^\d{6}$/);
+      expect(wall.left).toBeUndefined();
+      expect(flash().kept).not.toHaveProperty('trying');
+      expect(flash().kept).not.toHaveProperty('key');
+      expect(wires.paths(hosted.port)).toEqual(['/wall 200']);
+
+      expect(hosted.hub.pair(wallNumber ?? '', 'Office', false)).toEqual({
+        state: 'confirm',
+        id,
+        name: 'Office',
+      });
+      expect(hosted.hub.pair(wallNumber ?? '', 'Office', true)).toEqual({ state: 'sent', id });
+      expect(hosted.hub.signedFirmware(id)).toBeUndefined();
+      await oldFeed.until(() => oldFeed.ended);
+
+      await pass(wall, 6 * second);
+      expect(wall.left).toBe('restart');
+      const newKey = hosted.vault.wallKey(id) ?? '';
+      expect(newKey).toMatch(/^[0-9a-f]{64}$/);
+      expect(newKey).not.toBe(oldKey);
+      expect(first(hosted)).toMatchObject({
+        id,
+        name: 'Office',
+        update: newer,
+        secured: true,
+        pairing: null,
+      });
+      expect(flash()).toMatchObject({
+        images: ['usb', sum(bytes)],
+        kept: {
+          trying: newer,
+          key: { bytes: 32, sum: sum(Buffer.from(newKey, 'hex')) },
+        },
+      });
+      const wallAsked = wires.asked.filter((each) => each.at === hosted.port);
+      expect(wallAsked.map(({ target, status }) => `${target.split('?')[0]} ${status}`)).toEqual([
+        '/wall 200',
+        '/challenge 200',
+        '/wall 200',
+        '/firmware.bin 200',
+      ]);
+      expect(wallAsked[0]?.target).not.toContain('&sig=');
+      expect(wallAsked[2]?.target).toContain('&sig=');
+      expect(wallAsked[3]?.target).toMatch(new RegExp(`^/firmware\\.bin\\?id=${id}&c=1&sig=[0-9a-f]+$`));
+
+      const updated = await boot();
+      await pass(updated, 310 * second, 5 * second);
+      expect(flash().records[1]).toMatchObject({ state: 'valid', slot: 1 });
+      expect(first(hosted)).toMatchObject({
+        id,
+        version: newer,
+        secured: true,
+        connected: true,
+        pairing: null,
+      });
+      expect(updated.state.panel).toBe(sum(green));
+    });
+
+    it('never leaks a key in what the wall prints or what the server logs across pairing states', async () => {
+      aim(hosted);
+      hosted.hub.show(green);
+      const intruder = newIntruder();
+      await shownOn(await intruder.open(guestCaps));
+
+      const wall = await boot(true);
+      await pass(wall, 3 * second);
+      expect(hosted.hub.pair(numberOnWall(wall) ?? '', 'Office', false)).toEqual({ state: 'sent', id });
+      const firstKey = hosted.vault.waitingWallKey(id) ?? '';
+      expect(firstKey).toMatch(/^[0-9a-f]{64}$/);
+      await pass(wall, 5 * second);
+      expect(hosted.vault.wallKey(id)).toBe(firstKey);
+
+      await press(wall, 1);
+      wall.order('button down');
+      await pass(wall, 4 * second, 500);
+      wall.order('button up');
+      await pass(wall, 2 * second);
+      await wall.off();
+
+      const resumed = await boot(true);
+      await pass(resumed, 5 * second);
+      await resumed.off();
+
+      rmSync(state);
+      aim(hosted);
+      const again = await boot(true);
+      await pass(again, 3 * second);
+      expect(hosted.hub.pair(numberOnWall(again) ?? '', 'Office', true)).toEqual({ state: 'sent', id });
+      const secondKey = hosted.vault.waitingWallKey(id) ?? '';
+      expect(secondKey).toMatch(/^[0-9a-f]{64}$/);
+      expect(secondKey).not.toBe(firstKey);
+      await pass(again, 5 * second);
+      expect(hosted.vault.wallKey(id)).toBe(secondKey);
+
+      expect(wall.said.length + resumed.said.length + again.said.length).toBeGreaterThan(5);
+      expect(hosted.notes.length).toBeGreaterThanOrEqual(4);
+      const combined = Buffer.concat([
+        wall.printed,
+        resumed.printed,
+        again.printed,
+        Buffer.from(JSON.stringify(flash())),
+        Buffer.from(hosted.notes.join('\n')),
+      ]);
+      for (const key of [firstKey, secondKey]) {
+        expect(combined.includes(key)).toBe(false);
+        expect(combined.includes(key.toUpperCase())).toBe(false);
+        expect(combined.includes(Buffer.from(key, 'hex'))).toBe(false);
+        expect(combined.includes(key.slice(0, 16))).toBe(false);
+      }
     });
   });
 });

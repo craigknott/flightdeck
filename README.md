@@ -159,8 +159,25 @@ coordinates**. Neither `flightdeck.db` nor `settings.json` ever stores submitted
 |---|---|---|
 | **Local computer at home (recommended)** | Yes | Fastest, lowest latency, keeps presence/calendars/LAN traffic inside your house, reaches Sonos and local devices directly. |
 | **Local + Tailscale** | Yes | Adds encrypted remote dashboard access and iOS Shortcuts webhooks away from home with zero open router ports (`*.ts.net` is allowed by default). |
-| **Cloud server + home relay** | Server runs in Docker; relay is future work | Wall firmware speaks plain HTTP and requires private LAN access, so a relay at home would be needed; calendars and presence leave the house. |
+| **One home behind a TLS front end** | Yes (`--pair-by-number`) | Runs in a container behind TLS for a name such as `k7m2q9xw4d.example.com`; home-LAN devices (such as Sonos) are out of reach, and calendars and presence live on that server. |
 | **Multi-tenant hosted service** | No | Out of scope; plugins share one Node process and are trusted local code. |
+
+### One home behind a TLS front end
+
+Run Flightdeck in a container with `--pair-by-number` and `--allow-host k7m2q9xw4d.example.com` (or
+`FLIGHTDECK_PAIR_BY_NUMBER=1` and `FLIGHTDECK_ALLOW_HOSTS=k7m2q9xw4d.example.com`). Put a TLS pass-through front end in
+front of wall port `8770`: it must end TLS for `k7m2q9xw4d.example.com`, pass every byte of each wall connection
+unchanged without buffering, chunking, or changing `Host`, pass the `101` reply of `Upgrade: flightdeck-wall`, add no
+proxy or CORS headers (the wall server refuses them), and reach the server from a private address.
+
+To pair, enter `https://k7m2q9xw4d.example.com` on the wall's setup page. The panel shows a 6-digit number for that
+connection; type the number and a name in the dashboard. Pairing a wall that already has a record asks you to confirm
+first. Nothing is trusted by network address, and the key goes only to the connection that showed the typed number. The
+rules cannot prove you typed your own panel's number: a mistyped digit meets at most eight live numbers in a million
+(or up to 600 in a million right after a server restart), in which case your wall stays on its number and you remove the
+entry and type again. Without `--pair-by-number`, a server at home is unchanged. See
+[docs/install.md](docs/install.md#one-home-behind-a-tls-front-end) and
+[docs/design.md](docs/design.md#one-home-behind-a-tls-front-end).
 
 ## Firmware safety
 
