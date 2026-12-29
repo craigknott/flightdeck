@@ -379,7 +379,7 @@ customer while one home can read anything of another.
 
 ## How we will know it works
 
-- **The pairing rules as a model** (TLA+): connections that come and go under any id, two browsers that type right,
+- **The pairing rules as a model** (TLA+, in `formal/`, with its results in `formal/README.md`): connections that come and go under any id, two browsers that type right,
   wrong, and stale numbers at once, a wall that cannot keep its key, an offer of firmware that is out, and a server that
   stops between any two steps or restarts. It must hold that a key reaches only the connection whose number was typed,
   that a number typed within ten minutes of being shown names the connection that showed it or none (while the server

@@ -14,9 +14,10 @@ TypeScript directly across server, engine, and plugins; only `packages/dashboard
 - `firmware/wall/` — MIT ESP32-S3 firmware 0.6.0, based on upstream v0.1.7 from `pbarcio/flightwall-mini` (changes listed in `firmware/wall/SOURCE.md`; arduino-esp32 2.0.17, so C++11 only).
 - `firmware/test/` — Host C++ harness (ASan/UBSan) that checks `firmware/wall` against the server's wire, auth, and mDNS code; `legacy-0.1.7/` is the frozen upstream parser, `arduino/` holds stand-in headers for a C++11 syntax check of every source file; `device/` is a working stand-in for the chip (virtual clock, TCP to `127.0.0.1` only, NVS and OTA slots in a state file, watchdog) with which `device.test.ts` runs the unchanged `main.cpp` loop, one process per boot, against the real wall server and hub; `wall.cpp` runs the same loop in one process at any speed for `cards.test.ts`, `themes.test.ts`, and `weather.test.ts` (the real engine and weather plugin), with the stream and the clock taken from a script, and step by step for `together.test.ts` (the real engine and hub, with random events) and `handover.test.ts` (the change from one page to the next, against a small model of its rules); `films.cpp` draws stored themes and breaks their loads for `films.test.ts`; `page.test.ts` runs the setup page's script; `chip-headers.txt` lists the header names of arduino-esp32 2.0.17, which no file in `firmware/wall/src` may share in any letter case (`update.h` hid `Update.h` on macOS and Windows).
 - `firmware/{backup,flash,restore}.sh` — Safe USB backup-first flashing and rollback scripts.
+- `formal/` — Models that a checker runs through every order of events within small bounds: `tla/Pairing.tla` (TLA+) holds the rules for pairing by number from `docs/hosted.md`; `README.md` lists the confirmed properties, the bounds, the map from the model to the rules and the code, and the planted bugs that the checks caught; `checks` lists what `verify.sh` runs.
 - `e2e/` — Playwright end-to-end tests against a real spawned Flightdeck server (`desktop` 1280×800 and `mobile` 390×844).
 - `scripts/` — Plugin tooling (`check.ts`, `sheet.ts`, `try.ts`, `fonts.ts`) and the card measurement (`hybrid.ts`).
-- `docs/` — [design.md](docs/design.md) and [plugins.md](docs/plugins.md).
+- `docs/` — [design.md](docs/design.md), [plugins.md](docs/plugins.md), and [hosted.md](docs/hosted.md) (a proposal: pairing over the internet and accounts for a hosted Flightdeck).
 
 ## Rules and invariants
 
@@ -32,11 +33,12 @@ TypeScript directly across server, engine, and plugins; only `packages/dashboard
 - **The wall's own fade:** For `V` the wall only dims its whole panel (`panelVeil`) around the next picture; it draws nothing differently. A picture reaches the panel only in full dark or without a veil, never while it is still on its way, and no card, update, or screen of the wall's own is drawn under a veil: the veil is lifted first, then the screen is drawn. The veil ends at once when the link goes. The wall starts no fade in the second after one (`VEIL_REST`), because it asks the server for nothing while it fades. The decisions are `Veil` in `firmware/wall/src/rules.h`; the server hands over only the plain fade, and only when every connected wall sent `fade` and nobody watches the dashboard.
 - **Firmware hardware constants:** Never change the HD-WF2 pinout or HUB75 timing in `firmware/wall/src/panel.cpp` (`HZ_16M`, `latch_blanking = 4`, `clkphase = false`, `double_buff = true`, `BRIGHTEST = 128`). Keep panel dimensions locked at `128×64` and firmware offer checks aligned with `firmware/wall/src/words.cpp` (`100,001..3,342,335` bytes, 1–23 char version, `0xE9` magic byte).
 - **Security & privacy:** Secrets live only in `secrets.json` and appear in API responses as `{ $secret: "<id>" }`. Pinned hook token `input` always overrides caller body fields. Cookie-authenticated mutating routes require same-origin checks and allowed `Host` headers. Wall endpoints reject non-private IPs, proxy headers, and CORS headers. `plugins/presence` must never store, log, render, or return coordinates.
+- **Models:** The properties in `formal/README.md` were confirmed by the owner; change one only when the owner agrees. A change to a rule or to code that `formal/README.md` maps to a model changes the model in the same pull request. Models carry no comments, and a planted bug (a changed copy of a model) is never committed.
 - **Untracked artifacts:** Never commit `data/`, `dist/`, `contact-sheets/`, `test-results/`, `playwright-report/`, or `firmware/backups/`.
 
 ## Verify
 
-Run the full repository verification suite (matches `.github/workflows/ci.yml`):
+Run the full repository verification suite (CI runs the same steps: 1–7 in the `verify` job as `pnpm verify:code`, 8 in the `formal` job):
 
 ```sh
 pnpm verify
@@ -51,6 +53,7 @@ pnpm verify
 5. `pnpm build:dashboard` — Vite production bundle to `packages/dashboard/dist`.
 6. `pnpm test` — Vitest suite (canvas, sdk, engine, server, all 29 plugins + contract tests, docs test, C++ firmware parser tests).
 7. `pnpm test:e2e` — Playwright E2E suite across desktop (`1280×800`) and mobile (`390×844`) viewports.
+8. `pnpm verify:formal` — `sh formal/verify.sh`: every line of `formal/checks`, about a minute on a laptop with twelve cores. It needs Java 17 or newer on the `PATH` (on macOS with Homebrew: `PATH="$(brew --prefix openjdk)/bin:$PATH"`) and fetches the TLA+ tools once, by checksum, into `~/.cache/formal-verification`.
 
 Additional targeted checks:
 

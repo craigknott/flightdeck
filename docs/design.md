@@ -487,7 +487,7 @@ largest change is that plugins could no longer share one process.
 
 ## How we know it works
 
-One command, `pnpm verify`, runs everything that CI runs:
+One command, `pnpm verify`, runs everything that CI runs (its last step needs Java):
 
 - lint (which also rejects comments), typecheck, and unit tests;
 - a contract test over every plugin: valid manifest, config that parses from nothing, a settings form, and every sample
@@ -517,7 +517,10 @@ One command, `pnpm verify`, runs everything that CI runs:
   ask for pages. No wall may show a card past its end or a picture of a page that it draws itself, and a wall with a
   connection must show the current page;
 - a test that runs the script of the wall's setup page against a stand-in page, network, and clock;
-- a browser test of the dashboard against a real server.
+- a browser test of the dashboard against a real server;
+- a model check (`formal/`, TLA+) of the rules for pairing a wall by a typed number, as [the proposal for a hosted
+  Flightdeck](hosted.md) states them: every order of connections, typed numbers, failed writes, and stops of the server
+  within small bounds. The server does not have these rules yet.
 
 What tests here cannot prove: how colours look on the real panel, flashing on your exact board, and anything that only
 the chip does, such as Wi-Fi and flash storage. The bench copies what the chip's documentation says about its boot
