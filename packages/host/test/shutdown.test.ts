@@ -2948,4 +2948,282 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     expect(cliErr).toBe('Failed to stop Flightdeck host cleanly.\n');
     await expectPortRefused(listenPort);
   });
+
+  it('keeps both failures with the start error message first when startHost cleanup fails, and exits 1 with the start error line in flightdeck-host start', async () => {
+    const root = makeTempDir();
+    const range = await reserveFreePortRange(4);
+    const takenRouterPort = range.first;
+    const homeRange = { first: range.first + 1, count: 2 };
+
+    const blocker = createServer();
+    await new Promise<void>((resolveListen) => blocker.listen(takenRouterPort, '127.0.0.1', resolveListen));
+    onTestFinished(async () => {
+      if (blocker.listening) {
+        await new Promise<void>((resolveClose) => blocker.close(() => resolveClose()));
+      }
+    });
+
+    let realFrontDoorClose: (() => Promise<void>) | undefined;
+    seamHooks.onFrontDoorServer = (srv) => {
+      realFrontDoorClose = () => srv.close();
+      return {
+        ...srv,
+        close: async () => {
+          throw new Error('front-door-cleanup-boom');
+        },
+      };
+    };
+    onTestFinished(async () => {
+      delete seamHooks.onFrontDoorServer;
+      await realFrontDoorClose?.();
+    });
+
+    let unitCaught: unknown;
+    try {
+      const unexpected = await startHost({
+        dataDir: join(root, 'unit-start-cleanup-fail'),
+        domain: 'example.test',
+        listen: takenRouterPort,
+        ports: homeRange,
+        oidc: {
+          issuer: 'https://accounts.example.test',
+          clientId: 'client-1',
+          clientSecret: 'secret-1',
+        },
+      });
+      await unexpected.close();
+    } catch (cause) {
+      unitCaught = cause;
+    } finally {
+      delete seamHooks.onFrontDoorServer;
+      await realFrontDoorClose?.();
+    }
+
+    expect(unitCaught).toBeInstanceOf(AggregateError);
+    expect((unitCaught as Error).message).toMatch(/EADDRINUSE/);
+    const unitErrors = (unitCaught as AggregateError).errors as unknown[];
+    expect(unitErrors.length).toBeGreaterThanOrEqual(2);
+    expect(unitErrors[0]).toBeInstanceOf(Error);
+    expect((unitErrors[0] as Error).message).toMatch(/EADDRINUSE/);
+    expect(unitErrors.some((err) => err instanceof Error && err.message === 'front-door-cleanup-boom')).toBe(
+      true,
+    );
+
+    const secretFile = join(root, 'secret.txt');
+    writeFileSync(secretFile, 'failed-start-cleanup-secret\n', { mode: 0o600 });
+    chmodSync(secretFile, 0o600);
+    const preloadPath = join(root, 'fail-frontdoor-close.mjs');
+    writeFileSync(
+      preloadPath,
+      [
+        "import { Server as NetServer } from 'node:net';",
+        'const origListen = NetServer.prototype.listen;',
+        'const origClose = NetServer.prototype.close;',
+        'let frontDoorServer;',
+        'NetServer.prototype.listen = function (...args) {',
+        '  if (args[0] === 0) {',
+        '    frontDoorServer = this;',
+        '  }',
+        '  return origListen.apply(this, args);',
+        '};',
+        'NetServer.prototype.close = function (...args) {',
+        '  if (this === frontDoorServer) {',
+        "    throw new Error('front-door-close-before-release');",
+        '  }',
+        '  return origClose.apply(this, args);',
+        '};',
+      ].join('\n'),
+    );
+
+    const child = spawn(
+      process.execPath,
+      [
+        '--import',
+        pathToFileURL(preloadPath).href,
+        hostCliPath,
+        'start',
+        '--data',
+        join(root, 'cli-start-cleanup-fail'),
+        '--domain',
+        'example.test',
+        '--listen',
+        String(takenRouterPort),
+        '--port-first',
+        String(homeRange.first),
+        '--port-count',
+        '2',
+        '--oidc-issuer',
+        'https://accounts.example.test',
+        '--oidc-client-id',
+        'client-1',
+        '--oidc-client-secret-file',
+        secretFile,
+      ],
+      {
+        env: { PATH: process.env['PATH'] ?? '', HOME: root },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    onTestFinished(async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+        await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+      }
+    });
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+
+    const cliExit = await new Promise<{
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
+    }>((resolveClose, rejectClose) => {
+      const timer = setTimeout(
+        () =>
+          rejectClose(new Error(`Failed-start CLI stayed alive:\nstdout:\n${stdout}\nstderr:\n${stderr}`)),
+        3_500,
+      );
+      child.once('close', (code, signal) => {
+        clearTimeout(timer);
+        resolveClose({ code, signal });
+      });
+    });
+
+    expect(cliExit).toEqual({ code: 1, signal: null });
+    expect(stdout).toBe('');
+    expect(stderr).toMatch(/^[^\n]*EADDRINUSE[^\n]*\n$/);
+  });
+
+  it('exits with status 1 when router close fails after closing its handle and stderr is corked in the child', async () => {
+    const root = makeTempDir();
+    const secretFile = join(root, 'secret.txt');
+    writeFileSync(secretFile, 'corked-stderr-secret\n', { mode: 0o600 });
+    chmodSync(secretFile, 0o600);
+
+    const runCorkedCase = async (
+      tag: string,
+      uncorkAfterMs: number | null,
+    ): Promise<{
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
+      readonly stderr: string;
+    }> => {
+      const range = await reserveFreePortRange(3);
+      const preloadPath = join(root, `corked-${tag}.mjs`);
+      writeFileSync(
+        preloadPath,
+        [
+          "import { Server as NetServer } from 'node:net';",
+          'const routerPort = Number(process.env.ROUTER_LISTEN_PORT);',
+          'const origListen = NetServer.prototype.listen;',
+          'const origClose = NetServer.prototype.close;',
+          'let routerServer;',
+          'let failedOnce = false;',
+          'NetServer.prototype.listen = function (...args) {',
+          '  if (args[0] === routerPort) {',
+          '    routerServer = this;',
+          '  }',
+          '  return origListen.apply(this, args);',
+          '};',
+          'NetServer.prototype.close = function (...args) {',
+          '  if (this === routerServer && !failedOnce) {',
+          '    failedOnce = true;',
+          '    origClose.apply(this, args);',
+          '    process.stderr.cork();',
+          uncorkAfterMs !== null
+            ? `    setTimeout(() => process.stderr.uncork(), ${uncorkAfterMs}).unref();`
+            : '',
+          "    throw new Error('router-closed-before-throw');",
+          '  }',
+          '  return origClose.apply(this, args);',
+          '};',
+        ].join('\n'),
+      );
+
+      const child = spawn(
+        process.execPath,
+        [
+          '--import',
+          pathToFileURL(preloadPath).href,
+          hostCliPath,
+          'start',
+          '--data',
+          join(root, `data-${tag}`),
+          '--domain',
+          'example.test',
+          '--listen',
+          String(range.first),
+          '--port-first',
+          String(range.first + 1),
+          '--port-count',
+          '2',
+          '--oidc-issuer',
+          'https://accounts.example.test',
+          '--oidc-client-id',
+          'client-1',
+          '--oidc-client-secret-file',
+          secretFile,
+        ],
+        {
+          env: {
+            PATH: process.env['PATH'] ?? '',
+            HOME: root,
+            ROUTER_LISTEN_PORT: String(range.first),
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+      onTestFinished(async () => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+          await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+        }
+      });
+
+      let stdout = '';
+      let stderr = '';
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+      await new Promise<void>((resolveReady, rejectReady) => {
+        const timer = setTimeout(() => rejectReady(new Error('Corked CLI did not start')), 15_000);
+        child.stdout.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString('utf8');
+          if (stdout.includes('Flightdeck host is running.\n')) {
+            clearTimeout(timer);
+            resolveReady();
+          }
+        });
+      });
+
+      return await new Promise<{
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+        readonly stderr: string;
+      }>((resolveClose, rejectClose) => {
+        const timer = setTimeout(() => rejectClose(new Error('Corked CLI timed out on SIGTERM')), 10_000);
+        child.once('close', (code, signal) => {
+          clearTimeout(timer);
+          resolveClose({ code, signal, stderr });
+        });
+        child.kill('SIGTERM');
+      });
+    };
+
+    const permanentCork = await runCorkedCase('permanent', null);
+    expect({ code: permanentCork.code, signal: permanentCork.signal }).toEqual({ code: 1, signal: null });
+
+    const delayedUncork = await runCorkedCase('delayed-uncork', 80);
+    expect(delayedUncork).toEqual({
+      code: 1,
+      signal: null,
+      stderr: 'Failed to stop Flightdeck host cleanly.\n',
+    });
+  });
 });

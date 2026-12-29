@@ -64,6 +64,11 @@ const longestTimerMs = 2_147_483_647;
 const maxPortAttempts = 8;
 const maxDomainLength = 242;
 const domainPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+const errorsWithCleanupFailure = new WeakSet<object>();
+
+export function hasHostCleanupFailed(cause: unknown): boolean {
+  return cause !== null && typeof cause === 'object' && errorsWithCleanupFailure.has(cause);
+}
 
 function hasControlChars(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
@@ -559,8 +564,17 @@ export async function startHost(options: HostOptions): Promise<Host> {
       await close();
     } catch (closeCause) {
       if (isAbortError(cause)) {
+        if (closeCause !== null && typeof closeCause === 'object') {
+          errorsWithCleanupFailure.add(closeCause);
+        }
         throw closeCause;
       }
+      const startMessage = cause instanceof Error ? cause.message : String(cause);
+      const cleanupErrors =
+        closeCause instanceof AggregateError ? (closeCause.errors as unknown[]) : [closeCause];
+      const combined = new AggregateError([cause, ...cleanupErrors], startMessage, { cause });
+      errorsWithCleanupFailure.add(combined);
+      throw combined;
     }
     throw cause;
   }

@@ -16,7 +16,7 @@ import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { openDirectory } from './directory.ts';
-import { type Host, type HostOptions, startHost, validateHostDomain } from './host.ts';
+import { hasHostCleanupFailed, type Host, type HostOptions, startHost, validateHostDomain } from './host.ts';
 import { isAllowedOidcUrl } from './oidc.ts';
 
 export interface CliIo {
@@ -486,10 +486,19 @@ async function runMainOutcome(
         return { code: 0, forceExit: false };
       }
       if (stopping) {
+        if (hasHostCleanupFailed(cause)) {
+          await writeStopFailureErr(cleanStopFailureLine);
+          return { code: 1, forceExit: true };
+        }
         writeErr(cleanStopFailureLine);
         return { code: 1, forceExit: false };
       }
-      writeErr(`${cause instanceof Error ? cause.message : String(cause)}\n`);
+      const line = `${cause instanceof Error ? cause.message : String(cause)}\n`;
+      if (hasHostCleanupFailed(cause)) {
+        await writeStopFailureErr(line);
+        return { code: 1, forceExit: true };
+      }
+      writeErr(line);
       return { code: 1, forceExit: false };
     }
 
@@ -540,6 +549,7 @@ export async function runMain(
 }
 
 function writeStderrAndWait(text: string): Promise<void> {
+  process.exitCode = 1;
   return new Promise<void>((resolveWrite) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -555,7 +565,6 @@ function writeStderrAndWait(text: string): Promise<void> {
       resolveWrite();
     };
     timer = setTimeout(finish, stderrFlushTimeoutMs);
-    timer.unref?.();
     process.stderr.once('error', finish);
     try {
       const accepted = process.stderr.write(text, () => {
