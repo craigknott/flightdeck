@@ -13,6 +13,7 @@ import {
   hasCorsHeaders,
   hasProxyHeaders,
   isAllowedWallHost,
+  isNamedHost,
   isPrivateIp,
   normalizeAddress,
 } from './hosts.ts';
@@ -270,7 +271,7 @@ function handleUpgrade(
   const target = req.url ?? '/';
   const hasBody = 'content-length' in req.headers || 'transfer-encoding' in req.headers;
   const wrong = target.startsWith('/wall?') ? (hasBody ? badRequest : undefined) : notFound;
-  const refused = refusalOf(req, allowedHosts) ?? wrong;
+  const refused = refusalOf(req, hub, allowedHosts) ?? wrong;
   if (refused) {
     hangUp(socket, refused);
     return;
@@ -380,11 +381,12 @@ export function createWallServer(options: WallServerOptions): Server {
   return server;
 }
 
-function refusalOf(req: IncomingMessage, allowedHosts?: readonly string[]): Answer | undefined {
+function refusalOf(req: IncomingMessage, hub: WallHub, allowedHosts?: readonly string[]): Answer | undefined {
   if (req.method !== 'GET') return { status: 405, text: 'method not allowed' };
   if (!isPrivateIp(req.socket.remoteAddress)) return forbidden;
   if (hasProxyHeaders(req.headers) || hasCorsHeaders(req.headers)) return forbidden;
-  return isAllowedWallHost(req.headers.host, allowedHosts) ? undefined : forbidden;
+  const isKnown = hub.pairsByNumber ? isNamedHost : isAllowedWallHost;
+  return isKnown(req.headers.host, allowedHosts) ? undefined : forbidden;
 }
 
 function answer(
@@ -393,7 +395,7 @@ function answer(
   { hub, firmware, allowedHosts }: WallServerOptions,
 ): void {
   res.useChunkedEncodingByDefault = false;
-  const refused = refusalOf(req, allowedHosts);
+  const refused = refusalOf(req, hub, allowedHosts);
   if (refused) {
     reply(res, refused.status, refused.text, refused.status === 405 ? { Allow: 'GET' } : {});
     return;

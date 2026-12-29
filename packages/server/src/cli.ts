@@ -31,6 +31,9 @@ Options:
   --plugins <dir>      Built-in plugins folder (env: FLIGHTDECK_PLUGINS)
   --stream-only        Stream every page as pictures, even to walls that can draw some
                        pages themselves (env: FLIGHTDECK_STREAM_ONLY=1)
+  --pair-by-number     For a server behind a TLS front end: a wall gets its key only when
+                       you type the number on its panel, and nothing is trusted by its
+                       address. Needs --allow-host (env: FLIGHTDECK_PAIR_BY_NUMBER=1)
   -h, --help           Show this help
 `;
 
@@ -70,6 +73,7 @@ async function main(): Promise<void> {
       dashboard: { type: 'string' },
       plugins: { type: 'string' },
       'stream-only': { type: 'boolean' },
+      'pair-by-number': { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -118,6 +122,7 @@ async function main(): Promise<void> {
   const dashboardDir = existsSync(dashboardCandidate) ? resolve(dashboardCandidate) : undefined;
 
   const streamOnly = values['stream-only'] ?? process.env['FLIGHTDECK_STREAM_ONLY'] === '1';
+  const pairByNumber = values['pair-by-number'] ?? process.env['FLIGHTDECK_PAIR_BY_NUMBER'] === '1';
 
   const running = await startServer({
     dataDir,
@@ -130,6 +135,7 @@ async function main(): Promise<void> {
     allowedHosts,
     discovery,
     streamOnly,
+    pairByNumber,
   });
 
   let closing = false;

@@ -23,12 +23,17 @@ function parseHead(
   return { status: Number(lines[0]?.split(' ')[1]), headers, rest: all.subarray(split + 4) };
 }
 
-export function rawGet(port: number, path: string, extraHeaders: readonly string[] = []): Promise<RawReply> {
+export function rawGet(
+  port: number,
+  path: string,
+  extraHeaders: readonly string[] = [],
+  host = `127.0.0.1:${port}`,
+): Promise<RawReply> {
   return new Promise((resolve, reject) => {
     const socket = tcpConnect(port, '127.0.0.1');
     const chunks: Buffer[] = [];
     socket.on('connect', () => {
-      socket.write([`GET ${path} HTTP/1.0`, `Host: 127.0.0.1:${port}`, ...extraHeaders, '', ''].join('\r\n'));
+      socket.write([`GET ${path} HTTP/1.0`, `Host: ${host}`, ...extraHeaders, '', ''].join('\r\n'));
     });
     socket.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
     socket.on('end', () => {
@@ -61,6 +66,7 @@ export class SimWall {
   proof: Buffer | undefined;
   counter = 0;
   at: string | undefined;
+  host: string | undefined;
   single = false;
   private socket: Socket | undefined;
 
@@ -73,7 +79,7 @@ export class SimWall {
   async target(caps: string | undefined): Promise<string> {
     const plain = `/wall?id=${this.id}&v=${this.version}&rssi=-61&heap=41000&starts=${caps === undefined ? '' : `&caps=${caps}`}`;
     if (!this.key) return plain;
-    const challenge = await rawGet(this.port, `/challenge?id=${this.id}`);
+    const challenge = await rawGet(this.port, `/challenge?id=${this.id}`, [], this.host);
     if (challenge.status !== 200) throw new Error(`The server gave no challenge: ${challenge.status}`);
     const nonce = challenge.body.toString('latin1');
     const wallNonce = randomBytes(8).toString('hex');
@@ -114,7 +120,7 @@ export class SimWall {
         const asks = this.single
           ? [`GET ${target} HTTP/1.1`, 'Connection: Upgrade', 'Upgrade: flightdeck-wall']
           : [`GET ${target} HTTP/1.0`];
-        socket.write([...asks, `Host: 127.0.0.1:${this.port}`, '', ''].join('\r\n'));
+        socket.write([...asks, `Host: ${this.host ?? `127.0.0.1:${this.port}`}`, '', ''].join('\r\n'));
       });
       socket.on('data', (chunk) => {
         pending = Buffer.concat([pending, Buffer.from(chunk)]);
@@ -187,7 +193,7 @@ export class SimWall {
   }
 
   get(path: string): Promise<RawReply> {
-    return rawGet(this.port, this.sign(path));
+    return rawGet(this.port, this.sign(path), [], this.host);
   }
 
   unsealed(feed: Feed): { kind: string; body: Buffer }[] {

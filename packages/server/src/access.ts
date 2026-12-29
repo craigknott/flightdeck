@@ -371,7 +371,13 @@ export class Access extends EventEmitter<{ revoked: [Revocation]; changed: [] }>
   }
 
   private write(next: AccessFile): void {
-    replaceFile(this.options.disk, this.options.file, `${JSON.stringify(next, null, 2)}\n`);
+    const { disk, file } = this.options;
+    const text = `${JSON.stringify(next, null, 2)}\n`;
+    try {
+      replaceFile(disk, file, text);
+    } catch (cause) {
+      if (disk.read(file) !== text) throw cause;
+    }
     this.file = next;
   }
 

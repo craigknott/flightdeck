@@ -4,6 +4,7 @@ import type { Audience, Film, PlainPage, Turn, WallCard, Wears } from '@flightde
 import { Canvas, header, toRgb565 } from '@flightdeck/sdk';
 import type { Access, Wall } from './access.ts';
 import { PictureLink, taggedPipe, type Pipe } from './link.ts';
+import { NumberBook, spoken } from './numbers.ts';
 import {
   Challenges,
   counterOf,
@@ -89,11 +90,33 @@ export interface WallInfo {
   readonly secured: boolean;
   readonly lostKey: boolean;
   readonly bound: boolean;
+  readonly pairing: 'waiting' | 'stalled' | null;
 }
 
 export interface WallKeys {
   get(id: string): string | undefined;
   set(id: string, key: string | undefined): void;
+  waiting?(id: string): string | undefined;
+  hold?(id: string, key: string): void;
+}
+
+export type Pairing =
+  | { readonly state: 'sent'; readonly id: string }
+  | { readonly state: 'unknown' }
+  | { readonly state: 'confirm'; readonly id: string; readonly name: string }
+  | { readonly state: 'failed' };
+
+export interface WaitingWalls {
+  readonly total: number;
+  readonly numbered: number;
+}
+
+interface Guest {
+  readonly hello: WallHello;
+  readonly link: PictureLink;
+  readonly since: number;
+  number: string | undefined;
+  style: number | undefined;
 }
 
 interface Known {
@@ -133,6 +156,8 @@ export interface HubOptions {
   readonly note?: (message: string) => void;
   readonly keys?: WallKeys;
   readonly style?: () => ClockStyle;
+  readonly pairByNumber?: boolean;
+  readonly numbers?: NumberBook;
 }
 
 export interface WallEntry {
@@ -146,6 +171,7 @@ const alertLight = 40;
 const mostStrangers = 8;
 const strangerLife = 15 * 60_000;
 const fetchWindow = 10 * 60_000;
+const stallAfter = 2 * 60_000;
 const noStyle: ClockStyle = { hour24: false, dayFirst: false };
 
 export class WallHub extends EventEmitter<{ changed: []; button: [id: string, presses: 1 | 2] }> {
@@ -154,6 +180,9 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   private readonly known = new Map<string, Known>();
   private readonly sessions = new Map<string, Session>();
   private readonly numbers = new Map<string, string>();
+  private readonly guests: Guest[] = [];
+  private readonly book: NumberBook;
+  private readonly keySent = new Map<string, number>();
   private readonly challenges: Challenges;
   private picture: Uint8Array | undefined;
   private turn: number | undefined;
@@ -174,12 +203,17 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     this.options = options;
     this.now = options.now ?? Date.now;
     this.challenges = new Challenges(this.now);
+    this.book = options.numbers ?? new NumberBook({ now: this.now });
+    if (options.pairByNumber === true && !(options.keys?.waiting && options.keys.hold)) {
+      throw new Error('Pairing by number needs a place for waiting keys.');
+    }
     options.access.on('revoked', ({ kind, id }) => {
       if (kind !== 'wall') return;
       const link = this.known.get(id)?.link;
       if (this.forget(id)) link?.finish();
       else link?.close();
       this.known.delete(id);
+      this.keySent.delete(id);
       this.changed();
     });
     options.access.on('changed', () => {
@@ -195,6 +229,16 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   stop(): void {
     clearInterval(this.ticker);
     for (const { link } of this.known.values()) link?.close();
+    for (const { link } of [...this.guests]) link.close();
+  }
+
+  get pairsByNumber(): boolean {
+    return this.options.pairByNumber === true;
+  }
+
+  get waiting(): WaitingWalls {
+    const numbered = this.guests.filter(({ number }) => number !== undefined).length;
+    return { total: this.guests.length, numbered };
   }
 
   challenge(id: string): string | undefined {
@@ -237,7 +281,9 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
 
   connect(hello: WallHello, pipe: Pipe): PictureLink | undefined {
     const { access, note } = this.options;
+    if (this.pairsByNumber && hello.keys === undefined) return this.wait(hello, pipe);
     const verified = hello.keys !== undefined && access.wall(hello.id) !== undefined;
+    if (verified && !this.settle(hello.id)) return undefined;
     if (verified) {
       this.securing = true;
       try {
@@ -294,7 +340,118 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   }
 
   gone(id: string, link: PictureLink): void {
-    if (this.release(id, link)) this.changed();
+    if (this.leave(link) || this.release(id, link)) this.changed();
+  }
+
+  pair(number: string, name: string, again: boolean): Pairing {
+    const { access, keys, note } = this.options;
+    const guest = this.guests.find((other) => other.number === number);
+    if (!guest || !keys?.hold) return { state: 'unknown' };
+    const { id } = guest.hello;
+    const wall = access.wall(id);
+    if (wall && !again) return { state: 'confirm', id, name: wall.name };
+    if (wall) this.revoke(id);
+    const key = newWallKey();
+    try {
+      keys.hold(id, key);
+    } catch {
+      note?.('A wall was not paired: its key could not be saved in secrets.json.');
+      this.changed();
+      return { state: 'failed' };
+    }
+    if (!wall && !this.record(id, name)) return { state: 'failed' };
+    this.guests.splice(this.guests.indexOf(guest), 1);
+    this.book.retire(number);
+    this.keySent.set(id, this.now());
+    guest.link.tell('key', keyMessage(Buffer.from(key, 'hex')));
+    guest.link.finish();
+    note?.(`The wall "${wall?.name ?? name}" got its key. It is paired when it connects with it.`);
+    this.changed();
+    return { state: 'sent', id };
+  }
+
+  private record(id: string, name: string): boolean {
+    const { access, keys, note } = this.options;
+    this.securing = true;
+    try {
+      access.approveWall(id, name, null, true);
+      return true;
+    } catch {
+      note?.('A wall was not paired: its record could not be saved in access.json.');
+    } finally {
+      this.securing = false;
+    }
+    try {
+      keys?.set(id, undefined);
+    } catch {
+      note?.('The key of the wall that was not paired could not be deleted from secrets.json.');
+    }
+    return false;
+  }
+
+  private revoke(id: string): void {
+    const known = this.known.get(id);
+    known?.link?.drop('offer');
+    known?.link?.close();
+    this.known.delete(id);
+    this.sessions.delete(id);
+  }
+
+  private settle(id: string): boolean {
+    const { keys, note } = this.options;
+    const key = this.pairsByNumber ? keys?.waiting?.(id) : undefined;
+    if (key === undefined) return true;
+    try {
+      keys?.set(id, key);
+    } catch {
+      note?.('A wall could not connect: its key could not be saved in secrets.json.');
+      return false;
+    }
+    this.keySent.delete(id);
+    return true;
+  }
+
+  private wait(hello: WallHello, pipe: Pipe): PictureLink | undefined {
+    if (this.guests.length >= mostStrangers) return undefined;
+    const link = new PictureLink(pipe, { packed: hello.caps?.includes('rle') === true });
+    const guest: Guest = { hello, link, since: this.now(), number: undefined, style: undefined };
+    this.guests.push(guest);
+    try {
+      link.tell('time', this.time());
+      link.tell('light', lightMessage(pairingLight));
+      this.restyle(guest, true);
+      this.allot();
+      if (guest.number === undefined) link.show(waitingPicture(undefined, canTakeKey(hello)));
+      this.changed();
+    } catch (cause) {
+      link.close();
+      this.leave(link);
+      throw new Error('A wall could not be greeted.', { cause });
+    }
+    return link;
+  }
+
+  private allot(): boolean {
+    let allotted = false;
+    for (const guest of this.guests) {
+      if (guest.number !== undefined || !canTakeKey(guest.hello)) continue;
+      const number = this.book.issue();
+      if (number === undefined) break;
+      guest.number = number;
+      guest.link.show(waitingPicture(number, true));
+      allotted = true;
+    }
+    return allotted;
+  }
+
+  private leave(link: PictureLink): boolean {
+    const at = this.guests.findIndex((guest) => guest.link === link);
+    const guest = this.guests[at];
+    if (!guest) return false;
+    this.guests.splice(at, 1);
+    link.end();
+    if (guest.number !== undefined) this.book.retire(guest.number);
+    return true;
   }
 
   private release(id: string, link: PictureLink): boolean {
@@ -481,6 +638,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (known?.verified) known.link?.close();
     if (known) known.keyed = false;
     this.sessions.delete(id);
+    this.keySent.delete(id);
     this.options.keys?.set(id, undefined);
   }
 
@@ -515,7 +673,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   list(): WallInfo[] {
     const { access } = this.options;
     const approved = access.walls.map(({ id }) => id);
-    const strangers = [...this.known.keys()].filter((id) => !approved.includes(id));
+    const strangers = this.pairsByNumber ? [] : [...this.known.keys()].filter((id) => !approved.includes(id));
     return [...approved, ...strangers].map((id) => {
       const wall = access.wall(id);
       const known = this.known.get(id);
@@ -557,8 +715,15 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
         secured: known ? known.verified : wall?.secured === true,
         lostKey: this.lostKey(id),
         bound: wall !== undefined && known !== undefined && wall.address === known.hello.address,
+        pairing: this.pairingOf(id),
       };
     });
+  }
+
+  private pairingOf(id: string): WallInfo['pairing'] {
+    if (!this.pairsByNumber || this.options.keys?.waiting?.(id) === undefined) return null;
+    const sent = this.keySent.get(id);
+    return sent !== undefined && this.now() - sent < stallAfter ? 'waiting' : 'stalled';
   }
 
   private draws({ hello }: Known): boolean {
@@ -616,7 +781,8 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   }
 
   private keyOf(id: string): Buffer | undefined {
-    const key = this.options.keys?.get(id);
+    const { keys } = this.options;
+    const key = keys?.get(id) ?? (this.pairsByNumber ? keys?.waiting?.(id) : undefined);
     return key === undefined ? undefined : Buffer.from(key, 'hex');
   }
 
@@ -634,7 +800,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     for (const [id, known] of this.known) {
       const { link, approved, seen } = known;
       if (time) this.tellTime(known);
-      this.restyle(known);
+      this.restyle(known, !known.approved);
       link?.check();
       if (!link && !approved && now - seen > strangerLife) {
         this.known.delete(id);
@@ -644,6 +810,22 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     for (const [id, session] of this.sessions) {
       if (!session.link && now - session.seen >= fetchWindow) this.sessions.delete(id);
     }
+    this.tend(now, time);
+  }
+
+  private tend(now: number, time: boolean): void {
+    let isChanged = false;
+    for (const guest of [...this.guests]) {
+      if (now - guest.since >= strangerLife) {
+        guest.link.close();
+        isChanged = this.leave(guest.link) || isChanged;
+        continue;
+      }
+      if (time) guest.link.tell('time', this.time());
+      this.restyle(guest, true);
+      guest.link.check();
+    }
+    if (this.allot() || isChanged) this.changed();
   }
 
   private refresh(): void {
@@ -670,7 +852,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (!link) return;
     this.tellTime(known);
     link.tell('light', lightMessage(approved ? this.percent : pairingLight));
-    this.restyle(known);
+    this.restyle(known, !approved);
     if (!approved) {
       const again = this.options.access.wall(hello.id)?.secured === true;
       link.show(pairingPicture(this.numberOf(hello.id), again));
@@ -686,9 +868,9 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     known.link?.tell('time', this.draws(known) ? this.time : this.time());
   }
 
-  private restyle(known: Known): void {
+  private restyle(known: Pick<Known, 'link' | 'hello' | 'style'>, pairing: boolean): void {
     if (!known.link || known.hello.caps?.includes('state') !== true) return;
-    const message = styleMessage(this.options.style?.() ?? noStyle, !known.approved);
+    const message = styleMessage(this.options.style?.() ?? noStyle, pairing);
     const style = message.at(-1);
     if (style === known.style) return;
     known.style = style;
@@ -757,6 +939,25 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     if (wall.secured) return `The wall "${wall.name}" wants to connect without its key.`;
     return `The wall "${wall.name}" wants to connect from a new address.`;
   }
+}
+
+const canTakeKey = ({ caps }: WallHello): boolean => caps?.includes('hmac') === true;
+
+export function waitingPicture(number: string | undefined, canTake: boolean): Uint8Array {
+  const canvas = new Canvas(128, 64);
+  const top = header(canvas, { title: canTake ? 'PAIR WALL' : 'PLEASE WAIT', icon: 'wifi', color: 'amber' });
+  if (number !== undefined) {
+    canvas.text(spoken(number), 64, top + 7, { font: '3xl', align: 'center' });
+    canvas.text('Type this number', 64, 45, { font: 'thin', color: 'soft', align: 'center' });
+    canvas.text('in Flightdeck', 64, 55, { font: 'xs', color: 'soft', align: 'center' });
+  } else {
+    const [first, second] = canTake
+      ? ['A number comes', 'in a moment']
+      : ['The update settles', 'Pairing starts after it'];
+    canvas.text(first, 64, top + 12, { font: 'thin', color: 'soft', align: 'center' });
+    canvas.text(second, 64, top + 24, { font: 'thin', color: 'soft', align: 'center' });
+  }
+  return toRgb565(canvas.bitmap);
 }
 
 export function pairingPicture(number: string, again = false): Uint8Array {

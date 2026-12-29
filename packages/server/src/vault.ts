@@ -29,6 +29,7 @@ const secretBook = z.record(z.string(), z.record(z.string(), z.string()));
 
 const wallBook = '@walls';
 const wallKeyPattern = /^[0-9a-f]{64}$/;
+const waitingMark = 'waiting:';
 
 const digest = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16);
 
@@ -195,16 +196,24 @@ export class Vault {
     return key !== undefined && wallKeyPattern.test(key) ? key : undefined;
   }
 
-  setWallKey(id: string, key: string | undefined): void {
+  waitingWallKey(id: string): string | undefined {
+    const entry = this.find(wallBook, id);
+    if (entry?.startsWith(waitingMark) !== true) return undefined;
+    const key = entry.slice(waitingMark.length);
+    return wallKeyPattern.test(key) ? key : undefined;
+  }
+
+  setWallKey(id: string, key: string | undefined, waiting = false): void {
     if (key !== undefined && !wallKeyPattern.test(key)) throw new VaultError('A wall key has 64 hex digits.');
-    if (this.find(wallBook, id) === key) return;
+    const entry = key !== undefined && waiting ? `${waitingMark}${key}` : key;
+    if (this.find(wallBook, id) === entry) return;
     if (this.disk.read(this.files.secrets) !== this.secretsText) {
       throw new ConflictError(
         'The settings files were changed outside Flightdeck. Restart Flightdeck to use them.',
       );
     }
     const walls = Object.entries(this.book[wallBook] ?? {}).filter(([other]) => other !== id);
-    if (key !== undefined) walls.push([id, key]);
+    if (entry !== undefined) walls.push([id, entry]);
     const others = Object.entries(this.book).filter(([book]) => book !== wallBook);
     if (walls.length > 0) others.push([wallBook, Object.fromEntries(walls)]);
     this.writeSecrets(Object.fromEntries(others));
