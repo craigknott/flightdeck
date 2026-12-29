@@ -333,17 +333,57 @@ function readWallsOrder(value: unknown): WallsOrder | undefined {
   return { start, n };
 }
 
+const wallTextOrNull = ['name', 'number', 'address', 'version', 'starts', 'update'] as const;
+const wallFlags = ['approved', 'moved', 'connected', 'secured', 'lostKey', 'bound'] as const;
+const wallNumbers = ['seen', 'pictures', 'bytes'] as const;
+const wallNumbersOrNull = [
+  'signal',
+  'heap',
+  'lowestHeap',
+  'largestBlock',
+  'channel',
+  'rejoins',
+  'dropReason',
+  'uptime',
+  'slowest',
+  'cards',
+] as const;
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isWallInfo(value: unknown): value is WallInfo {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const wall = value as Record<string, unknown>;
+  if (typeof wall['id'] !== 'string' || wall['id'].length === 0) return false;
+  if (!wallTextOrNull.every((key) => wall[key] === null || typeof wall[key] === 'string')) return false;
+  if (!wallFlags.every((key) => typeof wall[key] === 'boolean')) return false;
+  if (!wallNumbers.every((key) => isFiniteNumber(wall[key]))) return false;
+  if (!wallNumbersOrNull.every((key) => wall[key] === null || isFiniteNumber(wall[key]))) return false;
+  const { location, theme, pairing, caps } = wall;
+  if (location !== null) {
+    if (typeof location !== 'object' || Array.isArray(location)) return false;
+    const place = location as Record<string, unknown>;
+    if (!isFiniteNumber(place['latitude']) || !isFiniteNumber(place['longitude'])) return false;
+  }
+  if (theme !== null && theme !== 'stored' && theme !== 'streamed') return false;
+  if (pairing !== null && pairing !== 'waiting' && pairing !== 'stalled') return false;
+  return Array.isArray(caps) && caps.every((cap) => typeof cap === 'string');
+}
+
 export function readWallsUpdate(value: unknown): WallsUpdate | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
   const obj = value as Record<string, unknown>;
-  if (!Array.isArray(obj['walls'])) return undefined;
+  const walls: unknown = obj['walls'];
+  if (!Array.isArray(walls) || !walls.every(isWallInfo)) return undefined;
   if (typeof obj['pairByNumber'] !== 'boolean') return undefined;
   const waiting = readWaitingWalls(obj['waiting']);
   if (!waiting) return undefined;
   const wallsOrder = readWallsOrder(obj['wallsOrder']);
   if (!wallsOrder) return undefined;
   return {
-    walls: obj['walls'] as readonly WallInfo[],
+    walls,
     wallsOrder,
     waiting,
     pairByNumber: obj['pairByNumber'],
