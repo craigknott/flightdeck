@@ -224,7 +224,7 @@ export class Engine extends EventEmitter<EngineEvents> {
     library,
     store,
     media,
-    request = createRequester(),
+    request,
     publicOnly = false,
     now = Date.now,
     watch = quietWatch,
@@ -234,8 +234,8 @@ export class Engine extends EventEmitter<EngineEvents> {
     this.library = library;
     this.store = store;
     this.media = media;
-    this.request = request;
     this.publicOnly = publicOnly;
+    this.request = request ?? createRequester(undefined, publicOnly);
     this.clock = now;
     this.watch = watch;
     this.life = life;

@@ -8,7 +8,14 @@ import { definePlugin, z } from '@flightdeck/sdk';
 import sharp from 'sharp';
 import { afterEach, describe, expect, it, onTestFinished } from 'vitest';
 import { PluginHost } from '../src/host.ts';
-import { createRequester, installDatagramGuard, isHomeName, reachOf } from '../src/network.ts';
+import {
+  createPublicLookup,
+  createRequester,
+  installDatagramGuard,
+  isHomeName,
+  isPrivateAddress,
+  reachOf,
+} from '../src/network.ts';
 import { hostPlugin } from '../src/testing.ts';
 import { settingsOf, temporaryFolder } from './helpers.ts';
 import { write } from './plugin-files.ts';
@@ -66,6 +73,124 @@ describe('publicOnly plugin network isolation', () => {
 
     for (const hostedBlocked of ['router..', 'nas.local..', '127.0.0.1..', '', '.', '..', '...']) {
       expect(reachOf(hostedBlocked, ['*', 'home'], true)).toBeUndefined();
+    }
+  });
+
+  it('refuses IPv4-compatible, IPv4-translated, 64:ff9b:1::/48, 6to4, and site-local IPv6 forms on the hosted lookup and preserves pre-hosted results without publicOnly', async () => {
+    const hostedBlockedV6Forms = [
+      '::7f00:1',
+      '::127.0.0.1',
+      '::8.8.8.8',
+      '::ffff:0:7f00:1',
+      '::ffff:0:127.0.0.1',
+      '::ffff:0:8.8.8.8',
+      '64:ff9b:1::1',
+      '64:ff9b:1::7f00:1',
+      '64:ff9b:1:abcd::c0a8:101',
+      '2002::1',
+      '2002:7f00:1::1',
+      '2002:0808:0808::1',
+      'fec0::1',
+      'feff::1',
+    ] as const;
+
+    let resolvedAddress = '::7f00:1';
+    const lookupCalls: string[] = [];
+    const tableLookup = ((
+      hostname: string,
+      options: unknown,
+      callback?: (err: NodeJS.ErrnoException | null, address: unknown, family?: number) => void,
+    ) => {
+      lookupCalls.push(hostname);
+      const cb = typeof options === 'function' ? (options as typeof callback) : callback;
+      const opts = typeof options === 'object' && options !== null ? (options as { all?: boolean }) : {};
+      if (opts.all) {
+        cb?.(null, [{ address: resolvedAddress, family: 6 }]);
+      } else {
+        cb?.(null, resolvedAddress, 6);
+      }
+    }) as typeof systemLookup;
+
+    const hostedRequester = createRequester(tableLookup, true);
+    const v6ProbePlugin = definePlugin({
+      sdk: 1,
+      id: 'v6probe',
+      name: 'V6 Probe',
+      summary: 'Probes IPv6 transition ranges through fetcher lookup.',
+      icon: 'globe',
+      category: 'tools',
+      network: ['*'],
+      credits: [{ name: 'Example', url: 'https://example.com' }],
+      config: z.object({}),
+      setup: (wall) => {
+        wall.screen('main', {
+          name: 'Main',
+          samples: [{ name: 'Default', data: 'ok' }],
+          items: () => [{ id: '1', data: 'ok' }],
+          render: (canvas) => {
+            canvas.text('ok', 2, 10);
+          },
+        });
+        wall.action('fetch-url', {
+          name: 'Fetch URL',
+          input: z.object({ url: z.string() }),
+          run: async ({ url }) => await wall.fetch.text(url),
+        });
+      },
+    });
+
+    const hostedPlugin = hostPlugin(v6ProbePlugin, { network: hostedRequester, publicOnly: true });
+    onTestFinished(() => hostedPlugin.stop());
+
+    for (const [idx, address] of hostedBlockedV6Forms.entries()) {
+      expect(isPrivateAddress(address, true)).toBe(true);
+      expect(reachOf(`[${address}]`, ['*', 'home'], true)).toBeUndefined();
+      resolvedAddress = address;
+      await expect(
+        hostedPlugin.act('fetch-url', { url: `http://v6-${idx}.example.com/data` }),
+      ).rejects.toThrow(/inside the home network/);
+    }
+    expect(lookupCalls).toHaveLength(hostedBlockedV6Forms.length);
+
+    expect(isPrivateAddress('8.8.8.8', true)).toBe(false);
+    expect(isPrivateAddress('2606:4700:4700::1111', true)).toBe(false);
+
+    const preHostedAddressTable: readonly (readonly [string, boolean])[] = [
+      ['::7f00:1', false],
+      ['::127.0.0.1', false],
+      ['::ffff:0:7f00:1', false],
+      ['::ffff:0:127.0.0.1', false],
+      ['64:ff9b:1::1', false],
+      ['64:ff9b:1:abcd::7f00:1', false],
+      ['2002::1', false],
+      ['2002:7f00:1::1', false],
+      ['fec0::1', false],
+      ['feff::1', false],
+      ['64:ff9b::7f00:1', true],
+      ['::1', true],
+      ['::', true],
+      ['fc00::1', true],
+      ['fe80::1', true],
+      ['ff02::1', true],
+      ['::ffff:127.0.0.1', true],
+      ['127.0.0.1', true],
+      ['8.8.8.8', false],
+      ['2606:4700:4700::1111', false],
+    ];
+
+    const defaultLookup = createPublicLookup(tableLookup, false);
+    for (const [address, expected] of preHostedAddressTable) {
+      expect(isPrivateAddress(address)).toBe(expected);
+      expect(isPrivateAddress(address, false)).toBe(expected);
+      resolvedAddress = address;
+      const err = await new Promise<NodeJS.ErrnoException | null>((resolveLookup) => {
+        defaultLookup('probe.example.com', { all: true }, (cause) => resolveLookup(cause));
+      });
+      if (expected) {
+        expect(err?.code).toBe('EHOMEADDRESS');
+      } else {
+        expect(err).toBeNull();
+      }
     }
   });
 
