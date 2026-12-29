@@ -2862,75 +2862,160 @@ describe('host TCP router', () => {
 
     const homeB = await startStandIn((socket) => {
       socket.on('data', (chunk) => {
-        if (chunk.includes('\r\n\r\n')) {
+        const text = chunk.toString('latin1');
+        if (text.includes('GET /hold ')) {
           socket.write('HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nhomeb-hold');
+          return;
+        }
+        if (text.includes('\r\n\r\n')) {
+          socket.end('HTTP/1.0 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhomeb');
         }
       });
     });
+
+    const expected400 =
+      'HTTP/1.0 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request';
+    const expected404 =
+      'HTTP/1.0 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found';
+    const expected503 =
+      'HTTP/1.0 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 19\r\nConnection: close\r\n\r\nservice unavailable';
+    const expectedHomeOk = 'HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok';
+    const expectedHomeBOk = 'HTTP/1.0 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhomeb';
+    const expectedDoorOk = 'HTTP/1.0 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndoor';
+
+    const routerOptions = {
+      frontDoor: { name: 'app.example.com', port: frontDoor.port },
+      maxConnections: 4,
+      maxUndecided: 1,
+      maxFrontDoor: 1,
+      maxPerHome: 1,
+      headTimeoutMs: 200,
+      maxHeadBytes: 128,
+      lingerMs: 100,
+      flushMs: 300,
+      lookup: (name: string): Route => {
+        if (name === 'homea') {
+          return { state: 'running', ports: { wall: homeA.port, dashboard: homeA.port } };
+        }
+        if (name === 'homeb') {
+          return { state: 'running', ports: { wall: homeB.port, dashboard: homeB.port } };
+        }
+        if (name === 'stopped') return { state: 'stopped' };
+        if (name === 'starting') return { state: 'starting' };
+        if (name === 'deadport') {
+          return { state: 'running', ports: { wall: closedPort, dashboard: closedPort } };
+        }
+        if (name === 'throwing') {
+          throw new Error('lookup failure');
+        }
+        return { state: 'unknown' };
+      },
+    } as const;
+
+    const waitServerIdle = (activeServer: net.Server) =>
+      waitForImmediateCondition(
+        async () =>
+          homeA.sockets.size === 0 &&
+          homeB.sockets.size === 0 &&
+          frontDoor.sockets.size === 0 &&
+          (await getServerConnectionCount(activeServer)) === 0,
+        4000,
+      );
+
+    const expectSameAnswerAndClose = async (
+      targetPort: number,
+      activeServer: net.Server,
+      rawRequest: string,
+      expectedReply: string,
+    ): Promise<void> => {
+      const routerSideClosed = new Promise<void>((resolve) => {
+        activeServer.once('connection', (routerSide) => {
+          if (routerSide.destroyed) {
+            resolve();
+            return;
+          }
+          routerSide.once('close', () => resolve());
+        });
+      });
+      const reply = await sendRawRequest(targetPort, rawRequest);
+      expect(reply.toString('latin1')).toBe(expectedReply);
+      await routerSideClosed;
+      await waitServerIdle(activeServer);
+    };
+
+    const expectUndecidedShareFree = async (targetPort: number, activeServer: net.Server): Promise<void> => {
+      const accepted = new Promise<net.Socket>((resolve) => {
+        activeServer.once('connection', resolve);
+      });
+      const probe = trackClient(net.connect(targetPort, '127.0.0.1'));
+      probe.setNoDelay(true);
+      const chunks: Buffer[] = [];
+      probe.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+      const probeClosed = new Promise<void>((resolve, reject) => {
+        probe.once('error', reject);
+        probe.once('close', () => resolve());
+      });
+      await new Promise<void>((resolve) => probe.once('connect', resolve));
+      const routerSide = await accepted;
+      const routerSideClosed = routerSide.destroyed
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => routerSide.once('close', () => resolve()));
+      const gotPartial = new Promise<void>((resolve) => routerSide.once('data', () => resolve()));
+      probe.write('GET / HTTP/1.0\r\n');
+      await gotPartial;
+      probe.once('end', () => probe.end());
+      probe.write('Host: unknown.example.com\r\n\r\n');
+      await probeClosed;
+      expect(Buffer.concat(chunks).toString('latin1')).toBe(expected404);
+      await routerSideClosed;
+      await waitServerIdle(activeServer);
+    };
 
     let routerServer!: net.Server;
     let port = 0;
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
-      ({ server: routerServer, port } = await startTestRouter({
-        frontDoor: { name: 'app.example.com', port: frontDoor.port },
-        maxConnections: 4,
-        maxUndecided: 1,
-        maxFrontDoor: 1,
-        maxPerHome: 1,
-        headTimeoutMs: 200,
-        maxHeadBytes: 128,
-        lingerMs: 100,
-        flushMs: 300,
-        lookup: (name) => {
-          if (name === 'homea') {
-            return { state: 'running', ports: { wall: homeA.port, dashboard: homeA.port } };
-          }
-          if (name === 'homeb') {
-            return { state: 'running', ports: { wall: homeB.port, dashboard: homeB.port } };
-          }
-          if (name === 'stopped') return { state: 'stopped' };
-          if (name === 'starting') return { state: 'starting' };
-          if (name === 'deadport') {
-            return { state: 'running', ports: { wall: closedPort, dashboard: closedPort } };
-          }
-          return { state: 'unknown' };
-        },
-      }));
+      ({ server: routerServer, port } = await startTestRouter(routerOptions));
 
-      const waitRouterIdle = () =>
-        waitForImmediateCondition(
-          async () =>
-            homeA.sockets.size === 0 &&
-            frontDoor.sockets.size === 0 &&
-            (await getServerConnectionCount(routerServer)) === 0,
-          4000,
-        );
+      const waitRouterIdle = () => waitServerIdle(routerServer);
 
-      for (const [hostHeader, tail, getUpstream] of [
-        ['homea.example.com', 'home-hold', () => latestHomeSocket],
-        ['app.example.com', 'door-hold', () => latestDoorSocket],
+      for (const [hostHeader, tail, expectedOk, getUpstream] of [
+        ['homea.example.com', 'home-hold', expectedHomeOk, () => latestHomeSocket],
+        ['app.example.com', 'door-hold', expectedDoorOk, () => latestDoorSocket],
       ] as const) {
+        const probeRequest = `GET / HTTP/1.0\r\nHost: ${hostHeader}\r\n\r\n`;
+
         const clientDestroyed = await openHeldHttpStream(
           port,
           `GET /hold HTTP/1.0\r\nHost: ${hostHeader}\r\n\r\n`,
           tail,
         );
+        const clientDestroyedClosed = new Promise<void>((resolve) =>
+          clientDestroyed.once('close', () => resolve()),
+        );
         clientDestroyed.destroy();
+        await clientDestroyedClosed;
         await waitRouterIdle();
+        await expectSameAnswerAndClose(port, routerServer, probeRequest, expectedOk);
 
         const clientReset = await openHeldHttpStream(
           port,
           `GET /hold HTTP/1.0\r\nHost: ${hostHeader}\r\n\r\n`,
           tail,
         );
+        const clientResetClosed = new Promise<void>((resolve) => clientReset.once('close', () => resolve()));
         clientReset.resetAndDestroy();
+        await clientResetClosed;
         await waitRouterIdle();
+        await expectSameAnswerAndClose(port, routerServer, probeRequest, expectedOk);
 
         const upstreamEnded = await openHeldHttpStream(
           port,
           `GET /hold HTTP/1.0\r\nHost: ${hostHeader}\r\n\r\n`,
           tail,
+        );
+        const upstreamEndedClosed = new Promise<void>((resolve) =>
+          upstreamEnded.once('close', () => resolve()),
         );
         getUpstream()?.end();
         await new Promise<void>((resolve) => {
@@ -2939,7 +3024,9 @@ describe('host TCP router', () => {
             resolve();
           });
         });
+        await upstreamEndedClosed;
         await waitRouterIdle();
+        await expectSameAnswerAndClose(port, routerServer, probeRequest, expectedOk);
 
         const upstreamDestroyed = await openHeldHttpStream(
           port,
@@ -2952,12 +3039,14 @@ describe('host TCP router', () => {
         getUpstream()?.destroy();
         await closedByUpstream;
         await waitRouterIdle();
+        await expectSameAnswerAndClose(port, routerServer, probeRequest, expectedOk);
 
         const acceptedFlush = new Promise<net.Socket>((resolve) => {
           routerServer.once('connection', resolve);
         });
         const stalledReader = trackClient(net.connect({ port, host: '127.0.0.1', allowHalfOpen: true }));
         stalledReader.on('error', () => {});
+        const stalledClosed = new Promise<void>((resolve) => stalledReader.once('close', () => resolve()));
         const routerSideFlush = await acceptedFlush;
         holdWrites(routerSideFlush);
         const flushClosed = new Promise<void>((resolve) => routerSideFlush.once('close', () => resolve()));
@@ -2966,7 +3055,9 @@ describe('host TCP router', () => {
         vi.advanceTimersByTime(300);
         await flushClosed;
         stalledReader.destroy();
+        await stalledClosed;
         await waitRouterIdle();
+        await expectSameAnswerAndClose(port, routerServer, probeRequest, expectedOk);
       }
 
       const acceptedTimeout = new Promise<net.Socket>((resolve) => {
@@ -2974,6 +3065,7 @@ describe('host TCP router', () => {
       });
       const headTimedOut = trackClient(net.connect(port, '127.0.0.1'));
       headTimedOut.on('error', () => {});
+      const headTimedOutClosed = new Promise<void>((resolve) => headTimedOut.once('close', () => resolve()));
       await new Promise<void>((resolve) => headTimedOut.once('connect', resolve));
       const timeoutRouterSide = await acceptedTimeout;
       const timeoutClosed = new Promise<void>((resolve) => timeoutRouterSide.once('close', () => resolve()));
@@ -2983,7 +3075,9 @@ describe('host TCP router', () => {
       vi.advanceTimersByTime(200);
       await timeoutClosed;
       headTimedOut.destroy();
+      await headTimedOutClosed;
       await waitRouterIdle();
+      await expectUndecidedShareFree(port, routerServer);
 
       await new Promise<void>((resolve) => {
         const overHead = trackClient(net.connect(port, '127.0.0.1'));
@@ -2994,6 +3088,7 @@ describe('host TCP router', () => {
         });
       });
       await waitRouterIdle();
+      await expectUndecidedShareFree(port, routerServer);
 
       await new Promise<void>((resolve) => {
         const truncated = trackClient(net.connect(port, '127.0.0.1'));
@@ -3004,36 +3099,50 @@ describe('host TCP router', () => {
         });
       });
       await waitRouterIdle();
+      await expectUndecidedShareFree(port, routerServer);
 
       const acceptedReset = new Promise<net.Socket>((resolve) => {
         routerServer.once('connection', resolve);
       });
       const headReset = trackClient(net.connect(port, '127.0.0.1'));
       headReset.on('error', () => {});
+      const headResetClosed = new Promise<void>((resolve) => headReset.once('close', () => resolve()));
       await new Promise<void>((resolve) => headReset.once('connect', resolve));
       const resetRouterSide = await acceptedReset;
       const resetData = new Promise<void>((resolve) => resetRouterSide.once('data', () => resolve()));
       headReset.write('GET /wall HTTP/1.0\r\nHost: homea.example.com');
       await resetData;
       headReset.resetAndDestroy();
+      await headResetClosed;
       await waitRouterIdle();
+      await expectUndecidedShareFree(port, routerServer);
 
-      for (const req of [
-        'BAD REQUEST\r\n\r\n',
-        'GET / HTTP/1.0\r\nHost: unknown.example.com\r\n\r\n',
-        'GET / HTTP/1.0\r\nHost: stopped.example.com\r\n\r\n',
-        'GET / HTTP/1.0\r\nHost: starting.example.com\r\n\r\n',
-        'GET / HTTP/1.0\r\nHost: deadport.example.com\r\n\r\n',
-        'GET / HTTP/1.0\r\nHost: homea.example.com\r\n\r\n',
-        'GET / HTTP/1.0\r\nHost: app.example.com\r\n\r\n',
-      ]) {
+      const directCases = [
+        ['BAD REQUEST\r\n\r\n', expected400],
+        ['GET / HTTP/1.0\r\nHost: unknown.example.com\r\n\r\n', expected404],
+        ['GET / HTTP/1.0\r\nHost: throwing.example.com\r\n\r\n', expected503],
+        ['GET / HTTP/1.0\r\nHost: stopped.example.com\r\n\r\n', expected503],
+        ['GET / HTTP/1.0\r\nHost: starting.example.com\r\n\r\n', expected503],
+        ['GET / HTTP/1.0\r\nHost: deadport.example.com\r\n\r\n', expected503],
+        ['GET / HTTP/1.0\r\nHost: homea.example.com\r\n\r\n', expectedHomeOk],
+        ['GET / HTTP/1.0\r\nHost: app.example.com\r\n\r\n', expectedDoorOk],
+      ] as const;
+
+      for (const [req, expectedReply] of directCases) {
+        await expectSameAnswerAndClose(port, routerServer, req, expectedReply);
+        await expectSameAnswerAndClose(port, routerServer, req, expectedReply);
+
         const acceptedLinger = new Promise<net.Socket>((resolve) => {
           routerServer.once('connection', resolve);
         });
         const lingerClient = trackClient(net.connect({ port, host: '127.0.0.1', allowHalfOpen: true }));
         lingerClient.setNoDelay(true);
         lingerClient.on('error', () => {});
-        lingerClient.resume();
+        const receivedChunks: Buffer[] = [];
+        lingerClient.on('data', (chunk) => receivedChunks.push(Buffer.from(chunk)));
+        const lingerClientClosed = new Promise<void>((resolve) =>
+          lingerClient.once('close', () => resolve()),
+        );
         const endedAtClient = new Promise<void>((resolve) => lingerClient.once('end', () => resolve()));
         lingerClient.on('connect', () => {
           lingerClient.write(req);
@@ -3041,11 +3150,37 @@ describe('host TCP router', () => {
         const lingerRouterSide = await acceptedLinger;
         const lingerClosed = new Promise<void>((resolve) => lingerRouterSide.once('close', () => resolve()));
         await endedAtClient;
+        expect(Buffer.concat(receivedChunks).toString('latin1')).toBe(expectedReply);
         vi.advanceTimersByTime(100);
         await lingerClosed;
         lingerClient.destroy();
+        await lingerClientClosed;
         await waitRouterIdle();
+        await expectSameAnswerAndClose(port, routerServer, req, expectedReply);
       }
+
+      const deadDoorRouter = await startTestRouter({
+        frontDoor: { name: 'app.example.com', port: closedPort },
+        maxConnections: 3,
+        maxUndecided: 1,
+        maxFrontDoor: 1,
+        maxPerHome: 1,
+        lookup: () => ({ state: 'unknown' }),
+      });
+      await expectSameAnswerAndClose(
+        deadDoorRouter.port,
+        deadDoorRouter.server,
+        'GET / HTTP/1.0\r\nHost: app.example.com\r\n\r\n',
+        expected503,
+      );
+      await expectSameAnswerAndClose(
+        deadDoorRouter.port,
+        deadDoorRouter.server,
+        'GET / HTTP/1.0\r\nHost: app.example.com\r\n\r\n',
+        expected503,
+      );
+      await closeNetServer(deadDoorRouter.server);
+
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
@@ -3071,9 +3206,12 @@ describe('host TCP router', () => {
 
     const fullHomeB = await openHeldHttpStream(
       port,
-      'GET / HTTP/1.0\r\nHost: homeb.example.com\r\n\r\n',
+      'GET /hold HTTP/1.0\r\nHost: homeb.example.com\r\n\r\n',
       'homeb-hold',
     );
+    expect(
+      (await expectRefusedWithZeroBytes(port, 'GET / HTTP/1.0\r\nHost: homeb.example.com\r\n\r\n')).length,
+    ).toBe(0);
 
     const acceptedUndecided = new Promise<net.Socket>((resolve) => {
       routerServer.once('connection', resolve);
@@ -3092,8 +3230,59 @@ describe('host TCP router', () => {
     expect(await getServerConnectionCount(routerServer)).toBe(4);
     expect((await expectRefusedWithZeroBytes(port)).length).toBe(0);
 
-    await closeNetServer(routerServer, [fullDoor, fullHomeA, fullHomeB, fullUndecided, undecidedRouterSide]);
+    const upstreamSocketsToClose = [...frontDoor.sockets, ...homeA.sockets, ...homeB.sockets];
+    await closeNetServer(routerServer, [
+      fullDoor,
+      fullHomeA,
+      fullHomeB,
+      fullUndecided,
+      undecidedRouterSide,
+      ...upstreamSocketsToClose,
+    ]);
+    await waitForCondition(
+      () => frontDoor.sockets.size === 0 && homeA.sockets.size === 0 && homeB.sockets.size === 0,
+    );
     expect(await getServerConnectionCount(routerServer)).toBe(0);
+
+    const { server: restartedRouter, port: restartedPort } = await startTestRouter(routerOptions);
+    await expectSameAnswerAndClose(
+      restartedPort,
+      restartedRouter,
+      'GET / HTTP/1.0\r\nHost: app.example.com\r\n\r\n',
+      expectedDoorOk,
+    );
+    await expectSameAnswerAndClose(
+      restartedPort,
+      restartedRouter,
+      'GET / HTTP/1.0\r\nHost: homea.example.com\r\n\r\n',
+      expectedHomeOk,
+    );
+    await expectSameAnswerAndClose(
+      restartedPort,
+      restartedRouter,
+      'GET / HTTP/1.0\r\nHost: homeb.example.com\r\n\r\n',
+      expectedHomeBOk,
+    );
+    await expectSameAnswerAndClose(
+      restartedPort,
+      restartedRouter,
+      'GET / HTTP/1.0\r\nHost: stopped.example.com\r\n\r\n',
+      expected503,
+    );
+    await expectSameAnswerAndClose(
+      restartedPort,
+      restartedRouter,
+      'GET / HTTP/1.0\r\nHost: starting.example.com\r\n\r\n',
+      expected503,
+    );
+    await expectSameAnswerAndClose(
+      restartedPort,
+      restartedRouter,
+      'GET / HTTP/1.0\r\nHost: deadport.example.com\r\n\r\n',
+      expected503,
+    );
+    await expectUndecidedShareFree(restartedPort, restartedRouter);
+    await closeNetServer(restartedRouter);
   });
 
   it('validates maxUndecided, maxFrontDoor, maxPerHome, and their sum against maxConnections', () => {
