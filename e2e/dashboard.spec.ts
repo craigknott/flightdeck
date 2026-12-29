@@ -1176,9 +1176,15 @@ test('pair by number: keeps paired entry without live socket when refresh finish
   const server = await startFlightdeck(['--pair-by-number', '--allow-host', wallHost]);
   const walls: SimWall[] = [];
   const pageErrors: string[] = [];
+  let getWallsRequests = 0;
 
   page.on('pageerror', (error) => {
     pageErrors.push(error.message);
+  });
+  page.on('request', (req) => {
+    if (req.url().endsWith('/api/walls') && req.method() === 'GET') {
+      getWallsRequests += 1;
+    }
   });
 
   try {
@@ -1207,9 +1213,15 @@ test('pair by number: keeps paired entry without live socket when refresh finish
     await page.getByRole('button', { name: 'Finish setup' }).click();
     await expect(page.getByRole('heading', { name: 'Live console' })).toBeVisible();
 
+    const tabWallsDone = page.waitForResponse(
+      (res) => res.url().endsWith('/api/walls') && res.request().method() === 'GET',
+    );
     await nav.getByRole('button', { name: 'Walls' }).click();
+    await (await tabWallsDone).finished();
     await expect(page.getByRole('heading', { name: 'Walls', exact: true })).toBeVisible();
     await expect(page.getByText('1 wall waiting to pair.')).toBeVisible();
+    const requestsBeforePair = getWallsRequests;
+    expect(requestsBeforePair).toBe(2);
 
     let markPairReached: () => void = () => undefined;
     const pairReached = new Promise<void>((resolve) => {
@@ -1244,6 +1256,7 @@ test('pair by number: keeps paired entry without live socket when refresh finish
     const refreshRes = await refreshDone;
     expect(refreshRes.status()).toBe(200);
     await refreshRes.finished();
+    expect(getWallsRequests).toBe(requestsBeforePair + 1);
 
     releasePair();
     await pairDone;
@@ -1254,6 +1267,7 @@ test('pair by number: keeps paired entry without live socket when refresh finish
     await expect(row).toBeVisible();
     await expect(row).toContainText('Office Wall');
     await expect(page.getByText('No walls waiting to pair.')).toBeVisible();
+    expect(getWallsRequests).toBe(requestsBeforePair + 1);
     expect(pageErrors).toEqual([]);
   } finally {
     for (const wall of walls) wall.drop();
@@ -1267,9 +1281,15 @@ test('wall approval without live socket: keeps approved state when refresh finis
   const server = await startFlightdeck();
   let wall: SimulatedWall | null = null;
   const pageErrors: string[] = [];
+  let getWallsRequests = 0;
 
   page.on('pageerror', (error) => {
     pageErrors.push(error.message);
+  });
+  page.on('request', (req) => {
+    if (req.url().endsWith('/api/walls') && req.method() === 'GET') {
+      getWallsRequests += 1;
+    }
   });
 
   try {
@@ -1293,11 +1313,17 @@ test('wall approval without live socket: keeps approved state when refresh finis
     await page.getByRole('button', { name: 'Finish setup' }).click();
     await expect(page.getByRole('heading', { name: 'Live console' })).toBeVisible();
 
+    const tabWallsDone = page.waitForResponse(
+      (res) => res.url().endsWith('/api/walls') && res.request().method() === 'GET',
+    );
     await nav.getByRole('button', { name: 'Walls' }).click();
+    await (await tabWallsDone).finished();
     await expect(page.getByRole('heading', { name: 'Walls', exact: true })).toBeVisible();
     const row = page.locator('[data-wall-id="ab12cd"]');
     await expect(row.getByRole('button', { name: 'Approve' })).toBeVisible();
     await expect(row.getByRole('button', { name: 'Dismiss' })).toBeVisible();
+    const requestsBeforeApprove = getWallsRequests;
+    expect(requestsBeforeApprove).toBe(2);
 
     let markApproveReached: () => void = () => undefined;
     const approveReached = new Promise<void>((resolve) => {
@@ -1331,6 +1357,7 @@ test('wall approval without live socket: keeps approved state when refresh finis
     const refreshRes = await refreshDone;
     expect(refreshRes.status()).toBe(200);
     await refreshRes.finished();
+    expect(getWallsRequests).toBe(requestsBeforeApprove + 1);
 
     releaseApprove();
     await approveDone;
@@ -1340,6 +1367,7 @@ test('wall approval without live socket: keeps approved state when refresh finis
     await expect(row).toContainText('Connected');
     await expect(page.getByRole('button', { name: 'Approve', exact: true })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Dismiss', exact: true })).toHaveCount(0);
+    expect(getWallsRequests).toBe(requestsBeforeApprove + 1);
     expect(pageErrors).toEqual([]);
   } finally {
     wall?.close();
@@ -1354,9 +1382,15 @@ test('wall approval without live socket: keeps both walls approved when first ap
   let firstWall: SimulatedWall | null = null;
   let secondWall: SimulatedWall | null = null;
   const pageErrors: string[] = [];
+  let getWallsRequests = 0;
 
   page.on('pageerror', (error) => {
     pageErrors.push(error.message);
+  });
+  page.on('request', (req) => {
+    if (req.url().endsWith('/api/walls') && req.method() === 'GET') {
+      getWallsRequests += 1;
+    }
   });
 
   try {
@@ -1382,16 +1416,22 @@ test('wall approval without live socket: keeps both walls approved when first ap
     await page.getByRole('button', { name: 'Finish setup' }).click();
     await expect(page.getByRole('heading', { name: 'Live console' })).toBeVisible();
 
+    const tabWallsDone = page.waitForResponse(
+      (res) => res.url().endsWith('/api/walls') && res.request().method() === 'GET',
+    );
     await nav.getByRole('button', { name: 'Walls' }).click();
+    await (await tabWallsDone).finished();
     await expect(page.getByRole('heading', { name: 'Walls', exact: true })).toBeVisible();
     const firstRow = page.locator('[data-wall-id="aa11bb"]');
     const secondRow = page.locator('[data-wall-id="cc22dd"]');
     await expect(firstRow.getByRole('button', { name: 'Approve' })).toBeVisible();
     await expect(secondRow.getByRole('button', { name: 'Approve' })).toBeVisible();
+    const requestsBeforeApprovals = getWallsRequests;
+    expect(requestsBeforeApprovals).toBe(2);
 
-    let markFirstReached: () => void = () => undefined;
-    const firstReached = new Promise<void>((resolve) => {
-      markFirstReached = resolve;
+    let markFirstFetched: () => void = () => undefined;
+    const firstFetched = new Promise<void>((resolve) => {
+      markFirstFetched = resolve;
     });
     let releaseFirst: () => void = () => undefined;
     const firstGate = new Promise<void>((resolve) => {
@@ -1403,16 +1443,16 @@ test('wall approval without live socket: keeps both walls approved when first ap
     });
     const firstApproveRoute = '**/api/walls/aa11bb/approve';
     await page.route(firstApproveRoute, async (route) => {
-      markFirstReached();
-      await firstGate;
       const response = await route.fetch();
+      markFirstFetched();
+      await firstGate;
       await route.fulfill({ response });
       markFirstDone();
     });
 
     await page.getByLabel('Wall name for aa11bb').fill('First Wall');
     await firstRow.getByRole('button', { name: 'Approve' }).click();
-    await firstReached;
+    await firstFetched;
 
     await page.getByLabel('Wall name for cc22dd').fill('Second Wall');
     await secondRow.getByRole('button', { name: 'Approve' }).click();
@@ -1429,6 +1469,7 @@ test('wall approval without live socket: keeps both walls approved when first ap
     await expect(secondRow).toContainText('Connected');
     await expect(page.getByRole('button', { name: 'Approve', exact: true })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Dismiss', exact: true })).toHaveCount(0);
+    expect(getWallsRequests).toBe(requestsBeforeApprovals);
     expect(pageErrors).toEqual([]);
   } finally {
     firstWall?.close();
@@ -1446,9 +1487,15 @@ test('pair by number: clears waiting wall count after pairing without live socke
   const server = await startFlightdeck(['--pair-by-number', '--allow-host', wallHost]);
   const walls: SimWall[] = [];
   const pageErrors: string[] = [];
+  let getWallsRequests = 0;
 
   page.on('pageerror', (error) => {
     pageErrors.push(error.message);
+  });
+  page.on('request', (req) => {
+    if (req.url().endsWith('/api/walls') && req.method() === 'GET') {
+      getWallsRequests += 1;
+    }
   });
 
   try {
@@ -1477,9 +1524,15 @@ test('pair by number: clears waiting wall count after pairing without live socke
     await page.getByRole('button', { name: 'Finish setup' }).click();
     await expect(page.getByRole('heading', { name: 'Live console' })).toBeVisible();
 
+    const tabWallsDone = page.waitForResponse(
+      (res) => res.url().endsWith('/api/walls') && res.request().method() === 'GET',
+    );
     await nav.getByRole('button', { name: 'Walls' }).click();
+    await (await tabWallsDone).finished();
     await expect(page.getByRole('heading', { name: 'Walls', exact: true })).toBeVisible();
     await expect(page.getByText('1 wall waiting to pair.')).toBeVisible();
+    const requestsBeforePair = getWallsRequests;
+    expect(requestsBeforePair).toBe(2);
 
     await page.getByLabel('Pairing number').fill(number);
     await page.getByLabel('Wall name').fill('Office Wall');
@@ -1491,6 +1544,7 @@ test('pair by number: clears waiting wall count after pairing without live socke
     await expect(page.getByText('No walls waiting to pair.')).toBeVisible();
     await expect(page.getByText('1 wall waiting to pair.')).toHaveCount(0);
     await expect(nav.locator('.nav-badge')).toHaveCount(0);
+    expect(getWallsRequests).toBe(requestsBeforePair);
     expect(pageErrors).toEqual([]);
   } finally {
     for (const wall of walls) wall.drop();
@@ -1568,6 +1622,138 @@ test('pair by number: refuses a 257-character pasted input instead of truncating
     expect(pairRequests).toBe(0);
     expect(waitingFeed.of('K')).toEqual([]);
     await expect(page.locator(`[data-wall-id="${wallId}"]`)).toHaveCount(0);
+    expect(pageErrors).toEqual([]);
+  } finally {
+    for (const wall of walls) wall.drop();
+    await server.close();
+  }
+});
+
+test('pair by number: confirmed re-pair replaces signed wall state after refresh when later refreshes fail without live socket', async ({
+  page,
+}, testInfo) => {
+  const wallHost = 'k7m2q9xw4d.example.com';
+  const wallId = 'ab12cd';
+  const caps = 'state,btn,hmac';
+  const server = await startFlightdeck(['--pair-by-number', '--allow-host', wallHost]);
+  const walls: SimWall[] = [];
+  const pageErrors: string[] = [];
+
+  page.on('pageerror', (error) => {
+    pageErrors.push(error.message);
+  });
+
+  const openWaiting = async () => {
+    const wall = new SimWall(server.wallPort, wallId, '0.6.0');
+    wall.host = wallHost;
+    walls.push(wall);
+    const feed = await wall.open(caps);
+    await feed.until(() => feed.of('F').length >= 1);
+    const number = readWaitingNumber(pictureFromFrames(feed.of('F')));
+    if (!number) throw new Error('Could not read the pairing number from the waiting picture.');
+    return { wall, feed, number };
+  };
+
+  try {
+    await page.routeWebSocket('**/api/live', (ws) => {
+      void ws.close();
+    });
+
+    const first = await openWaiting();
+
+    const baseUrl = `http://127.0.0.1:${server.apiPort}`;
+    const isMobile = testInfo.project.name === 'mobile';
+    const nav = page.locator(
+      isMobile ? 'nav[aria-label="Mobile navigation"]' : 'aside[aria-label="Main navigation"]',
+    );
+
+    await page.goto(baseUrl);
+    await page.getByLabel('Setup code').fill(server.setupCode);
+    await page.getByLabel('New password').fill('flightdeck-test-pass-123');
+    await page.getByLabel('Confirm password').fill('flightdeck-test-pass-123');
+    await page.getByRole('button', { name: 'Finish setup' }).click();
+    await expect(page.getByRole('heading', { name: 'Live console' })).toBeVisible();
+
+    await nav.getByRole('button', { name: 'Walls' }).click();
+    await expect(page.getByRole('heading', { name: 'Walls', exact: true })).toBeVisible();
+    await expect(page.getByText('1 wall waiting to pair.')).toBeVisible();
+
+    await page.getByLabel('Pairing number').fill(first.number);
+    await page.getByLabel('Wall name').fill('Office Wall');
+    await page.getByRole('button', { name: 'Pair wall' }).click();
+
+    const row = page.locator(`[data-wall-id="${wallId}"]`);
+    await expect(row.locator('[data-wall-pairing="waiting"]')).toHaveText('Waiting for the wall');
+    await expect(page.getByText('No walls waiting to pair.')).toBeVisible();
+
+    await first.feed.until(() => first.feed.ended);
+    first.wall.key = first.feed.of('K')[0];
+    expect(first.wall.key).toBeDefined();
+    const signed = await first.wall.open(caps);
+    await signed.until(() => signed.heard.length >= 3);
+
+    await page.getByRole('button', { name: 'Refresh' }).click();
+    await expect(row.locator('[data-wall-pairing="paired"]')).toHaveText('Paired');
+    await expect(row).toContainText('Connected');
+
+    const second = await openWaiting();
+    await page.getByLabel('Pairing number').fill(second.number);
+    await page.getByLabel('Wall name').fill('Office Wall');
+    await page.getByRole('button', { name: 'Pair wall' }).click();
+    await expect(page.getByText('Office Wall already has an entry. Pair it again?')).toBeVisible();
+
+    let markRepairReached: () => void = () => undefined;
+    const repairReached = new Promise<void>((resolve) => {
+      markRepairReached = resolve;
+    });
+    let releaseRepair: () => void = () => undefined;
+    const repairGate = new Promise<void>((resolve) => {
+      releaseRepair = resolve;
+    });
+    let markRepairDone: () => void = () => undefined;
+    const repairDone = new Promise<void>((resolve) => {
+      markRepairDone = resolve;
+    });
+    const pairRoute = '**/api/walls/pair';
+    await page.route(pairRoute, async (route) => {
+      markRepairReached();
+      await repairGate;
+      const response = await route.fetch();
+      await route.fulfill({ response });
+      markRepairDone();
+    });
+
+    await page.getByRole('button', { name: 'Pair again' }).click();
+    await repairReached;
+
+    await page.getByRole('button', { name: 'Refresh' }).click();
+    await expect(page.getByText('1 wall waiting to pair.')).toBeVisible();
+    await expect(row.locator('[data-wall-pairing="paired"]')).toHaveText('Paired');
+    await expect(row).toContainText('Connected');
+
+    await page.route('**/api/walls', async (route) => {
+      if (route.request().method() === 'GET') {
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Could not refresh walls.' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    releaseRepair();
+    await repairDone;
+    await page.unroute(pairRoute);
+
+    await expect(page.getByRole('button', { name: 'Pair wall' })).toBeEnabled();
+    await expect(row.locator('[data-wall-pairing="waiting"]')).toHaveText('Waiting for the wall');
+    await expect(row.locator('[data-wall-pairing="paired"]')).toHaveCount(0);
+    await expect(row).not.toContainText('Paired');
+    await expect(row).not.toContainText('Connected');
+    await expect(page.getByText('No walls waiting to pair.')).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(0);
     expect(pageErrors).toEqual([]);
   } finally {
     for (const wall of walls) wall.drop();
