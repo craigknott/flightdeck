@@ -236,7 +236,10 @@ describe('cards in a running server', () => {
   it('hands a theme to a wall once, and sends it nothing while only the theme moves', async () => {
     await start();
     const { settings } = await running.deck.saveSettings({});
-    const wear = (theme: string) => running.deck.saveSettings({ display: { ...settings.display, theme } });
+    const wear = (theme: string) =>
+      running.deck.saveSettings({
+        display: { ...settings.display, theme, seconds: 300, transition: 'none' },
+      });
     await wear('demo/snow');
     await play('chart');
     await running.deck.skip();
