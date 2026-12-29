@@ -435,6 +435,7 @@ repository.
 | `secrets.json` | Tokens and private links, which settings refer to by a random id, and the key of each wall under `@walls`. Mode 0600 |
 | `access.json` | The password hash, hashed tokens, and approved walls with their optional location pins (never their keys). Mode 0600 |
 | `flightdeck.db` | SQLite: saved plugin data and a cache of web answers |
+| `lock.db` | SQLite: keeps a second server off the folder and holds the number of the last start, by which the dashboard tells a newer list of walls from an older one. The server must be able to write it; `lock.db-journal` is next to it while a server runs |
 | `media/`, `plugins/`, `firmware/` | Your pictures, your plugins, and wall firmware to offer |
 
 Files are written to a temporary name and then renamed. When a settings file cannot be read, the server stops and says

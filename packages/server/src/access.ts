@@ -349,6 +349,15 @@ export class Access extends EventEmitter<{ revoked: [Revocation]; changed: [] }>
     this.write({ ...this.file, password: null, sessions: [] });
   }
 
+  attempt<T>(client: string, run: () => T, outcome: (result: T) => 'pass' | 'fail' | 'keep'): T {
+    this.checkTries(client);
+    const result = run();
+    const verdict = outcome(result);
+    if (verdict === 'fail') this.failed(client);
+    else if (verdict === 'pass') this.tries.pass(client);
+    return result;
+  }
+
   private empty(): AccessFile {
     return { version: 1, password: null, sessions: [], tokens: [], walls: [] };
   }

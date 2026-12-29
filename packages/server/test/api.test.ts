@@ -8,6 +8,8 @@ import { RestartError } from '@flightdeck/engine';
 import sharp from 'sharp';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
+import { z } from 'zod';
+import { minFirmwareOfferBytes } from '../src/firmware.ts';
 import { type RunningServer, startServer } from '../src/index.ts';
 import { openStream } from './support/stream.ts';
 
@@ -1281,6 +1283,178 @@ describe('live WebSocket', () => {
         revision: running.deck.vault.revision,
       });
     } finally {
+      ws.terminate();
+    }
+  });
+
+  it('includes post-mutation wallsOrder, pairByNumber, and matching waiting counts on approve, rename, place, update, dismiss, and remove', async () => {
+    const strictOrder = z
+      .object({
+        start: z.number().int().positive().refine(Number.isSafeInteger),
+        n: z.number().int().positive().refine(Number.isSafeInteger),
+      })
+      .strict();
+    const strictWaiting = z.object({ total: z.number().int(), numbered: z.number().int() }).strict();
+    const strictMutation = z
+      .object({
+        ok: z.literal(true),
+        walls: z.array(z.unknown()),
+        pairByNumber: z.boolean(),
+        waiting: strictWaiting,
+        wallsOrder: strictOrder,
+      })
+      .strict();
+    const strictLiveWalls = z
+      .object({
+        type: z.literal('walls'),
+        walls: z.array(z.unknown()),
+        pairByNumber: z.boolean(),
+        waiting: strictWaiting,
+        wallsOrder: strictOrder,
+      })
+      .strict();
+
+    const fwImage = Buffer.alloc(minFirmwareOfferBytes, 0x42);
+    fwImage[0] = 0xe9;
+    writeFileSync(join(running.deck.folder.firmware, 'VERSION'), '0.6.1\n');
+    writeFileSync(join(running.deck.folder.firmware, 'firmware.bin'), fwImage);
+
+    const firstStream = openStream(running.wallPort, '/wall?id=0a1b2c&v=0.3.0&caps=state,card');
+    const secondStream = openStream(running.wallPort, '/wall?id=0a1b2d&v=0.3.0&caps=state,card');
+
+    const ws = new WebSocket(`ws://${hostHeader}/api/live`, {
+      headers: { Host: hostHeader, Origin: baseUrl, Cookie: cookieHeader },
+    });
+    const wsWalls: z.infer<typeof strictLiveWalls>[] = [];
+    let initialStart = 0;
+    let lastN = 0;
+    ws.on('message', (data, isBinary) => {
+      if (isBinary || !Buffer.isBuffer(data)) return;
+      const parsed = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
+      if (parsed['type'] === 'state' && parsed['wallsOrder']) {
+        const order = strictOrder.parse(parsed['wallsOrder']);
+        initialStart = order.start;
+        lastN = order.n;
+      } else if (parsed['type'] === 'walls') {
+        wsWalls.push(strictLiveWalls.parse(parsed));
+      }
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', resolve);
+      ws.once('error', reject);
+    });
+
+    try {
+      await vi.waitFor(() => {
+        expect(initialStart).toBe(running.deck.startNumber);
+        expect(initialStart).toBeGreaterThan(0);
+        expect(running.deck.hub.list()).toHaveLength(2);
+      });
+      if (wsWalls.length > 0) {
+        lastN = Math.max(lastN, wsWalls.at(-1)!.wallsOrder.n);
+      }
+
+      const checkMutation = async (
+        method: string,
+        path: string,
+        body?: Record<string, unknown>,
+      ): Promise<z.infer<typeof strictMutation>> => {
+        const wsCountBefore = wsWalls.length;
+        const res = await customRequest(
+          running.apiPort,
+          method,
+          path,
+          sameOriginHeaders(),
+          body ? JSON.stringify(body) : undefined,
+        );
+        expect(res.status).toBe(200);
+        const json = strictMutation.parse(JSON.parse(res.body.toString('utf8')));
+        expect(json.pairByNumber).toBe(false);
+        expect(json.wallsOrder.start).toBe(initialStart);
+        expect(json.wallsOrder.n).toBeGreaterThan(lastN);
+        await vi.waitFor(() => expect(wsWalls.length).toBeGreaterThan(wsCountBefore));
+        const broadcast = wsWalls.at(-1)!;
+        expect(broadcast.pairByNumber).toBe(false);
+        expect(broadcast.wallsOrder.start).toBe(initialStart);
+        expect(json.wallsOrder.n).toBeGreaterThan(broadcast.wallsOrder.n);
+
+        const afterRes = await customRequest(running.apiPort, 'GET', '/api/walls', sameOriginHeaders());
+        expect(afterRes.status).toBe(200);
+        const afterJson = JSON.parse(afterRes.body.toString('utf8')) as {
+          readonly pairByNumber: boolean;
+          readonly waiting: unknown;
+          readonly wallsOrder: { readonly start: number; readonly n: number };
+        };
+        expect(json.waiting).toEqual(afterJson.waiting);
+        expect(afterJson.pairByNumber).toBe(false);
+        expect(afterJson.wallsOrder.start).toBe(initialStart);
+        expect(afterJson.wallsOrder.n).toBeGreaterThan(json.wallsOrder.n);
+        lastN = afterJson.wallsOrder.n;
+        return json;
+      };
+
+      await checkMutation('POST', '/api/walls/0a1b2c/approve', {
+        name: 'Hall',
+        address: '127.0.0.1',
+      });
+      await checkMutation('PATCH', '/api/walls/0a1b2c', { name: 'Front Hall' });
+
+      await running.deck.savePluginConfig('demo', { on: true, config: {} });
+      const configuring = Promise.withResolvers<void>();
+      const resumeConfigure = Promise.withResolvers<void>();
+      const realConfigure = running.deck.host.configure.bind(running.deck.host);
+      vi.spyOn(running.deck.host, 'configure').mockImplementationOnce(async (configuration) => {
+        configuring.resolve();
+        await resumeConfigure.promise;
+        await realConfigure(configuration);
+      });
+
+      const placePromise = customRequest(
+        running.apiPort,
+        'PATCH',
+        '/api/walls/0a1b2c',
+        sameOriginHeaders(),
+        JSON.stringify({ location: { latitude: 30.27, longitude: -97.74 } }),
+      );
+      await configuring.promise;
+      const midWallsRes = await customRequest(running.apiPort, 'GET', '/api/walls', sameOriginHeaders());
+      const midWallsJson = JSON.parse(midWallsRes.body.toString('utf8')) as {
+        readonly wallsOrder: { readonly start: number; readonly n: number };
+      };
+      expect(midWallsJson.wallsOrder.start).toBe(initialStart);
+      expect(midWallsJson.wallsOrder.n).toBeGreaterThan(lastN);
+      resumeConfigure.resolve();
+
+      const placeRes = await placePromise;
+      expect(placeRes.status).toBe(200);
+      const placeJson = strictMutation.parse(JSON.parse(placeRes.body.toString('utf8')));
+      expect(placeJson.pairByNumber).toBe(false);
+      expect(placeJson.wallsOrder.start).toBe(initialStart);
+      expect(placeJson.wallsOrder.n).toBeGreaterThan(midWallsJson.wallsOrder.n);
+      const afterPlaceJson = JSON.parse(
+        (await customRequest(running.apiPort, 'GET', '/api/walls', sameOriginHeaders())).body.toString(
+          'utf8',
+        ),
+      ) as {
+        readonly waiting: unknown;
+        readonly wallsOrder: { readonly start: number; readonly n: number };
+      };
+      expect(placeJson.waiting).toEqual(afterPlaceJson.waiting);
+      lastN = afterPlaceJson.wallsOrder.n;
+
+      await checkMutation('PATCH', '/api/walls/0a1b2c', { update: '0.6.1' });
+
+      secondStream.close();
+      await vi.waitFor(() =>
+        expect(running.deck.hub.list().find((wall) => wall.id === '0a1b2d')?.connected).toBe(false),
+      );
+      lastN = Math.max(lastN, wsWalls.at(-1)!.wallsOrder.n);
+
+      await checkMutation('POST', '/api/walls/0a1b2d/dismiss');
+      await checkMutation('DELETE', '/api/walls/0a1b2c');
+    } finally {
+      firstStream.close();
+      secondStream.close();
       ws.terminate();
     }
   });

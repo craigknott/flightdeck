@@ -235,10 +235,13 @@ export class Vault {
   private writeSecrets(book: SecretBook, mustLast = false): void {
     const text = write(book);
     let unsynced: unknown;
+    let replaced = false;
     try {
-      replaceFile(this.disk, this.files.secrets, text);
+      replaceFile(this.disk, this.files.secrets, text, () => {
+        replaced = true;
+      });
     } catch (cause) {
-      if (this.disk.read(this.files.secrets) !== text) throw cause;
+      if (!replaced && this.disk.read(this.files.secrets) !== text) throw cause;
       unsynced = cause;
     }
     this.secretsText = text;

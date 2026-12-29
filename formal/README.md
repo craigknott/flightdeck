@@ -165,12 +165,16 @@ The variables that only record history, for the properties: `hot` and `reused` (
   in it are synchronous. `K` and the close of its connection are decided in that same call, also when the bytes leave
   the socket later.
 - A signature is checked against the key that is in the file at that moment.
+- With pairing by number, the list of walls names a wall that is not connected as secured only while the key file
+  holds a key in use for it (`holdsKey` in `WallHub.list`); a record alone, or a waiting key, never reads as paired.
 - The key and its state (_waiting_ or _in use_) are one entry, written in one step.
 - `K` goes out only after writes that last: the key, and for a new wall the record, were written and their folder was
   synced in this pairing (`Vault.setWallKey` with `waiting` set throws otherwise; `Access.recordWall` answers `saved`
   only then). Both files are in one folder, so the sync after a later write also covers an earlier one.
 - A write that is in the file but whose folder could not be synced ends the pairing without `K` (`SaveKeyLanded`,
   `SaveRecLanded`). The memory of the server then holds what the file holds: the new waiting key, or the new record.
+  For the key this does not depend on reading the file again: once the rename was done, the file holds the new entry
+  (`replaceFile` tells `Vault` that the rename was done).
   The owner types the number again; for a record that is there, that is "pair again", and it writes a new key.
 - A record write that fails is looked at again before the key is taken out (`Access.recordWall`, used by the pairing
   only; every other write of `access.json` reports a failure as before). The key is taken out only when the file was

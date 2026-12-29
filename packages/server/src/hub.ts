@@ -731,12 +731,16 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
         cards: known && this.draws(known) ? (known.link?.cards ?? 0) : null,
         bytes: known?.link?.bytes ?? 0,
         caps: known?.hello.caps ?? [],
-        secured: known ? known.verified : wall?.secured === true,
+        secured: known ? known.verified : wall?.secured === true && this.holdsKey(id),
         lostKey: this.lostKey(id),
         bound: wall !== undefined && known !== undefined && wall.address === known.hello.address,
         pairing: this.pairingOf(id),
       };
     });
+  }
+
+  private holdsKey(id: string): boolean {
+    return !this.pairsByNumber || this.options.keys?.get(id) !== undefined;
   }
 
   private pairingOf(id: string): WallInfo['pairing'] {

@@ -1,5 +1,15 @@
-import { type FormEvent, useState } from 'react';
-import { ApiError, approveWall, dismissWall, removeWall, updateWall } from '../api.ts';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
+import {
+  ApiError,
+  approveWall,
+  dismissWall,
+  isConsistentPairWallAnswer,
+  pairWall,
+  readWallsUpdate,
+  removeWall,
+  unreadableAnswerMessage,
+  updateWall,
+} from '../api.ts';
 import { Icon } from '../components/Icon.tsx';
 import {
   coordinatesOf,
@@ -8,7 +18,8 @@ import {
   LocationPicker,
   type LocationDraft,
 } from '../components/LocationPicker.tsx';
-import type { Coordinates, FirmwareStatus, WallInfo } from '../types.ts';
+import { isFreshWallChangeList, type WallsRequestMark } from '../revision.ts';
+import type { Coordinates, FirmwareStatus, WaitingWalls, WallInfo, WallsUpdate } from '../types.ts';
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -25,6 +36,7 @@ function formatUptime(seconds: number): string {
 }
 
 const authReasons = new Set([2, 14, 15, 202, 204]);
+const maxPairNumberLength = 256;
 
 function dropReasonLabel(reason: number): string {
   if (reason === 0) return 'None';
@@ -52,11 +64,48 @@ function linkLabel(wall: WallInfo): { readonly text: string; readonly tone: stri
   };
 }
 
+export interface PairFormError {
+  readonly message: string;
+  readonly start: number | null;
+}
+
+export interface PairConfirmPrompt {
+  readonly id: string;
+  readonly number: string;
+  readonly draftName: string;
+  readonly start: number | null;
+}
+
+export interface PairRequestHandle {
+  readonly end: () => void;
+  readonly setConfirm: (prompt: PairConfirmPrompt | null) => void;
+  readonly setError: (message: string, start: number | null) => void;
+  readonly setBannerError: (message: string, status: number | undefined, start: number | null) => void;
+}
+
+export interface WallsBusyState {
+  readonly walls: Readonly<Record<string, number>>;
+  readonly pair: boolean;
+  readonly pairError: PairFormError | null;
+  readonly setPairError: (error: PairFormError | null) => void;
+  readonly confirmPair: PairConfirmPrompt | null;
+  readonly setConfirmPair: (prompt: PairConfirmPrompt | null) => void;
+  readonly beginWall: (id: string) => () => void;
+  readonly beginPair: (again?: boolean) => PairRequestHandle;
+}
+
 export interface WallsViewProps {
   readonly walls: readonly WallInfo[];
+  readonly wallsStart?: number | null;
   readonly firmware: FirmwareStatus;
+  readonly pairByNumber: boolean;
+  readonly waiting: WaitingWalls;
+  readonly unsure: boolean;
+  readonly busy: WallsBusyState;
   readonly sharedPlace: LocationDraft;
-  readonly onWallsChanged: (walls: readonly WallInfo[]) => void;
+  readonly wallsMark: () => WallsRequestMark;
+  readonly onWallsChanged: (update: WallsUpdate, asked: WallsRequestMark) => void;
+  readonly onOutcomeUnknown: () => void;
   readonly onRefresh: () => void;
   readonly onOpenSharedPlace: () => void;
   readonly onError: (message: string, status?: number) => void;
@@ -110,103 +159,371 @@ function WallLocationForm({
 
 export function WallsView({
   walls,
+  wallsStart,
   firmware,
+  pairByNumber,
+  waiting,
+  unsure,
+  busy,
   sharedPlace,
+  wallsMark,
   onWallsChanged,
+  onOutcomeUnknown,
   onRefresh,
   onOpenSharedPlace,
   onError,
 }: WallsViewProps) {
   const [nameDrafts, setNameDrafts] = useState<Record<string, string>>({});
-  const [busyId, setBusyId] = useState<string | null>(null);
   const [locationId, setLocationId] = useState<string | null>(null);
-  const [locationBusy, setLocationBusy] = useState(false);
+  const [pairNumber, setPairNumber] = useState('');
+  const [pairName, setPairName] = useState('');
+  const pairBusy = busy.pair;
+  const pairError = busy.pairError;
+  const setPairError = busy.setPairError;
+  const confirmPair = busy.confirmPair;
+  const setConfirmPair = busy.setConfirmPair;
+  const currentMark = wallsMark();
+  const currentUnsureMark = currentMark.mark;
+  const currentWallsStart = wallsStart !== undefined ? wallsStart : (currentMark.order?.start ?? null);
+  const lastUnsureMarkRef = useRef(currentUnsureMark);
+  const lastWallsStartRef = useRef<number | null>(currentWallsStart);
   const sharedCoordinates = coordinatesOf(sharedPlace);
 
-  const pending = walls.filter((wall) => !wall.approved);
+  useEffect(() => {
+    const markChanged = lastUnsureMarkRef.current !== currentUnsureMark;
+    lastUnsureMarkRef.current = currentUnsureMark;
+    const startChanged =
+      lastWallsStartRef.current !== null &&
+      currentWallsStart !== null &&
+      lastWallsStartRef.current !== currentWallsStart;
+    if (currentWallsStart !== null) {
+      lastWallsStartRef.current = currentWallsStart;
+    }
+    if (unsure || markChanged) {
+      setConfirmPair(null);
+      setPairError(null);
+      setPairNumber('');
+      setPairName('');
+      setLocationId(null);
+      setNameDrafts({});
+      if (unsure) return;
+    }
+    if (!pairByNumber || startChanged) {
+      setConfirmPair(null);
+      setPairError(null);
+      setPairNumber('');
+      setPairName('');
+    } else if (pairError !== null && pairError.start !== currentWallsStart) {
+      setPairError(null);
+    }
+    setLocationId((prev) =>
+      prev !== null && walls.some((wall) => wall.id === prev && wall.approved) ? prev : null,
+    );
+    setNameDrafts((prev) => {
+      const ids = new Set(walls.map((wall) => wall.id));
+      let changed = false;
+      const next: Record<string, string> = {};
+      for (const [id, draft] of Object.entries(prev)) {
+        if (!ids.has(id)) {
+          changed = true;
+        } else {
+          next[id] = draft;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [unsure, currentUnsureMark, pairByNumber, currentWallsStart, walls]);
+
+  useEffect(() => {
+    if (confirmPair === null) return;
+    if (
+      unsure ||
+      !pairByNumber ||
+      waiting.numbered === 0 ||
+      confirmPair.start !== currentWallsStart ||
+      !walls.some((wall) => wall.id === confirmPair.id)
+    ) {
+      setConfirmPair(null);
+    }
+  }, [unsure, pairByNumber, waiting.numbered, currentWallsStart, walls, confirmPair]);
+
+  const confirmWall =
+    !unsure &&
+    pairByNumber &&
+    waiting.numbered > 0 &&
+    confirmPair !== null &&
+    confirmPair.start === currentWallsStart
+      ? walls.find((wall) => wall.id === confirmPair.id)
+      : undefined;
+  const visibleConfirmPair =
+    confirmPair !== null && confirmWall !== undefined
+      ? { ...confirmPair, name: confirmWall.name ?? 'FlightWall' }
+      : null;
+  const visiblePairError =
+    !unsure && pairByNumber && pairError !== null && pairError.start === currentWallsStart
+      ? pairError.message
+      : null;
+  const visibleLocationId =
+    !unsure && locationId !== null && walls.some((wall) => wall.id === locationId && wall.approved)
+      ? locationId
+      : null;
+
+  const pending = pairByNumber ? [] : walls.filter((wall) => !wall.approved);
   const approved = walls.filter((wall) => wall.approved);
+  const unnumbered = Math.max(0, waiting.total - waiting.numbered);
+  const waitingSummary =
+    waiting.total === 0
+      ? 'No walls waiting to pair.'
+      : waiting.total === 1
+        ? '1 wall waiting to pair.'
+        : `${waiting.total} walls waiting to pair.`;
+
+  const applyChangeList = (update: WallsUpdate, asked: WallsRequestMark): WallsUpdate => {
+    const checked = readWallsUpdate(update);
+    if (!checked || !isFreshWallChangeList(asked, checked.wallsOrder)) {
+      throw new ApiError(200, unreadableAnswerMessage);
+    }
+    onWallsChanged(checked, asked);
+    return checked;
+  };
+
+  const takeFailure = (cause: unknown, asked: WallsRequestMark): boolean => {
+    const checked = cause instanceof ApiError && cause.walls ? readWallsUpdate(cause.walls) : undefined;
+    if (checked && isFreshWallChangeList(asked, checked.wallsOrder)) {
+      onWallsChanged(checked, asked);
+      return true;
+    }
+    setConfirmPair(null);
+    setPairError(null);
+    setPairNumber('');
+    setPairName('');
+    setLocationId(null);
+    setNameDrafts({});
+    onOutcomeUnknown();
+    return false;
+  };
+
+  const reportFailure = (cause: unknown, fallback: string, asked: WallsRequestMark) => {
+    takeFailure(cause, asked);
+    if (cause instanceof ApiError) onError(cause.message, cause.status);
+    else onError(fallback);
+  };
+
+  const submitPair = async (number: string, name: string, again: boolean) => {
+    const pairHandle = busy.beginPair(again);
+    const asked = wallsMark();
+    try {
+      const res = await pairWall(number, name, again);
+      if (!isConsistentPairWallAnswer({ again }, res)) {
+        throw new ApiError(200, unreadableAnswerMessage);
+      }
+      applyChangeList(res, asked);
+      const current = wallsMark();
+      const sameStartAsIssued =
+        asked.order === null || (current.order !== null && current.order.start === asked.order.start);
+      if (res.state === 'confirm') {
+        const stillKnown = !(current.unsure ?? unsure);
+        const stillPairsByNumber = current.pairByNumber ?? pairByNumber;
+        if (
+          stillKnown &&
+          current.mark === asked.mark &&
+          stillPairsByNumber &&
+          sameStartAsIssued &&
+          res.waiting.numbered > 0
+        ) {
+          pairHandle.setConfirm({
+            id: res.id,
+            number,
+            draftName: name,
+            start: current.order?.start ?? res.wallsOrder.start,
+          });
+        } else {
+          pairHandle.setConfirm(null);
+        }
+        return;
+      }
+      pairHandle.setConfirm(null);
+      if (sameStartAsIssued) {
+        setPairNumber('');
+        setPairName('');
+      }
+    } catch (cause) {
+      pairHandle.setConfirm(null);
+      const acceptedFailureList = takeFailure(cause, asked);
+      const current = wallsMark();
+      const stillKnown = !(current.unsure ?? unsure);
+      const stillPairsByNumber = current.pairByNumber ?? pairByNumber;
+      const issuedStart =
+        asked.order?.start ?? (cause instanceof ApiError ? cause.walls?.wallsOrder.start : undefined) ?? null;
+      const replacedByNewerStart =
+        issuedStart !== null && current.order !== null && current.order.start !== issuedStart;
+      if (!replacedByNewerStart) {
+        const feedbackStart = current.order?.start ?? issuedStart ?? currentWallsStart;
+        if (
+          acceptedFailureList &&
+          stillKnown &&
+          current.mark === asked.mark &&
+          stillPairsByNumber &&
+          cause instanceof ApiError &&
+          (cause.status === 400 || cause.status === 404 || cause.status === 429 || cause.status === 503)
+        ) {
+          pairHandle.setError(cause.message, feedbackStart);
+        } else if (cause instanceof ApiError) {
+          pairHandle.setBannerError(cause.message, cause.status, feedbackStart);
+        } else {
+          pairHandle.setBannerError('Could not pair wall.', undefined, feedbackStart);
+        }
+      }
+    } finally {
+      pairHandle.end();
+    }
+  };
+
+  const handlePairSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const errorStart = wallsMark().order?.start ?? currentWallsStart;
+    if (pairNumber.length > maxPairNumberLength) {
+      setConfirmPair(null);
+      setPairError({ message: 'Enter the six-digit number shown on the wall.', start: errorStart });
+      return;
+    }
+    const cleaned = pairNumber.replaceAll(/\s/g, '');
+    if (!/^\d{6}$/.test(cleaned)) {
+      setConfirmPair(null);
+      setPairError({ message: 'Enter the six-digit number shown on the wall.', start: errorStart });
+      return;
+    }
+    const trimmedName = pairName.trim();
+    if (!trimmedName) {
+      setConfirmPair(null);
+      setPairError({ message: 'Enter a name for the wall.', start: errorStart });
+      return;
+    }
+    void submitPair(pairNumber, trimmedName, false);
+  };
+
+  const isWallBusy = (id: string): boolean => (busy.walls[id] ?? 0) > 0;
+
+  const dropSentDraft = (id: string, sentDraft: string | undefined) => {
+    if (sentDraft === undefined) return;
+    setNameDrafts((prev) => {
+      if (prev[id] !== sentDraft) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  };
 
   const handleApprove = async (wall: WallInfo) => {
-    const name = (nameDrafts[wall.id] ?? wall.name ?? 'FlightWall').trim() || 'FlightWall';
-    setBusyId(wall.id);
+    const sentDraft = nameDrafts[wall.id];
+    const name = (sentDraft ?? wall.name ?? 'FlightWall').trim() || 'FlightWall';
+    const endWallBusy = busy.beginWall(wall.id);
+    const asked = wallsMark();
     try {
       const res = await approveWall(wall.id, name, wall.address);
-      onWallsChanged(res.walls);
+      applyChangeList(res, asked);
+      dropSentDraft(wall.id, sentDraft);
     } catch (cause) {
-      if (cause instanceof ApiError) onError(cause.message, cause.status);
-      else onError('Could not approve wall.');
+      reportFailure(cause, 'Could not approve wall.', asked);
     } finally {
-      setBusyId(null);
+      endWallBusy();
     }
   };
 
   const handleRename = async (wall: WallInfo) => {
-    const name = (nameDrafts[wall.id] ?? wall.name ?? '').trim();
+    const sentDraft = nameDrafts[wall.id];
+    const name = (sentDraft ?? wall.name ?? '').trim();
     if (!name) return;
-    setBusyId(wall.id);
+    const endWallBusy = busy.beginWall(wall.id);
+    const asked = wallsMark();
     try {
       const res = await updateWall(wall.id, { name });
-      onWallsChanged(res.walls);
+      applyChangeList(res, asked);
+      dropSentDraft(wall.id, sentDraft);
     } catch (cause) {
-      if (cause instanceof ApiError) onError(cause.message, cause.status);
-      else onError('Could not rename wall.');
+      reportFailure(cause, 'Could not rename wall.', asked);
     } finally {
-      setBusyId(null);
+      endWallBusy();
     }
   };
 
   const handleSaveLocation = async (id: string, location: Coordinates | null) => {
-    setLocationBusy(true);
+    const endWallBusy = busy.beginWall(id);
+    const asked = wallsMark();
     try {
       const res = await updateWall(id, { location });
-      onWallsChanged(res.walls);
-      setLocationId(null);
+      applyChangeList(res, asked);
+      setLocationId((current) => (current === id ? null : current));
     } catch (cause) {
-      if (cause instanceof ApiError) onError(cause.message, cause.status);
-      else onError('Could not save wall location.');
+      reportFailure(cause, 'Could not save wall location.', asked);
     } finally {
-      setLocationBusy(false);
+      endWallBusy();
     }
   };
 
   const handleOfferUpdate = async (wall: WallInfo, version: string | null) => {
-    setBusyId(wall.id);
+    const endWallBusy = busy.beginWall(wall.id);
+    const asked = wallsMark();
     try {
       const res = await updateWall(wall.id, { update: version });
-      onWallsChanged(res.walls);
+      applyChangeList(res, asked);
     } catch (cause) {
-      if (cause instanceof ApiError) onError(cause.message, cause.status);
-      else onError('Could not schedule update.');
+      reportFailure(cause, 'Could not schedule update.', asked);
     } finally {
-      setBusyId(null);
+      endWallBusy();
     }
   };
 
   const handleDismiss = async (wall: WallInfo) => {
-    setBusyId(wall.id);
+    const endWallBusy = busy.beginWall(wall.id);
+    const asked = wallsMark();
     try {
       const res = await dismissWall(wall.id);
-      onWallsChanged(res.walls);
+      applyChangeList(res, asked);
     } catch (cause) {
-      if (cause instanceof ApiError) onError(cause.message, cause.status);
-      else onError('Could not dismiss wall.');
+      reportFailure(cause, 'Could not dismiss wall.', asked);
     } finally {
-      setBusyId(null);
+      endWallBusy();
     }
   };
 
   const handleRemove = async (wall: WallInfo) => {
-    setBusyId(wall.id);
+    const endWallBusy = busy.beginWall(wall.id);
+    const asked = wallsMark();
     try {
       const res = await removeWall(wall.id);
-      onWallsChanged(res.walls);
+      applyChangeList(res, asked);
     } catch (cause) {
-      if (cause instanceof ApiError) onError(cause.message, cause.status);
-      else onError('Could not remove wall.');
+      reportFailure(cause, 'Could not remove wall.', asked);
     } finally {
-      setBusyId(null);
+      endWallBusy();
     }
   };
+
+  if (unsure) {
+    return (
+      <div className="view-wrap">
+        <header className="view-header">
+          <div>
+            <h1>Walls</h1>
+          </div>
+          <div className="header-actions">
+            <button type="button" className="btn" onClick={onRefresh}>
+              <Icon name="refresh" size={14} />
+              <span>Refresh</span>
+            </button>
+          </div>
+        </header>
+
+        <div className="alert-banner warn" role="status" data-walls-unsure="true">
+          <span>
+            A change got no answer from the server, so the state of the walls is not known. Press Refresh to
+            read it again.
+          </span>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="view-wrap">
@@ -214,7 +531,9 @@ export function WallsView({
         <div>
           <h1>Walls</h1>
           <p className="view-subtitle">
-            Approve displays, set their physical locations, and manage firmware.
+            {pairByNumber
+              ? 'Pair displays by their number, set their physical locations, and manage firmware.'
+              : 'Approve displays, set their physical locations, and manage firmware.'}
           </p>
         </div>
         <div className="header-actions">
@@ -240,98 +559,237 @@ export function WallsView({
         </div>
       )}
 
-      {pending.length > 0 && (
+      {pairByNumber && (
+        <section className="pane" style={{ paddingTop: 0 }}>
+          <h3 className="section-title">
+            <span>Pair a wall</span>
+            <span className={`badge${waiting.total > 0 ? ' amber' : ''}`}>{waiting.total}</span>
+          </h3>
+          <div className="pane-surface" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <p className="field-desc" style={{ color: 'var(--text)' }}>
+                {waitingSummary}
+              </p>
+              {unnumbered > 0 && (
+                <p className="field-desc">
+                  {unnumbered === 1
+                    ? '1 wall is waiting for a number and will get one soon.'
+                    : `${unnumbered} walls are waiting for a number and will get one soon.`}
+                </p>
+              )}
+            </div>
+            <form className="pair-form" onSubmit={handlePairSubmit}>
+              <label className="field">
+                <span className="field-label">Pairing number</span>
+                <input
+                  className="input mono"
+                  inputMode="numeric"
+                  autoComplete="off"
+                  placeholder="483 291"
+                  disabled={pairBusy}
+                  value={pairNumber}
+                  onChange={(event) => {
+                    setPairNumber(event.target.value);
+                    setConfirmPair(null);
+                    setPairError(null);
+                  }}
+                />
+              </label>
+              <label className="field">
+                <span className="field-label">Wall name</span>
+                <input
+                  className="input"
+                  placeholder="Office Wall"
+                  maxLength={60}
+                  disabled={pairBusy}
+                  value={pairName}
+                  onChange={(event) => {
+                    setPairName(event.target.value);
+                    setPairError(null);
+                  }}
+                />
+              </label>
+              <button type="submit" className="btn btn-primary" disabled={pairBusy}>
+                {pairBusy ? 'Pairing…' : 'Pair wall'}
+              </button>
+            </form>
+            {visibleConfirmPair && (
+              <div className="alert-banner warn pair-confirm" role="status" style={{ marginBottom: 0 }}>
+                <span className="pair-confirm-text">
+                  <strong>{visibleConfirmPair.name}</strong> already has an entry. Pair it again?
+                </span>
+                <div className="row-controls">
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={pairBusy}
+                    onClick={() =>
+                      void submitPair(visibleConfirmPair.number, visibleConfirmPair.draftName, true)
+                    }
+                  >
+                    {pairBusy ? 'Pairing…' : 'Pair again'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={pairBusy}
+                    onClick={() => setConfirmPair(null)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+            {visiblePairError && (
+              <div className="alert-banner error" role="alert" style={{ marginBottom: 0 }}>
+                <span>{visiblePairError}</span>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {!pairByNumber && pending.length > 0 && (
         <section className="pane" style={{ paddingTop: 0 }}>
           <h3 className="section-title">
             <span>Waiting for approval</span>
             <span className="badge amber">{pending.length}</span>
           </h3>
           <div className="row-list">
-            {pending.map((wall) => (
-              <div key={wall.id} className="row-item" data-wall-id={wall.id}>
-                <div className="row-head">
-                  <div>
-                    <div className="pairing-code">{wall.number ?? '------'}</div>
-                    <div className="signal-key">
-                      ID {wall.id}
-                      {wall.address ? ` · ${wall.address}` : ''}
-                      {wall.version ? ` · fw ${wall.version}` : ''}
-                      {wall.lostKey ? ' · connected without its key' : wall.moved ? ' · moved address' : ''}
+            {pending.map((wall) => {
+              const wallBusy = isWallBusy(wall.id);
+              return (
+                <div key={wall.id} className="row-item" data-wall-id={wall.id}>
+                  <div className="row-head">
+                    <div>
+                      <div className="pairing-code">{wall.number ?? '------'}</div>
+                      <div className="signal-key">
+                        ID {wall.id}
+                        {wall.address ? ` · ${wall.address}` : ''}
+                        {wall.version ? ` · fw ${wall.version}` : ''}
+                        {wall.lostKey ? ' · connected without its key' : wall.moved ? ' · moved address' : ''}
+                      </div>
                     </div>
-                  </div>
-                  <div className="row-controls">
-                    <input
-                      className="input"
-                      aria-label={`Wall name for ${wall.id}`}
-                      style={{ width: 180 }}
-                      placeholder="Office Wall"
-                      value={nameDrafts[wall.id] ?? wall.name ?? 'FlightWall'}
-                      onChange={(event) =>
-                        setNameDrafts((prev) => ({ ...prev, [wall.id]: event.target.value }))
-                      }
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      disabled={busyId === wall.id}
-                      onClick={() => void handleApprove(wall)}
-                    >
-                      {wall.lostKey ? 'Approve again' : 'Approve'}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      disabled={busyId === wall.id}
-                      onClick={() => void handleDismiss(wall)}
-                    >
-                      Dismiss
-                    </button>
-                    {wall.moved && (
+                    <div className="row-controls">
+                      <input
+                        className="input"
+                        aria-label={`Wall name for ${wall.id}`}
+                        style={{ width: 180 }}
+                        placeholder="Office Wall"
+                        disabled={wallBusy}
+                        value={nameDrafts[wall.id] ?? wall.name ?? 'FlightWall'}
+                        onChange={(event) =>
+                          setNameDrafts((prev) => ({ ...prev, [wall.id]: event.target.value }))
+                        }
+                      />
                       <button
                         type="button"
-                        className="btn btn-danger"
-                        disabled={busyId === wall.id}
-                        onClick={() => void handleRemove(wall)}
+                        className="btn btn-primary"
+                        disabled={wallBusy}
+                        onClick={() => void handleApprove(wall)}
                       >
-                        Remove wall
+                        {wall.lostKey ? 'Approve again' : 'Approve'}
                       </button>
-                    )}
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={wallBusy}
+                        onClick={() => void handleDismiss(wall)}
+                      >
+                        Dismiss
+                      </button>
+                      {wall.moved && (
+                        <button
+                          type="button"
+                          className="btn btn-danger"
+                          disabled={wallBusy}
+                          onClick={() => void handleRemove(wall)}
+                        >
+                          Remove wall
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       )}
 
-      <section className="pane" style={{ paddingTop: pending.length > 0 ? 18 : 0 }}>
+      <section className="pane" style={{ paddingTop: pairByNumber || pending.length > 0 ? 18 : 0 }}>
         <h3 className="section-title">
-          <span>Approved walls</span>
+          <span>{pairByNumber ? 'Walls' : 'Approved walls'}</span>
           <span className="mono">{approved.length}</span>
         </h3>
         {approved.length === 0 ? (
           <p className="empty">
-            No approved walls yet. A wall with Flightdeck firmware finds this server by itself during setup. A
-            wall with the original firmware needs this server's address and wall port.
+            {pairByNumber
+              ? 'No walls yet. Point a wall at this server, then type the six-digit number shown on its panel above.'
+              : "No approved walls yet. A wall with Flightdeck firmware finds this server by itself during setup. A wall with the original firmware needs this server's address and wall port."}
           </p>
         ) : (
           <div className="row-list">
             {approved.map((wall) => {
+              const wallBusy = isWallBusy(wall.id);
               const canOffer = firmware.available !== null && wall.version !== firmware.available.version;
               const isQueued = firmware.available !== null && wall.update === firmware.available.version;
               const link = linkLabel(wall);
+              const dotClass =
+                pairByNumber && wall.pairing === 'waiting'
+                  ? 'amber'
+                  : pairByNumber && wall.pairing === 'stalled'
+                    ? 'red'
+                    : wall.connected
+                      ? 'green'
+                      : 'red';
               return (
                 <div key={wall.id} className="row-item" data-wall-id={wall.id}>
                   <div className="row-head">
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                      <span className={`dot ${wall.connected ? 'green' : 'red'}`} />
+                      <span className={`dot ${dotClass}`} />
                       <strong style={{ fontSize: 15 }}>{wall.name ?? wall.id}</strong>
-                      <span className={`badge ${wall.connected ? 'ok' : ''}`}>
-                        {wall.connected ? 'Connected' : 'Offline'}
-                      </span>
-                      <span className={`badge ${link.tone}`} title={link.title} data-wall-link={link.text}>
-                        {link.text}
-                      </span>
+                      {pairByNumber ? (
+                        wall.pairing === 'waiting' ? (
+                          <span className="badge amber" data-wall-pairing="waiting">
+                            Waiting for the wall
+                          </span>
+                        ) : wall.pairing === 'stalled' ? (
+                          <span className="badge error" data-wall-pairing="stalled">
+                            Did not finish
+                          </span>
+                        ) : wall.secured && wall.pairing === null ? (
+                          <>
+                            <span className={`badge ${wall.connected ? 'ok' : ''}`}>
+                              {wall.connected ? 'Connected' : 'Offline'}
+                            </span>
+                            <span
+                              className="badge ok"
+                              title="This wall proves who it is with its own key."
+                              data-wall-pairing="paired"
+                            >
+                              Paired
+                            </span>
+                          </>
+                        ) : (
+                          <span className="badge" data-wall-pairing="no-key">
+                            No key
+                          </span>
+                        )
+                      ) : (
+                        <>
+                          <span className={`badge ${wall.connected ? 'ok' : ''}`}>
+                            {wall.connected ? 'Connected' : 'Offline'}
+                          </span>
+                          <span
+                            className={`badge ${link.tone}`}
+                            title={link.title}
+                            data-wall-link={link.text}
+                          >
+                            {link.text}
+                          </span>
+                        </>
+                      )}
                       <span className="signal-key">ID {wall.id}</span>
                     </div>
                     <div className="row-controls">
@@ -347,12 +805,13 @@ export function WallsView({
                       <button
                         type="button"
                         className="btn btn-sm"
-                        disabled={busyId === wall.id}
+                        disabled={wallBusy}
                         onClick={() => void handleRename(wall)}
                       >
                         Rename
                       </button>
-                      {wall.connected &&
+                      {!pairByNumber &&
+                        wall.connected &&
                         wall.address !== null &&
                         wall.caps.includes('hmac') &&
                         !wall.secured &&
@@ -361,7 +820,7 @@ export function WallsView({
                             type="button"
                             className="btn btn-sm btn-primary"
                             title="The wall gets its key once you approve the address it connects from. Check that this is the address of your wall. To check it by the number on the wall instead, remove the wall and approve it again."
-                            disabled={busyId === wall.id}
+                            disabled={wallBusy}
                             onClick={() => void handleApprove(wall)}
                           >
                             Approve {wall.address}
@@ -371,7 +830,7 @@ export function WallsView({
                         <button
                           type="button"
                           className="btn btn-sm btn-primary"
-                          disabled={busyId === wall.id}
+                          disabled={wallBusy}
                           onClick={() =>
                             void handleOfferUpdate(
                               wall,
@@ -388,20 +847,30 @@ export function WallsView({
                       <button
                         type="button"
                         className="btn btn-sm btn-danger"
-                        disabled={busyId === wall.id}
+                        disabled={wallBusy}
                         onClick={() => void handleRemove(wall)}
                       >
                         Remove
                       </button>
                     </div>
                   </div>
+                  {pairByNumber && wall.pairing === 'stalled' && (
+                    <p className="field-desc">
+                      Type the new number shown on the panel to pair it again, or remove this entry.
+                    </p>
+                  )}
+                  {pairByNumber && wall.pairing === null && !wall.secured && (
+                    <p className="field-desc">
+                      Pair this wall by typing the six-digit number shown on its panel above.
+                    </p>
+                  )}
                   <div className="row-controls">
                     <button
                       type="button"
                       className="btn btn-sm"
-                      aria-expanded={locationId === wall.id}
-                      disabled={locationBusy}
-                      onClick={() => setLocationId(locationId === wall.id ? null : wall.id)}
+                      aria-expanded={visibleLocationId === wall.id}
+                      disabled={wallBusy}
+                      onClick={() => setLocationId(visibleLocationId === wall.id ? null : wall.id)}
                     >
                       {wall.location ? 'Edit location' : 'Set location'}
                     </button>
@@ -411,11 +880,11 @@ export function WallsView({
                         : 'No location set'}
                     </span>
                   </div>
-                  {locationId === wall.id && (
+                  {visibleLocationId === wall.id && (
                     <WallLocationForm
                       location={wall.location}
                       near={sharedCoordinates}
-                      busy={locationBusy}
+                      busy={wallBusy}
                       onSave={(location) => void handleSaveLocation(wall.id, location)}
                       onCancel={() => setLocationId(null)}
                       onOpenSharedPlace={onOpenSharedPlace}

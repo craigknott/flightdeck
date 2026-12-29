@@ -1214,6 +1214,23 @@ a:hover {
   color: var(--accent);
 }
 
+.pair-form {
+  display: grid;
+  grid-template-columns: minmax(0, 180px) minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: end;
+}
+
+.pair-confirm {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.pair-confirm-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .wall-meta-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
@@ -1421,6 +1438,10 @@ a:hover {
   }
 
   .field-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .pair-form {
     grid-template-columns: 1fr;
   }
 

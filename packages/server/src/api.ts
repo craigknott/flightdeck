@@ -139,6 +139,16 @@ const approveWallBody = z.object({
   address: z.string().trim().min(1).max(80).nullable().optional(),
 });
 
+const pairWallBody = z.object({
+  number: z
+    .string()
+    .max(256, 'Enter the six-digit number shown on the wall.')
+    .transform((value) => value.replaceAll(/\s/g, ''))
+    .refine((value) => /^\d{6}$/.test(value), 'Enter the six-digit number shown on the wall.'),
+  name: z.string().trim().min(1).max(60),
+  again: z.boolean().default(false),
+});
+
 const updateWallBody = z.object({
   name: z.string().trim().min(1).max(60).optional(),
   update: z.string().trim().min(1).max(32).nullable().optional(),
@@ -413,6 +423,23 @@ function writeUpgradeError(socket: Duplex, status: number, text: string): void {
 
 export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): ApiHandle {
   const app = new Hono<{ Bindings: HttpBindings }>();
+  const start = deck.startNumber;
+  let wallsSeq = 0;
+  const nextWallsOrder = () => {
+    wallsSeq += 1;
+    return { start, n: wallsSeq };
+  };
+  const orderedWalls = (caller?: Caller) => {
+    const raw = deck.hub.list();
+    const wallsOrder = nextWallsOrder();
+    return {
+      walls: caller ? wallsFor(caller, raw) : raw,
+      pairByNumber: deck.hub.pairsByNumber,
+      waiting: deck.hub.waiting,
+      wallsOrder,
+    };
+  };
+  const wallChanges = new WeakSet<Request>();
   const shutdownController = new AbortController();
   const readRequestJson = (
     c: Context<{ Bindings: HttpBindings }>,
@@ -459,6 +486,11 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
     return caller;
   };
 
+  const requireWallOwner = (c: Context<{ Bindings: HttpBindings }>): void => {
+    requireCaller(c, 'owner');
+    wallChanges.add(c.req.raw);
+  };
+
   app.use('*', async (c, next) => {
     if (!isAllowedDashboardHost(c.req.header('host'), allowedHosts)) {
       return c.json({ error: 'This host name is not allowed.' }, 403);
@@ -499,44 +531,49 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
   });
 
   app.onError((cause, c) => {
+    const withWalls = <T extends object>(body: T): T =>
+      wallChanges.has(c.req.raw) ? { ...body, ...orderedWalls() } : body;
     if (cause instanceof ThrottledError) {
       c.header('Retry-After', String(cause.seconds));
-      return c.json({ error: cause.message }, 429);
+      return c.json(withWalls({ error: cause.message }), 429);
     }
     if (cause instanceof BusyError) {
       c.header('Retry-After', '2');
-      return c.json({ error: cause.message }, 503);
+      return c.json(withWalls({ error: cause.message }), 503);
     }
     if (cause instanceof HttpError) {
-      return c.json({ error: cause.message }, cause.status);
+      return c.json(withWalls({ error: cause.message }), cause.status);
     }
     if (cause instanceof PayloadTooLargeError) {
-      return c.json({ error: cause.message }, 413);
+      return c.json(withWalls({ error: cause.message }), 413);
     }
     if (cause instanceof AccessError) {
-      return c.json({ error: cause.message }, accessErrorStatus(cause.message));
+      return c.json(withWalls({ error: cause.message }), accessErrorStatus(cause.message));
     }
     if (cause instanceof ConflictError) {
-      return c.json({ error: cause.message }, 409);
+      return c.json(withWalls({ error: cause.message }), 409);
     }
     if (cause instanceof ConfigValidationError) {
-      return c.json({ error: cause.message, issues: cause.issues }, 400);
+      return c.json(withWalls({ error: cause.message, issues: cause.issues }), 400);
     }
     if (cause instanceof SecretUseError) {
-      return c.json({ error: cause.message, path: cause.path }, 400);
+      return c.json(withWalls({ error: cause.message, path: cause.path }), 400);
     }
     if (cause instanceof InputError) {
-      return c.json({ error: cause.message }, 400);
+      return c.json(withWalls({ error: cause.message }), 400);
     }
     if (cause instanceof ZodError) {
       const issue = cause.issues[0];
       const place = issue?.path.join('.');
-      return c.json({ error: `${place ? `${place}: ` : ''}${issue?.message ?? 'Invalid input.'}` }, 400);
+      return c.json(
+        withWalls({ error: `${place ? `${place}: ` : ''}${issue?.message ?? 'Invalid input.'}` }),
+        400,
+      );
     }
     if (cause instanceof RestartError) {
-      return c.json({ error: cause.message }, 503);
+      return c.json(withWalls({ error: cause.message }), 503);
     }
-    return c.json({ error: 'Something went wrong.' }, 500);
+    return c.json(withWalls({ error: 'Something went wrong.' }), 500);
   });
 
   app.get('/api/auth/status', (c) => {
@@ -644,7 +681,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
       revision: deck.vault.revision,
       panel: deck.vault.settings.panel,
       firmware: deck.firmware.status(),
-      walls: wallsFor(caller, deck.hub.list()),
+      ...orderedWalls(caller),
     });
   });
 
@@ -905,37 +942,77 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
 
   app.get('/api/walls', (c) => {
     const caller = requireCaller(c, 'read');
-    return c.json({ walls: wallsFor(caller, deck.hub.list()), firmware: deck.firmware.status() });
+    return c.json({
+      ...orderedWalls(caller),
+      firmware: deck.firmware.status(),
+    });
+  });
+
+  app.post('/api/walls/pair', async (c) => {
+    requireWallOwner(c);
+    if (!deck.hub.pairsByNumber) {
+      return c.json({ error: 'This server does not pair walls by number.', ...orderedWalls() }, 409);
+    }
+    const body = pairWallBody.parse(await readRequestJson(c));
+    const result = deck.access.attempt(
+      clientAddress(c),
+      () => deck.pairWall(body.number, body.name, body.again),
+      (pairing) => (pairing.state === 'unknown' ? 'fail' : pairing.state === 'sent' ? 'pass' : 'keep'),
+    );
+    if (result.state === 'sent') {
+      return c.json({ ok: true, state: 'sent', id: result.id, ...orderedWalls() });
+    }
+    if (result.state === 'confirm') {
+      return c.json({ ok: false, state: 'confirm', id: result.id, name: result.name, ...orderedWalls() });
+    }
+    if (result.state === 'failed') {
+      return c.json(
+        {
+          error: 'The pairing could not be saved. The number on the wall is still good—try again.',
+          state: 'failed',
+          ...orderedWalls(),
+        },
+        503,
+      );
+    }
+    return c.json(
+      {
+        error: 'No waiting wall shows that number. Check the panel and try again.',
+        state: 'unknown',
+        ...orderedWalls(),
+      },
+      404,
+    );
   });
 
   app.post('/api/walls/:id/approve', async (c) => {
-    requireCaller(c, 'owner');
+    requireWallOwner(c);
     const id = wallId.parse(c.req.param('id'));
     const body = approveWallBody.parse(await readRequestJson(c));
     deck.approveWall(id, body.name, body.address);
-    return c.json({ ok: true, walls: deck.hub.list() });
+    return c.json({ ok: true, ...orderedWalls() });
   });
 
   app.patch('/api/walls/:id', async (c) => {
-    requireCaller(c, 'owner');
+    requireWallOwner(c);
     const id = wallId.parse(c.req.param('id'));
     const body = updateWallBody.parse(await readRequestJson(c));
     await deck.updateWall(id, body);
-    return c.json({ ok: true, walls: deck.hub.list() });
+    return c.json({ ok: true, ...orderedWalls() });
   });
 
   app.post('/api/walls/:id/dismiss', (c) => {
-    requireCaller(c, 'owner');
+    requireWallOwner(c);
     const id = wallId.parse(c.req.param('id'));
     deck.dismissWall(id);
-    return c.json({ ok: true, walls: deck.hub.list() });
+    return c.json({ ok: true, ...orderedWalls() });
   });
 
   app.delete('/api/walls/:id', async (c) => {
-    requireCaller(c, 'owner');
+    requireWallOwner(c);
     const id = wallId.parse(c.req.param('id'));
     await deck.removeWall(id);
-    return c.json({ ok: true, walls: deck.hub.list() });
+    return c.json({ ok: true, ...orderedWalls() });
   });
 
   app.get('/api/media', (c) => {
@@ -1080,7 +1157,12 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
     }
   };
   const onWalls = (walls: readonly WallInfo[]) => {
-    for (const [ws, { caller }] of clients) sendJson(ws, { type: 'walls', walls: wallsFor(caller, walls) });
+    const wallsOrder = nextWallsOrder();
+    const pairByNumber = deck.hub.pairsByNumber;
+    const waiting = deck.hub.waiting;
+    for (const [ws, { caller }] of clients) {
+      sendJson(ws, { type: 'walls', walls: wallsFor(caller, walls), pairByNumber, waiting, wallsOrder });
+    }
   };
   const onLog = (entry: unknown) => {
     for (const ws of clients.keys()) sendJson(ws, { type: 'log', entry });
@@ -1239,7 +1321,7 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
       sendJson(ws, {
         type: 'state',
         state: deck.state(),
-        walls: wallsFor(caller, deck.hub.list()),
+        ...orderedWalls(caller),
         panel: deck.vault.settings.panel,
         revision: deck.vault.revision,
         epoch: deck.vault.epoch,
