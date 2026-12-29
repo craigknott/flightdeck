@@ -224,7 +224,13 @@ export function App() {
   if (authCheckRunnerRef.current === null) {
     authCheckRunnerRef.current = createAuthCheckRunner<AuthStatus>({
       fetchStatus: getAuthStatus,
-      fallbackStatus: () => ({ setupRequired: false, authenticated: false, role: null, sessionId: null }),
+      fallbackStatus: () => ({
+        hosted: false,
+        setupRequired: false,
+        authenticated: false,
+        role: null,
+        sessionId: null,
+      }),
       onResult: (status, opts) => {
         const cleared = shouldClearAuthSession(
           wasAuthenticatedRef.current,
@@ -691,7 +697,13 @@ export function App() {
   }
 
   if (!auth.authenticated) {
-    return <AuthGate setupRequired={auth.setupRequired} onAuthenticated={() => void checkAuth()} />;
+    return (
+      <AuthGate
+        hosted={auth.hosted === true}
+        setupRequired={auth.setupRequired}
+        onAuthenticated={() => void checkAuth()}
+      />
+    );
   }
 
   const pendingWalls = pairByNumber ? waitingWalls.total : walls.filter((wall) => !wall.approved).length;
@@ -900,6 +912,7 @@ export function App() {
             )}
             {tab === 'settings' && (
               <SettingsView
+                hosted={auth.hosted === true}
                 settings={settings}
                 walls={walls}
                 revision={revision}
