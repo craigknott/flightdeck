@@ -229,35 +229,60 @@ export async function startHost(options: HostOptions): Promise<Host> {
     if (closePromise !== undefined) return closePromise;
     closing = true;
     closePromise = (async () => {
+      const failures: unknown[] = [];
+
       const socketCloses = [...routerSockets].map((socket) => {
         const closed = socket.closed
           ? Promise.resolve()
           : new Promise<void>((resolveSocket) => {
               socket.once('close', () => resolveSocket());
             });
-        socket.destroy();
+        try {
+          socket.destroy();
+        } catch (cause) {
+          failures.push(cause);
+        }
         return closed;
       });
       if (router !== undefined) {
-        await closeRouter(router);
+        try {
+          await closeRouter(router);
+        } catch (cause) {
+          failures.push(cause);
+        }
       }
       if (socketCloses.length > 0) {
         await Promise.allSettled(socketCloses);
       }
 
+      const runStep = async (step: () => Promise<void> | undefined): Promise<void> => {
+        await step();
+      };
+
       const results = await Promise.allSettled([
-        supervisor?.close(),
-        frontDoor?.stop(),
-        frontDoorServer?.close(),
+        runStep(() => supervisor?.close()),
+        runStep(() => frontDoor?.stop()),
+        runStep(() => frontDoorServer?.close()),
       ]);
-      if (!directoryClosed && directory !== undefined) {
-        directoryClosed = true;
-        directory.close();
-      }
       for (const result of results) {
         if (result.status === 'rejected') {
-          throw result.reason;
+          failures.push(result.reason);
         }
+      }
+
+      if (!directoryClosed && directory !== undefined) {
+        directoryClosed = true;
+        try {
+          directory.close();
+        } catch (cause) {
+          failures.push(cause);
+        }
+      }
+
+      if (failures.length > 0) {
+        throw new AggregateError(failures, 'Failed to close Flightdeck host cleanly.', {
+          cause: failures[0],
+        });
       }
     })();
     return closePromise;

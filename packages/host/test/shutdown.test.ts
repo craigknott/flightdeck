@@ -1,18 +1,107 @@
-import { type ChildProcess, spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { connect as tcpConnect } from 'node:net';
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { connect as tcpConnect, Server as NetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { describe, expect, it, onTestFinished } from 'vitest';
-import { reserveFreePortRange } from './support/harness.ts';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import type * as DirectoryModule from '../src/directory.ts';
+import type * as FrontDoorModule from '../src/front-door.ts';
+import type * as SupervisorModule from '../src/supervisor.ts';
+import { openDirectory, startHost } from '../src/index.ts';
+import { rawHttp10Get, reserveFreePortRange } from './support/harness.ts';
+
+interface ShutdownSeamHooks {
+  onDirectory?: (
+    dir: ReturnType<typeof DirectoryModule.openDirectory>,
+  ) => ReturnType<typeof DirectoryModule.openDirectory>;
+  onFrontDoor?: (
+    door: ReturnType<typeof FrontDoorModule.createFrontDoor>,
+  ) => ReturnType<typeof FrontDoorModule.createFrontDoor>;
+  onFrontDoorServer?: (
+    srv: Awaited<ReturnType<typeof FrontDoorModule.serveFrontDoor>>,
+  ) => Awaited<ReturnType<typeof FrontDoorModule.serveFrontDoor>>;
+  onSupervisor?: (
+    sup: ReturnType<typeof SupervisorModule.createSupervisor>,
+  ) => ReturnType<typeof SupervisorModule.createSupervisor>;
+}
+
+const seamHooks: ShutdownSeamHooks = {};
+
+vi.mock('../src/directory.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof DirectoryModule>();
+  return {
+    ...actual,
+    openDirectory: (...args: Parameters<typeof actual.openDirectory>) => {
+      const dir = actual.openDirectory(...args);
+      return seamHooks.onDirectory ? seamHooks.onDirectory(dir) : dir;
+    },
+  };
+});
+
+vi.mock('../src/front-door.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof FrontDoorModule>();
+  return {
+    ...actual,
+    createFrontDoor: (...args: Parameters<typeof actual.createFrontDoor>) => {
+      const door = actual.createFrontDoor(...args);
+      return seamHooks.onFrontDoor ? seamHooks.onFrontDoor(door) : door;
+    },
+    serveFrontDoor: async (...args: Parameters<typeof actual.serveFrontDoor>) => {
+      const srv = await actual.serveFrontDoor(...args);
+      return seamHooks.onFrontDoorServer ? seamHooks.onFrontDoorServer(srv) : srv;
+    },
+  };
+});
+
+vi.mock('../src/supervisor.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof SupervisorModule>();
+  return {
+    ...actual,
+    createSupervisor: (...args: Parameters<typeof actual.createSupervisor>) => {
+      const sup = actual.createSupervisor(...args);
+      return seamHooks.onSupervisor ? seamHooks.onSupervisor(sup) : sup;
+    },
+  };
+});
 
 const hostIndexUrl = pathToFileURL(resolve(import.meta.dirname, '..', 'src', 'index.ts')).href;
+const hostCliPath = resolve(import.meta.dirname, '..', 'src', 'cli.ts');
+
+afterEach(() => {
+  delete seamHooks.onDirectory;
+  delete seamHooks.onFrontDoor;
+  delete seamHooks.onFrontDoorServer;
+  delete seamHooks.onSupervisor;
+});
 
 function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'flightdeck-host-shutdown-'));
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
+}
+
+function findHomePids(homeDataDir: string): number[] {
+  try {
+    const raw = execFileSync('pgrep', ['-f', '--', `--data=${homeDataDir}`], { encoding: 'utf8' });
+    return raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => /^\d+$/.test(line))
+      .map((line) => Number(line))
+      .filter((pid) => pid !== process.pid);
+  } catch {
+    return [];
+  }
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function expectPortRefused(port: number): Promise<void> {
@@ -404,5 +493,328 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     expect(parsed.after.timeouts).toBe(parsed.before.timeouts);
     expect(parsed.after.sockets).toBe(parsed.before.sockets);
     expect(parsed.after.routerConnections).toBe(0);
+  });
+
+  it('runs every cleanup step in host.close() and rejects with the collected failures when any step fails', async () => {
+    const steps = [
+      'router',
+      'frontDoorStop',
+      'frontDoorServerClose',
+      'supervisorClose',
+      'directoryClose',
+      'multiple',
+    ] as const;
+
+    const origServerClose: (this: NetServer, cb?: (err?: Error) => void) => NetServer = Reflect.get(
+      NetServer.prototype,
+      'close',
+    );
+
+    for (const failingStep of steps) {
+      const root = makeTempDir();
+      const range = await reserveFreePortRange(4);
+      const events: string[] = [];
+      let realDirectoryRef: ReturnType<typeof openDirectory> | undefined;
+      let realFrontDoorServerClose: (() => Promise<void>) | undefined;
+      let realRouterRef: NetServer | undefined;
+
+      const listenSpy = vi.spyOn(NetServer.prototype, 'listen');
+      const closeSpy = vi.spyOn(NetServer.prototype, 'close').mockImplementation(function (
+        this: NetServer,
+        cb?: (err?: Error) => void,
+      ) {
+        if (this === realRouterRef) {
+          events.push('router');
+          if (failingStep === 'router' || failingStep === 'multiple') {
+            origServerClose.call(this, cb);
+            throw new Error('router-close-failed');
+          }
+        }
+        return origServerClose.call(this, cb);
+      });
+
+      seamHooks.onDirectory = (dir) => {
+        realDirectoryRef = dir;
+        const origDirClose = dir.close.bind(dir);
+        return {
+          ...dir,
+          close: () => {
+            events.push('directoryClose');
+            origDirClose();
+            if (failingStep === 'directoryClose' || failingStep === 'multiple') {
+              throw new Error('directory-close-failed');
+            }
+          },
+        };
+      };
+
+      seamHooks.onFrontDoor = (door) => ({
+        ...door,
+        stop: async () => {
+          events.push('frontDoorStop');
+          await door.stop();
+          if (failingStep === 'frontDoorStop') {
+            throw new Error('front-door-stop-failed');
+          }
+        },
+      });
+
+      seamHooks.onFrontDoorServer = (srv) => {
+        realFrontDoorServerClose = srv.close;
+        return {
+          ...srv,
+          close: async () => {
+            events.push('frontDoorServerClose');
+            await srv.close();
+            if (failingStep === 'frontDoorServerClose') {
+              throw new Error('front-door-server-close-failed');
+            }
+          },
+        };
+      };
+
+      seamHooks.onSupervisor = (sup) => ({
+        ...sup,
+        close: async () => {
+          events.push('supervisorClose');
+          await sup.close();
+          if (failingStep === 'supervisorClose') {
+            throw new Error('supervisor-close-failed');
+          }
+        },
+      });
+
+      try {
+        const host = await startHost({
+          dataDir: join(root, `data-${failingStep}`),
+          domain: 'example.test',
+          ports: range,
+          oidc: {
+            issuer: 'https://accounts.example.test',
+            clientId: 'client-1',
+            clientSecret: 'secret-1',
+          },
+        });
+        realRouterRef = listenSpy.mock.contexts.at(-1) as NetServer | undefined;
+
+        let caught: unknown;
+        try {
+          await host.close();
+        } catch (cause) {
+          caught = cause;
+        }
+
+        expect(events).toContain('router');
+        expect(events).toContain('frontDoorStop');
+        expect(events).toContain('frontDoorServerClose');
+        expect(events).toContain('supervisorClose');
+        expect(events).toContain('directoryClose');
+        expect(events.at(-1)).toBe('directoryClose');
+        expect(() => realDirectoryRef?.homes()).toThrow();
+        await expectPortRefused(host.port);
+        await expectPortRefused(host.frontDoorPort!);
+
+        expect(caught).toBeInstanceOf(AggregateError);
+        const aggregate = caught as AggregateError;
+        if (failingStep === 'multiple') {
+          expect(aggregate.errors.map((err: Error) => err.message)).toEqual([
+            'router-close-failed',
+            'directory-close-failed',
+          ]);
+        } else {
+          expect(aggregate.errors).toHaveLength(1);
+          expect(aggregate.cause).toBe(aggregate.errors[0]);
+        }
+      } finally {
+        closeSpy.mockRestore();
+        listenSpy.mockRestore();
+        await realFrontDoorServerClose?.().catch(() => undefined);
+        delete seamHooks.onDirectory;
+        delete seamHooks.onFrontDoor;
+        delete seamHooks.onFrontDoorServer;
+        delete seamHooks.onSupervisor;
+      }
+    }
+  });
+
+  it('stops a running home, closes the front door, prints one stderr line, and exits 1 when router close fails in flightdeck-host start', async () => {
+    const root = makeTempDir();
+    const dataDir = join(root, 'cli-close-fail-data');
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    const secretFile = join(root, 'secret.txt');
+    writeFileSync(secretFile, 'cli-close-fail-secret\n', { mode: 0o600 });
+    chmodSync(secretFile, 0o600);
+
+    const seededHome = 'k7m2q9xw4d';
+    const directory = openDirectory(join(dataDir, 'directory.sqlite'), { draw: () => seededHome });
+    try {
+      directory.invite('owner@example.test', 1_000);
+      directory.admit(
+        { issuer: 'https://accounts.example.test', subject: 'sub-close-fail', email: 'owner@example.test' },
+        1_000,
+      );
+    } finally {
+      directory.close();
+    }
+
+    const range = await reserveFreePortRange(3);
+    const listenPort = range.first;
+    const portFirst = range.first + 1;
+    const frontDoorPortFile = join(root, 'front-door-port.txt');
+    const preloadPath = join(root, 'inject-router-close-fail.mjs');
+
+    writeFileSync(
+      preloadPath,
+      [
+        "import { writeFileSync } from 'node:fs';",
+        "import { Server as NetServer } from 'node:net';",
+        'const portFile = process.env.FRONT_DOOR_PORT_FILE;',
+        'const routerPort = Number(process.env.ROUTER_LISTEN_PORT);',
+        'const origListen = NetServer.prototype.listen;',
+        'const origClose = NetServer.prototype.close;',
+        'let routerServer;',
+        'let failedOnce = false;',
+        'NetServer.prototype.listen = function (...args) {',
+        '  if (args[0] === 0) {',
+        "    this.once('listening', () => {",
+        '      const addr = this.address();',
+        "      if (addr && typeof addr === 'object' && portFile) {",
+        '        writeFileSync(portFile, String(addr.port));',
+        '      }',
+        '    });',
+        '  } else if (args[0] === routerPort) {',
+        '    routerServer = this;',
+        '  }',
+        '  return origListen.apply(this, args);',
+        '};',
+        'NetServer.prototype.close = function (...args) {',
+        '  if (this === routerServer && !failedOnce) {',
+        '    failedOnce = true;',
+        "    throw new Error('injected router close exception');",
+        '  }',
+        '  return origClose.apply(this, args);',
+        '};',
+      ].join('\n'),
+    );
+
+    const homeDataDir = join(dataDir, 'homes', seededHome);
+    const child = spawn(
+      process.execPath,
+      [
+        '--import',
+        pathToFileURL(preloadPath).href,
+        hostCliPath,
+        'start',
+        '--data',
+        dataDir,
+        '--domain',
+        'example.test',
+        '--listen',
+        String(listenPort),
+        '--port-first',
+        String(portFirst),
+        '--port-count',
+        '2',
+        '--oidc-issuer',
+        'https://accounts.example.test',
+        '--oidc-client-id',
+        'client-1',
+        '--oidc-client-secret-file',
+        secretFile,
+      ],
+      {
+        env: {
+          PATH: process.env['PATH'] ?? '',
+          HOME: root,
+          FRONT_DOOR_PORT_FILE: frontDoorPortFile,
+          ROUTER_LISTEN_PORT: String(listenPort),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+
+    const trackedHomePids = new Set<number>();
+    onTestFinished(async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+        await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+      }
+      for (const pid of [...trackedHomePids, ...findHomePids(homeDataDir)]) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          void 0;
+        }
+      }
+    });
+
+    let stdout = '';
+    let stderr = '';
+    const waiters: Array<() => void> = [];
+    const wake = () => {
+      for (const fn of waiters.splice(0)) fn();
+    };
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+      wake();
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+      wake();
+    });
+
+    await new Promise<void>((resolveReady, rejectReady) => {
+      const timer = setTimeout(
+        () =>
+          rejectReady(new Error(`Timed out waiting for CLI ready:\nstdout:\n${stdout}\nstderr:\n${stderr}`)),
+        25_000,
+      );
+      const check = () => {
+        if (
+          stdout.includes('Flightdeck host is running.\n') &&
+          stdout.includes(`[${seededHome}] running on wall `)
+        ) {
+          clearTimeout(timer);
+          resolveReady();
+          return;
+        }
+        waiters.push(check);
+      };
+      check();
+    });
+
+    const frontDoorPort = Number(readFileSync(frontDoorPortFile, 'utf8').trim());
+    expect(frontDoorPort).toBeGreaterThan(0);
+
+    const runningPids = findHomePids(homeDataDir);
+    expect(runningPids).toHaveLength(1);
+    const homePid = runningPids[0]!;
+    trackedHomePids.add(homePid);
+
+    const health = await rawHttp10Get(listenPort, '/healthz', `${seededHome}.example.test`);
+    expect(health.statusLine).toContain('200');
+    expect(health.body).toBe('ok');
+
+    const exitResult = await new Promise<{
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
+    }>((resolveExit, rejectExit) => {
+      const timer = setTimeout(
+        () => rejectExit(new Error(`CLI did not exit on SIGTERM:\nstdout:\n${stdout}\nstderr:\n${stderr}`)),
+        15_000,
+      );
+      child.once('exit', (code, signal) => {
+        clearTimeout(timer);
+        resolveExit({ code, signal });
+      });
+      child.kill('SIGTERM');
+    });
+
+    expect(exitResult).toEqual({ code: 1, signal: null });
+    expect(stderr).toBe('Failed to stop Flightdeck host cleanly.\n');
+    expect(isPidAlive(homePid)).toBe(false);
+    expect(findHomePids(homeDataDir)).toEqual([]);
+    await expectPortRefused(frontDoorPort);
+    await expectPortRefused(listenPort);
   });
 });

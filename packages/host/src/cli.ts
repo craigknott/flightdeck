@@ -543,12 +543,15 @@ if (isEntryPoint()) {
     process.stderr.write(text);
   }).then(
     (code) => {
-      process.exitCode = code;
+      if (code !== 0) {
+        process.exit(code);
+      }
+      process.exitCode = 0;
     },
     (cause: unknown) => {
       const message = cause instanceof Error ? cause.message : String(cause);
       process.stderr.write(`${message}\n`);
-      process.exitCode = 1;
+      process.exit(1);
     },
   );
 }
