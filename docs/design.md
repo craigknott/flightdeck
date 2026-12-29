@@ -319,12 +319,13 @@ the internet only with `--pair-by-number`.
 
 ### One home behind a TLS front end
 
-Start Flightdeck in its container with `--pair-by-number` and `--allow-host k7m2q9xw4d.example.com` (or
-`FLIGHTDECK_PAIR_BY_NUMBER=1` and `FLIGHTDECK_ALLOW_HOSTS=k7m2q9xw4d.example.com`; without `--allow-host` it does not
-start). The front end ends TLS for that name, reaches the wall port from a private address, passes the bytes of each
-wall connection unchanged without buffering, chunking, or changing `Host`, passes the `101` of
-`Upgrade: flightdeck-wall`, and adds no proxy or CORS header (the wall server refuses them, and accepts only the
-configured name in `Host`).
+Start Flightdeck in its container with `FLIGHTDECK_PAIR_BY_NUMBER=1` and `FLIGHTDECK_ALLOW_HOSTS=k7m2q9xw4d.example.com`
+(or `--pair-by-number` and `--allow-host k7m2q9xw4d.example.com`; without `--allow-host` or `FLIGHTDECK_ALLOW_HOSTS` it
+does not start). Put a front end that ends TLS and passes the bytes on unchanged (TCP, not an HTTP proxy) in front of
+the wall port: it ends TLS for that name, reaches the wall port from a private address, passes each wall connection
+without buffering, chunking, or changing `Host`, passes the `101` of `Upgrade: flightdeck-wall`, and adds no proxy or
+CORS header. The wall server refuses those headers, and in this mode the wall server answers only to the names you
+configured; an address is not a name.
 
 With `--pair-by-number`, nothing is trusted by address. An unsigned connection gets only the time, a dim light, and one
 waiting page; it never gets a page of the show, a card, a theme, or firmware, and its reports and button presses are
