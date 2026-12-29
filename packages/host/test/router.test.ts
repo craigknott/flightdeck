@@ -1,0 +1,1179 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import * as net from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { startServer } from '@flightdeck/server';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createRouter, type Lookup, type Route } from '../src/index.ts';
+import {
+  closeNetServer,
+  createStandInServer,
+  getServerConnectionCount,
+  listenServer,
+  parseAsWallFirmware,
+  sendRawRequest,
+  type StandInServer,
+} from './support/stand-in.ts';
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+const defaultPluginsDir = join(repoRoot, 'plugins');
+
+const activeStandIns: StandInServer[] = [];
+const activeRouters: net.Server[] = [];
+const activeClients = new Set<net.Socket>();
+
+function trackClient(socket: net.Socket): net.Socket {
+  activeClients.add(socket);
+  socket.on('close', () => {
+    activeClients.delete(socket);
+  });
+  return socket;
+}
+
+async function startStandIn(onSocket: (socket: net.Socket) => void): Promise<StandInServer> {
+  const standIn = await createStandInServer(onSocket);
+  activeStandIns.push(standIn);
+  return standIn;
+}
+
+async function startTestRouter(options: {
+  readonly domain?: string;
+  readonly frontDoor?: { readonly name: string; readonly port: number };
+  readonly lookup: Lookup;
+  readonly headTimeoutMs?: number;
+  readonly maxHeadBytes?: number;
+}): Promise<{ readonly server: net.Server; readonly port: number }> {
+  const server = createRouter({
+    domain: options.domain ?? 'example.com',
+    frontDoor: options.frontDoor ?? { name: 'app.example.com', port: 1 },
+    lookup: options.lookup,
+    headTimeoutMs: options.headTimeoutMs,
+    maxHeadBytes: options.maxHeadBytes,
+  });
+  activeRouters.push(server);
+  const port = await listenServer(server);
+  return { server, port };
+}
+
+function waitForCondition(check: () => Promise<boolean> | boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    const step = async () => {
+      try {
+        if (await check()) {
+          resolve();
+          return;
+        }
+        if (Date.now() >= deadline) {
+          reject(new Error('Timed out waiting for condition'));
+          return;
+        }
+        setTimeout(() => void step(), 5);
+      } catch (cause) {
+        reject(cause instanceof Error ? cause : new Error('Condition failed', { cause }));
+      }
+    };
+    void step();
+  });
+}
+
+afterEach(async () => {
+  for (const client of activeClients) {
+    client.destroy();
+  }
+  activeClients.clear();
+  while (activeStandIns.length > 0) {
+    const standIn = activeStandIns.pop()!;
+    await standIn.close();
+  }
+  while (activeRouters.length > 0) {
+    const router = activeRouters.pop()!;
+    await closeNetServer(router);
+  }
+});
+
+describe('host TCP router', () => {
+  it('passes bytes unchanged in both directions when the head arrives in one chunk with a body after it', async () => {
+    const requestHead = Buffer.from(
+      'POST /api/upload HTTP/1.1\r\nHost: k7m2q9xw4d.example.com\r\nContent-Length: 65536\r\n\r\n',
+      'latin1',
+    );
+    const requestBody = randomBytes(65_536);
+    const fullRequest = Buffer.concat([requestHead, requestBody]);
+    const expectedRequestHash = createHash('sha256').update(fullRequest).digest('hex');
+
+    const responseHead = Buffer.from(
+      'HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n',
+      'latin1',
+    );
+    const responseBody = randomBytes(65_536);
+    const fullResponse = Buffer.concat([responseHead, responseBody]);
+    const expectedResponseHash = createHash('sha256').update(fullResponse).digest('hex');
+
+    let homeReceivedHash = '';
+    const dashboard = await startStandIn((socket) => {
+      const hash = createHash('sha256');
+      let count = 0;
+      socket.on('data', (chunk) => {
+        hash.update(chunk);
+        count += chunk.length;
+        if (count === fullRequest.length) {
+          homeReceivedHash = hash.digest('hex');
+          socket.end(fullResponse);
+        }
+      });
+    });
+
+    const { port } = await startTestRouter({
+      lookup: (name) =>
+        name === 'k7m2q9xw4d'
+          ? { state: 'running', ports: { wall: 1, dashboard: dashboard.port } }
+          : { state: 'unknown' },
+    });
+
+    const received = await sendRawRequest(port, fullRequest);
+    const receivedResponseHash = createHash('sha256').update(received).digest('hex');
+
+    expect(homeReceivedHash).toBe(expectedRequestHash);
+    expect(receivedResponseHash).toBe(expectedResponseHash);
+  });
+
+  it('passes bytes unchanged in both directions when the head arrives one byte at a time', async () => {
+    const requestHead = Buffer.from(
+      'GET /wall?id=0a1b2c&v=0.6.0 HTTP/1.0\r\nHost: k7m2q9xw4d.example.com\r\nX-Check: bytewise\r\n\r\n',
+      'latin1',
+    );
+    const trailingBytes = randomBytes(4096);
+    const expectedRequestHash = createHash('sha256').update(requestHead).update(trailingBytes).digest('hex');
+
+    const fullResponse = Buffer.concat([
+      Buffer.from('HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n'),
+      randomBytes(16_384),
+    ]);
+    const expectedResponseHash = createHash('sha256').update(fullResponse).digest('hex');
+
+    let homeReceivedHash = '';
+    const wall = await startStandIn((socket) => {
+      const hash = createHash('sha256');
+      let count = 0;
+      socket.on('data', (chunk) => {
+        hash.update(chunk);
+        count += chunk.length;
+        if (count === requestHead.length + trailingBytes.length) {
+          homeReceivedHash = hash.digest('hex');
+          socket.end(fullResponse);
+        }
+      });
+    });
+
+    const { port } = await startTestRouter({
+      lookup: (name) =>
+        name === 'k7m2q9xw4d'
+          ? { state: 'running', ports: { wall: wall.port, dashboard: 1 } }
+          : { state: 'unknown' },
+    });
+
+    const clientReceivedHash = await new Promise<string>((resolve, reject) => {
+      const client = trackClient(net.connect(port, '127.0.0.1'));
+      client.setNoDelay(true);
+      const hash = createHash('sha256');
+      client.on('error', reject);
+      client.on('data', (chunk) => {
+        hash.update(chunk);
+      });
+      client.on('end', () => {
+        client.end();
+        resolve(hash.digest('hex'));
+      });
+      client.on('connect', () => {
+        let index = 0;
+        const sendNextByte = () => {
+          if (index < requestHead.length) {
+            const slice = requestHead.subarray(index, index + 1);
+            index += 1;
+            client.write(slice, () => {
+              setImmediate(sendNextByte);
+            });
+            return;
+          }
+          client.write(trailingBytes);
+        };
+        sendNextByte();
+      });
+    });
+
+    expect(homeReceivedHash).toBe(expectedRequestHash);
+    expect(clientReceivedHash).toBe(expectedResponseHash);
+  });
+
+  it('streams 8 MB in each direction with a slow reader under back-pressure and bounded memory', async () => {
+    const streamSize = 8 * 1024 * 1024;
+    const blockSize = 64 * 1024;
+    const totalBlocks = streamSize / blockSize;
+    const templateA = randomBytes(blockSize);
+    const templateB = randomBytes(blockSize);
+
+    const makeBlock = (template: Buffer, index: number): Buffer => {
+      const copy = Buffer.from(template);
+      copy.writeUInt32LE(index >>> 0, 0);
+      copy.writeUInt32LE((index ^ 0xa5a5_5a5a) >>> 0, copy.length - 4);
+      return copy;
+    };
+
+    const requestHead = Buffer.from(
+      `POST /api/stream HTTP/1.1\r\nHost: k7m2q9xw4d.example.com\r\nContent-Length: ${streamSize}\r\n\r\n`,
+      'latin1',
+    );
+    const responseHead = Buffer.from(
+      `HTTP/1.1 200 OK\r\nContent-Length: ${streamSize}\r\nConnection: close\r\n\r\n`,
+      'latin1',
+    );
+
+    const sentToHomeHash = createHash('sha256');
+    const receivedAtHomeHash = createHash('sha256');
+    const sentToClientHash = createHash('sha256');
+    const receivedAtClientHash = createHash('sha256');
+
+    let clientBackpressured = 0;
+    let homeBackpressured = 0;
+    let clientSentBytes = 0;
+    let homeSentBytes = 0;
+    let clientAcceptedWhilePaused = 0;
+    let homeAcceptedWhilePaused = 0;
+    let peakRouterBuffered = 0;
+    let routerSideClient: net.Socket | undefined;
+    let releaseClientReader: (() => void) | undefined;
+    let releaseHomeReader: (() => void) | undefined;
+
+    const sampleRouterBuffers = () => {
+      if (!routerSideClient) return;
+      const buffered = routerSideClient.writableLength + routerSideClient.readableLength;
+      if (buffered > peakRouterBuffered) {
+        peakRouterBuffered = buffered;
+      }
+    };
+
+    let homeDoneResolve!: () => void;
+    const homeDone = new Promise<void>((resolve) => {
+      homeDoneResolve = resolve;
+    });
+
+    const pumpGeneratedBlocks = (
+      socket: net.Socket,
+      head: Buffer,
+      template: Buffer,
+      hash: ReturnType<typeof createHash>,
+      onChunkSent: (bytes: number) => void,
+      onFirstBackpressure: () => void,
+      onBackpressure: () => void,
+    ) => {
+      hash.update(head);
+      socket.write(head);
+      onChunkSent(head.length);
+      let index = 0;
+      let triggeredFirst = false;
+      const writeMore = () => {
+        while (index < totalBlocks && !socket.destroyed) {
+          const block = makeBlock(template, index);
+          index += 1;
+          hash.update(block);
+          onChunkSent(block.length);
+          sampleRouterBuffers();
+          if (!socket.write(block)) {
+            onBackpressure();
+            sampleRouterBuffers();
+            if (!triggeredFirst) {
+              triggeredFirst = true;
+              onFirstBackpressure();
+            }
+            if (index < totalBlocks) {
+              socket.once('drain', writeMore);
+            } else {
+              socket.end();
+            }
+            return;
+          }
+        }
+        if (index >= totalBlocks && !socket.destroyed) {
+          if (!triggeredFirst) {
+            triggeredFirst = true;
+            onFirstBackpressure();
+          }
+          socket.end();
+        }
+      };
+      writeMore();
+    };
+
+    const attachSlowReader = (
+      socket: net.Socket,
+      hash: ReturnType<typeof createHash>,
+      expectedBytes: number,
+      onComplete: () => void,
+    ): (() => void) => {
+      socket.pause();
+      let released = false;
+      let received = 0;
+      let sincePause = 0;
+      socket.on('data', (chunk) => {
+        hash.update(chunk);
+        received += chunk.length;
+        sincePause += chunk.length;
+        sampleRouterBuffers();
+        if (sincePause >= 256 * 1024 && received < expectedBytes) {
+          sincePause = 0;
+          socket.pause();
+          setTimeout(() => {
+            if (!socket.destroyed) socket.resume();
+          }, 1);
+        }
+      });
+      socket.on('end', () => {
+        expect(received).toBe(expectedBytes);
+        onComplete();
+      });
+      return () => {
+        if (released) return;
+        released = true;
+        setImmediate(() => {
+          if (!socket.destroyed) socket.resume();
+        });
+      };
+    };
+
+    const home = await startStandIn((socket) => {
+      releaseHomeReader = attachSlowReader(
+        socket,
+        receivedAtHomeHash,
+        requestHead.length + streamSize,
+        homeDoneResolve,
+      );
+      if (clientBackpressured > 0) {
+        releaseHomeReader();
+      }
+      pumpGeneratedBlocks(
+        socket,
+        responseHead,
+        templateB,
+        sentToClientHash,
+        (bytes) => {
+          homeSentBytes += bytes;
+        },
+        () => {
+          homeAcceptedWhilePaused = homeSentBytes;
+          releaseClientReader?.();
+        },
+        () => {
+          homeBackpressured += 1;
+        },
+      );
+    });
+
+    const { server: routerServer, port } = await startTestRouter({
+      lookup: (name) =>
+        name === 'k7m2q9xw4d'
+          ? { state: 'running', ports: { wall: 1, dashboard: home.port } }
+          : { state: 'unknown' },
+    });
+    routerServer.on('connection', (sock) => {
+      routerSideClient = sock;
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      const client = trackClient(net.connect({ port, host: '127.0.0.1', allowHalfOpen: true }));
+      client.setNoDelay(true);
+      client.on('error', reject);
+      releaseClientReader = attachSlowReader(
+        client,
+        receivedAtClientHash,
+        responseHead.length + streamSize,
+        resolve,
+      );
+      client.on('connect', () => {
+        pumpGeneratedBlocks(
+          client,
+          requestHead,
+          templateA,
+          sentToHomeHash,
+          (bytes) => {
+            clientSentBytes += bytes;
+          },
+          () => {
+            clientAcceptedWhilePaused = clientSentBytes;
+            releaseHomeReader?.();
+          },
+          () => {
+            clientBackpressured += 1;
+          },
+        );
+      });
+    });
+
+    await homeDone;
+
+    expect(clientBackpressured).toBeGreaterThan(0);
+    expect(homeBackpressured).toBeGreaterThan(0);
+    expect(clientAcceptedWhilePaused).toBeLessThan(streamSize);
+    expect(homeAcceptedWhilePaused).toBeLessThan(streamSize);
+    expect(peakRouterBuffered).toBeLessThan(512 * 1024);
+    expect(receivedAtHomeHash.digest('hex')).toBe(sentToHomeHash.digest('hex'));
+    expect(receivedAtClientHash.digest('hex')).toBe(sentToClientHash.digest('hex'));
+  });
+
+  it('routes the seven wall paths with and without queries to the wall port and other paths to the dashboard port', async () => {
+    const wallHits: string[] = [];
+    const dashboardHits: string[] = [];
+
+    const makeRecorder = (hits: string[], label: string) => (socket: net.Socket) => {
+      let raw = '';
+      socket.on('data', (chunk) => {
+        raw += chunk.toString('latin1');
+        const lineEnd = raw.indexOf('\r\n');
+        if (lineEnd >= 0 && raw.includes('\r\n\r\n')) {
+          const target = raw.slice(0, lineEnd).split(' ')[1] ?? '';
+          hits.push(target);
+          socket.end(
+            `HTTP/1.0 200 OK\r\nContent-Length: ${label.length}\r\nConnection: close\r\n\r\n${label}`,
+          );
+        }
+      });
+    };
+
+    const wall = await startStandIn(makeRecorder(wallHits, 'wall'));
+    const dashboard = await startStandIn(makeRecorder(dashboardHits, 'dashboard'));
+
+    const { port } = await startTestRouter({
+      lookup: (name) =>
+        name === 'home1'
+          ? { state: 'running', ports: { wall: wall.port, dashboard: dashboard.port } }
+          : { state: 'unknown' },
+    });
+
+    const wallPaths = ['/wall', '/challenge', '/healthz', '/alive', '/button', '/film', '/firmware.bin'];
+    for (const path of wallPaths) {
+      const plain = await sendRawRequest(port, `GET ${path} HTTP/1.0\r\nHost: home1.example.com\r\n\r\n`);
+      expect(plain.toString('latin1').endsWith('\r\n\r\nwall')).toBe(true);
+
+      const withQuery = await sendRawRequest(
+        port,
+        `GET ${path}?id=0a1b2c&x=1 HTTP/1.0\r\nHost: home1.example.com\r\n\r\n`,
+      );
+      expect(withQuery.toString('latin1').endsWith('\r\n\r\nwall')).toBe(true);
+    }
+
+    const dashboardPaths = [
+      '/wallx',
+      '/wall/',
+      '/WALL',
+      '/',
+      '/api/x',
+      '/auth/ticket?t=a',
+      '/wallx?id=0a1b2c',
+      '/WALL?id=0a1b2c',
+    ];
+    for (const path of dashboardPaths) {
+      const reply = await sendRawRequest(port, `GET ${path} HTTP/1.1\r\nHost: home1.example.com\r\n\r\n`);
+      expect(reply.toString('latin1').endsWith('\r\n\r\ndashboard')).toBe(true);
+    }
+
+    expect(wallHits).toEqual(wallPaths.flatMap((path) => [path, `${path}?id=0a1b2c&x=1`]));
+    expect(dashboardHits).toEqual(dashboardPaths);
+  });
+
+  it('accepts valid Host forms and refuses malformed or unroutable Host headers with 400 or 404', async () => {
+    const home = await startStandIn((socket) => {
+      socket.on('data', (chunk) => {
+        if (chunk.includes('\r\n\r\n')) {
+          socket.end('HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok');
+        }
+      });
+    });
+
+    const lookedUp: string[] = [];
+    const homes = new Map<string, Route>([
+      ['k7m2q9xw4d', { state: 'running', ports: { wall: home.port, dashboard: home.port } }],
+    ]);
+    const { port } = await startTestRouter({
+      lookup: (name) => {
+        lookedUp.push(name);
+        return homes.get(name) ?? { state: 'unknown' };
+      },
+    });
+
+    const acceptedHosts = [
+      'Host: K7M2Q9XW4D.EXAMPLE.COM',
+      'host: k7m2q9xw4d.example.com:8443',
+      'HOST: k7m2q9xw4d.example.com.',
+      'HoSt:   K7M2Q9XW4D.EXAMPLE.COM.:443  ',
+      'Host:\tk7m2q9xw4d.example.com\t',
+    ];
+    for (const hostLine of acceptedHosts) {
+      const reply = await sendRawRequest(port, `GET /healthz HTTP/1.0\r\n${hostLine}\r\n\r\n`);
+      expect(reply.toString('latin1')).toContain('HTTP/1.0 200 OK');
+    }
+    expect(home.connections).toBe(acceptedHosts.length);
+
+    const badRequests = [
+      'GET /healthz HTTP/1.1\r\nHost: k7m2q9xw4d.example.com\r\nHost: k7m2q9xw4d.example.com\r\n\r\n',
+      'GET /healthz HTTP/1.1\r\nHost: k7m2q9xw4d.example.com\r\nhost: other.example.com\r\n\r\n',
+      'GET /healthz HTTP/1.1\r\nAccept: */*\r\n\r\n',
+      'GET /healthz HTTP/1.0\r\n\r\n',
+      'GET /healthz HTTP/1.1\r\nHost: k7m2q9xw4d.example.com\r\n folded: yes\r\n\r\n',
+      'GET /healthz HTTP/1.1\r\nX-First: one\r\n\tcontinuation\r\nHost: k7m2q9xw4d.example.com\r\n\r\n',
+      'GET /healthz HTTP/1.1\r\nHost : k7m2q9xw4d.example.com\r\n\r\n',
+      'GET /healthz HTTP/1.1\r\nX-Bad\nHost: k7m2q9xw4d.example.com\r\n\r\n',
+      'GET http://k7m2q9xw4d.example.com/healthz HTTP/1.1\r\nHost: k7m2q9xw4d.example.com\r\n\r\n',
+      'GET * HTTP/1.1\r\nHost: k7m2q9xw4d.example.com\r\n\r\n',
+      'GET /healthz HTTP/2.0\r\nHost: k7m2q9xw4d.example.com\r\n\r\n',
+      'GET  /healthz HTTP/1.1\r\nHost: k7m2q9xw4d.example.com\r\n\r\n',
+    ];
+    for (const raw of badRequests) {
+      const reply = await sendRawRequest(port, raw);
+      expect(reply.toString('latin1').startsWith('HTTP/1.0 400 Bad Request\r\n')).toBe(true);
+    }
+
+    const notFoundHosts = [
+      'example.com',
+      'example.com.',
+      'example.com:443',
+      '.example.com',
+      'a.b.example.com',
+      '127.0.0.1',
+      '127.0.0.1:8770',
+      '[::1]',
+      '[::1]:8770',
+      'other.domain.k7m2q9xw4d',
+      'k7m2q9xw4d.other.domain',
+      'k7m2q9xw4d.notexample.com',
+      'k7m2q9xw4d.example.com..',
+      'with-dash.example.com',
+      'with_underscore.example.com',
+      `${'a'.repeat(64)}.example.com`,
+      'k7m2q9xw4d.example.com@evil.example.com',
+      'constructor.example.com',
+    ];
+    const connectionsBefore = home.connections;
+    for (const host of notFoundHosts) {
+      const reply = await sendRawRequest(port, `GET /healthz HTTP/1.0\r\nHost: ${host}\r\n\r\n`);
+      expect(reply.toString('latin1').startsWith('HTTP/1.0 404 Not Found\r\n')).toBe(true);
+    }
+    expect(home.connections).toBe(connectionsBefore);
+    expect(lookedUp).toEqual([...acceptedHosts.map(() => 'k7m2q9xw4d'), 'constructor']);
+  });
+
+  it('answers 404 for unknown and 503 for starting, stopped, or refused upstream with exact HTTP/1.0 bytes', async () => {
+    const tempServer = net.createServer();
+    const closedPort = await listenServer(tempServer);
+    await closeNetServer(tempServer);
+
+    const routes = new Map<string, Route>([
+      ['starting1', { state: 'starting' }],
+      ['stopped1', { state: 'stopped' }],
+      ['refused1', { state: 'running', ports: { wall: closedPort, dashboard: closedPort } }],
+    ]);
+
+    const { port } = await startTestRouter({
+      lookup: (name) => routes.get(name) ?? { state: 'unknown' },
+    });
+
+    const expected400 = Buffer.from(
+      'HTTP/1.0 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request',
+      'utf8',
+    );
+    const expected404 = Buffer.from(
+      'HTTP/1.0 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found',
+      'utf8',
+    );
+    const expected503 = Buffer.from(
+      'HTTP/1.0 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 19\r\nConnection: close\r\n\r\nservice unavailable',
+      'utf8',
+    );
+
+    const reply400 = await sendRawRequest(port, 'GET /healthz HTTP/1.0\r\n\r\n');
+    const replyUnknown = await sendRawRequest(
+      port,
+      'GET /challenge?id=0a1b2c HTTP/1.0\r\nHost: missing1.example.com\r\n\r\n',
+    );
+    const replyStarting = await sendRawRequest(
+      port,
+      'GET /healthz HTTP/1.0\r\nHost: starting1.example.com\r\n\r\n',
+    );
+    const replyStopped = await sendRawRequest(
+      port,
+      'GET /healthz HTTP/1.0\r\nHost: stopped1.example.com\r\n\r\n',
+    );
+    const replyRefused = await sendRawRequest(
+      port,
+      'GET /wall?id=0a1b2c HTTP/1.0\r\nHost: refused1.example.com\r\n\r\n',
+    );
+
+    expect(reply400.equals(expected400)).toBe(true);
+    expect(replyUnknown.equals(expected404)).toBe(true);
+    expect(replyStarting.equals(expected503)).toBe(true);
+    expect(replyStopped.equals(expected503)).toBe(true);
+    expect(replyRefused.equals(expected503)).toBe(true);
+
+    for (const [raw, status, body] of [
+      [reply400, 400, 'bad request'],
+      [replyUnknown, 404, 'not found'],
+      [replyStarting, 503, 'service unavailable'],
+      [replyRefused, 503, 'service unavailable'],
+    ] as const) {
+      const parsed = parseAsWallFirmware(raw);
+      expect(parsed.bad).toBe(false);
+      expect(parsed.done).toBe(true);
+      expect(parsed.code).toBe(status);
+      expect(parsed.length).toBe(body.length);
+      expect(parsed.body.toString('utf8')).toBe(body);
+    }
+  });
+
+  it('keeps a connection pinned to home A even when a second request on that connection names home B', async () => {
+    const seenByA: string[] = [];
+    const seenByB: string[] = [];
+
+    const serveRequests = (seen: string[], tag: string) => (socket: net.Socket) => {
+      let pending = '';
+      socket.on('data', (chunk) => {
+        pending += chunk.toString('latin1');
+        for (let split = pending.indexOf('\r\n\r\n'); split >= 0; split = pending.indexOf('\r\n\r\n')) {
+          const head = pending.slice(0, split);
+          pending = pending.slice(split + 4);
+          seen.push(head);
+          const body = `${tag}:${seen.length}`;
+          const response = `HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.length}\r\n\r\n${body}`;
+          if (head.toLowerCase().includes('connection: close')) {
+            socket.end(response);
+          } else {
+            socket.write(response);
+          }
+        }
+      });
+    };
+
+    const homeA = await startStandIn(serveRequests(seenByA, 'A'));
+    const homeB = await startStandIn(serveRequests(seenByB, 'B'));
+
+    const { port } = await startTestRouter({
+      lookup: (name) => {
+        if (name === 'homea') return { state: 'running', ports: { wall: homeA.port, dashboard: homeA.port } };
+        if (name === 'homeb') return { state: 'running', ports: { wall: homeB.port, dashboard: homeB.port } };
+        return { state: 'unknown' };
+      },
+    });
+
+    const responses = await new Promise<string>((resolve, reject) => {
+      const client = trackClient(net.connect(port, '127.0.0.1'));
+      client.setNoDelay(true);
+      let collected = '';
+      client.on('error', reject);
+      client.on('connect', () => {
+        client.write('GET /first HTTP/1.1\r\nHost: homea.example.com\r\n\r\n');
+      });
+      client.on('data', (chunk) => {
+        collected += chunk.toString('latin1');
+        if (collected.includes('A:1') && !collected.includes('A:2')) {
+          client.write('GET /second HTTP/1.1\r\nHost: homeb.example.com\r\n\r\n');
+        } else if (collected.includes('A:2')) {
+          client.end();
+          resolve(collected);
+        }
+      });
+    });
+
+    expect(responses).toContain('A:1');
+    expect(responses).toContain('A:2');
+    expect(seenByA).toHaveLength(2);
+    expect(seenByA[1]).toContain('Host: homeb.example.com');
+    expect(seenByB).toHaveLength(0);
+    expect(homeB.connections).toBe(0);
+
+    const pipelined = await sendRawRequest(
+      port,
+      'GET /p1 HTTP/1.1\r\nHost: homea.example.com\r\n\r\nGET /p2 HTTP/1.1\r\nHost: homeb.example.com\r\nConnection: close\r\n\r\n',
+    );
+    expect(pipelined.toString('latin1')).toContain('A:3');
+    expect(pipelined.toString('latin1')).toContain('A:4');
+    expect(seenByA).toHaveLength(4);
+    expect(seenByA[3]).toContain('Host: homeb.example.com');
+    expect(homeB.connections).toBe(0);
+  });
+
+  it('routes every path for the front door name, including wall paths, to the front door port', async () => {
+    const frontDoorPaths: string[] = [];
+    const frontDoor = await startStandIn((socket) => {
+      let raw = '';
+      socket.on('data', (chunk) => {
+        raw += chunk.toString('latin1');
+        if (raw.includes('\r\n\r\n')) {
+          const firstLine = raw.slice(0, raw.indexOf('\r\n'));
+          frontDoorPaths.push(firstLine.split(' ')[1] ?? '');
+          socket.end('HTTP/1.0 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndoor');
+        }
+      });
+    });
+
+    const home = await startStandIn((socket) => {
+      socket.destroy();
+    });
+
+    const lookedUp: string[] = [];
+    const { port } = await startTestRouter({
+      frontDoor: { name: 'app.example.com', port: frontDoor.port },
+      lookup: (name) => {
+        lookedUp.push(name);
+        return { state: 'running', ports: { wall: home.port, dashboard: home.port } };
+      },
+    });
+
+    const paths = ['/', '/sign-in?home=homea', '/wall', '/wall?id=0a1b2c', '/healthz', '/firmware.bin'];
+    for (const path of paths) {
+      const reply = await sendRawRequest(port, `GET ${path} HTTP/1.0\r\nHost: APP.EXAMPLE.COM.:443\r\n\r\n`);
+      expect(reply.toString('latin1').endsWith('\r\n\r\ndoor')).toBe(true);
+    }
+
+    expect(frontDoorPaths).toEqual(paths);
+    expect(lookedUp).toHaveLength(0);
+    expect(home.connections).toBe(0);
+  });
+
+  it('destroys connections whose head exceeds headTimeoutMs or maxHeadBytes without sending bytes or dialing a home', async () => {
+    const home = await startStandIn((socket) => {
+      socket.on('data', (chunk) => {
+        if (chunk.includes('\r\n\r\n')) {
+          socket.write('HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nok');
+        }
+      });
+    });
+
+    let lookupCalls = 0;
+    const { port } = await startTestRouter({
+      headTimeoutMs: 60,
+      maxHeadBytes: 128,
+      lookup: (name) => {
+        lookupCalls += 1;
+        return name === 'homea'
+          ? { state: 'running', ports: { wall: home.port, dashboard: home.port } }
+          : { state: 'unknown' };
+      },
+    });
+
+    const timedOutBytes = await new Promise<Buffer>((resolve) => {
+      const client = trackClient(net.connect(port, '127.0.0.1'));
+      client.setNoDelay(true);
+      const chunks: Buffer[] = [];
+      let trickleTimer: ReturnType<typeof setInterval> | undefined;
+      client.on('connect', () => {
+        client.write('GET /healthz HTTP/1.0\r\nHost: homea.example.com\r\n');
+        trickleTimer = setInterval(() => {
+          if (!client.destroyed) {
+            client.write('a');
+          }
+        }, 20);
+      });
+      client.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+      client.on('error', () => {});
+      client.on('close', () => {
+        if (trickleTimer) clearInterval(trickleTimer);
+        resolve(Buffer.concat(chunks));
+      });
+    });
+
+    expect(timedOutBytes.length).toBe(0);
+    expect(lookupCalls).toBe(0);
+    expect(home.connections).toBe(0);
+
+    const overLimitBytes = await new Promise<Buffer>((resolve) => {
+      const client = trackClient(net.connect(port, '127.0.0.1'));
+      client.setNoDelay(true);
+      const chunks: Buffer[] = [];
+      client.on('connect', () => {
+        const hugeHeader = `GET /healthz HTTP/1.0\r\nHost: homea.example.com\r\nX-Pad: ${'x'.repeat(120)}\r\n\r\n`;
+        client.write(hugeHeader);
+      });
+      client.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+      client.on('error', () => {});
+      client.on('close', () => {
+        resolve(Buffer.concat(chunks));
+      });
+    });
+
+    expect(overLimitBytes.length).toBe(0);
+    expect(lookupCalls).toBe(0);
+    expect(home.connections).toBe(0);
+
+    const prefix = 'GET /healthz HTTP/1.0\r\nHost: homea.example.com\r\nX-P: ';
+    const padLen = 128 - prefix.length - 4;
+    const exactLimitHead = `${prefix}${'z'.repeat(padLen)}\r\n\r\n`;
+    expect(Buffer.byteLength(exactLimitHead)).toBe(128);
+
+    await new Promise<void>((resolve, reject) => {
+      const client = trackClient(net.connect(port, '127.0.0.1'));
+      client.setNoDelay(true);
+      let gotOk = false;
+      let text = '';
+      client.on('error', reject);
+      client.on('connect', () => {
+        client.write(`${exactLimitHead}trailing-body-after-128-byte-head`);
+      });
+      client.on('data', (chunk) => {
+        text += chunk.toString('latin1');
+        if (text.includes('200 OK') && !gotOk) {
+          gotOk = true;
+          setTimeout(() => {
+            expect(client.destroyed).toBe(false);
+            client.destroy();
+            resolve();
+          }, 140);
+        }
+      });
+    });
+
+    expect(lookupCalls).toBe(1);
+    expect(home.connections).toBe(1);
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const defaultRouter = await startTestRouter({
+        lookup: () => ({ state: 'running', ports: { wall: home.port, dashboard: home.port } }),
+      });
+      const acceptedByRouter = new Promise<net.Socket>((resolve) => {
+        defaultRouter.server.once('connection', resolve);
+      });
+      const defaultClient = trackClient(net.connect(defaultRouter.port, '127.0.0.1'));
+      defaultClient.setNoDelay(true);
+      defaultClient.on('error', () => {});
+      let closed = false;
+      const receivedDefault: Buffer[] = [];
+      defaultClient.on('data', (chunk) => receivedDefault.push(Buffer.from(chunk)));
+      const closedPromise = new Promise<void>((resolve) => {
+        defaultClient.on('close', () => {
+          closed = true;
+          resolve();
+        });
+      });
+
+      await new Promise<void>((resolve) => defaultClient.on('connect', resolve));
+      const routerSocket = await acceptedByRouter;
+
+      const firstChunk = new Promise<void>((resolve) => routerSocket.once('data', () => resolve()));
+      defaultClient.write('GET /healthz HTTP/1.0\r\nHost: homea.example.com\r\n');
+      await firstChunk;
+
+      vi.advanceTimersByTime(4999);
+      const secondChunk = new Promise<void>((resolve) => routerSocket.once('data', () => resolve()));
+      defaultClient.write('X-Still: incomplete\r\n');
+      await secondChunk;
+      expect(closed).toBe(false);
+
+      vi.advanceTimersByTime(1);
+      await closedPromise;
+      expect(receivedDefault).toHaveLength(0);
+      expect(home.connections).toBe(1);
+
+      const overDefaultBytes = await new Promise<Buffer>((resolve) => {
+        const bigClient = trackClient(net.connect(defaultRouter.port, '127.0.0.1'));
+        bigClient.setNoDelay(true);
+        const chunks: Buffer[] = [];
+        bigClient.on('error', () => {});
+        bigClient.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+        bigClient.on('close', () => resolve(Buffer.concat(chunks)));
+        bigClient.on('connect', () => {
+          bigClient.write(
+            `GET /healthz HTTP/1.0\r\nHost: homea.example.com\r\nX-Big: ${'b'.repeat(4060)}\r\n\r\n`,
+          );
+        });
+      });
+      expect(overDefaultBytes).toHaveLength(0);
+      expect(home.connections).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('closes the paired socket when either client or home disconnects and leaves zero open sockets after many connections', async () => {
+    let latestHomeSocket: net.Socket | undefined;
+    const home = await startStandIn((socket) => {
+      latestHomeSocket = socket;
+      let greeted = false;
+      socket.on('data', (chunk) => {
+        if (!greeted && chunk.includes('\r\n\r\n')) {
+          greeted = true;
+          socket.write('HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nready');
+        }
+      });
+    });
+
+    const tempServer = net.createServer();
+    const closedPort = await listenServer(tempServer);
+    await closeNetServer(tempServer);
+
+    const { server: routerServer, port } = await startTestRouter({
+      maxHeadBytes: 256,
+      lookup: (name) => {
+        if (name === 'homea') return { state: 'running', ports: { wall: home.port, dashboard: home.port } };
+        if (name === 'stopped') return { state: 'stopped' };
+        if (name === 'deadport') {
+          return { state: 'running', ports: { wall: closedPort, dashboard: closedPort } };
+        }
+        return { state: 'unknown' };
+      },
+    });
+
+    const openReadyStream = () =>
+      new Promise<net.Socket>((resolve, reject) => {
+        const client = trackClient(net.connect(port, '127.0.0.1'));
+        client.setNoDelay(true);
+        let text = '';
+        client.on('error', reject);
+        client.on('connect', () => {
+          client.write('GET /wall HTTP/1.0\r\nHost: homea.example.com\r\n\r\n');
+        });
+        client.on('data', (chunk) => {
+          text += chunk.toString('latin1');
+          if (text.endsWith('ready')) {
+            client.off('error', reject);
+            client.on('error', () => {});
+            resolve(client);
+          }
+        });
+      });
+
+    const clientClosedFirst = await openReadyStream();
+    expect(home.sockets.size).toBe(1);
+    clientClosedFirst.destroy();
+    await waitForCondition(
+      async () => home.sockets.size === 0 && (await getServerConnectionCount(routerServer)) === 0,
+    );
+
+    const homeClosedFirst = await openReadyStream();
+    expect(home.sockets.size).toBe(1);
+    const clientClosedPromise = new Promise<void>((resolve) => {
+      homeClosedFirst.once('close', () => resolve());
+    });
+    latestHomeSocket?.destroy();
+    await clientClosedPromise;
+    await waitForCondition(
+      async () => home.sockets.size === 0 && (await getServerConnectionCount(routerServer)) === 0,
+    );
+
+    const survivor = await openReadyStream();
+    const survivorHome = latestHomeSocket!;
+    const faultyAccepted = new Promise<net.Socket>((resolve) => {
+      routerServer.once('connection', resolve);
+    });
+    const faulty = trackClient(net.connect(port, '127.0.0.1'));
+    faulty.on('error', () => {});
+    await new Promise<void>((resolve) => faulty.on('connect', resolve));
+    const faultyRouterSide = await faultyAccepted;
+    const faultyData = new Promise<void>((resolve) => faultyRouterSide.once('data', () => resolve()));
+    faulty.write('GET /wall HTTP/1.0\r\nHost: homea.example.com');
+    await faultyData;
+    faulty.resetAndDestroy();
+    await new Promise<void>((resolve) => faulty.once('close', () => resolve()));
+
+    const pingReceived = new Promise<string>((resolve) => {
+      survivor.once('data', (chunk) => resolve(chunk.toString('latin1')));
+    });
+    survivorHome.write('still-alive');
+    expect(await pingReceived).toBe('still-alive');
+    survivor.destroy();
+    await waitForCondition(
+      async () => home.sockets.size === 0 && (await getServerConnectionCount(routerServer)) === 0,
+    );
+
+    for (let i = 0; i < 40; i += 1) {
+      const mode = i % 8;
+      if (mode === 0) {
+        const sock = await openReadyStream();
+        sock.destroy();
+      } else if (mode === 1) {
+        const sock = await openReadyStream();
+        const done = new Promise<void>((resolve) => sock.once('close', () => resolve()));
+        latestHomeSocket?.end();
+        await done;
+      } else if (mode === 2) {
+        await sendRawRequest(port, 'BAD REQUEST\r\n\r\n');
+      } else if (mode === 3) {
+        await sendRawRequest(port, 'GET / HTTP/1.0\r\nHost: unknown.example.com\r\n\r\n');
+      } else if (mode === 4) {
+        await sendRawRequest(port, 'GET / HTTP/1.0\r\nHost: stopped.example.com\r\n\r\n');
+      } else if (mode === 5) {
+        await sendRawRequest(port, 'GET / HTTP/1.0\r\nHost: deadport.example.com\r\n\r\n');
+      } else if (mode === 6) {
+        await new Promise<void>((resolve) => {
+          const sock = trackClient(net.connect(port, '127.0.0.1'));
+          sock.on('error', () => {});
+          sock.on('close', () => resolve());
+          sock.on('connect', () => {
+            sock.write('x'.repeat(300));
+          });
+        });
+      } else {
+        await new Promise<void>((resolve) => {
+          const sock = trackClient(net.connect(port, '127.0.0.1'));
+          sock.on('error', () => {});
+          sock.on('close', () => resolve());
+          sock.on('connect', () => {
+            sock.end('GET /truncated HTTP/1.0\r\n');
+          });
+        });
+      }
+    }
+
+    await waitForCondition(
+      async () =>
+        activeClients.size === 0 &&
+        home.sockets.size === 0 &&
+        (await getServerConnectionCount(routerServer)) === 0 &&
+        (await getServerConnectionCount(home.server)) === 0,
+    );
+
+    expect(activeClients.size).toBe(0);
+    expect(home.sockets.size).toBe(0);
+    expect(await getServerConnectionCount(routerServer)).toBe(0);
+    expect(await getServerConnectionCount(home.server)).toBe(0);
+  });
+
+  it('passes a 101 upgrade answer and bidirectional raw stream unchanged', async () => {
+    const upgradeRequest = Buffer.from(
+      'GET /wall?id=0a1b2c&v=0.6.0 HTTP/1.1\r\nHost: homea.example.com\r\nConnection: Upgrade\r\nUpgrade: flightdeck-wall\r\n\r\n',
+      'latin1',
+    );
+    const upgradeResponse = Buffer.from(
+      'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: flightdeck-wall\r\n\r\n',
+      'latin1',
+    );
+    const serverStreamPart1 = Buffer.concat([Buffer.from('A\x20\x00', 'latin1'), randomBytes(32)]);
+    const serverStreamPart2 = Buffer.concat([
+      Buffer.from('F\x08\x40\r\n\r\n', 'latin1'),
+      randomBytes(16_388),
+    ]);
+    const clientStreamPart1 = Buffer.from('/alive?id=0a1b2c&c=1&sig=abcd\n', 'latin1');
+    const clientStreamPart2 = Buffer.concat([
+      Buffer.from('/button?id=0a1b2c&e=1&c=2\r\n\r\n', 'latin1'),
+      randomBytes(1024),
+    ]);
+
+    const expectedToHome = Buffer.concat([upgradeRequest, clientStreamPart1, clientStreamPart2]);
+    const expectedToClient = Buffer.concat([upgradeResponse, serverStreamPart1, serverStreamPart2]);
+
+    let receivedAtHome: Buffer = Buffer.alloc(0);
+    const wall = await startStandIn((socket) => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      let upgraded = false;
+      socket.on('data', (chunk) => {
+        chunks.push(Buffer.from(chunk));
+        total += chunk.length;
+        if (!upgraded && total >= upgradeRequest.length) {
+          upgraded = true;
+          socket.write(upgradeResponse);
+          socket.write(serverStreamPart1);
+        }
+        if (total === expectedToHome.length) {
+          receivedAtHome = Buffer.concat(chunks);
+          socket.end(serverStreamPart2);
+        }
+      });
+    });
+
+    const { port } = await startTestRouter({
+      lookup: (name) =>
+        name === 'homea'
+          ? { state: 'running', ports: { wall: wall.port, dashboard: 1 } }
+          : { state: 'unknown' },
+    });
+
+    const receivedAtClient = await new Promise<Buffer>((resolve, reject) => {
+      const client = trackClient(net.connect(port, '127.0.0.1'));
+      client.setNoDelay(true);
+      const chunks: Buffer[] = [];
+      let total = 0;
+      let sentRest = false;
+      client.on('error', reject);
+      client.on('connect', () => {
+        client.write(upgradeRequest);
+      });
+      client.on('data', (chunk) => {
+        chunks.push(Buffer.from(chunk));
+        total += chunk.length;
+        if (!sentRest && total >= upgradeResponse.length + serverStreamPart1.length) {
+          sentRest = true;
+          client.write(clientStreamPart1);
+          client.write(clientStreamPart2);
+        }
+      });
+      client.on('end', () => {
+        client.end();
+        resolve(Buffer.concat(chunks));
+      });
+    });
+
+    expect(receivedAtHome.equals(expectedToHome)).toBe(true);
+    expect(receivedAtClient.equals(expectedToClient)).toBe(true);
+  });
+
+  it('forwards GET /healthz to a real Flightdeck server byte for byte identically to a direct request', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'flightdeck-host-router-'));
+    const homeHost = 'k7m2q9xw4d.example.com';
+    let running: Awaited<ReturnType<typeof startServer>> | undefined;
+    try {
+      running = await startServer({
+        dataDir: join(tempDir, 'data'),
+        pluginsDir: defaultPluginsDir,
+        discovery: false,
+        apiPort: 0,
+        apiHost: '127.0.0.1',
+        wallPort: 0,
+        wallHost: '127.0.0.1',
+        allowedHosts: [homeHost],
+        passwordCost: 1024,
+      });
+
+      const activeServer = running;
+      const { port: routerPort } = await startTestRouter({
+        domain: 'example.com',
+        frontDoor: { name: 'app.example.com', port: 1 },
+        lookup: (name) =>
+          name === 'k7m2q9xw4d'
+            ? {
+                state: 'running',
+                ports: { wall: activeServer.wallPort, dashboard: activeServer.apiPort },
+              }
+            : { state: 'unknown' },
+      });
+
+      const rawHealthz = `GET /healthz HTTP/1.0\r\nHost: ${homeHost}\r\n\r\n`;
+
+      let directAnswer: Buffer = Buffer.alloc(0);
+      let routedAnswer: Buffer = Buffer.alloc(0);
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const msIntoSecond = Date.now() % 1000;
+        if (msIntoSecond > 800) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 1010 - msIntoSecond));
+        }
+        const beforeSec = Math.floor(Date.now() / 1000);
+        directAnswer = await sendRawRequest(activeServer.wallPort, rawHealthz);
+        routedAnswer = await sendRawRequest(routerPort, rawHealthz);
+        const afterSec = Math.floor(Date.now() / 1000);
+        if (beforeSec === afterSec) {
+          break;
+        }
+      }
+
+      expect(routedAnswer.equals(directAnswer)).toBe(true);
+      expect(routedAnswer.toString('latin1').endsWith('\r\n\r\nok')).toBe(true);
+      const parsed = parseAsWallFirmware(routedAnswer);
+      expect(parsed.bad).toBe(false);
+      expect(parsed.done).toBe(true);
+      expect(parsed.code).toBe(200);
+      expect(parsed.body.toString('utf8')).toBe('ok');
+    } finally {
+      await running?.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
