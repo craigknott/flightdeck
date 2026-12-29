@@ -277,11 +277,11 @@ export function App() {
   }
 
   const loadAll = useCallback(
-    async (assignedLoadSeq?: number) => {
+    async (assignedLoadSeq?: number, assignedErrorSeq?: number) => {
       const startedEpochSeq = dashboardRef.current.snapshot.epochSeq;
       const startedStatusSeq = dashboardRef.current.statusSeq;
       const startedAuthSession = authSessionRef.current;
-      const startedErrorSeq = errorSeqRef.current;
+      const startedErrorSeq = assignedErrorSeq ?? errorSeqRef.current;
       const askedWalls: WallsRequestMark = {
         mark: unsureMarkRef.current,
         order: wallsOrderRef.current,
@@ -458,6 +458,7 @@ export function App() {
 
   const handleReloadLatest = useCallback(async () => {
     const startedAuthSession = authSessionRef.current;
+    const startedErrorSeq = errorSeqRef.current;
     const myLoadSeq = fullLoadSeqRef.current + 1;
     fullLoadSeqRef.current = myLoadSeq;
     const isCurrentReload = () =>
@@ -466,7 +467,7 @@ export function App() {
       myLoadSeq === fullLoadSeqRef.current;
     try {
       for (let attempt = 0; attempt < maxReloadAttempts; attempt += 1) {
-        const result = await loadAll(myLoadSeq);
+        const result = await loadAll(myLoadSeq, startedErrorSeq);
         if (result.cancelled || !isCurrentReload()) return;
         if (result.accepted) {
           if (result.mismatchedPlugins || dashboardNeedsSync(dashboardRef.current)) {

@@ -4928,9 +4928,21 @@ describe('App session isolation and full-load failure guards', () => {
       return { start: 2400, n };
     };
 
+    let currentVersion = 1;
+    state.getSettings.mockImplementation(async () => ({
+      settings: makeSettings(),
+      revision: `r${currentVersion}`,
+      epoch: 'E1',
+      version: currentVersion,
+      lostSecrets: {},
+    }));
+    state.getPlugins.mockImplementation(async () => ({
+      plugins: [],
+      revision: `r${currentVersion}`,
+    }));
     state.getState.mockImplementation(async () => ({
       ...makeEngineState(),
-      revision: 'r0',
+      revision: `r${currentVersion}`,
       panel: { width: 128, height: 64 },
       firmware,
       walls: [existingWall],
@@ -5005,6 +5017,62 @@ describe('App session isolation and full-load failure guards', () => {
     await flushAll();
     expect(state.wallsProps?.unsure).toBe(false);
     expect(findAlerts(page).map((el) => el.textContent)).toEqual([]);
+
+    state.wallsProps?.onError('Conflict before retried reload.', 409);
+    await flushAll();
+    expect(findAlerts(page)[0]?.textContent).toContain('Conflict before retried reload.');
+
+    const settingsCallsBeforeRetry = state.getSettings.mock.calls.length;
+    let resolveRetryHeldLogs!: (res: { readonly logs: readonly LogEntry[] }) => void;
+    state.getLogs.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRetryHeldLogs = resolve;
+        }),
+    );
+
+    findButtonByText(page, 'Reload latest').click();
+    await flushAll();
+
+    state.updateWall.mockImplementationOnce(() =>
+      Promise.reject(
+        new apiErrorCtor(400, 'name: String must contain at most 60 character(s)', [], undefined, {
+          walls: [existingWall],
+          pairByNumber: false,
+          waiting: noWaiting,
+          wallsOrder: nextWallsOrder(),
+        }),
+      ),
+    );
+    const retryRow = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')[0]!;
+    const retryInput = findElements(retryRow, (el) => el.tagName === 'INPUT')[0]!;
+    Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(retryInput, 'W'.repeat(61));
+    retryInput.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    await flushAll();
+    findButtonByText(retryRow, 'Rename').click();
+    await flushAll();
+
+    expect(findAlerts(page).map((el) => el.textContent)).toHaveLength(1);
+    expect(findAlerts(page)[0]?.textContent).toContain('name: String must contain at most 60 character(s)');
+
+    const socket = state.sockets.at(-1)!;
+    currentVersion = 2;
+    socket.handlers.onDisplay?.({
+      epoch: 'E1',
+      previous: 'r1',
+      revision: 'r2',
+      version: 2,
+      display: { ...makeSettings().display, seconds: 25 },
+      changed: true,
+    });
+    await flushAll();
+
+    resolveRetryHeldLogs({ logs: [] });
+    await flushAll();
+
+    expect(state.getSettings.mock.calls.length).toBe(settingsCallsBeforeRetry + 2);
+    expect(findAlerts(page).map((el) => el.textContent)).toHaveLength(1);
+    expect(findAlerts(page)[0]?.textContent).toContain('name: String must contain at most 60 character(s)');
   });
 
   it('keeps wall A controls disabled while wall A approval or location save is still in flight after wall B loses its answer and Refresh succeeds', async () => {
