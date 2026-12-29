@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readFileSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -25,6 +26,7 @@ import {
   type ExitTimerHandle,
   run,
   runMain,
+  stopWatchdogMs,
 } from '../src/cli.ts';
 import { openDirectory } from '../src/directory.ts';
 import { assertPortFree, rawHttp10Get, reserveFreePortRange } from './support/harness.ts';
@@ -1340,5 +1342,195 @@ describe('the host command line', () => {
 
     exit.writeOut('dropped-after-dead\n');
     expect(stdout.written).toEqual(['first-home-line\n']);
+  });
+
+  it('rule E2 and E5b stand-ins and subprocesses: installs permanent SIGTERM/SIGINT before option parsing, remembers early signals until start registers stop, protects refused start under stderr backpressure against repeated signals, and arms unreferenced watchdog on early refusal', async () => {
+    class FakeExitStream extends EventEmitter implements ExitStreamLike {
+      writableLength = 0;
+      readonly written: string[] = [];
+      write(chunk: string, cb?: (error?: Error | null) => void): boolean {
+        this.written.push(chunk);
+        cb?.(null);
+        return true;
+      }
+    }
+
+    const makeHarness = () => {
+      const procEmitter = new EventEmitter();
+      const exitedCodes: number[] = [];
+      let unreapedKills = 0;
+      const fakeProc: ExitProcessLike = {
+        exitCode: undefined,
+        on: (ev, listener) => procEmitter.on(ev, listener),
+        exit: (code) => {
+          exitedCodes.push(code);
+        },
+      };
+      const stdout = new FakeExitStream();
+      const stderr = new FakeExitStream();
+      const timers: Array<{
+        readonly ms: number;
+        readonly run: () => void;
+        unrefCount: number;
+        cleared: boolean;
+      }> = [];
+      const exit = createExit({
+        proc: fakeProc,
+        stdout,
+        stderr,
+        setTimer: (runTimer, ms) => {
+          const entry = { ms, run: runTimer, unrefCount: 0, cleared: false };
+          timers.push(entry);
+          const handle: ExitTimerHandle = {
+            unref: () => {
+              entry.unrefCount += 1;
+            },
+          };
+          return handle;
+        },
+        clearTimer: () => {
+          for (const entry of timers) {
+            entry.cleared = true;
+          }
+        },
+        flushTimeoutMs: 2_000,
+        killUnreaped: () => {
+          unreapedKills += 1;
+        },
+      });
+      return {
+        procEmitter,
+        fakeProc,
+        stdout,
+        stderr,
+        timers,
+        exitedCodes,
+        exit,
+        getKills: () => unreapedKills,
+      };
+    };
+
+    const h1 = makeHarness();
+    expect(h1.procEmitter.listenerCount('SIGTERM')).toBe(1);
+    expect(h1.procEmitter.listenerCount('SIGINT')).toBe(1);
+    h1.procEmitter.emit('SIGTERM');
+    await h1.exit.run(async () => {
+      h1.exit.writeOut('No homes.\n');
+      return { code: 0, forceExit: false };
+    });
+    expect(h1.fakeProc.exitCode).toBe(0);
+    expect(h1.stdout.written).toEqual(['No homes.\n']);
+    expect(h1.procEmitter.listenerCount('SIGTERM')).toBe(1);
+    expect(h1.procEmitter.listenerCount('SIGINT')).toBe(1);
+
+    const h2 = makeHarness();
+    let stopCalls = 0;
+    await h2.exit.run(async () => {
+      h2.procEmitter.emit('SIGINT');
+      expect(stopCalls).toBe(0);
+      h2.exit.registerStop(() => {
+        stopCalls += 1;
+      });
+      expect(stopCalls).toBe(1);
+      h2.procEmitter.emit('SIGTERM');
+      expect(stopCalls).toBe(1);
+      return { code: 0, forceExit: false };
+    });
+    expect(h2.fakeProc.exitCode).toBe(0);
+
+    const h3 = makeHarness();
+    await h3.exit.run(async () => {
+      h3.exit.writeDiagnostic('flightdeck-host start requires --oidc-client-id <text>.\n');
+      return { code: 1, forceExit: false };
+    });
+    expect(h3.fakeProc.exitCode).toBe(1);
+    const watchdog = h3.timers.find((t) => t.ms === stopWatchdogMs());
+    expect(watchdog).toBeDefined();
+    expect(watchdog!.unrefCount).toBeGreaterThanOrEqual(1);
+    watchdog!.run();
+    expect(h3.getKills()).toBe(1);
+    expect(h3.exitedCodes).toEqual([1]);
+
+    if (process.platform !== 'win32') {
+      const root = temporaryFolder();
+      const secretFile = join(root, 'sig-during-parse-secret.txt');
+      writeFileSync(secretFile, 'sig-during-parse-secret\n', { mode: 0o600 });
+      chmodSync(secretFile, 0o600);
+      const preloadPath = join(root, 'sig-during-secret-read.mjs');
+      const sentFile = join(root, 'sent-sig-in-parse.flag');
+      writeFileSync(
+        preloadPath,
+        [
+          "import fs from 'node:fs';",
+          "import { syncBuiltinESMExports } from 'node:module';",
+          `const targetSecret = ${JSON.stringify(secretFile)};`,
+          `const sentFile = ${JSON.stringify(sentFile)};`,
+          'const origLstatSync = fs.lstatSync;',
+          'let fired = false;',
+          'fs.lstatSync = function (p, ...rest) {',
+          '  const res = origLstatSync.call(this, p, ...rest);',
+          '  if (!fired && String(p) === targetSecret) {',
+          '    fired = true;',
+          "    fs.writeFileSync(sentFile, String(process.listenerCount('SIGTERM')));",
+          "    process.kill(process.pid, 'SIGTERM');",
+          '  }',
+          '  return res;',
+          '};',
+          'syncBuiltinESMExports();',
+        ].join('\n'),
+      );
+      const range = await reserveFreePortRange(3);
+      const parseChild = spawn(
+        process.execPath,
+        [
+          '--import',
+          pathToFileURL(preloadPath).href,
+          cliPath,
+          'start',
+          '--data',
+          join(root, 'parse-sig-data'),
+          '--domain',
+          'example.test',
+          '--listen',
+          String(range.first),
+          '--port-first',
+          String(range.first + 1),
+          '--port-count',
+          '2',
+          '--oidc-issuer',
+          'https://accounts.example.test',
+          '--oidc-client-id',
+          'client-1',
+          '--oidc-client-secret-file',
+          secretFile,
+        ],
+        {
+          env: { PATH: process.env['PATH'] ?? '', HOME: root },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+      let parseErr = '';
+      parseChild.stdout.resume();
+      parseChild.stderr.on('data', (chunk: Buffer) => {
+        parseErr += chunk.toString('utf8');
+      });
+      const parseExit = await new Promise<{
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+      }>((resolveClose, rejectClose) => {
+        const timer = setTimeout(() => {
+          parseChild.kill('SIGKILL');
+          rejectClose(new Error('Signal-during-parse CLI hung'));
+        }, 15_000);
+        parseChild.once('close', (code, signal) => {
+          clearTimeout(timer);
+          resolveClose({ code, signal });
+        });
+      });
+      expect(existsSync(sentFile)).toBe(true);
+      expect(readFileSync(sentFile, 'utf8')).toBe('1');
+      expect(parseExit).toEqual({ code: 0, signal: null });
+      expect(parseErr).toBe('');
+    }
   });
 });

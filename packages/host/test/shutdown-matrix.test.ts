@@ -178,7 +178,7 @@ interface MatrixRow {
   }) => readonly string[];
   readonly waitEvent: 'running-and-home' | 'router-home-ready' | 'ready-flag' | 'self-exit';
   readonly signal: NodeJS.Signals | null;
-  readonly fullPipe?: 'stdout' | 'stderr-unread' | 'stderr-drained';
+  readonly fullPipe?: 'stdout' | 'stderr-unread' | 'stderr-drained' | 'stderr-drain-after-signal';
   readonly closedReader?: 'stdout' | 'stderr';
   readonly occupyRouterPort?: boolean;
   readonly expectedStatus: number;
@@ -449,7 +449,7 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
     expectHomeHealthyBeforeTrigger: false,
     waitEvent: 'self-exit',
     signal: null,
-    fullPipe: 'stderr-unread',
+    fullPipe: 'stderr-drain-after-signal',
     occupyRouterPort: true,
     expectedStatus: 1,
     expectedStderr: '',
@@ -508,6 +508,40 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
     expectedStderr: '',
     minElapsedMs: 0,
     maxElapsedMs: 10_000,
+  },
+  {
+    id: 'r5-finding-4-early-refusal-backpressure-signals',
+    seedHome: false,
+    expectHomeHealthyBeforeTrigger: false,
+    expectFrontDoorBound: false,
+    cliArgs: ({ dataDir }) => ['start', '--data', dataDir],
+    waitEvent: 'ready-flag',
+    signal: 'SIGTERM',
+    fullPipe: 'stderr-drain-after-signal',
+    expectedStatus: 1,
+    expectedStderr: 'flightdeck-host start requires --domain <name>.\n',
+    minElapsedMs: 0,
+    maxElapsedMs: 10_000,
+    setup: (ctx) => ({
+      preloadLines: [
+        "import { writeFileSync } from 'node:fs';",
+        `const readyFlag = ${JSON.stringify(ctx.readyFlagFile)};`,
+        'const origStderrWrite = process.stderr.write.bind(process.stderr);',
+        'let flagged = false;',
+        'process.stderr.write = function (...args) {',
+        '  const res = origStderrWrite(...args);',
+        '  if (!flagged) {',
+        '    flagged = true;',
+        "    writeFileSync(readyFlag, '1');",
+        '  }',
+        '  return res;',
+        '};',
+      ],
+      afterSignal: async () => {
+        const hostPid = Number(readFileSync(join(ctx.root, 'host.pid'), 'utf8'));
+        process.kill(hostPid, 'SIGINT');
+      },
+    }),
   },
   {
     id: 'finding-2-delayed-front-door-throw',
@@ -1057,7 +1091,9 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
       : row.closedReader === 'stdout'
         ? closedPipeWriteFd!
         : 'pipe',
-    row.fullPipe === 'stderr-unread' || row.fullPipe === 'stderr-drained'
+    row.fullPipe === 'stderr-unread' ||
+    row.fullPipe === 'stderr-drained' ||
+    row.fullPipe === 'stderr-drain-after-signal'
       ? fullPipe!.writeFd
       : row.closedReader === 'stderr'
         ? closedPipeWriteFd!
@@ -1205,6 +1241,13 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
     if (setupResult?.afterSignal !== undefined) {
       await setupResult.afterSignal({ homePids: trackedHomePids });
     }
+    if (row.fullPipe === 'stderr-drain-after-signal' && fullPipe !== undefined) {
+      const activePipe = fullPipe;
+      stderr = activePipe.drainPostFiller();
+      drainInterval = setInterval(() => {
+        stderr = activePipe.drainPostFiller();
+      }, 15);
+    }
   }
 
   const exitOutcome = await closePromise;
@@ -1212,7 +1255,11 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
 
   if (drainTimer !== undefined) clearTimeout(drainTimer);
   if (drainInterval !== undefined) clearInterval(drainInterval);
-  if (row.fullPipe === 'stderr-unread' || row.fullPipe === 'stderr-drained') {
+  if (
+    row.fullPipe === 'stderr-unread' ||
+    row.fullPipe === 'stderr-drained' ||
+    row.fullPipe === 'stderr-drain-after-signal'
+  ) {
     stderr = fullPipe!.drainPostFiller();
   }
   fullPipe?.closeRead();

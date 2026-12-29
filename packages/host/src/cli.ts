@@ -457,11 +457,11 @@ interface RunMainOutcome {
 }
 
 interface EntryPointHooks {
-  readonly keepSignalsInstalled: boolean;
+  readonly externalSignals: boolean;
   readonly isFatalActive: () => boolean;
   readonly onOptionsPrepared: (options: HostOptions) => void;
   readonly onStopBegin: () => void;
-  readonly registerFatalStop: (stop: () => void) => void;
+  readonly registerStop: (stop: () => void) => void;
 }
 
 async function runMainOutcome(
@@ -508,18 +508,17 @@ async function runMainOutcome(
       abortController.abort();
     }
   };
-  hooks?.registerFatalStop(triggerStop);
-  if (hooks?.isFatalActive()) {
-    triggerStop();
-  }
+  hooks?.registerStop(triggerStop);
 
   const onSignal = () => {
     if (hooks?.isFatalActive()) return;
     triggerStop();
   };
 
-  process.on('SIGTERM', onSignal);
-  process.on('SIGINT', onSignal);
+  if (!hooks?.externalSignals) {
+    process.on('SIGTERM', onSignal);
+    process.on('SIGINT', onSignal);
+  }
 
   try {
     try {
@@ -589,7 +588,7 @@ async function runMainOutcome(
       return { code: 1, forceExit: true };
     }
   } finally {
-    if (!hooks?.keepSignalsInstalled) {
+    if (!hooks?.externalSignals) {
       process.off('SIGTERM', onSignal);
       process.off('SIGINT', onSignal);
     }
@@ -801,9 +800,21 @@ export function createExit(deps?: ExitDeps): ExitController {
   let activeOptions: StopWatchdogOptions | undefined;
   let isStartCommand = false;
   let fatalActive = false;
-  let fatalStopTrigger: (() => void) | undefined;
+  let signalReceived = false;
+  let stopTrigger: (() => void) | undefined;
+  let stopInvoked = false;
   let watchdogStarted = false;
   let mainSettled: Promise<void> = Promise.resolve();
+
+  const invokeStopTrigger = () => {
+    if (stopInvoked || stopTrigger === undefined) return;
+    stopInvoked = true;
+    try {
+      stopTrigger();
+    } catch {
+      void 0;
+    }
+  };
 
   const startWatchdog = () => {
     if (watchdogStarted) return;
@@ -823,17 +834,25 @@ export function createExit(deps?: ExitDeps): ExitController {
     timer.unref?.();
   };
 
+  const onSignal = () => {
+    signalReceived = true;
+    if (fatalActive) return;
+    if (stopTrigger !== undefined) {
+      startWatchdog();
+      invokeStopTrigger();
+    }
+  };
+
+  proc.on('SIGTERM', onSignal);
+  proc.on('SIGINT', onSignal);
+
   const onFatal = (cause: unknown) => {
     if (fatalActive) return;
     fatalActive = true;
     proc.exitCode = 1;
     startWatchdog();
     stderrTracker.write(formatUnexpectedErrorLine(cause));
-    try {
-      fatalStopTrigger?.();
-    } catch {
-      void 0;
-    }
+    invokeStopTrigger();
     void (async () => {
       await mainSettled;
       await flushTrackedStreams([stdoutTracker, stderrTracker], flushTimeoutMs, setTimer, clearTimer);
@@ -863,7 +882,11 @@ export function createExit(deps?: ExitDeps): ExitController {
     },
     beginStop: startWatchdog,
     registerStop: (stop) => {
-      fatalStopTrigger = stop;
+      stopTrigger = stop;
+      if (signalReceived || fatalActive) {
+        startWatchdog();
+        invokeStopTrigger();
+      }
     },
     run: async (execute) => {
       const mainPromise = execute();
@@ -872,6 +895,7 @@ export function createExit(deps?: ExitDeps): ExitController {
         () => undefined,
       );
       const { code, forceExit } = await mainPromise;
+      startWatchdog();
       if (!fatalActive) {
         proc.exitCode = code;
       }
@@ -910,14 +934,14 @@ if (isEntryPoint()) {
     now: () => Date.now(),
   };
   const hooks: EntryPointHooks = {
-    keepSignalsInstalled: true,
+    externalSignals: true,
     isFatalActive: exit.isFatalActive,
     onOptionsPrepared: (options) => {
       exit.markStartCommand();
       exit.setWatchdogOptions(options);
     },
     onStopBegin: exit.beginStop,
-    registerFatalStop: exit.registerStop,
+    registerStop: exit.registerStop,
   };
   void exit.run(() => runMainOutcome(process.argv.slice(2), io, exit.writeDiagnostic, hooks));
 }
