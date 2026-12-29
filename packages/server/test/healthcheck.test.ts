@@ -189,13 +189,15 @@ describe('the Dockerfile HEALTHCHECK command', () => {
     }
   });
 
-  it('exits 1 when the answer ends before it is whole', async () => {
+  it('exits 1 when the answer is cut off, has another status, or has another body', async () => {
     const answers = [
       'HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n',
       'HTTP/1.0 200 OK\r\nContent-Length: 10\r\n\r\nok',
       'HTTP/1.0 403 Forbidden\r\nContent-Length: 9\r\n\r\n',
       'HTTP/1.0 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbu',
       'HTTP/1.0 200 OK\r\nContent-Le',
+      'HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nno',
+      'HTTP/1.0 503 Service Unavailable\r\nContent-Length: 2\r\n\r\nok',
     ];
     for (const answer of answers) {
       const server = createTcpServer((socket) => {
