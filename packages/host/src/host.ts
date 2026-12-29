@@ -100,45 +100,6 @@ function isAbortError(cause: unknown): boolean {
   return cause instanceof Error && cause.name === 'AbortError';
 }
 
-function raceAbort<T>(
-  work: Promise<T>,
-  signal: AbortSignal | undefined,
-  onLateResolve: (value: T) => void,
-): Promise<T> {
-  if (!signal) return work;
-  if (signal.aborted) {
-    void work.then(onLateResolve, () => undefined);
-    return Promise.reject(makeAbortError());
-  }
-  return new Promise<T>((resolveWork, rejectWork) => {
-    let aborted = false;
-    const onAbort = () => {
-      aborted = true;
-      rejectWork(makeAbortError());
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    work.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        if (aborted || signal.aborted) {
-          onLateResolve(value);
-          if (!aborted) {
-            rejectWork(makeAbortError());
-          }
-          return;
-        }
-        resolveWork(value);
-      },
-      (cause: unknown) => {
-        signal.removeEventListener('abort', onAbort);
-        if (!aborted) {
-          rejectWork(cause instanceof Error ? cause : new Error(String(cause), { cause }));
-        }
-      },
-    );
-  });
-}
-
 function listenNetServer(
   server: NetServer,
   port: number,
@@ -153,32 +114,34 @@ function listenNetServer(
     const onAbort = () => {
       if (settled) return;
       settled = true;
-      server.off('error', onError);
-      server.off('listening', onListening);
-      server.once('listening', () => {
-        server.close();
-      });
       if (server.listening) {
-        server.close();
+        server.close(() => {
+          server.off('error', onError);
+          server.off('listening', onListening);
+        });
       }
       rejectListen(makeAbortError());
     };
     const onError = (cause: Error) => {
-      if (settled) return;
-      settled = true;
       server.off('listening', onListening);
       signal?.removeEventListener('abort', onAbort);
+      if (settled) return;
+      settled = true;
       rejectListen(cause);
     };
     const onListening = () => {
-      if (settled) return;
-      settled = true;
       server.off('error', onError);
       signal?.removeEventListener('abort', onAbort);
+      if (settled) {
+        server.close();
+        return;
+      }
       if (signal?.aborted) {
+        settled = true;
         server.close(() => rejectListen(makeAbortError()));
         return;
       }
+      settled = true;
       const address = server.address() as AddressInfo | null;
       resolveListen(address?.port ?? port);
     };
@@ -337,9 +300,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
     });
 
     throwIfAborted();
-    frontDoorServer = await raceAbort(serveFrontDoor(frontDoor, 0), options.signal, (started) => {
-      void started.close().catch(() => undefined);
-    });
+    frontDoorServer = await serveFrontDoor(frontDoor, 0, { signal: options.signal });
     throwIfAborted();
 
     router = createRouter({
@@ -348,6 +309,10 @@ export async function startHost(options: HostOptions): Promise<Host> {
       lookup: activeSupervisor.route,
     });
     router.on('connection', (socket) => {
+      if (closing) {
+        socket.destroy();
+        return;
+      }
       routerSockets.add(socket);
       socket.on('close', () => {
         routerSockets.delete(socket);

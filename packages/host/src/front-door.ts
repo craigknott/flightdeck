@@ -802,15 +802,63 @@ export function createFrontDoorServer(frontDoor: FrontDoor): Server {
   });
 }
 
-export function serveFrontDoor(frontDoor: FrontDoor, port = 0): Promise<FrontDoorServer> {
+function makeAbortError(): Error {
+  const error = new Error('Front door startup was aborted.');
+  error.name = 'AbortError';
+  return error;
+}
+
+export function serveFrontDoor(
+  frontDoor: FrontDoor,
+  port = 0,
+  options?: { readonly signal?: AbortSignal },
+): Promise<FrontDoorServer> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    return Promise.reject(makeAbortError());
+  }
   const server = createFrontDoorServer(frontDoor);
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const closeQuietly = (done?: () => void) => {
+      if (!server.listening) {
+        done?.();
+        return;
+      }
+      server.close(() => done?.());
+      server.closeAllConnections();
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      if (server.listening) {
+        closeQuietly(() => {
+          server.off('error', onError);
+          server.off('listening', onListening);
+        });
+      }
+      reject(makeAbortError());
+    };
     const onError = (cause: Error) => {
       server.off('listening', onListening);
+      signal?.removeEventListener('abort', onAbort);
+      if (settled) return;
+      settled = true;
       reject(cause);
     };
     const onListening = () => {
       server.off('error', onError);
+      signal?.removeEventListener('abort', onAbort);
+      if (settled) {
+        closeQuietly();
+        return;
+      }
+      if (signal?.aborted) {
+        settled = true;
+        closeQuietly(() => reject(makeAbortError()));
+        return;
+      }
+      settled = true;
       const address = server.address() as AddressInfo | null;
       const boundPort = address?.port ?? port;
       const close = (): Promise<void> =>
@@ -824,6 +872,7 @@ export function serveFrontDoor(frontDoor: FrontDoor, port = 0): Promise<FrontDoo
         });
       resolve({ server, port: boundPort, close });
     };
+    signal?.addEventListener('abort', onAbort, { once: true });
     server.once('error', onError);
     server.once('listening', onListening);
     server.listen(port, '127.0.0.1');
