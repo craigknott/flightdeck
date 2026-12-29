@@ -23,7 +23,8 @@ the same pull request when the code needs another order of steps.
 
 ### Properties
 
-Confirmed by the owner on 2026-12-28. Change one only when the owner agrees.
+Confirmed by the owner on 2026-12-28. L2 got one more condition with the owner's agreement on 2026-12-29 (see below).
+Change one only when the owner agrees.
 
 | | Kind | In plain words | In the model |
 |---|---|---|---|
@@ -35,7 +36,7 @@ Confirmed by the owner on 2026-12-28. Change one only when the owner agrees.
 | S6 | never | After pairing again, a signature with the old key is accepted | `OldKeyDead` |
 | S7 | never | A stop of the server leaves a wall's record without its key because a change was half done | `NoHalfChange` |
 | L1 | in the end | A wall that waits, can take a key, and stays connected gets a number | `GetsNumber` |
-| L2 | in the end | When you type the number of a wall that stays, no write fails, and the wall keeps the key, the wall is paired | `GetsPaired`, `KeptKeyPairs` |
+| L2 | in the end | When you type the number of a wall that stays, no write fails, the wall keeps the key, and nobody pairs the same wall again under another number before it signed, the wall is paired | `GetsPaired`, `KeptKeyPairs` |
 
 How the model states some of them:
 
@@ -49,16 +50,18 @@ How the model states some of them:
   last excuse counts only from the write that replaces the key: a later pairing that fails or stops before that write
   changed nothing, and the wall must still become paired. `KeptKeyPairs` is the second half alone: a wall that holds
   the waiting key of its record becomes paired.
-- **Open, for the owner to decide.** The text of L2 that the owner confirmed names three conditions: the wall stays, no
-  write fails, and the wall keeps the key. The model excuses two more cases: the server stops in the middle of the
-  pairing, and a later pairing under the same id replaces the wall's key before the wall signed. Without the second,
-  L2 does not hold in the model (see the planted bugs). The owner has not yet agreed to these two exceptions, nor to
-  the smaller bounds of L1 and L2 below. Until then the table above keeps the confirmed text.
+- **What changed in L2 on 2026-12-29.** The text that the owner confirmed first had three conditions: the wall stays,
+  no write fails, and the wall keeps the key. The checker found a case that they do not cover: the wall has its key,
+  and before it signed, somebody types the number of another connection under the same id and confirms "pair again".
+  Rule 10 then puts a new key in the place of the wall's, as it must, because that is also how a wall that lost its
+  key is recovered. The owner agreed to the fourth condition in the table, and to the smaller bounds of L1 and L2
+  below. A stop of the server in the middle of the pairing is no condition of its own: every connection is gone at a
+  stop, so the wall did not stay.
 - **L2 also needs that a good number is never refused.** A server that silently drops a right number would keep L2
   without pairing anybody, so `ShownNumberWorks` says: whenever the server is free and the bound on typed numbers is
   not used up, typing any number that a connection shows starts its pairing.
 
-Four checks support these and are not properties of their own:
+Five checks support these and are not properties of their own:
 
 - `TypeOK`: every variable keeps its shape, at most two connections wait, and no counter passes its bound. It has two
   halves. `StateOK` covers every variable that a step reads; `HistoryOK` covers the three that only record history
@@ -67,6 +70,8 @@ Four checks support these and are not properties of their own:
 - `OldestFirst`: a number never goes to a connection while an older one still waits for a number.
 - `NumberOnlyIfCanTake` (rule 9): a connection that cannot take a key never has a number.
 - `ShownNumberWorks`: see L2 above.
+- `FaultStopsPairing`: after a write of the key or the record that reports a failure, the pairing ends or the key is
+  taken out again. It never goes on to `K`.
 
 ### What the model assumes
 
@@ -162,7 +167,7 @@ The variables that only record history, for the properties: `hot` and `reused` (
 
 ### Results
 
-Run on 2026-12-28 with TLC 2.19 (tla2tools 1.7.4) on Java 21, twelve cores.
+Run on 2026-12-28 and 2026-12-29 with TLC 2.19 (tla2tools 1.7.4) on Java 21, twelve cores.
 
 | Check | Result | States | Time |
 |---|---|---|---|
@@ -195,7 +200,7 @@ the bounds of `Pairing.cfg`, except where the table says otherwise.
 | `PairingNeverIntruderSigned.cfg` | an intruder holds a signed connection | S6 |
 | `PairingNeverOrphan.cfg` | a waiting key has no record | S7 |
 | `PairingNeverUndone.cfg` | a write failed and the waiting key was taken out again | S7 |
-| `PairingNeverUndoFailed.cfg` | with two failed writes: the record was not written, and the key could not be taken out again | S7 |
+| `PairingNeverUndoFailed.cfg` | with two failed writes and one typed number: the record was not written, and the key could not be taken out again | S7 |
 | `PairingNeverRecoveredLost.cfg` | a wall whose record had lost its key is paired again | S7 |
 | `PairingNeverStarved.cfg` | two connections wait for a number and the ration is used up | L1 |
 
@@ -228,6 +233,10 @@ and run against one property. The copies are not kept.
 | Pairing again ends after it took back an offer, and nothing is written | L2 (`GetsPaired`) | violated |
 | A later pairing that replaces the wall's key no longer excuses the first one | L2 (`GetsPaired`) | violated: L2 holds only with that exception |
 | A right number is refused when a second connection waits under the same id | `ShownNumberWorks` | violated |
+| The same refusal, counted as a typed number | `ShownNumberWorks` | violated |
+| After a record write that reported a failure, `K` is sent | `FaultStopsPairing` | violated |
+| After a key write that reported a failure, the pairing goes on | `FaultStopsPairing` | violated |
+| The failed undo is taken out of the model | the witness `PairingNeverUndoFailed.cfg` | no longer reaches its goal |
 | A connection that cannot take a key gets a number | `NumberOnlyIfCanTake` | violated |
 | A variable that only records history leaves its range | `TypeOK` | violated in `PairingPaired.cfg`; `StateOK` in `Pairing.cfg` does not see it, as the bounds say |
 

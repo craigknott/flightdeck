@@ -413,7 +413,14 @@ NumberOnlyIfCanTake == \A i \in Places : room[i].num # NoNum => room[i].elig
 
 ShownNumberWorks ==
   (pc = "idle" /\ submits < MaxSubmits) =>
-    \A n \in Shown : ENABLED <<Submit(n, TRUE)>>_vars
+    \A n \in Shown :
+      ENABLED (Submit(n, TRUE)
+               /\ pc' \in {"revoke", "saveKey"}
+               /\ typed' = n
+               /\ cur' \in Places
+               /\ room[cur'].num = n)
+
+FaultStopsPairing == ~ENABLED (PairFault /\ pc' \notin {"idle", "undoKey"})
 
 WallQueued(id) == \E i \in Queued : room[i].own = "wall" /\ room[i].id = id
 
@@ -449,7 +456,7 @@ NeverReplaced == ~(hadKey[Seed] /\ vault[Seed].s = "inuse" /\ vault[Seed].k > 1)
 NeverRecoveredLost == ~(hadRec[Seed] /\ ~hadKey[Seed] /\ vault[Seed].s = "inuse")
 NeverOrphan == \A id \in Ids : ~(vault[id].s = "waiting" /\ ~rec[id] /\ pc = "idle")
 NeverUndone == ~(fails > 0 /\ pc = "idle" /\ nextKey > 2 /\ \A id \in Ids : vault[id].k < 2)
-NeverUndoFailed == ~(fails = 2 /\ crashes = 0 /\ pc = "idle" /\ \E id \in Ids : vault[id].s = "waiting" /\ ~rec[id])
+NeverUndoFailed == ~(fails = 2 /\ crashes = 0 /\ submits = 1 /\ pc = "idle" /\ \E id \in Ids : vault[id].s = "waiting" /\ ~rec[id])
 NeverStarved == ~(Cardinality(Queued) = 2 /\ issued = Ration)
 NeverIntruderSigned == \A id \in Ids : stream[id] # "intruder"
 ====
