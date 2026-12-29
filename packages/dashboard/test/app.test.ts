@@ -4038,4 +4038,98 @@ describe('App session isolation and full-load failure guards', () => {
     expect(alertTexts()[0]).toContain('Manual refresh failed.');
     expect(alertTexts()[0]).not.toContain('cannot read');
   });
+
+  it('clears the mark and shows the newer wall list when a full load gets valid wall lists and a rejected logs request', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const page = container;
+    state.realWallsView = true;
+    const firmware: FirmwareStatus = { available: null, error: null };
+    const initialWall = makeWall('ab12cd', 'Before Wall');
+    const stateWall = makeWall('ab12cd', 'State Wall');
+    const newerWall = makeWall('ab12cd', 'Newer Walls Endpoint Wall');
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [initialWall],
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 1600, n: 1 },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [initialWall],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 1600, n: 2 },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-full-load-logs-fail',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+
+    state.removeWall.mockImplementationOnce(() => Promise.reject(new TypeError('Failed to fetch')));
+    state.getWalls.mockImplementationOnce(() => Promise.reject(new apiErrorCtor(503, 'Quiet read failed.')));
+    const initialRow = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')[0]!;
+    findButtonByText(initialRow, 'Remove').click();
+    await flushAll();
+
+    expect(state.wallsProps?.unsure).toBe(true);
+    expect(findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')).toHaveLength(0);
+
+    state.wallsProps?.onError('Conflict elsewhere.', 409);
+    await flushAll();
+
+    let resolveReloadWalls!: (res: WallsResponse) => void;
+    state.getState.mockImplementationOnce(async () => ({
+      ...makeEngineState(),
+      revision: 'r1',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [stateWall],
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 1600, n: 3 },
+    }));
+    state.getWalls.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveReloadWalls = resolve;
+        }),
+    );
+    state.getLogs.mockImplementationOnce(() =>
+      Promise.reject(new apiErrorCtor(500, 'Logs service unavailable.')),
+    );
+
+    findButtonByText(page, 'Reload latest').click();
+    await flushMicrotasks();
+
+    resolveReloadWalls({
+      walls: [newerWall],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 1600, n: 4 },
+    });
+    await flushAll();
+
+    expect(state.wallsProps?.unsure).toBe(false);
+    expect(findElements(page, (el) => el.getAttribute('data-walls-unsure') !== null)).toHaveLength(0);
+    const updatedRow = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')[0];
+    expect(updatedRow?.textContent).toContain('Newer Walls Endpoint Wall');
+    expect(updatedRow?.textContent).toContain('Connected');
+
+    const alerts = findAlerts(page).map((el) => el.textContent);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain('Logs service unavailable.');
+  });
 });

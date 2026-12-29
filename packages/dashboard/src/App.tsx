@@ -273,37 +273,55 @@ export function App() {
       if (assignedLoadSeq === undefined) {
         fullLoadSeqRef.current = myLoadSeq;
       }
-      const isCurrentLoad = () =>
-        authRef.current &&
-        startedAuthSession === authSessionRef.current &&
-        myLoadSeq === fullLoadSeqRef.current;
+      const isSameSession = () => authRef.current && startedAuthSession === authSessionRef.current;
+      const isCurrentLoad = () => isSameSession() && myLoadSeq === fullLoadSeqRef.current;
       const firmwareRead = beginGuardedRead(firmwareGuardRef.current);
       firmwareGuardRef.current = firmwareRead.state;
       const mediaRead = beginGuardedRead(mediaGuardRef.current);
       mediaGuardRef.current = mediaRead.state;
+      const stateTask = getState().then((res) => {
+        if (isSameSession()) {
+          applyWallsList(res, 'quiet', askedWalls);
+        }
+        return res;
+      });
+      const wallsTask = getWalls().then((res) => {
+        if (isSameSession() && applyWallsList(res, 'quiet', askedWalls)) {
+          const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
+          firmwareGuardRef.current = firmwareApplied.state;
+          if (
+            firmwareApplied.accepted &&
+            typeof res === 'object' &&
+            res !== null &&
+            typeof res.firmware === 'object' &&
+            res.firmware !== null
+          ) {
+            setFirmware(res.firmware);
+          }
+        }
+        return res;
+      });
+      const logsTask = getLogs(200);
+      const settingsTask = getSettings();
+      const pluginsTask = getPlugins();
+      const mediaTask = listMedia();
+      await Promise.allSettled([stateTask, logsTask, settingsTask, pluginsTask, wallsTask, mediaTask]);
       let responses: Awaited<
         ReturnType<
           typeof Promise.all<
             [
-              ReturnType<typeof getState>,
-              ReturnType<typeof getLogs>,
-              ReturnType<typeof getSettings>,
-              ReturnType<typeof getPlugins>,
-              ReturnType<typeof getWalls>,
-              ReturnType<typeof listMedia>,
+              typeof stateTask,
+              typeof logsTask,
+              typeof settingsTask,
+              typeof pluginsTask,
+              typeof wallsTask,
+              typeof mediaTask,
             ]
           >
         >
       >;
       try {
-        responses = await Promise.all([
-          getState(),
-          getLogs(200),
-          getSettings(),
-          getPlugins(),
-          getWalls(),
-          listMedia(),
-        ]);
+        responses = await Promise.all([stateTask, logsTask, settingsTask, pluginsTask, wallsTask, mediaTask]);
       } catch (cause) {
         if (!isCurrentLoad()) {
           return { accepted: false, mismatchedPlugins: false, cancelled: true };
@@ -336,26 +354,17 @@ export function App() {
         prev !== null && dashboardRef.current.statusSeq > startedStatusSeq ? prev : stateRes,
       );
       setLogs(logsRes.logs);
-      const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
-      firmwareGuardRef.current = firmwareApplied.state;
-      if (
-        firmwareApplied.accepted &&
-        typeof wallsRes === 'object' &&
-        wallsRes !== null &&
-        wallsRes.firmware
-      ) {
-        setFirmware(wallsRes.firmware);
-      }
       const mediaApplied = finishGuardedRead(mediaGuardRef.current, mediaRead.token);
       mediaGuardRef.current = mediaApplied.state;
       if (mediaApplied.accepted) setMedia(mediaRes.media);
       setSnapshotVersion((prev) => prev + 1);
       setBanner(null);
-      applyWallsList(stateRes, 'http', askedWalls);
-      applyWallsList(wallsRes, 'http', askedWalls);
+      if (!readWallsUpdate(stateRes) || !readWallsUpdate(wallsRes)) {
+        reportError(invalidWallsMessage);
+      }
       return { accepted: true, mismatchedPlugins: applied.mismatchedPlugins, cancelled: false };
     },
-    [updateDashboard, applyWallsList],
+    [updateDashboard, applyWallsList, reportError],
   );
 
   if (syncRunnerRef.current === null) {
