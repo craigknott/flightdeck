@@ -382,7 +382,7 @@ export function WallsView({
             {confirmPair && (
               <div className="alert-banner warn" role="status" style={{ marginBottom: 0 }}>
                 <span>
-                  <strong>{confirmPair.name}</strong> is already paired. Pair it again with a new key?
+                  <strong>{confirmPair.name}</strong> already has an entry. Pair it again?
                 </span>
                 <div className="row-controls">
                   <button
@@ -479,13 +479,13 @@ export function WallsView({
 
       <section className="pane" style={{ paddingTop: pairByNumber || pending.length > 0 ? 18 : 0 }}>
         <h3 className="section-title">
-          <span>{pairByNumber ? 'Paired walls' : 'Approved walls'}</span>
+          <span>{pairByNumber ? 'Walls' : 'Approved walls'}</span>
           <span className="mono">{approved.length}</span>
         </h3>
         {approved.length === 0 ? (
           <p className="empty">
             {pairByNumber
-              ? 'No paired walls yet. Point a wall at this server, then type the six-digit number shown on its panel above.'
+              ? 'No walls yet. Point a wall at this server, then type the six-digit number shown on its panel above.'
               : "No approved walls yet. A wall with Flightdeck firmware finds this server by itself during setup. A wall with the original firmware needs this server's address and wall port."}
           </p>
         ) : (
@@ -517,7 +517,7 @@ export function WallsView({
                           <span className="badge error" data-wall-pairing="stalled">
                             Did not finish
                           </span>
-                        ) : (
+                        ) : wall.secured && wall.pairing === null ? (
                           <>
                             <span className={`badge ${wall.connected ? 'ok' : ''}`}>
                               {wall.connected ? 'Connected' : 'Offline'}
@@ -530,6 +530,10 @@ export function WallsView({
                               Paired
                             </span>
                           </>
+                        ) : (
+                          <span className="badge" data-wall-pairing="no-key">
+                            No key
+                          </span>
                         )
                       ) : (
                         <>
@@ -612,6 +616,11 @@ export function WallsView({
                   {pairByNumber && wall.pairing === 'stalled' && (
                     <p className="field-desc">
                       Type the new number shown on the panel to pair it again, or remove this entry.
+                    </p>
+                  )}
+                  {pairByNumber && wall.pairing === null && !wall.secured && (
+                    <p className="field-desc">
+                      Pair this wall by typing the six-digit number shown on its panel above.
                     </p>
                   )}
                   <div className="row-controls">

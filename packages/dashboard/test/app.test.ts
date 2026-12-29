@@ -1397,4 +1397,73 @@ describe('App session isolation and full-load failure guards', () => {
       0,
     );
   });
+
+  it('uses neutral confirmation wording without saying paired when an unsigned entry is paired again', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    state.realWallsView = true;
+    const firmware: FirmwareStatus = { available: null, error: null };
+    const waitingWall: WallInfo = {
+      ...makeWall('ab12cd', 'Office Wall'),
+      connected: false,
+      secured: false,
+      pairing: 'waiting',
+    };
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [waitingWall],
+      pairByNumber: true,
+      waiting: { total: 1, numbered: 1 },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [waitingWall],
+      firmware,
+      pairByNumber: true,
+      waiting: { total: 1, numbered: 1 },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-confirm',
+    });
+    state.pairWall.mockResolvedValueOnce({
+      ok: false,
+      state: 'confirm',
+      id: 'ab12cd',
+      name: 'Office Wall',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+
+    findButtonByText(container, 'Walls').click();
+    await flushAll();
+
+    const inputs = findElements(container, (el) => el.tagName === 'INPUT');
+    const numberInput = inputs[0];
+    const nameInput = inputs[1];
+    if (!numberInput || !nameInput) throw new Error('Expected pairing inputs');
+
+    const setInput = (el: FakeElement, next: string) => {
+      Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    };
+    setInput(numberInput, '592 814');
+    setInput(nameInput, 'Office Wall');
+    await flushAll();
+
+    const form = findElements(container, (el) => el.tagName === 'FORM')[0];
+    if (!form) throw new Error('Expected pair form');
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushAll();
+
+    const status = findElements(container, (el) => el.getAttribute('role') === 'status')[0];
+    expect(status?.textContent).toContain('Office Wall already has an entry. Pair it again?');
+    expect(status?.textContent.toLowerCase()).not.toContain('paired');
+    expect(container.textContent.toLowerCase()).not.toContain('paired');
+  });
 });

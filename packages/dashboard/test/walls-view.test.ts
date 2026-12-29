@@ -93,4 +93,59 @@ describe('WallsView', () => {
     expect(html).toContain('>Approve<');
     expect(html).not.toContain('Pair a wall');
   });
+
+  it('uses a neutral Walls heading so waiting and stalled entries are not labelled as paired', () => {
+    const html = renderToStaticMarkup(
+      createElement(WallsView, {
+        walls: [
+          makeWall({ id: '111111', name: 'One', secured: false, pairing: 'waiting', connected: false }),
+          makeWall({ id: '222222', name: 'Two', secured: false, pairing: 'stalled', connected: false }),
+        ],
+        firmware,
+        pairByNumber: true,
+        waiting: { total: 0, numbered: 0 },
+        sharedPlace,
+        onWallsChanged: vi.fn(),
+        onRefresh: vi.fn(),
+        onOpenSharedPlace: vi.fn(),
+        onError: vi.fn(),
+      }),
+    );
+
+    expect(html).toContain('<span>Walls</span><span class="mono">2</span>');
+    expect(html).not.toContain('Paired walls');
+    expect(html.toLowerCase()).not.toContain('paired');
+  });
+
+  it('shows a neutral badge and pairing instruction for an older unkeyed entry in pairByNumber mode', () => {
+    const html = renderToStaticMarkup(
+      createElement(WallsView, {
+        walls: [
+          makeWall({
+            id: '444444',
+            name: 'Legacy',
+            approved: true,
+            secured: false,
+            pairing: null,
+            connected: false,
+          }),
+        ],
+        firmware,
+        pairByNumber: true,
+        waiting: { total: 0, numbered: 0 },
+        sharedPlace,
+        onWallsChanged: vi.fn(),
+        onRefresh: vi.fn(),
+        onOpenSharedPlace: vi.fn(),
+        onError: vi.fn(),
+      }),
+    );
+
+    expect(html).toContain('<span class="badge" data-wall-pairing="no-key">No key</span>');
+    expect(html).toContain('Pair this wall by typing the six-digit number shown on its panel above.');
+    expect(html).not.toContain('data-wall-pairing="paired"');
+    expect(html).not.toContain('>Paired<');
+    expect(html).not.toContain('This wall proves who it is with its own key.');
+    expect(html.toLowerCase()).not.toContain('paired');
+  });
 });

@@ -944,12 +944,31 @@ test('pair by number flow: waiting count, wrong number, pairing, signing, and pa
     await expect(row.locator('[data-wall-pairing="waiting"]')).toHaveText('Waiting for the wall');
     await expect(row.locator('[data-wall-pairing="paired"]')).toHaveCount(0);
     await expect(page.getByText('No walls waiting to pair.')).toBeVisible();
+    await expect(page.locator('body')).not.toContainText(/paired/i);
     await assertNoHorizontalOverflow(page);
 
     await first.feed.until(() => first.feed.ended);
-    first.wall.key = first.feed.of('K')[0];
-    expect(first.wall.key).toBeDefined();
-    const firstSigned = await first.wall.open(caps);
+    expect(first.feed.of('K')).toHaveLength(1);
+
+    const retry = await openWaiting();
+    await expect(page.getByText('1 wall waiting to pair.')).toBeVisible();
+    await page.getByLabel('Pairing number').fill(retry.number);
+    await page.getByLabel('Wall name').fill('Office Wall');
+    await page.getByRole('button', { name: 'Pair wall' }).click();
+
+    await expect(page.getByText('Office Wall already has an entry. Pair it again?')).toBeVisible();
+    await expect(page.locator('body')).not.toContainText(/paired/i);
+    expect(retry.feed.of('K')).toEqual([]);
+
+    await page.getByRole('button', { name: 'Pair again' }).click();
+    await expect(row.locator('[data-wall-pairing="waiting"]')).toHaveText('Waiting for the wall');
+    await expect(page.getByText('No walls waiting to pair.')).toBeVisible();
+    await expect(page.locator('body')).not.toContainText(/paired/i);
+
+    await retry.feed.until(() => retry.feed.ended);
+    retry.wall.key = retry.feed.of('K')[0];
+    expect(retry.wall.key).toBeDefined();
+    const firstSigned = await retry.wall.open(caps);
     await firstSigned.until(() => firstSigned.heard.length >= 3);
 
     await expect(row.locator('[data-wall-pairing="paired"]')).toHaveText('Paired');
@@ -963,9 +982,7 @@ test('pair by number flow: waiting count, wrong number, pairing, signing, and pa
     await page.getByLabel('Wall name').fill('Renamed Attempt');
     await page.getByRole('button', { name: 'Pair wall' }).click();
 
-    await expect(
-      page.getByText('Office Wall is already paired. Pair it again with a new key?'),
-    ).toBeVisible();
+    await expect(page.getByText('Office Wall already has an entry. Pair it again?')).toBeVisible();
     expect(second.feed.of('K')).toEqual([]);
     await assertNoHorizontalOverflow(page);
 
