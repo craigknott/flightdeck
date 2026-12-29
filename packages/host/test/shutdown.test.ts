@@ -5119,7 +5119,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
 
     const runFullStderrCase = async (
       tag: string,
-      drainAfterMs: number | null,
+      drainAfterWriteAck: boolean,
     ): Promise<{
       readonly code: number | null;
       readonly signal: NodeJS.Signals | null;
@@ -5137,11 +5137,36 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         }
       });
 
+      const writeAckFile = join(root, `stderr-ack-${tag}.txt`);
+      const preloadArgs: string[] = [];
+      if (drainAfterWriteAck) {
+        const ackPreloadPath = join(root, `stderr-ack-${tag}.mjs`);
+        writeFileSync(
+          ackPreloadPath,
+          [
+            "import { writeFileSync } from 'node:fs';",
+            `const ackFile = ${JSON.stringify(writeAckFile)};`,
+            'const origWrite = process.stderr.write.bind(process.stderr);',
+            'let acked = false;',
+            'process.stderr.write = function (...args) {',
+            '  const res = origWrite(...args);',
+            '  if (!acked) {',
+            '    acked = true;',
+            '    writeFileSync(ackFile, String(process.stderr.writableLength));',
+            '  }',
+            '  return res;',
+            '};',
+          ].join('\n'),
+        );
+        preloadArgs.push('--import', pathToFileURL(ackPreloadPath).href);
+      }
+
       const pipe = openFullPipe(`stderr-${tag}`);
       const startAt = Date.now();
       const child = spawn(
         process.execPath,
         [
+          ...preloadArgs,
           hostCliPath,
           'start',
           '--data',
@@ -5180,19 +5205,25 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       });
 
       let drainInterval: ReturnType<typeof setInterval> | undefined;
-      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      let drainStopped = false;
       onTestFinished(() => {
-        if (drainTimer !== undefined) clearTimeout(drainTimer);
+        drainStopped = true;
         if (drainInterval !== undefined) clearInterval(drainInterval);
       });
 
-      if (drainAfterMs !== null) {
-        drainTimer = setTimeout(() => {
-          pipe.drainAll();
-          drainInterval = setInterval(() => {
-            pipe.drainAll();
-          }, 15);
-        }, drainAfterMs);
+      if (drainAfterWriteAck) {
+        void vi
+          .waitFor(() => expect(existsSync(writeAckFile)).toBe(true), { timeout: 15_000 })
+          .then(
+            () => {
+              if (drainStopped) return;
+              pipe.drainAll();
+              drainInterval = setInterval(() => {
+                pipe.drainAll();
+              }, 15);
+            },
+            () => undefined,
+          );
       }
 
       const exitResult = await new Promise<{
@@ -5209,9 +5240,13 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         });
       });
       const elapsedMs = Date.now() - startAt;
-      if (drainTimer !== undefined) clearTimeout(drainTimer);
+      drainStopped = true;
       if (drainInterval !== undefined) clearInterval(drainInterval);
-      const drainedStderr = drainAfterMs !== null ? pipe.drainAll() : '';
+      if (drainAfterWriteAck) {
+        expect(existsSync(writeAckFile)).toBe(true);
+        expect(Number(readFileSync(writeAckFile, 'utf8'))).toBeGreaterThan(0);
+      }
+      const drainedStderr = drainAfterWriteAck ? pipe.drainAll() : '';
       pipe.closeRead();
       await new Promise<void>((resolveClose) => blocker.close(() => resolveClose()));
 
@@ -5224,13 +5259,13 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       };
     };
 
-    const unreadStderr = await runFullStderrCase('unread', null);
+    const unreadStderr = await runFullStderrCase('unread', false);
     expect({ code: unreadStderr.code, signal: unreadStderr.signal }).toEqual({ code: 1, signal: null });
     expect(unreadStderr.stdout).toBe('');
     expect(unreadStderr.elapsedMs).toBeGreaterThanOrEqual(1_500);
     expect(unreadStderr.elapsedMs).toBeLessThan(10_000);
 
-    const drainedStderr = await runFullStderrCase('drained', 100);
+    const drainedStderr = await runFullStderrCase('drained', true);
     expect({ code: drainedStderr.code, signal: drainedStderr.signal }).toEqual({ code: 1, signal: null });
     expect(drainedStderr.stdout).toBe('');
     expect(drainedStderr.drainedStderr).toMatch(/^[^\n]*EADDRINUSE[^\n]*\n$/);
@@ -5940,7 +5975,10 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       readonly code: number | null;
       readonly signal: NodeJS.Signals | null;
     }>((resolveClose, rejectClose) => {
-      const timer = setTimeout(() => rejectClose(new Error('Last-resort CLI hung')), 20_000);
+      const timer = setTimeout(
+        () => rejectClose(new Error('Last-resort CLI hung')),
+        stopWatchdogMs() + 5_000,
+      );
       child.once('close', (code, signal) => {
         clearTimeout(timer);
         resolveClose({ code, signal });

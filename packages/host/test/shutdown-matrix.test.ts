@@ -1861,6 +1861,30 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
       ],
     }),
   },
+  {
+    id: 'r6-control-child-kill-false-process-kill-succeeds',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: true,
+    waitEvent: 'running-and-home',
+    signal: 'SIGTERM',
+    expectedStatus: 0,
+    expectedStderr: '',
+    minElapsedMs: 9_000,
+    maxElapsedMs: stopWatchdogMs(),
+    setup: () => ({
+      preloadLines: [
+        "import { ChildProcess } from 'node:child_process';",
+        'ChildProcess.prototype.kill = function () {',
+        '  return false;',
+        '};',
+      ],
+      beforeWait: async ({ homePids }) => {
+        for (const pid of homePids) {
+          process.kill(pid, 'SIGSTOP');
+        }
+      },
+    }),
+  },
 ];
 
 async function runMatrixRow(row: MatrixRow): Promise<void> {
@@ -1893,6 +1917,7 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
   const portFirst = range.first + 1;
   const frontDoorPortFile = join(root, 'front-door.port');
   const readyFlagFile = join(root, 'ready.flag');
+  const stderrDrainAckFile = join(root, 'stderr-drain-ack.txt');
   const homeDataDir = join(dataDir, 'homes', seededHomeName);
   const extraEnv: Record<string, string> = {};
 
@@ -1916,8 +1941,29 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
     extraEnv,
   });
 
+  const stderrDrainAckLines =
+    row.fullPipe === 'stderr-drained'
+      ? [
+          "import { writeFileSync as ackWriteFileSync } from 'node:fs';",
+          `const stderrDrainAckPath = ${JSON.stringify(stderrDrainAckFile)};`,
+          'const origDrainStderrWrite = process.stderr.write.bind(process.stderr);',
+          'let drainStderrAcked = false;',
+          'process.stderr.write = function (...args) {',
+          '  const res = origDrainStderrWrite(...args);',
+          '  if (!drainStderrAcked) {',
+          '    drainStderrAcked = true;',
+          '    ackWriteFileSync(stderrDrainAckPath, String(process.stderr.writableLength));',
+          '  }',
+          '  return res;',
+          '};',
+        ]
+      : [];
+
   const preloadPath = join(root, 'preload.mjs');
-  writeFileSync(preloadPath, [...basePortRecorderLines, ...(setupResult?.preloadLines ?? [])].join('\n'));
+  writeFileSync(
+    preloadPath,
+    [...basePortRecorderLines, ...stderrDrainAckLines, ...(setupResult?.preloadLines ?? [])].join('\n'),
+  );
 
   let fullPipe: FullFifoPipe | undefined;
   if (row.fullPipe !== undefined) {
@@ -2030,30 +2076,37 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
     stderr += chunk.toString('utf8');
   });
 
-  let drainTimer: ReturnType<typeof setTimeout> | undefined;
   let drainInterval: ReturnType<typeof setInterval> | undefined;
+  let drainDisposed = false;
   onTestFinished(() => {
-    if (drainTimer !== undefined) clearTimeout(drainTimer);
+    drainDisposed = true;
     if (drainInterval !== undefined) clearInterval(drainInterval);
   });
 
   if (row.fullPipe === 'stderr-drained' && fullPipe !== undefined) {
     const activePipe = fullPipe;
-    drainTimer = setTimeout(() => {
-      stderr = activePipe.drainPostFiller();
-      drainInterval = setInterval(() => {
-        stderr = activePipe.drainPostFiller();
-      }, 15);
-    }, 150);
+    void vi
+      .waitFor(() => expect(existsSync(stderrDrainAckFile)).toBe(true), { timeout: 15_000 })
+      .then(
+        () => {
+          if (drainDisposed) return;
+          stderr = activePipe.drainPostFiller();
+          drainInterval = setInterval(() => {
+            stderr = activePipe.drainPostFiller();
+          }, 15);
+        },
+        () => undefined,
+      );
   }
 
+  const closeGuardMs = stopWatchdogMs() + 20_000;
   const closePromise = new Promise<{
     readonly code: number | null;
     readonly signal: NodeJS.Signals | null;
   }>((resolveClose, rejectClose) => {
     const timer = setTimeout(
-      () => rejectClose(new Error(`Matrix row ${row.id} child did not exit within 35s`)),
-      35_000,
+      () => rejectClose(new Error(`Matrix row ${row.id} child did not exit within ${closeGuardMs}ms`)),
+      closeGuardMs,
     );
     child.once('close', (code, signal) => {
       clearTimeout(timer);
@@ -2117,7 +2170,7 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
   const exitOutcome = await closePromise;
   const elapsedMs = Date.now() - stopClockStart;
 
-  if (drainTimer !== undefined) clearTimeout(drainTimer);
+  drainDisposed = true;
   if (drainInterval !== undefined) clearInterval(drainInterval);
   if (
     row.fullPipe === 'stderr-unread' ||
@@ -2147,6 +2200,11 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
     typeof row.expectedStderr === 'function' ? row.expectedStderr(listenPort) : row.expectedStderr;
   const expectedDiagnosticCount = expectedErrText === '' ? 0 : 1;
   const actualDiagnosticLines = stderr === '' ? [] : stderr.replace(/\r?\n$/, '').split(/\r\n|\r|\n/);
+
+  if (row.fullPipe === 'stderr-drained') {
+    expect(existsSync(stderrDrainAckFile)).toBe(true);
+    expect(Number(readFileSync(stderrDrainAckFile, 'utf8'))).toBeGreaterThan(0);
+  }
 
   expect(exitOutcome).toEqual({ code: row.expectedStatus, signal: null });
   if (row.closedReader === 'stderr') {
@@ -2190,6 +2248,6 @@ describe('subprocess shutdown matrix', () => {
     async (row) => {
       await runMatrixRow(row);
     },
-    45_000,
+    stopWatchdogMs() + 30_000,
   );
 });
