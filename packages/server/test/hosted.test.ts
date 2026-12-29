@@ -468,6 +468,168 @@ describe('hosted start-up options and CLI validation', () => {
     expect(help.stdout).toContain('--origin <https://name>');
     expect(help.stdout).toContain('--front-door <https://name>');
     expect(help.stdout).toContain('--ticket-key <text>');
+    expect(help.stdout).toContain('--stop-with-stdin');
+    expect(help.stdout).toContain(
+      'Stop when standard input closes (the host uses it, so that a home never outlives its host)',
+    );
+  });
+
+  it('stops cleanly and releases the folder lock when standard input closes under --stop-with-stdin, ignores stdin without the switch, and refuses the switch without --hosted', async () => {
+    const unhostedData = join(rootDir, 'stdin-without-hosted');
+    const withoutHosted = runCli([
+      'start',
+      '--data',
+      unhostedData,
+      '--plugins',
+      pluginsDir,
+      '--dashboard',
+      dashboardDir,
+      '--host',
+      '127.0.0.1',
+      '--port',
+      '0',
+      '--wall-host',
+      '127.0.0.1',
+      '--wall-port',
+      '0',
+      '--no-mdns',
+      '--stop-with-stdin',
+    ]);
+    expect(withoutHosted.status).toBe(1);
+    expect(withoutHosted.stderr).toBe('--stop-with-stdin requires --hosted.\n');
+    expect(withoutHosted.stdout).toBe('');
+    expect(existsSync(unhostedData)).toBe(false);
+
+    const spawnHostedCli = async (
+      targetDataDir: string,
+      withStopFlag: boolean,
+    ): Promise<{
+      readonly child: ReturnType<typeof spawn>;
+      readonly wallPort: number;
+    }> => {
+      const child = spawn(
+        process.execPath,
+        [
+          cliPath,
+          'start',
+          '--data',
+          targetDataDir,
+          '--plugins',
+          pluginsDir,
+          '--dashboard',
+          dashboardDir,
+          '--host',
+          '127.0.0.1',
+          '--port',
+          '0',
+          '--wall-host',
+          '127.0.0.1',
+          '--wall-port',
+          '0',
+          '--no-mdns',
+          '--hosted',
+          `--origin=${homeOrigin}`,
+          `--front-door=${frontDoorOrigin}`,
+          `--ticket-key=${hostedOptions.ticketKey}`,
+          ...(withStopFlag ? ['--stop-with-stdin'] : []),
+        ],
+        {
+          env: { PATH: process.env['PATH'] ?? '', HOME: rootDir },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        },
+      );
+      onTestFinished(async () => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+          await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+        }
+      });
+
+      let stdout = '';
+      let stderr = '';
+      const wallPort = await new Promise<number>((resolveReady, rejectReady) => {
+        const timer = setTimeout(
+          () => rejectReady(new Error(`CLI timed out:\nstdout:\n${stdout}\nstderr:\n${stderr}`)),
+          15_000,
+        );
+        child.stdout?.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString('utf8');
+          const match = /Wall feed:\s+http:\/\/127\.0\.0\.1:(\d+)/.exec(stdout);
+          if (match?.[1] && stdout.includes('Data dir:')) {
+            clearTimeout(timer);
+            resolveReady(Number(match[1]));
+          }
+        });
+        child.stderr?.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString('utf8');
+        });
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          rejectReady(new Error(`CLI exited early (${String(code)}):\nstderr:\n${stderr}`));
+        });
+      });
+
+      return { child, wallPort };
+    };
+
+    const waitExitWithin = (
+      child: ReturnType<typeof spawn>,
+      timeoutMs: number,
+    ): Promise<{ readonly code: number | null; readonly signal: NodeJS.Signals | null }> =>
+      new Promise((resolveExit, rejectExit) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          resolveExit({ code: child.exitCode, signal: child.signalCode });
+          return;
+        }
+        const timer = setTimeout(() => {
+          rejectExit(new Error(`Child ${String(child.pid)} did not exit within ${timeoutMs}ms`));
+        }, timeoutMs);
+        child.once('exit', (code, signal) => {
+          clearTimeout(timer);
+          resolveExit({ code, signal });
+        });
+      });
+
+    const sharedDataDir = join(rootDir, 'stdin-stop-home');
+    const first = await spawnHostedCli(sharedDataDir, true);
+    const firstHealth = await sendHttp(first.wallPort, 'GET', '/healthz', { Host: homeHost });
+    expect(firstHealth.status).toBe(200);
+    expect(firstHealth.body.toString('utf8')).toBe('ok');
+
+    first.child.stdin?.write('discarded-bytes\n');
+    first.child.stdin?.end();
+    const firstExit = await waitExitWithin(first.child, 5_000);
+    expect(firstExit).toEqual({ code: 0, signal: null });
+
+    const second = await spawnHostedCli(sharedDataDir, true);
+    const secondHealth = await sendHttp(second.wallPort, 'GET', '/healthz', { Host: homeHost });
+    expect(secondHealth.status).toBe(200);
+    expect(secondHealth.body.toString('utf8')).toBe('ok');
+    second.child.stdin?.end();
+    const secondExit = await waitExitWithin(second.child, 5_000);
+    expect(secondExit).toEqual({ code: 0, signal: null });
+
+    const keepRunningDir = join(rootDir, 'stdin-ignored-home');
+    const third = await spawnHostedCli(keepRunningDir, false);
+    await new Promise<void>((resolveEnd) => {
+      if (!third.child.stdin) {
+        resolveEnd();
+        return;
+      }
+      third.child.stdin.end(() => resolveEnd());
+    });
+
+    const healthAfterEndOne = await sendHttp(third.wallPort, 'GET', '/healthz', { Host: homeHost });
+    expect(healthAfterEndOne.status).toBe(200);
+    expect(healthAfterEndOne.body.toString('utf8')).toBe('ok');
+    const healthAfterEndTwo = await sendHttp(third.wallPort, 'GET', '/healthz', { Host: homeHost });
+    expect(healthAfterEndTwo.status).toBe(200);
+    expect(healthAfterEndTwo.body.toString('utf8')).toBe('ok');
+    expect(third.child.exitCode).toBeNull();
+
+    third.child.kill('SIGTERM');
+    const thirdExit = await waitExitWithin(third.child, 5_000);
+    expect(thirdExit).toEqual({ code: 0, signal: null });
   });
 
   it('starts from the CLI with a valid Ed25519 public key beginning with "-" in both flag forms and rejects missing values', async () => {

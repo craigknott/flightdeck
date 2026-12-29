@@ -40,6 +40,7 @@ Options:
   --origin <https://name>     Public origin of this hosted home (env: FLIGHTDECK_ORIGIN)
   --front-door <https://name> Public address of the front door (env: FLIGHTDECK_FRONT_DOOR)
   --ticket-key <text>         Public key for sign-in tickets (env: FLIGHTDECK_TICKET_KEY)
+  --stop-with-stdin           Stop when standard input closes (the host uses it, so that a home never outlives its host)
   -h, --help                  Show this help
 `;
 
@@ -81,6 +82,7 @@ const cliOptions = {
   origin: { type: 'string' },
   'front-door': { type: 'string' },
   'ticket-key': { type: 'string' },
+  'stop-with-stdin': { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } as const;
 
@@ -131,6 +133,9 @@ async function main(): Promise<void> {
   const dataDir = resolve(values.data ?? process.env['FLIGHTDECK_DATA'] ?? join(homedir(), '.flightdeck'));
 
   if (command === 'reset-password') {
+    if (values['stop-with-stdin'] === true) {
+      throw new Error('--stop-with-stdin is only valid for start.');
+    }
     const folder = openDataFolder(dataDir);
     const unlock = lockFolder(folder.path, folder.lock);
     try {
@@ -179,8 +184,13 @@ async function main(): Promise<void> {
   const hasTicketKey =
     values['ticket-key'] !== undefined || (process.env['FLIGHTDECK_TICKET_KEY'] ?? '') !== '';
 
+  const stopWithStdin = values['stop-with-stdin'] === true;
+
   let hosted: HostedOptions | undefined;
   if (!isHosted) {
+    if (stopWithStdin) {
+      throw new Error('--stop-with-stdin requires --hosted.');
+    }
     if (hasOrigin || hasFrontDoor || hasTicketKey) {
       throw new Error('--origin, --front-door, and --ticket-key require --hosted.');
     }
@@ -224,6 +234,13 @@ async function main(): Promise<void> {
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
+  if (stopWithStdin) {
+    process.stdin.on('data', () => undefined);
+    process.stdin.on('end', shutdown);
+    process.stdin.on('close', shutdown);
+    process.stdin.on('error', shutdown);
+    process.stdin.resume();
+  }
 
   const displayHost = formatUrlHost(apiHost);
   const wallDisplayHost = formatUrlHost(wallHost);
