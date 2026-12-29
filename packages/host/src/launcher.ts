@@ -3,14 +3,39 @@ import { Socket } from 'node:net';
 import { destroySocket, toCloseError } from './sockets.ts';
 import type { Launch, Launched, Launcher } from './types.ts';
 
-const unreapedChildPids = new Set<number>();
+const unconfirmedChildren = new Set<ChildProcess>();
+
+function isChildProcessExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+export function hasUnconfirmedChildren(): boolean {
+  for (const child of [...unconfirmedChildren]) {
+    if (isChildProcessExited(child)) {
+      unconfirmedChildren.delete(child);
+    }
+  }
+  return unconfirmedChildren.size > 0;
+}
 
 export function killUnreapedChildren(): void {
-  for (const pid of [...unreapedChildPids]) {
+  for (const child of [...unconfirmedChildren]) {
+    if (isChildProcessExited(child)) {
+      unconfirmedChildren.delete(child);
+      continue;
+    }
+    const pid = child.pid;
+    if (pid === undefined) {
+      unconfirmedChildren.delete(child);
+      continue;
+    }
     try {
       process.kill(pid, 'SIGKILL');
     } catch {
       void 0;
+    }
+    if (isChildProcessExited(child)) {
+      unconfirmedChildren.delete(child);
     }
   }
 }
@@ -159,7 +184,7 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
 
     const childPid = child.pid;
     if (childPid !== undefined) {
-      unreapedChildPids.add(childPid);
+      unconfirmedChildren.add(child);
     }
 
     if (child.stdin) {
@@ -168,7 +193,14 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
     }
 
     let ended = false;
-    let exitObserved = false;
+    let exitListenerRan = false;
+    const isExitConfirmed = (): boolean => {
+      if (exitListenerRan || isChildProcessExited(child)) {
+        unconfirmedChildren.delete(child);
+        return true;
+      }
+      return false;
+    };
     let stopping = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     let postKillTimer: ReturnType<typeof setTimeout> | undefined;
@@ -231,10 +263,8 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
       }
     });
     child.once('exit', () => {
-      exitObserved = true;
-      if (childPid !== undefined) {
-        unreapedChildPids.delete(childPid);
-      }
+      exitListenerRan = true;
+      unconfirmedChildren.delete(child);
       if (child.stdin) {
         destroySocket(child.stdin);
       }
@@ -271,18 +301,22 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
         stopOutcomePromise.catch(() => undefined);
 
         const sendSignal = (signal: NodeJS.Signals) => {
-          if (ended || exitObserved || childPid === undefined) return;
+          if (ended || isExitConfirmed() || childPid === undefined) return;
           let delivered = false;
           try {
             delivered = child.kill(signal);
           } catch (cause) {
-            killError ??= toCloseError(cause);
+            if (!isExitConfirmed()) {
+              killError ??= toCloseError(cause);
+            }
           }
-          if (!delivered && !ended && !exitObserved) {
+          if (!delivered && !ended && !isExitConfirmed()) {
             try {
               process.kill(childPid, signal);
             } catch (fallbackCause) {
-              killError ??= toCloseError(fallbackCause);
+              if (!isExitConfirmed()) {
+                killError ??= toCloseError(fallbackCause);
+              }
             }
           }
         };

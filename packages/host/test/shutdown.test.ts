@@ -23,6 +23,7 @@ import type * as FrontDoorModule from '../src/front-door.ts';
 import type * as OidcModule from '../src/oidc.ts';
 import type * as SupervisorModule from '../src/supervisor.ts';
 import { hasHostCleanupFailed } from '../src/host.ts';
+import { hasUnconfirmedChildren, killUnreapedChildren } from '../src/launcher.ts';
 import {
   closeRouter,
   createFrontDoor,
@@ -142,6 +143,41 @@ function isPidAlive(pid: number): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+function isConfirmedFixturePid(pid: number, expectedMarker: string): boolean {
+  if (!isPidAlive(pid)) return false;
+  if (existsSync(`/proc/${pid}/cmdline`)) {
+    try {
+      const cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
+      if (cmdline.length > 0) {
+        return cmdline.includes(expectedMarker);
+      }
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const out = execFileSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8' }).trim();
+    return out.length > 0 && out.includes(expectedMarker);
+  } catch {
+    return false;
+  }
+}
+
+function killConfirmedHomePids(trackedHomePids: Iterable<number>, homeDataDir: string): void {
+  const marker = `--data=${homeDataDir}`;
+  const seen = new Set<number>();
+  for (const pid of [...trackedHomePids, ...findHomePids(homeDataDir)]) {
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    if (!isConfirmedFixturePid(pid, marker)) continue;
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      void 0;
+    }
   }
 }
 
@@ -782,13 +818,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         child.kill('SIGKILL');
         await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
       }
-      for (const pid of [...trackedHomePids, ...findHomePids(homeDataDir)]) {
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {
-          void 0;
-        }
-      }
+      killConfirmedHomePids(trackedHomePids, homeDataDir);
     });
 
     let stdout = '';
@@ -1259,13 +1289,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         child.kill('SIGKILL');
         await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
       }
-      for (const pid of [...trackedHomePids, ...findHomePids(homeDataDir)]) {
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {
-          void 0;
-        }
-      }
+      killConfirmedHomePids(trackedHomePids, homeDataDir);
     });
 
     let stdout = '';
@@ -2301,13 +2325,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
           child.kill('SIGKILL');
           await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
         }
-        for (const pid of [...trackedHomePids, ...findHomePids(homeDataDir)]) {
-          try {
-            process.kill(pid, 'SIGKILL');
-          } catch {
-            void 0;
-          }
-        }
+        killConfirmedHomePids(trackedHomePids, homeDataDir);
       });
 
       let stdout = '';
@@ -5325,13 +5343,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
           child.kill('SIGKILL');
           await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
         }
-        for (const pid of [...trackedHomePids, ...findHomePids(homeDataDir)]) {
-          try {
-            process.kill(pid, 'SIGKILL');
-          } catch {
-            void 0;
-          }
-        }
+        killConfirmedHomePids(trackedHomePids, homeDataDir);
       });
 
       let stdout = '';
@@ -5735,10 +5747,12 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       });
       onTestFinished(() => {
         killSpy.mockRestore();
-        try {
-          process.kill(targetPid, 'SIGKILL');
-        } catch {
-          void 0;
+        if (isConfirmedFixturePid(targetPid, launcherScript)) {
+          try {
+            process.kill(targetPid, 'SIGKILL');
+          } catch {
+            void 0;
+          }
         }
       });
 
@@ -5849,13 +5863,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         child.kill('SIGKILL');
         await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
       }
-      for (const pid of [...trackedHomePids, ...findHomePids(homeDataDir)]) {
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {
-          void 0;
-        }
-      }
+      killConfirmedHomePids(trackedHomePids, homeDataDir);
     });
 
     let stdout = '';
@@ -6204,5 +6212,149 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
 
     expect(uncaught).toEqual([]);
     expect(unhandled).toEqual([]);
+  });
+
+  it('never sends fallback or sweep SIGKILL to a child whose exitCode or signalCode is already recorded after stdin.destroy or prepended exit throws', async () => {
+    const root = makeTempDir();
+    const childScript = join(root, 'reaped-pid-child.mjs');
+    writeFileSync(
+      childScript,
+      [
+        "process.stdout.write('Flightdeck is running.\\n');",
+        "process.on('SIGTERM', () => process.exit(0));",
+        'setInterval(() => {}, 1000);',
+      ].join('\n'),
+    );
+
+    const origChildSpawn = Reflect.get(ChildProcess.prototype, 'spawn') as (
+      this: ChildProcess,
+      ...args: unknown[]
+    ) => unknown;
+    const origChildKill: (this: ChildProcess, signal?: NodeJS.Signals | number) => boolean = Reflect.get(
+      ChildProcess.prototype,
+      'kill',
+    );
+    const origProcessKill = process.kill.bind(process);
+
+    for (const faultMode of ['stdin-destroy-throw', 'prepended-exit-throw'] as const) {
+      const caughtUncaught: Error[] = [];
+      const onUncaught = (err: Error) => {
+        if (
+          err instanceof Error &&
+          (err.message === 'unit-f1-stdin-destroy-boom' || err.message === 'unit-f1-prepended-exit-boom')
+        ) {
+          caughtUncaught.push(err);
+          return;
+        }
+        throw err;
+      };
+      process.on('uncaughtException', onUncaught);
+
+      const spawnedChildren: ChildProcess[] = [];
+      const recordedProcessKills: Array<{
+        readonly signal: NodeJS.Signals | number | undefined;
+        readonly alive: boolean;
+        readonly exit: number | null;
+        readonly sig: NodeJS.Signals | null;
+      }> = [];
+
+      const wrappedSpawn = function (this: ChildProcess, ...args: unknown[]) {
+        const res = origChildSpawn.apply(this, args);
+        const cmdArgs = (args[0] as { args?: string[] } | undefined)?.args ?? [];
+        if (cmdArgs.includes(childScript)) {
+          spawnedChildren.push(this);
+          if (faultMode === 'prepended-exit-throw') {
+            this.prependOnceListener('exit', () => {
+              throw new Error('unit-f1-prepended-exit-boom');
+            });
+          }
+        }
+        return res;
+      };
+      Reflect.set(ChildProcess.prototype, 'spawn', wrappedSpawn);
+
+      const childKillSpy = vi.spyOn(ChildProcess.prototype, 'kill').mockImplementation(function (
+        this: ChildProcess,
+        signal?: NodeJS.Signals | number,
+      ) {
+        if (this === spawnedChildren[0] && (signal === 'SIGTERM' || signal === undefined)) {
+          if (faultMode === 'stdin-destroy-throw' && this.stdin) {
+            this.stdin.destroy = () => {
+              throw new Error('unit-f1-stdin-destroy-boom');
+            };
+          }
+        }
+        return origChildKill.call(this, signal);
+      });
+
+      const processKillSpy = vi.spyOn(process, 'kill').mockImplementation(((
+        pid: number,
+        signal?: NodeJS.Signals | number,
+      ) => {
+        const activeChild = spawnedChildren[0];
+        if (activeChild !== undefined && pid === activeChild.pid && signal !== 0) {
+          let alive: boolean;
+          try {
+            origProcessKill(pid, 0);
+            alive = true;
+          } catch {
+            alive = false;
+          }
+          recordedProcessKills.push({
+            signal,
+            alive,
+            exit: activeChild.exitCode,
+            sig: activeChild.signalCode,
+          });
+        }
+        return origProcessKill(pid, signal);
+      }) as typeof process.kill);
+
+      onTestFinished(() => {
+        process.off('uncaughtException', onUncaught);
+        Reflect.set(ChildProcess.prototype, 'spawn', origChildSpawn);
+        childKillSpy.mockRestore();
+        processKillSpy.mockRestore();
+        const activeChild = spawnedChildren[0];
+        if (activeChild?.pid !== undefined && isConfirmedFixturePid(activeChild.pid, childScript)) {
+          try {
+            origProcessKill(activeChild.pid, 'SIGKILL');
+          } catch {
+            void 0;
+          }
+        }
+      });
+
+      const directLauncher = nodeLauncher({
+        cli: childScript,
+        command: (_launch, cli) => ({ file: process.execPath, args: [cli] }),
+        graceMs: 80,
+        postKillTimeoutMs: 80,
+      });
+
+      const launched = directLauncher({
+        name: `f1-${faultMode}`,
+        dataDir: join(root, `dir-${faultMode}`),
+        origin: 'https://alpha.example.test',
+        frontDoor: 'https://app.example.test',
+        ticketKey: 'ed25519-public-key',
+        ports: { wall: 29_410, dashboard: 29_411 },
+      });
+      await launched.ready;
+      expect(spawnedChildren[0]?.pid).toBeDefined();
+
+      await Promise.allSettled([launched.stop()]);
+      await vi.waitFor(() => expect(caughtUncaught.length).toBe(1), { timeout: 5_000 });
+      await vi.waitFor(() => expect(spawnedChildren[0]!.exitCode).toBe(0), { timeout: 5_000 });
+      expect(hasUnconfirmedChildren(), faultMode).toBe(false);
+      killUnreapedChildren();
+
+      process.off('uncaughtException', onUncaught);
+      Reflect.set(ChildProcess.prototype, 'spawn', origChildSpawn);
+      childKillSpy.mockRestore();
+      processKillSpy.mockRestore();
+
+      expect(recordedProcessKills, faultMode).toEqual([]);
+    }
   });
 });

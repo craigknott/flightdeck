@@ -53,6 +53,41 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+function isConfirmedFixturePid(pid: number, expectedMarker: string): boolean {
+  if (!isPidAlive(pid)) return false;
+  if (existsSync(`/proc/${pid}/cmdline`)) {
+    try {
+      const cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
+      if (cmdline.length > 0) {
+        return cmdline.includes(expectedMarker);
+      }
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const out = execFileSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8' }).trim();
+    return out.length > 0 && out.includes(expectedMarker);
+  } catch {
+    return false;
+  }
+}
+
+function killConfirmedHomePids(trackedHomePids: Iterable<number>, homeDataDir: string): void {
+  const marker = `--data=${homeDataDir}`;
+  const seen = new Set<number>();
+  for (const pid of [...trackedHomePids, ...findHomePids(homeDataDir)]) {
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    if (!isConfirmedFixturePid(pid, marker)) continue;
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      void 0;
+    }
+  }
+}
+
 function expectPortRefused(port: number): Promise<void> {
   return new Promise<void>((resolveRefused, rejectRefused) => {
     const probe = tcpConnect({ port, host: '127.0.0.1' });
@@ -1327,6 +1362,144 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
       preloadLines: ['const leaked = setInterval(() => {}, 60_000);', 'void leaked;'],
     }),
   },
+  {
+    id: 'r6-finding-1a-no-sigkill-after-stdin-destroy-reap',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: true,
+    waitEvent: 'running-and-home',
+    signal: 'SIGTERM',
+    expectedStatus: 1,
+    expectedStderr: 'Flightdeck host stopped after an unexpected error: r6-f1-stdin-destroy-boom\n',
+    minElapsedMs: 0,
+    maxElapsedMs: stopWatchdogMs(),
+    setup: (ctx) => {
+      const attemptsFile = join(ctx.root, 'f1a-kill-attempts.jsonl');
+      return {
+        preloadLines: [
+          "import { ChildProcess } from 'node:child_process';",
+          "import { appendFileSync } from 'node:fs';",
+          `const attemptsFile = ${JSON.stringify(attemptsFile)};`,
+          'const origProcessKill = process.kill.bind(process);',
+          'let homeChild;',
+          'const origSpawn = ChildProcess.prototype.spawn;',
+          'ChildProcess.prototype.spawn = function (...args) {',
+          '  const res = origSpawn.apply(this, args);',
+          '  homeChild = this;',
+          '  return res;',
+          '};',
+          'const origKill = ChildProcess.prototype.kill;',
+          'ChildProcess.prototype.kill = function (signal) {',
+          "  if (this === homeChild && (signal === 'SIGTERM' || signal === undefined) && this.stdin) {",
+          '    this.stdin.destroy = () => {',
+          "      throw new Error('r6-f1-stdin-destroy-boom');",
+          '    };',
+          '  }',
+          '  return origKill.call(this, signal);',
+          '};',
+          'process.kill = function (pid, signal) {',
+          '  if (homeChild && pid === homeChild.pid && signal !== 0) {',
+          '    let alive = false;',
+          '    try {',
+          '      origProcessKill(pid, 0);',
+          '      alive = true;',
+          '    } catch {',
+          '      alive = false;',
+          '    }',
+          '    appendFileSync(attemptsFile, JSON.stringify({ signal, alive, exit: homeChild.exitCode, sig: homeChild.signalCode }) + "\\n");',
+          '  }',
+          '  return origProcessKill(pid, signal);',
+          '};',
+        ],
+        afterExit: async () => {
+          const lines = existsSync(attemptsFile)
+            ? readFileSync(attemptsFile, 'utf8')
+                .trim()
+                .split('\n')
+                .filter((line) => line.length > 0)
+                .map(
+                  (line) =>
+                    JSON.parse(line) as {
+                      readonly signal: string;
+                      readonly alive: boolean;
+                      readonly exit: number | null;
+                      readonly sig: string | null;
+                    },
+                )
+            : [];
+          const staleAttempts = lines.filter(
+            (item) => !item.alive || item.exit !== null || item.sig !== null,
+          );
+          expect(staleAttempts).toEqual([]);
+        },
+      };
+    },
+  },
+  {
+    id: 'r6-finding-1b-no-sigkill-after-prepended-exit-throw',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: true,
+    waitEvent: 'running-and-home',
+    signal: 'SIGTERM',
+    expectedStatus: 1,
+    expectedStderr: 'Flightdeck host stopped after an unexpected error: r6-f1-prepended-exit-boom\n',
+    minElapsedMs: 0,
+    maxElapsedMs: stopWatchdogMs(),
+    setup: (ctx) => {
+      const attemptsFile = join(ctx.root, 'f1b-kill-attempts.jsonl');
+      return {
+        preloadLines: [
+          "import { ChildProcess } from 'node:child_process';",
+          "import { appendFileSync } from 'node:fs';",
+          `const attemptsFile = ${JSON.stringify(attemptsFile)};`,
+          'const origProcessKill = process.kill.bind(process);',
+          'let homeChild;',
+          'const origSpawn = ChildProcess.prototype.spawn;',
+          'ChildProcess.prototype.spawn = function (...args) {',
+          '  const res = origSpawn.apply(this, args);',
+          '  homeChild = this;',
+          "  this.prependOnceListener('exit', () => {",
+          "    throw new Error('r6-f1-prepended-exit-boom');",
+          '  });',
+          '  return res;',
+          '};',
+          'process.kill = function (pid, signal) {',
+          '  if (homeChild && pid === homeChild.pid && signal !== 0) {',
+          '    let alive = false;',
+          '    try {',
+          '      origProcessKill(pid, 0);',
+          '      alive = true;',
+          '    } catch {',
+          '      alive = false;',
+          '    }',
+          '    appendFileSync(attemptsFile, JSON.stringify({ signal, alive, exit: homeChild.exitCode, sig: homeChild.signalCode }) + "\\n");',
+          '  }',
+          '  return origProcessKill(pid, signal);',
+          '};',
+        ],
+        afterExit: async () => {
+          const lines = existsSync(attemptsFile)
+            ? readFileSync(attemptsFile, 'utf8')
+                .trim()
+                .split('\n')
+                .filter((line) => line.length > 0)
+                .map(
+                  (line) =>
+                    JSON.parse(line) as {
+                      readonly signal: string;
+                      readonly alive: boolean;
+                      readonly exit: number | null;
+                      readonly sig: string | null;
+                    },
+                )
+            : [];
+          const staleAttempts = lines.filter(
+            (item) => !item.alive || item.exit !== null || item.sig !== null,
+          );
+          expect(staleAttempts).toEqual([]);
+        },
+      };
+    },
+  },
 ];
 
 async function runMatrixRow(row: MatrixRow): Promise<void> {
@@ -1484,13 +1657,7 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
       child.kill('SIGKILL');
       await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
     }
-    for (const pid of [...trackedHomePids, ...findHomePids(homeDataDir)]) {
-      try {
-        process.kill(pid, 'SIGKILL');
-      } catch {
-        void 0;
-      }
-    }
+    killConfirmedHomePids(trackedHomePids, homeDataDir);
   });
 
   let stdout = '';
