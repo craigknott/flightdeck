@@ -1,4 +1,4 @@
-export { run, type CliIo } from './cli.ts';
+export { type CliIo, defaultFlushTimeoutMs, run, stopWatchdogMs, type StopWatchdogOptions } from './cli.ts';
 export {
   type Host,
   type HostOidcOptions,

@@ -1,5 +1,18 @@
 import { ChildProcess, execFileSync, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
 import { type AddressInfo, connect as tcpConnect, createServer, Server as NetServer, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -4742,5 +4755,349 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     expect(findHomePids(homeDataDir)).toEqual([]);
     await expectPortRefused(host.port);
     await expectPortRefused(host.frontDoorPort!);
+  });
+
+  it('exits within the flush deadline when stdout or stderr is an unread EAGAIN-full OS pipe, and delivers full output naturally when drained after 100 ms', async () => {
+    const root = makeTempDir();
+    const secretFile = join(root, 'secret.txt');
+    writeFileSync(secretFile, 'full-pipe-secret\n', { mode: 0o600 });
+    chmodSync(secretFile, 0o600);
+
+    const openFullPipe = (
+      name: string,
+    ): {
+      readonly readFd: number;
+      readonly writeFd: number;
+      readonly filledBytes: number;
+      readonly drainAll: () => string;
+      readonly closeRead: () => void;
+    } => {
+      const fifoPath = join(root, `${name}.fifo`);
+      execFileSync('mkfifo', [fifoPath]);
+      const readFd = openSync(fifoPath, constants.O_RDONLY | constants.O_NONBLOCK);
+      const writeFd = openSync(fifoPath, constants.O_WRONLY | constants.O_NONBLOCK);
+      let readClosed = false;
+      let writeClosed = false;
+      onTestFinished(() => {
+        if (!writeClosed) {
+          writeClosed = true;
+          try {
+            closeSync(writeFd);
+          } catch {
+            void 0;
+          }
+        }
+        if (!readClosed) {
+          readClosed = true;
+          try {
+            closeSync(readFd);
+          } catch {
+            void 0;
+          }
+        }
+      });
+
+      let filledBytes = 0;
+      for (const blockSize of [4096, 256, 1]) {
+        const block = Buffer.alloc(blockSize, 0x78);
+        while (true) {
+          try {
+            const wrote = writeSync(writeFd, block);
+            if (wrote === 0) break;
+            filledBytes += wrote;
+          } catch (cause) {
+            if ((cause as NodeJS.ErrnoException).code === 'EAGAIN') {
+              break;
+            }
+            throw cause;
+          }
+        }
+      }
+
+      const drainChunks: Buffer[] = [];
+      const drainOnce = (): number => {
+        let total = 0;
+        const scratch = Buffer.alloc(16_384);
+        while (true) {
+          try {
+            const n = readSync(readFd, scratch, 0, scratch.length, null);
+            if (n === 0) break;
+            drainChunks.push(Buffer.from(scratch.subarray(0, n)));
+            total += n;
+          } catch (cause) {
+            if ((cause as NodeJS.ErrnoException).code === 'EAGAIN') {
+              break;
+            }
+            throw cause;
+          }
+        }
+        return total;
+      };
+
+      return {
+        readFd,
+        writeFd,
+        filledBytes,
+        drainAll: () => {
+          drainOnce();
+          const all = Buffer.concat(drainChunks);
+          return all.subarray(filledBytes).toString('utf8');
+        },
+        closeRead: () => {
+          if (!readClosed) {
+            readClosed = true;
+            closeSync(readFd);
+          }
+        },
+      };
+    };
+
+    const runFullStdoutCase = async (
+      tag: string,
+      drainAfterMs: number | null,
+    ): Promise<{
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
+      readonly elapsedMs: number;
+      readonly stderr: string;
+      readonly drainedStdout: string;
+    }> => {
+      const range = await reserveFreePortRange(3);
+      const listenPort = range.first;
+      const pipe = openFullPipe(`stdout-${tag}`);
+      const child = spawn(
+        process.execPath,
+        [
+          hostCliPath,
+          'start',
+          '--data',
+          join(root, `stdout-data-${tag}`),
+          '--domain',
+          'example.test',
+          '--listen',
+          String(listenPort),
+          '--port-first',
+          String(range.first + 1),
+          '--port-count',
+          '2',
+          '--oidc-issuer',
+          'https://accounts.example.test',
+          '--oidc-client-id',
+          'client-1',
+          '--oidc-client-secret-file',
+          secretFile,
+        ],
+        {
+          env: { PATH: process.env['PATH'] ?? '', HOME: root },
+          stdio: ['ignore', pipe.writeFd, 'pipe'],
+        },
+      );
+      closeSync(pipe.writeFd);
+      onTestFinished(async () => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+          await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+        }
+      });
+
+      let stderr = '';
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+
+      await vi.waitFor(
+        async () => {
+          const reply = await rawHttp10Get(listenPort, '/healthz', 'missing.example.test');
+          expect(reply.statusLine).toContain('404');
+        },
+        { timeout: 15_000 },
+      );
+
+      let drainInterval: ReturnType<typeof setInterval> | undefined;
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      let secondSignalTimer: ReturnType<typeof setTimeout> | undefined;
+      onTestFinished(() => {
+        if (secondSignalTimer !== undefined) clearTimeout(secondSignalTimer);
+        if (drainTimer !== undefined) clearTimeout(drainTimer);
+        if (drainInterval !== undefined) clearInterval(drainInterval);
+      });
+
+      const stopStart = Date.now();
+      const exitResult = await new Promise<{
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+      }>((resolveClose, rejectClose) => {
+        const timer = setTimeout(
+          () => rejectClose(new Error(`Full-stdout CLI (${tag}) stayed alive`)),
+          6_000,
+        );
+        child.once('close', (code, signal) => {
+          clearTimeout(timer);
+          resolveClose({ code, signal });
+        });
+        child.kill('SIGTERM');
+        if (drainAfterMs === null) {
+          secondSignalTimer = setTimeout(() => {
+            if (child.exitCode === null && child.signalCode === null) {
+              child.kill('SIGTERM');
+            }
+          }, 250);
+        }
+        if (drainAfterMs !== null) {
+          drainTimer = setTimeout(() => {
+            pipe.drainAll();
+            drainInterval = setInterval(() => {
+              pipe.drainAll();
+            }, 15);
+          }, drainAfterMs);
+        }
+      });
+      const elapsedMs = Date.now() - stopStart;
+      if (secondSignalTimer !== undefined) clearTimeout(secondSignalTimer);
+      if (drainTimer !== undefined) clearTimeout(drainTimer);
+      if (drainInterval !== undefined) clearInterval(drainInterval);
+      const drainedStdout = drainAfterMs !== null ? pipe.drainAll() : '';
+      pipe.closeRead();
+      await expectPortRefused(listenPort);
+
+      return {
+        code: exitResult.code,
+        signal: exitResult.signal,
+        elapsedMs,
+        stderr,
+        drainedStdout,
+      };
+    };
+
+    const unreadStdout = await runFullStdoutCase('unread', null);
+    expect({ code: unreadStdout.code, signal: unreadStdout.signal }).toEqual({ code: 0, signal: null });
+    expect(unreadStdout.stderr).toBe('');
+    expect(unreadStdout.elapsedMs).toBeGreaterThanOrEqual(1_500);
+    expect(unreadStdout.elapsedMs).toBeLessThan(4_500);
+
+    const drainedStdout = await runFullStdoutCase('drained', 100);
+    expect({ code: drainedStdout.code, signal: drainedStdout.signal }).toEqual({ code: 0, signal: null });
+    expect(drainedStdout.stderr).toBe('');
+    expect(drainedStdout.drainedStdout).toBe('Flightdeck host is running.\n');
+    expect(drainedStdout.elapsedMs).toBeLessThan(1_800);
+
+    const runFullStderrCase = async (
+      tag: string,
+      drainAfterMs: number | null,
+    ): Promise<{
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
+      readonly elapsedMs: number;
+      readonly stdout: string;
+      readonly drainedStderr: string;
+    }> => {
+      const range = await reserveFreePortRange(3);
+      const occupiedPort = range.first;
+      const blocker = createServer();
+      await new Promise<void>((resolveListen) => blocker.listen(occupiedPort, '127.0.0.1', resolveListen));
+      onTestFinished(async () => {
+        if (blocker.listening) {
+          await new Promise<void>((resolveClose) => blocker.close(() => resolveClose()));
+        }
+      });
+
+      const pipe = openFullPipe(`stderr-${tag}`);
+      const startAt = Date.now();
+      const child = spawn(
+        process.execPath,
+        [
+          hostCliPath,
+          'start',
+          '--data',
+          join(root, `stderr-data-${tag}`),
+          '--domain',
+          'example.test',
+          '--listen',
+          String(occupiedPort),
+          '--port-first',
+          String(range.first + 1),
+          '--port-count',
+          '2',
+          '--oidc-issuer',
+          'https://accounts.example.test',
+          '--oidc-client-id',
+          'client-1',
+          '--oidc-client-secret-file',
+          secretFile,
+        ],
+        {
+          env: { PATH: process.env['PATH'] ?? '', HOME: root },
+          stdio: ['ignore', 'pipe', pipe.writeFd],
+        },
+      );
+      closeSync(pipe.writeFd);
+      onTestFinished(async () => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+          await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+        }
+      });
+
+      let stdout = '';
+      child.stdout?.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+      });
+
+      let drainInterval: ReturnType<typeof setInterval> | undefined;
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      onTestFinished(() => {
+        if (drainTimer !== undefined) clearTimeout(drainTimer);
+        if (drainInterval !== undefined) clearInterval(drainInterval);
+      });
+
+      if (drainAfterMs !== null) {
+        drainTimer = setTimeout(() => {
+          pipe.drainAll();
+          drainInterval = setInterval(() => {
+            pipe.drainAll();
+          }, 15);
+        }, drainAfterMs);
+      }
+
+      const exitResult = await new Promise<{
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+      }>((resolveClose, rejectClose) => {
+        const timer = setTimeout(
+          () => rejectClose(new Error(`Full-stderr CLI (${tag}) stayed alive`)),
+          4_500,
+        );
+        child.once('close', (code, signal) => {
+          clearTimeout(timer);
+          resolveClose({ code, signal });
+        });
+      });
+      const elapsedMs = Date.now() - startAt;
+      if (drainTimer !== undefined) clearTimeout(drainTimer);
+      if (drainInterval !== undefined) clearInterval(drainInterval);
+      const drainedStderr = drainAfterMs !== null ? pipe.drainAll() : '';
+      pipe.closeRead();
+      await new Promise<void>((resolveClose) => blocker.close(() => resolveClose()));
+
+      return {
+        code: exitResult.code,
+        signal: exitResult.signal,
+        elapsedMs,
+        stdout,
+        drainedStderr,
+      };
+    };
+
+    const unreadStderr = await runFullStderrCase('unread', null);
+    expect({ code: unreadStderr.code, signal: unreadStderr.signal }).toEqual({ code: 1, signal: null });
+    expect(unreadStderr.stdout).toBe('');
+    expect(unreadStderr.elapsedMs).toBeGreaterThanOrEqual(1_500);
+    expect(unreadStderr.elapsedMs).toBeLessThan(4_500);
+
+    const drainedStderr = await runFullStderrCase('drained', 100);
+    expect({ code: drainedStderr.code, signal: drainedStderr.signal }).toEqual({ code: 1, signal: null });
+    expect(drainedStderr.stdout).toBe('');
+    expect(drainedStderr.drainedStderr).toMatch(/^[^\n]*EADDRINUSE[^\n]*\n$/);
+    expect(drainedStderr.elapsedMs).toBeLessThan(1_800);
   });
 });

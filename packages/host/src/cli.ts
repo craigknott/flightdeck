@@ -17,7 +17,9 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { openDirectory } from './directory.ts';
 import { hasHostCleanupFailed, type Host, type HostOptions, startHost, validateHostDomain } from './host.ts';
+import { defaultGraceMs, defaultPostKillTimeoutMs } from './launcher.ts';
 import { isAllowedOidcUrl } from './oidc.ts';
+import { defaultRouterCloseTimeoutMs } from './router.ts';
 
 export interface CliIo {
   readonly out: (text: string) => void;
@@ -425,23 +427,47 @@ function isAbortError(cause: unknown): boolean {
 }
 
 const cleanStopFailureLine = 'Failed to stop Flightdeck host cleanly.\n';
-const stderrFlushTimeoutMs = 2_000;
+export const defaultFlushTimeoutMs = 2_000;
+
+export interface StopWatchdogOptions {
+  readonly childStopGraceMs?: number;
+  readonly childPostKillTimeoutMs?: number;
+  readonly closeTimeoutMs?: number;
+  readonly flushTimeoutMs?: number;
+}
+
+export function stopWatchdogMs(options?: StopWatchdogOptions): number {
+  const graceMs = options?.childStopGraceMs ?? defaultGraceMs;
+  const postKillMs = options?.childPostKillTimeoutMs ?? defaultPostKillTimeoutMs;
+  const closeMs = options?.closeTimeoutMs ?? defaultRouterCloseTimeoutMs;
+  const flushMs = options?.flushTimeoutMs ?? defaultFlushTimeoutMs;
+  return graceMs + postKillMs + 2 * closeMs + flushMs + 1_000;
+}
 
 interface RunMainOutcome {
   readonly code: number;
   readonly forceExit: boolean;
 }
 
+interface EntryPointHooks {
+  readonly keepSignalsInstalled: boolean;
+  readonly isFatalActive: () => boolean;
+  readonly onOptionsPrepared: (options: HostOptions) => void;
+  readonly onStopBegin: () => void;
+  readonly registerFatalStop: (stop: () => void) => void;
+}
+
 async function runMainOutcome(
   argv: readonly string[],
   io: CliIo,
   writeErr: (text: string) => void,
-  writeStopFailureErr: (text: string) => void | Promise<void> = writeErr,
+  hooks?: EntryPointHooks,
 ): Promise<RunMainOutcome> {
   const prepared = prepareOrRunSync(argv, io, writeErr);
   if (prepared.kind === 'done') {
     return { code: prepared.code, forceExit: false };
   }
+  hooks?.onOptionsPrepared(prepared.options);
 
   let announced = false;
   const bufferedLines: string[] = [];
@@ -460,9 +486,10 @@ async function runMainOutcome(
   let resolveStopSignal: (() => void) | undefined;
   let closePromise: Promise<void> | undefined;
 
-  const onSignal = () => {
+  const triggerStop = () => {
     if (stopping) return;
     stopping = true;
+    hooks?.onStopBegin();
     if (host !== undefined) {
       closePromise = host.close();
       closePromise.catch(() => undefined);
@@ -470,6 +497,12 @@ async function runMainOutcome(
     } else {
       abortController.abort();
     }
+  };
+  hooks?.registerFatalStop(triggerStop);
+
+  const onSignal = () => {
+    if (hooks?.isFatalActive()) return;
+    triggerStop();
   };
 
   process.on('SIGTERM', onSignal);
@@ -483,32 +516,34 @@ async function runMainOutcome(
         log: logHome,
       });
     } catch (cause) {
+      hooks?.onStopBegin();
+      if (hooks?.isFatalActive()) {
+        return { code: 1, forceExit: true };
+      }
       if (stopping && isAbortError(cause)) {
         return { code: 0, forceExit: false };
       }
       if (stopping) {
-        if (hasHostCleanupFailed(cause)) {
-          await writeStopFailureErr(cleanStopFailureLine);
-          return { code: 1, forceExit: true };
-        }
         writeErr(cleanStopFailureLine);
-        return { code: 1, forceExit: false };
+        return { code: 1, forceExit: hasHostCleanupFailed(cause) };
       }
       const line = `${cause instanceof Error ? cause.message : String(cause)}\n`;
-      if (hasHostCleanupFailed(cause)) {
-        await writeStopFailureErr(line);
-        return { code: 1, forceExit: true };
-      }
       writeErr(line);
-      return { code: 1, forceExit: false };
+      return { code: 1, forceExit: hasHostCleanupFailed(cause) };
     }
 
     if (stopping) {
+      hooks?.onStopBegin();
       try {
         await host.close();
+        if (hooks?.isFatalActive()) {
+          return { code: 1, forceExit: true };
+        }
         return { code: 0, forceExit: false };
       } catch {
-        await writeStopFailureErr(cleanStopFailureLine);
+        if (!hooks?.isFatalActive()) {
+          writeErr(cleanStopFailureLine);
+        }
         return { code: 1, forceExit: true };
       }
     }
@@ -527,16 +562,24 @@ async function runMainOutcome(
       resolveStopSignal = resolveStop;
     });
 
+    hooks?.onStopBegin();
     try {
       await (closePromise ?? host.close());
+      if (hooks?.isFatalActive()) {
+        return { code: 1, forceExit: true };
+      }
       return { code: 0, forceExit: false };
     } catch {
-      await writeStopFailureErr(cleanStopFailureLine);
+      if (!hooks?.isFatalActive()) {
+        writeErr(cleanStopFailureLine);
+      }
       return { code: 1, forceExit: true };
     }
   } finally {
-    process.off('SIGTERM', onSignal);
-    process.off('SIGINT', onSignal);
+    if (!hooks?.keepSignalsInstalled) {
+      process.off('SIGTERM', onSignal);
+      process.off('SIGINT', onSignal);
+    }
   }
 }
 
@@ -549,35 +592,112 @@ export async function runMain(
   return outcome.code;
 }
 
-function writeStderrAndWait(text: string): Promise<void> {
-  process.exitCode = 1;
-  return new Promise<void>((resolveWrite) => {
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        timer = undefined;
+interface OutputStreamTracker {
+  write(text: string): void;
+  waitFlushed(): Promise<void>;
+}
+
+function trackOutputStream(stream: NodeJS.WriteStream): OutputStreamTracker {
+  let pendingWrites = 0;
+  const waiters = new Set<() => void>();
+  const notify = () => {
+    if (pendingWrites === 0) {
+      for (const wake of [...waiters]) {
+        wake();
       }
-      process.stderr.off('drain', finish);
-      process.stderr.off('error', finish);
-      resolveWrite();
-    };
-    timer = setTimeout(finish, stderrFlushTimeoutMs);
-    process.stderr.once('error', finish);
-    try {
-      const accepted = process.stderr.write(text, () => {
-        finish();
-      });
-      if (!accepted && !settled) {
-        process.stderr.once('drain', finish);
-      }
-    } catch {
-      finish();
     }
+  };
+  return {
+    write(text: string) {
+      pendingWrites += 1;
+      let done = false;
+      const finishWrite = () => {
+        if (done) return;
+        done = true;
+        pendingWrites -= 1;
+        notify();
+      };
+      try {
+        stream.write(text, finishWrite);
+      } catch {
+        finishWrite();
+      }
+    },
+    waitFlushed(): Promise<void> {
+      if (pendingWrites === 0 && stream.writableLength === 0) {
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolveFlushed) => {
+        let settled = false;
+        let markerPending = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          waiters.delete(check);
+          stream.off('error', finish);
+          stream.off('close', finish);
+          resolveFlushed();
+        };
+        const check = () => {
+          if (settled) return;
+          if (pendingWrites > 0) return;
+          if (stream.writableLength === 0) {
+            finish();
+            return;
+          }
+          if (!markerPending) {
+            markerPending = true;
+            try {
+              stream.write('', () => {
+                markerPending = false;
+                if (pendingWrites === 0 && stream.writableLength === 0) {
+                  finish();
+                }
+              });
+            } catch {
+              finish();
+            }
+          }
+        };
+        waiters.add(check);
+        stream.once('error', finish);
+        stream.once('close', finish);
+        check();
+      });
+    },
+  };
+}
+
+async function flushTrackedStreams(
+  streams: readonly OutputStreamTracker[],
+  timeoutMs: number,
+): Promise<boolean> {
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<void>((resolveDeadline) => {
+    timer = setTimeout(() => {
+      timer = undefined;
+      timedOut = true;
+      resolveDeadline();
+    }, timeoutMs);
   });
+  try {
+    await Promise.race([Promise.all(streams.map((item) => item.waitFlushed())), deadline]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+  return !timedOut;
+}
+
+function formatUnexpectedErrorLine(cause: unknown): string {
+  if (cause instanceof Error) {
+    const cleanMessage = cause.message.replace(/[\r\n]+/g, ' ').trim();
+    const message = cleanMessage.length > 0 ? cleanMessage : cause.name || 'unknown error';
+    return `Flightdeck host stopped after an unexpected error: ${message}\n`;
+  }
+  return 'Flightdeck host stopped after an unexpected error: non-error value\n';
 }
 
 function isEntryPoint(): boolean {
@@ -589,31 +709,92 @@ function isEntryPoint(): boolean {
 }
 
 if (isEntryPoint()) {
+  const stdoutTracker = trackOutputStream(process.stdout);
+  const stderrTracker = trackOutputStream(process.stderr);
+
+  let activeOptions: HostOptions | undefined;
+  let fatalActive = false;
+  let fatalStopTrigger: (() => void) | undefined;
+  let watchdogStarted = false;
+
+  const startWatchdog = () => {
+    if (watchdogStarted) return;
+    watchdogStarted = true;
+    const limitMs = stopWatchdogMs(activeOptions);
+    const timer = setTimeout(() => {
+      try {
+        process.stderr.write(`Flightdeck host did not stop within ${limitMs} ms.\n`);
+      } catch {
+        void 0;
+      }
+      process.exit(1);
+    }, limitMs);
+    timer.unref();
+  };
+
+  let mainSettled: Promise<void> = Promise.resolve();
+
+  const onFatal = (cause: unknown) => {
+    if (fatalActive) return;
+    fatalActive = true;
+    process.exitCode = 1;
+    startWatchdog();
+    void (async () => {
+      stderrTracker.write(formatUnexpectedErrorLine(cause));
+      const stderrFlushed = await flushTrackedStreams([stderrTracker], defaultFlushTimeoutMs);
+      fatalStopTrigger?.();
+      await mainSettled;
+      if (stderrFlushed) {
+        await flushTrackedStreams([stdoutTracker, stderrTracker], defaultFlushTimeoutMs);
+      } else {
+        await flushTrackedStreams([stdoutTracker], 0);
+      }
+      process.exit(1);
+    })();
+  };
+
+  process.on('uncaughtException', onFatal);
+  process.on('unhandledRejection', onFatal);
+
   const io: CliIo = {
     out: (text) => {
-      process.stdout.write(text);
+      stdoutTracker.write(text);
     },
     env: process.env,
     now: () => Date.now(),
   };
-  void runMainOutcome(
+
+  const hooks: EntryPointHooks = {
+    keepSignalsInstalled: true,
+    isFatalActive: () => fatalActive,
+    onOptionsPrepared: (options) => {
+      activeOptions = options;
+    },
+    onStopBegin: startWatchdog,
+    registerFatalStop: (stop) => {
+      fatalStopTrigger = stop;
+    },
+  };
+
+  const mainPromise = runMainOutcome(
     process.argv.slice(2),
     io,
     (text) => {
-      process.stderr.write(text);
+      stderrTracker.write(text);
     },
-    writeStderrAndWait,
-  ).then(
-    ({ code, forceExit }) => {
-      if (forceExit) {
-        process.exit(code);
-      }
-      process.exitCode = code;
-    },
-    (cause: unknown) => {
-      const message = cause instanceof Error ? cause.message : String(cause);
-      process.stderr.write(`${message}\n`);
-      process.exitCode = 1;
-    },
+    hooks,
   );
+  mainSettled = mainPromise.then(
+    () => undefined,
+    () => undefined,
+  );
+  void mainPromise.then(async ({ code, forceExit }) => {
+    if (fatalActive) return;
+    process.exitCode = code;
+    const flushed = await flushTrackedStreams([stdoutTracker, stderrTracker], defaultFlushTimeoutMs);
+    if (fatalActive) return;
+    if (forceExit || !flushed) {
+      process.exit(code);
+    }
+  });
 }
