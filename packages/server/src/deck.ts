@@ -639,7 +639,7 @@ export class Deck extends EventEmitter<DeckEvents> {
     const record = this.access.wall(id);
     const lostKey = this.hub.lostKey(id);
     const moved = record !== undefined && !record.secured && record.address !== address;
-    if (lostKey || moved) this.hub.resetKey(id);
+    if (lostKey || moved || record === undefined) this.hub.resetKey(id);
     this.access.approveWall(
       id,
       name,

@@ -143,12 +143,29 @@ describe('walls', () => {
     expect(access.recordWall('abcdef', 'Hall')).toBe('absent');
     expect(access.wall('abcdef')).toBeUndefined();
     disk.crashAfter(3);
-    expect(access.recordWall('abcdef', 'Hall')).toBe('saved');
+    expect(access.recordWall('abcdef', 'Hall')).toBe('landed');
     expect(access.wall('abcdef')).toMatchObject({ name: 'Hall' });
     disk.cutPowerAfter(3);
     expect(access.recordWall('000001', 'Stairs')).toBe('unknown');
     expect(access.wall('000001')).toBeUndefined();
     expect(changes).toEqual([1, 2]);
+  });
+
+  it('are not called absent while the disk holds any record of that wall, or a file that cannot be read', () => {
+    access.approveWall('7803df', 'Kitchen', null);
+    disk.crashAfter(0);
+    expect(() => access.removeWall('7803df')).toThrow(Crash);
+    expect(access.wall('7803df')).toBeUndefined();
+    expect(access.recordWall('7803df', 'Hall')).toBe('unknown');
+    expect(access.recordWall('abcdef', 'Stairs')).toBe('absent');
+    disk.crashAfter(Number.POSITIVE_INFINITY);
+    disk.create(file, '{ "version": 1, "walls": [');
+    disk.crashAfter(0);
+    expect(access.recordWall('abcdef', 'Stairs')).toBe('unknown');
+    disk.crashAfter(Number.POSITIVE_INFINITY);
+    disk.remove(file);
+    disk.crashAfter(0);
+    expect(access.recordWall('abcdef', 'Stairs')).toBe('absent');
   });
 });
 

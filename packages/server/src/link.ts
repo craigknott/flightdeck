@@ -100,6 +100,10 @@ export class PictureLink {
     this.flush();
   }
 
+  get isOpen(): boolean {
+    return !this.closed;
+  }
+
   check(): void {
     if (this.stuckSince !== undefined && performance.now() - this.stuckSince > this.patience) this.close();
   }

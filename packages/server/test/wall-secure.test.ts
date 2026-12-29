@@ -574,6 +574,49 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     expect(keys()).toEqual({});
   }, 30_000);
 
+  it('gives a wall that is approved afresh no key that an unfinished removal left behind', async () => {
+    running = await start();
+    const { deck, wallPort } = running;
+    const read = () =>
+      JSON.parse(readFileSync(join(dataDir, 'secrets.json'), 'utf8')) as Record<string, unknown>;
+    const keys = () => read()['@walls'] ?? {};
+    const wall = new SimWall(wallPort, id, '0.2.0');
+    const first = await wall.open(caps);
+    await first.until(() => first.of('F').length + first.of('R').length === 1);
+    deck.approveWall(id, 'Office');
+    await first.until(() => first.of('K').length === 1);
+    wall.key = first.of('K')[0];
+    const old = wall.key?.toString('hex');
+    await first.close();
+    const signed = await wall.open(caps);
+    await signed.until(() => signed.heard.length > 0);
+    expect(keys()).toEqual({ [id]: old });
+
+    mkdirSync(join(dataDir, 'access.json.new'));
+    await expect(deck.removeWall(id)).rejects.toThrow();
+    rmSync(join(dataDir, 'access.json.new'), { recursive: true });
+    await signed.until(() => signed.ended);
+    expect(deck.access.wall(id)).toBeUndefined();
+    expect(keys()).toEqual({ [id]: old });
+    expect((await rawGet(wallPort, `/challenge?id=${id}`)).status).toBe(404);
+
+    const legacy = new SimWall(wallPort, id, '0.1.7');
+    const plain = await legacy.open();
+    await plain.until(() => plain.of('F').length === 1);
+    deck.approveWall(id, 'Office');
+    expect(keys()).toEqual({});
+    expect(deck.access.wall(id)).toMatchObject({ secured: false });
+    expect((await rawGet(wallPort, `/challenge?id=${id}`)).status).toBe(404);
+    await plain.until(() => plain.of('F').length === 2);
+    expect(deck.hub.list()[0]).toMatchObject({
+      approved: true,
+      secured: false,
+      connected: true,
+      lostKey: false,
+    });
+    await plain.close();
+  }, 30_000);
+
   it('holds no key for a wall after secrets.json was lost, and gives a new one only when the owner approves the wall again', async () => {
     running = await start();
     const wall = new SimWall(running.wallPort, id, '0.2.0');

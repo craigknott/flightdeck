@@ -216,7 +216,7 @@ export class Vault {
     if (entry !== undefined) walls.push([id, entry]);
     const others = Object.entries(this.book).filter(([book]) => book !== wallBook);
     if (walls.length > 0) others.push([wallBook, Object.fromEntries(walls)]);
-    this.writeSecrets(Object.fromEntries(others));
+    this.writeSecrets(Object.fromEntries(others), waiting);
   }
 
   private find(plugin: string, ref: string): string | undefined {
@@ -232,11 +232,22 @@ export class Vault {
     }
   }
 
-  private writeSecrets(book: SecretBook): void {
+  private writeSecrets(book: SecretBook, mustLast = false): void {
     const text = write(book);
-    this.replace(this.files.secrets, text);
+    let unsynced: unknown;
+    try {
+      replaceFile(this.disk, this.files.secrets, text);
+    } catch (cause) {
+      if (this.disk.read(this.files.secrets) !== text) throw cause;
+      unsynced = cause;
+    }
     this.secretsText = text;
     this.book = book;
+    if (mustLast && unsynced !== undefined) {
+      throw new VaultError('The key file was written, but its folder could not be synced.', {
+        cause: unsynced,
+      });
+    }
   }
 
   private tidy(): void {

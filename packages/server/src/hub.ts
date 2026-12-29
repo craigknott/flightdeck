@@ -351,6 +351,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
 
   pair(number: string, name: string, again: boolean): Pairing {
     const { access, keys, note } = this.options;
+    if (this.sweep()) this.changed();
     const guest = this.guests.find((other) => other.number === number);
     if (!guest || !keys?.hold) return { state: 'unknown' };
     const { id } = guest.hello;
@@ -365,7 +366,10 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
       this.changed();
       return { state: 'failed' };
     }
-    if (!wall && !this.record(id, name)) return { state: 'failed' };
+    if (!wall && !this.record(id, name)) {
+      this.changed();
+      return { state: 'failed' };
+    }
     this.guests.splice(this.guests.indexOf(guest), 1);
     this.book.retire(number);
     this.keySent.set(id, this.now());
@@ -387,7 +391,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     }
     if (saved === 'saved') return true;
     note?.('A wall was not paired: its record could not be saved in access.json.');
-    if (saved === 'unknown') return false;
+    if (saved !== 'absent') return false;
     try {
       keys?.set(id, undefined);
     } catch {
@@ -449,6 +453,12 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
       allotted = true;
     }
     return allotted;
+  }
+
+  private sweep(): boolean {
+    const closed = this.guests.filter(({ link }) => !link.isOpen);
+    for (const { link } of closed) this.leave(link);
+    return closed.length > 0;
   }
 
   private leave(link: PictureLink): boolean {
@@ -832,6 +842,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
       this.restyle(guest, true);
       guest.link.check();
     }
+    isChanged = this.sweep() || isChanged;
     for (const [id, sent] of this.keySent) {
       if (now - sent < stallAfter) continue;
       this.keySent.delete(id);

@@ -239,10 +239,13 @@ describe('a server that pairs by number', () => {
     const feed = await wall.open(caps);
     await feed.until(() => deck.hub.waiting.numbered === 1);
     const pair = vi.spyOn(deck.hub, 'pair');
-    expect(deck.pairWall(' 483 291 ', 'Hall', false)).toEqual({ state: 'unknown' });
-    expect(pair).toHaveBeenLastCalledWith('483291', 'Hall', false);
     const number = issue.mock.results.map(({ value }) => String(value)).at(-1) ?? '';
     expect(number).toMatch(/^\d{6}$/);
+    const wrong = String((Number(number) + 1) % 1_000_000).padStart(6, '0');
+    expect(deck.pairWall(` ${wrong.slice(0, 3)} ${wrong.slice(3)} `, 'Hall', false)).toEqual({
+      state: 'unknown',
+    });
+    expect(pair).toHaveBeenLastCalledWith(wrong, 'Hall', false);
     const spaced = ` ${number.slice(0, 3)} ${number.slice(3)} `;
     expect(deck.pairWall(spaced, 'Hall', false)).toEqual({ state: 'sent', id });
     expect(pair).toHaveBeenLastCalledWith(number, 'Hall', false);

@@ -114,6 +114,20 @@ function drawn(numbers: readonly number[]): () => number {
 
 const keyOn = (wall: FakeWall): Buffer | undefined => wall.of('K')[0];
 
+function paired(options: Options = {}) {
+  const all = setUp(options);
+  const first = all.join();
+  vi.advanceTimersByTime(100);
+  all.hub.pair(all.numberOn(first.wall) ?? '', 'Hall', false);
+  const key = keyOn(first.wall) ?? Buffer.alloc(0);
+  const signed = all.sign(id, key);
+  if (!signed) throw new Error('The wall could not sign.');
+  all.access.changeWall(id, { update: offer.version, location: { latitude: 1, longitude: 2 } });
+  vi.advanceTimersByTime(100);
+  all.disk.log.length = 0;
+  return { ...all, key, signed };
+}
+
 beforeEach(() => {
   vi.useFakeTimers({ now: Date.parse('2026-12-28T18:00:00Z') });
 });
@@ -216,7 +230,7 @@ describe('a connection without a signature, when walls are paired by number', ()
 
   it('keeps getting the time, hears of a new style, and is closed when it takes no data', () => {
     let hour24 = false;
-    const { join } = setUp({ style: () => ({ hour24, dayFirst: false }) });
+    const { disk, hub, join, numberOn } = setUp({ style: () => ({ hour24, dayFirst: false }) });
     const { wall } = join();
     const quiet = join();
     vi.advanceTimersByTime(1100);
@@ -229,9 +243,29 @@ describe('a connection without a signature, when walls are paired by number', ()
     vi.advanceTimersByTime(1000);
     expect(wall.of('C')).toHaveLength(2);
     expect(wall.of('C')[1]).not.toEqual(wall.of('C')[0]);
+    const stuck = numberOn(quiet.wall) ?? '';
+    const told: number[] = [];
+    hub.on('changed', () => told.push(hub.waiting.total));
+    disk.log.length = 0;
     vi.advanceTimersByTime(13_000);
     expect(quiet.wall.closed).toBe(1);
     expect(wall.closed).toBe(0);
+    expect(hub.waiting).toEqual({ total: 1, numbered: 1 });
+    expect(told).toEqual([1]);
+    expect(hub.pair(stuck, 'Hall', false)).toEqual({ state: 'unknown' });
+    expect(disk.log).toEqual([]);
+  });
+
+  it('cannot be paired once its link is closed, also before the hub looked at it again', () => {
+    const { disk, hub, join, numberOn } = setUp();
+    const { wall, link } = join();
+    vi.advanceTimersByTime(100);
+    const number = numberOn(wall) ?? '';
+    link?.close();
+    expect(hub.pair(number, 'Hall', false)).toEqual({ state: 'unknown' });
+    expect(hub.waiting.total).toBe(0);
+    expect(disk.log).toEqual([]);
+    expect(wall.of('K')).toEqual([]);
   });
 
   it('is gone at once when the hub stops: its number names nobody and nothing is written', () => {
@@ -453,21 +487,82 @@ describe('typing a number', () => {
     expect(hub.pair(number, 'Hall', false)).toEqual({ state: 'sent', id });
   });
 
-  it('goes on when the write of the record reports a failure after the record reached the disk', () => {
-    const disk = new CrashDisk();
-    const { vault, access, hub, join, numberOn } = setUp({ disk });
+  it('sends no key while the record is on the disk but its folder could not be synced', () => {
+    const { disk, vault, access, hub, join, numberOn, notes } = setUp();
     const { wall } = join();
     vi.advanceTimersByTime(100);
-    const syncFolder = disk.syncFolder.bind(disk);
-    let writes = 0;
-    disk.syncFolder = (path) => {
-      syncFolder(path);
-      writes += 1;
-      if (writes === 2) throw new Error('The folder could not be synced.');
-    };
-    expect(hub.pair(numberOn(wall) ?? '', 'Hall', false)).toEqual({ state: 'sent', id });
+    const number = numberOn(wall) ?? '';
+    const told: unknown[] = [];
+    hub.on('changed', () => told.push(hub.list()[0]?.pairing));
+    disk.failOnce(7, 'before');
+    expect(hub.pair(number, 'Hall', false)).toEqual({ state: 'failed' });
+    expect(told).toEqual(['stalled']);
+    expect(notes.at(-1)).toMatch(/not paired/);
+    expect(wall.of('K')).toEqual([]);
+    expect(wall.closed).toBe(0);
     expect(access.wall(id)).toMatchObject({ name: 'Hall', secured: true });
-    expect(keyOn(wall)?.toString('hex')).toBe(vault.waitingWallKey(id));
+    const held = vault.waitingWallKey(id);
+    expect(held).toBeDefined();
+    expect(hub.list()[0]).toMatchObject({ id, pairing: 'stalled' });
+    const lost = setUp({ disk: disk.restart('names') });
+    expect([lost.access.wall(id), lost.vault.waitingWallKey(id)]).toEqual([undefined, held]);
+    expect(hub.pair(number, 'Other', false)).toEqual({ state: 'confirm', id, name: 'Hall' });
+    disk.log.length = 0;
+    expect(hub.pair(number, 'Other', true)).toEqual({ state: 'sent', id });
+    expect(disk.log).toEqual(oneWrite('secrets.json'));
+    const sent = keyOn(wall)?.toString('hex');
+    expect(sent).not.toBe(held);
+    for (const loss of losses) {
+      const after = setUp({ disk: disk.restart(loss) });
+      expect(after.access.wall(id)).toMatchObject({ name: 'Hall' });
+      expect(after.vault.waitingWallKey(id)).toBe(sent);
+    }
+  });
+
+  it('keeps the key of a record that is on the disk when a second try fails too', () => {
+    for (const second of [0, 1, 2, 3, 4, 5, 6, 7]) {
+      const { disk, vault, hub, join, numberOn } = setUp();
+      const { wall } = join();
+      vi.advanceTimersByTime(100);
+      const number = numberOn(wall) ?? '';
+      disk.failOnce(7, 'after');
+      disk.blind = files.access;
+      expect(hub.pair(number, 'Hall', false)).toEqual({ state: 'failed' });
+      disk.blind = undefined;
+      disk.failOnce(second, 'before');
+      expect(hub.pair(number, 'Other', false)).toEqual({ state: 'failed' });
+      expect(wall.of('K')).toEqual([]);
+      const kept = vault.waitingWallKey(id);
+      expect(kept).toBeDefined();
+      for (const loss of losses) {
+        const after = setUp({ disk: disk.restart(loss) });
+        expect(after.access.wall(id)).toBeDefined();
+        expect(after.vault.waitingWallKey(id)).toBeDefined();
+      }
+    }
+  });
+
+  it('keeps a key for a wall whose removal failed when a pairing after it fails too', () => {
+    for (const second of [0, 1, 2, 3, 4, 5, 6, 7]) {
+      const { disk, vault, access, hub, join, numberOn } = setUp();
+      const first = join();
+      vi.advanceTimersByTime(100);
+      hub.pair(numberOn(first.wall) ?? '', 'Hall', false);
+      const stop = failWrites(disk, files.access);
+      expect(() => access.removeWall(id)).toThrow(/disk is full/);
+      stop();
+      const again = join();
+      vi.advanceTimersByTime(100);
+      disk.failOnce(second, 'before');
+      expect(hub.pair(numberOn(again.wall) ?? '', 'Other', false)).toEqual({ state: 'failed' });
+      expect(again.wall.of('K')).toEqual([]);
+      expect(vault.waitingWallKey(id)).toBeDefined();
+      for (const loss of losses) {
+        const after = setUp({ disk: disk.restart(loss) });
+        expect(after.access.wall(id)).toBeDefined();
+        expect(after.vault.waitingWallKey(id)).toBeDefined();
+      }
+    }
   });
 
   it('keeps the waiting key when it cannot tell whether the record reached the disk', () => {
@@ -670,20 +765,6 @@ describe('typing a number', () => {
 });
 
 describe('pairing a wall again', () => {
-  function paired(options: Options = {}) {
-    const all = setUp(options);
-    const first = all.join();
-    vi.advanceTimersByTime(100);
-    all.hub.pair(all.numberOn(first.wall) ?? '', 'Hall', false);
-    const key = keyOn(first.wall) ?? Buffer.alloc(0);
-    const signed = all.sign(id, key);
-    if (!signed) throw new Error('The wall could not sign.');
-    all.access.changeWall(id, { update: offer.version, location: { latitude: 1, longitude: 2 } });
-    vi.advanceTimersByTime(100);
-    all.disk.log.length = 0;
-    return { ...all, key, signed };
-  }
-
   it('asks first, and names the wall', () => {
     const { disk, hub, join, numberOn, signed } = paired();
     const again = join();
@@ -766,6 +847,30 @@ describe('pairing a wall again', () => {
     expect(hub.pair(numberOn(again.wall) ?? '', 'Hall', true)).toEqual({ state: 'sent', id });
   });
 
+  it('sends no key while the new key is in the file but its folder could not be synced', () => {
+    const { disk, vault, hub, join, numberOn, sign, key } = paired();
+    const again = join();
+    vi.advanceTimersByTime(100);
+    const number = numberOn(again.wall) ?? '';
+    disk.failOnce(3, 'before');
+    expect(hub.pair(number, 'Hall', true)).toEqual({ state: 'failed' });
+    expect(again.wall.of('K')).toEqual([]);
+    expect(again.wall.closed).toBe(0);
+    expect(vault.wallKey(id)).toBeUndefined();
+    expect(vault.waitingWallKey(id)).toBeDefined();
+    expect(sign(id, key)).toBeUndefined();
+    const back = setUp({ disk: disk.restart('names') });
+    expect(back.vault.wallKey(id)).toBe(key.toString('hex'));
+    expect(hub.pair(number, 'Hall', true)).toEqual({ state: 'sent', id });
+    const sent = keyOn(again.wall)?.toString('hex');
+    for (const loss of losses) {
+      const after = setUp({ disk: disk.restart(loss) });
+      expect(after.vault.wallKey(id)).toBeUndefined();
+      expect(after.vault.waitingWallKey(id)).toBe(sent);
+      expect(after.sign(id, key)).toBeUndefined();
+    }
+  });
+
   it.each(losses)('keeps a key for the record when the power goes at any write (%s lost)', (loss) => {
     for (let cut = 0; cut <= 4; cut += 1) {
       const run = paired();
@@ -794,6 +899,51 @@ describe('pairing a wall again', () => {
     expect(sign(id, keyOn(wall) ?? Buffer.alloc(0))).toBeDefined();
     expect(vault.wallKey(id)).toBeDefined();
   });
+});
+
+describe('a disk that fails once in each of two tries', () => {
+  const times = ['before', 'after'] as const;
+
+  it.each(losses)(
+    'leaves no record without a key, and sends no key that the files could lose (%s lost)',
+    (loss) => {
+      let sends = 0;
+      for (const start of ['new', 'paired'] as const) {
+        const steps = start === 'new' ? 8 : 4;
+        for (const blind of [undefined, files.access, files.secrets]) {
+          for (let first = 0; first <= steps; first += 1) {
+            for (const when of times) {
+              for (let second = 0; second <= steps; second += 1) {
+                const before = start === 'new' ? undefined : paired();
+                const run = before ?? setUp();
+                const old = before?.key.toString('hex');
+                const guest = run.join();
+                vi.advanceTimersByTime(100);
+                const number = run.numberOn(guest.wall) ?? '';
+                run.disk.failOnce(first, when);
+                run.disk.blind = blind;
+                run.hub.pair(number, 'Hall', true);
+                run.disk.blind = undefined;
+                run.disk.failOnce(second, when === 'before' && second % 2 === 0 ? 'after' : 'before');
+                if (!keyOn(guest.wall)) run.hub.pair(number, 'Hall', true);
+                run.disk.failOnce();
+                const sent = keyOn(guest.wall)?.toString('hex');
+                const after = setUp({ disk: run.disk.restart(loss) });
+                const record = after.access.wall(id);
+                const [inUse, waiting] = [after.vault.wallKey(id), after.vault.waitingWallKey(id)];
+                if (record) expect(inUse ?? waiting).toBeDefined();
+                if (start === 'paired') expect(record).toBeDefined();
+                if (inUse !== undefined) expect([inUse, sent]).toEqual([old, undefined]);
+                if (sent !== undefined) expect([record?.name, waiting]).toEqual(['Hall', sent]);
+                if (sent !== undefined) sends += 1;
+              }
+            }
+          }
+        }
+      }
+      expect(sends).toBeGreaterThan(100);
+    },
+  );
 });
 
 describe('a hub that pairs by number', () => {

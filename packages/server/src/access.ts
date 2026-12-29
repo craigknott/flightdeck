@@ -67,7 +67,7 @@ export type Revocation =
   | { readonly kind: 'session' | 'token'; readonly id: string }
   | { readonly kind: 'wall'; readonly id: string; readonly saved: boolean };
 
-export type WallSaved = 'saved' | 'absent' | 'unknown';
+export type WallSaved = 'saved' | 'landed' | 'absent' | 'unknown';
 
 export class AccessError extends Error {
   override readonly name = 'AccessError';
@@ -273,7 +273,6 @@ export class Access extends EventEmitter<{ revoked: [Revocation]; changed: [] }>
   }
 
   recordWall(id: string, name: string): WallSaved {
-    const { disk, file } = this.options;
     const location = this.wall(id)?.location ?? null;
     const wall: Wall = {
       id,
@@ -285,18 +284,28 @@ export class Access extends EventEmitter<{ revoked: [Revocation]; changed: [] }>
       location,
     };
     const next = { ...this.file, walls: [...this.file.walls.filter((other) => other.id !== id), wall] };
+    let saved: WallSaved = 'saved';
     try {
       this.write(next);
     } catch {
-      try {
-        if (disk.read(file) !== textOf(next)) return 'absent';
-      } catch {
-        return 'unknown';
-      }
+      saved = this.found(id, textOf(next));
+      if (saved !== 'landed') return saved;
       this.file = next;
     }
     this.emit('changed');
-    return 'saved';
+    return saved;
+  }
+
+  private found(id: string, text: string): 'landed' | 'absent' | 'unknown' {
+    try {
+      const onDisk = this.options.disk.read(this.options.file);
+      if (onDisk === text) return 'landed';
+      if (onDisk === undefined) return 'absent';
+      const { walls } = accessFile.parse(JSON.parse(onDisk));
+      return walls.some((wall) => wall.id === id) ? 'unknown' : 'absent';
+    } catch {
+      return 'unknown';
+    }
   }
 
   trustsWall(id: string, address: string): boolean {

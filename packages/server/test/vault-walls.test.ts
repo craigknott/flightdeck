@@ -107,14 +107,23 @@ describe('a wall key that waits for its wall', () => {
     }
   });
 
-  it('counts as saved when the write fails after the file was replaced', () => {
+  it('is in the file but not called saved when its folder could not be synced', () => {
     const disk = new CrashDisk();
     const vault = new Vault(files, disk);
     vault.setWallKey(id, first);
     disk.crashAfter(3);
-    vault.setWallKey(id, second, true);
+    expect(() => vault.setWallKey(id, second, true)).toThrow(/could not be synced/);
     expect(vault.waitingWallKey(id)).toBe(second);
+    expect(vault.wallKey(id)).toBeUndefined();
     expect(new Vault(files, disk.restart('nothing')).waitingWallKey(id)).toBe(second);
+    expect(new Vault(files, disk.restart('names')).wallKey(id)).toBe(first);
+    disk.crashAfter(Number.POSITIVE_INFINITY);
+    const third = 'c'.repeat(64);
+    vault.setWallKey(id, third, true);
+    expect(new Vault(files, disk.restart('names')).waitingWallKey(id)).toBe(third);
+    disk.crashAfter(3);
+    vault.setWallKey(id, third);
+    expect(vault.wallKey(id)).toBe(third);
   });
 
   it('is no key at all for a server that does not know about waiting keys', () => {
