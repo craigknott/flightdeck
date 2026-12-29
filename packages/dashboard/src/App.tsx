@@ -172,20 +172,6 @@ export function App() {
     return read.token;
   }, []);
 
-  const handleWallsChanged = useCallback(
-    (nextWalls: readonly WallInfo[], token?: StaleGuardToken) => {
-      if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
-      if (token !== undefined) {
-        const applied = finishGuardedRead(wallsGuardRef.current, token);
-        wallsGuardRef.current = applied.state;
-        if (!applied.accepted) return;
-      }
-      wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
-      setWalls(nextWalls);
-    },
-    [sessionToken],
-  );
-
   const handleMediaChanged = useCallback(
     (next: readonly MediaInfo[] | ((prev: readonly MediaInfo[]) => readonly MediaInfo[])) => {
       if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
@@ -466,6 +452,25 @@ export function App() {
       else reportError('Could not refresh walls.');
     }
   }, [reportError]);
+
+  const handleWallsChanged = useCallback(
+    (nextWalls: readonly WallInfo[], token?: StaleGuardToken) => {
+      if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
+      if (token === undefined) {
+        wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
+        setWalls(nextWalls);
+        return;
+      }
+      const applied = finishGuardedRead(wallsGuardRef.current, token);
+      wallsGuardRef.current = applied.state;
+      if (applied.accepted) {
+        wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
+        setWalls(nextWalls);
+      }
+      void refreshWalls();
+    },
+    [sessionToken, refreshWalls],
+  );
 
   const checkAuth = useCallback(async () => {
     await authCheckRunnerRef.current?.run();
