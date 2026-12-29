@@ -393,10 +393,17 @@ describe('typing a number', () => {
     const { wall } = join();
     vi.advanceTimersByTime(100);
     hub.pair(numberOn(wall) ?? '', 'Hall', false);
+    const changes: (string | null | undefined)[] = [];
+    hub.on('changed', () => changes.push(hub.list()[0]?.pairing));
     vi.advanceTimersByTime(2 * 60_000 - 1000);
     expect(hub.list()[0]?.pairing).toBe('waiting');
+    expect(changes).toEqual([]);
     vi.advanceTimersByTime(1000);
     expect(hub.list()[0]?.pairing).toBe('stalled');
+    vi.advanceTimersByTime(1000);
+    expect(changes).toEqual(['stalled']);
+    vi.advanceTimersByTime(5000);
+    expect(changes).toEqual(['stalled']);
   });
 
   it('tells its listeners once when a pairing did not finish', () => {

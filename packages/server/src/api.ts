@@ -139,6 +139,16 @@ const approveWallBody = z.object({
   address: z.string().trim().min(1).max(80).nullable().optional(),
 });
 
+const pairWallBody = z.object({
+  number: z
+    .string()
+    .max(32)
+    .transform((value) => value.replaceAll(/\s/g, ''))
+    .refine((value) => /^\d{6}$/.test(value), 'Enter the six-digit number shown on the wall.'),
+  name: z.string().trim().min(1).max(60),
+  again: z.boolean().default(false),
+});
+
 const updateWallBody = z.object({
   name: z.string().trim().min(1).max(60).optional(),
   update: z.string().trim().min(1).max(32).nullable().optional(),
@@ -645,6 +655,8 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
       panel: deck.vault.settings.panel,
       firmware: deck.firmware.status(),
       walls: wallsFor(caller, deck.hub.list()),
+      pairByNumber: deck.hub.pairsByNumber,
+      waiting: deck.hub.waiting,
     });
   });
 
@@ -905,7 +917,44 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
 
   app.get('/api/walls', (c) => {
     const caller = requireCaller(c, 'read');
-    return c.json({ walls: wallsFor(caller, deck.hub.list()), firmware: deck.firmware.status() });
+    return c.json({
+      walls: wallsFor(caller, deck.hub.list()),
+      firmware: deck.firmware.status(),
+      pairByNumber: deck.hub.pairsByNumber,
+      waiting: deck.hub.waiting,
+    });
+  });
+
+  app.post('/api/walls/pair', async (c) => {
+    requireCaller(c, 'owner');
+    if (!deck.hub.pairsByNumber) {
+      return c.json({ error: 'This server does not pair walls by number.' }, 409);
+    }
+    const body = pairWallBody.parse(await readRequestJson(c));
+    const result = deck.access.attempt(
+      clientAddress(c),
+      () => deck.pairWall(body.number, body.name, body.again),
+      (pairing) => (pairing.state === 'unknown' ? 'fail' : pairing.state === 'sent' ? 'pass' : 'keep'),
+    );
+    if (result.state === 'sent') {
+      return c.json({ ok: true, state: 'sent', id: result.id, walls: deck.hub.list() });
+    }
+    if (result.state === 'confirm') {
+      return c.json({ ok: false, state: 'confirm', id: result.id, name: result.name });
+    }
+    if (result.state === 'failed') {
+      return c.json(
+        {
+          error: 'The pairing could not be saved. The number on the wall is still good—try again.',
+          state: 'failed',
+        },
+        503,
+      );
+    }
+    return c.json(
+      { error: 'No waiting wall shows that number. Check the panel and try again.', state: 'unknown' },
+      404,
+    );
   });
 
   app.post('/api/walls/:id/approve', async (c) => {
@@ -1080,7 +1129,11 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
     }
   };
   const onWalls = (walls: readonly WallInfo[]) => {
-    for (const [ws, { caller }] of clients) sendJson(ws, { type: 'walls', walls: wallsFor(caller, walls) });
+    const pairByNumber = deck.hub.pairsByNumber;
+    const waiting = deck.hub.waiting;
+    for (const [ws, { caller }] of clients) {
+      sendJson(ws, { type: 'walls', walls: wallsFor(caller, walls), pairByNumber, waiting });
+    }
   };
   const onLog = (entry: unknown) => {
     for (const ws of clients.keys()) sendJson(ws, { type: 'log', entry });
@@ -1240,6 +1293,8 @@ export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): Api
         type: 'state',
         state: deck.state(),
         walls: wallsFor(caller, deck.hub.list()),
+        pairByNumber: deck.hub.pairsByNumber,
+        waiting: deck.hub.waiting,
         panel: deck.vault.settings.panel,
         revision: deck.vault.revision,
         epoch: deck.vault.epoch,

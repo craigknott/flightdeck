@@ -52,6 +52,7 @@ import type {
   Settings,
   SettingsResponse,
   SettingsSubTab,
+  WaitingWalls,
   WallInfo,
 } from './types.ts';
 import { AutomationsView } from './views/AutomationsView.tsx';
@@ -97,6 +98,8 @@ export function App() {
   const { settings, revision } = settingsSnapshot;
   const configs = settings?.plugins ?? emptyConfigs;
   const [walls, setWalls] = useState<readonly WallInfo[]>([]);
+  const [pairByNumber, setPairByNumber] = useState(false);
+  const [waitingWalls, setWaitingWalls] = useState<WaitingWalls>({ total: 0, numbered: 0 });
   const [firmware, setFirmware] = useState<FirmwareStatus>({ available: null, error: null });
   const [media, setMedia] = useState<readonly MediaInfo[]>([]);
   const [logs, setLogs] = useState<readonly LogEntry[]>([]);
@@ -199,6 +202,8 @@ export function App() {
     setLogs([]);
     setMedia([]);
     setWalls([]);
+    setPairByNumber(false);
+    setWaitingWalls({ total: 0, numbered: 0 });
     setFirmware({ available: null, error: null });
     setBanner(null);
     mutateDashboard(resetDashboardState);
@@ -314,7 +319,11 @@ export function App() {
       setLogs(logsRes.logs);
       const wallsApplied = finishGuardedRead(wallsGuardRef.current, wallsRead.token);
       wallsGuardRef.current = wallsApplied.state;
-      if (wallsApplied.accepted) setWalls(wallsRes.walls);
+      if (wallsApplied.accepted) {
+        setWalls(wallsRes.walls);
+        setPairByNumber(wallsRes.pairByNumber);
+        setWaitingWalls(wallsRes.waiting);
+      }
       const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
       firmwareGuardRef.current = firmwareApplied.state;
       if (firmwareApplied.accepted) setFirmware(wallsRes.firmware);
@@ -425,7 +434,11 @@ export function App() {
       if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
       const wallsApplied = finishGuardedRead(wallsGuardRef.current, wallsRead.token);
       wallsGuardRef.current = wallsApplied.state;
-      if (wallsApplied.accepted) setWalls(res.walls);
+      if (wallsApplied.accepted) {
+        setWalls(res.walls);
+        setPairByNumber(res.pairByNumber);
+        setWaitingWalls(res.waiting);
+      }
       const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
       firmwareGuardRef.current = firmwareApplied.state;
       if (firmwareApplied.accepted) setFirmware(res.firmware);
@@ -479,6 +492,8 @@ export function App() {
           wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
           setWalls(extra.walls);
         }
+        if (extra.pairByNumber !== undefined) setPairByNumber(extra.pairByNumber);
+        if (extra.waiting !== undefined) setWaitingWalls(extra.waiting);
         mutateDashboard((prev) =>
           applyServerStateSnapshot(prev, {
             epoch: extra.epoch,
@@ -487,9 +502,11 @@ export function App() {
           }),
         );
       },
-      onWalls: (nextWalls) => {
+      onWalls: (nextWalls, extra) => {
         wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
         setWalls(nextWalls);
+        if (extra?.pairByNumber !== undefined) setPairByNumber(extra.pairByNumber);
+        if (extra?.waiting !== undefined) setWaitingWalls(extra.waiting);
       },
       onDisplay: (update) => {
         mutateDashboard((prev) => {
@@ -665,7 +682,7 @@ export function App() {
     return <AuthGate setupRequired={auth.setupRequired} onAuthenticated={() => void checkAuth()} />;
   }
 
-  const pendingWalls = walls.filter((wall) => !wall.approved).length;
+  const pendingWalls = pairByNumber ? waitingWalls.total : walls.filter((wall) => !wall.approved).length;
   const connDot = connection === 'live' ? 'green' : connection === 'closed' ? 'red' : 'amber';
   const connText =
     connection === 'live' ? 'Connected' : connection === 'reconnecting' ? 'Reconnecting' : 'Connecting';
@@ -856,6 +873,8 @@ export function App() {
               <WallsView
                 walls={walls}
                 firmware={firmware}
+                pairByNumber={pairByNumber}
+                waiting={waitingWalls}
                 sharedPlace={settings.place}
                 onWallsChanged={handleWallsChanged}
                 onRefresh={() => void refreshWalls()}

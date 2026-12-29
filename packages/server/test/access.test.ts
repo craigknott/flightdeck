@@ -304,3 +304,122 @@ describe('the access file', () => {
     expect(disk.read(file)).toContain('plain');
   });
 });
+
+describe('shared pairing brake', () => {
+  beforeEach(setUp);
+
+  it('shares the brake with passwords, refuses before running while braked, and never resets another caller', async () => {
+    for (let round = 0; round < 3; round += 1) {
+      await expect(access.signIn('wrong password', '', here)).rejects.toThrow(/not right/);
+    }
+    for (let round = 0; round < 2; round += 1) {
+      expect(
+        access.attempt(
+          here,
+          () => 'unknown',
+          () => 'fail',
+        ),
+      ).toBe('unknown');
+    }
+
+    let ran = false;
+    expect(() =>
+      access.attempt(
+        here,
+        () => {
+          ran = true;
+          return 'sent';
+        },
+        () => 'pass',
+      ),
+    ).toThrow(ThrottledError);
+    expect(ran).toBe(false);
+    await expect(access.signIn(password, '', here)).rejects.toThrow(ThrottledError);
+
+    expect(
+      access.attempt(
+        there,
+        () => 'sent',
+        () => 'pass',
+      ),
+    ).toBe('sent');
+    expect(() =>
+      access.attempt(
+        here,
+        () => 'sent',
+        () => 'pass',
+      ),
+    ).toThrow(ThrottledError);
+
+    now += 5000;
+    expect(
+      access.attempt(
+        here,
+        () => {
+          ran = true;
+          return 'confirm';
+        },
+        () => 'keep',
+      ),
+    ).toBe('confirm');
+    expect(ran).toBe(true);
+    expect(
+      access.attempt(
+        here,
+        () => 'unknown',
+        () => 'fail',
+      ),
+    ).toBe('unknown');
+    now += 5000;
+    expect(() =>
+      access.attempt(
+        here,
+        () => 'sent',
+        () => 'pass',
+      ),
+    ).toThrow(ThrottledError);
+    now += 5000;
+    expect(
+      access.attempt(
+        here,
+        () => 'sent',
+        () => 'pass',
+      ),
+    ).toBe('sent');
+
+    for (let round = 0; round < 54; round += 1) {
+      access.attempt(
+        `198.51.100.${(round % 200) + 1}`,
+        () => 'unknown',
+        () => 'fail',
+      );
+    }
+    expect(() =>
+      access.attempt(
+        there,
+        () => 'sent',
+        () => 'pass',
+      ),
+    ).toThrow(ThrottledError);
+    now += 1000;
+    expect(
+      access.attempt(
+        there,
+        () => 'sent',
+        () => 'pass',
+      ),
+    ).toBe('sent');
+    access.attempt(
+      '198.51.100.250',
+      () => 'unknown',
+      () => 'fail',
+    );
+    expect(() =>
+      access.attempt(
+        here,
+        () => 'sent',
+        () => 'pass',
+      ),
+    ).toThrow(ThrottledError);
+  });
+});

@@ -1,5 +1,5 @@
 import { type FormEvent, useState } from 'react';
-import { ApiError, approveWall, dismissWall, removeWall, updateWall } from '../api.ts';
+import { ApiError, approveWall, dismissWall, pairWall, removeWall, updateWall } from '../api.ts';
 import { Icon } from '../components/Icon.tsx';
 import {
   coordinatesOf,
@@ -8,7 +8,7 @@ import {
   LocationPicker,
   type LocationDraft,
 } from '../components/LocationPicker.tsx';
-import type { Coordinates, FirmwareStatus, WallInfo } from '../types.ts';
+import type { Coordinates, FirmwareStatus, WaitingWalls, WallInfo } from '../types.ts';
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -55,6 +55,8 @@ function linkLabel(wall: WallInfo): { readonly text: string; readonly tone: stri
 export interface WallsViewProps {
   readonly walls: readonly WallInfo[];
   readonly firmware: FirmwareStatus;
+  readonly pairByNumber: boolean;
+  readonly waiting: WaitingWalls;
   readonly sharedPlace: LocationDraft;
   readonly onWallsChanged: (walls: readonly WallInfo[]) => void;
   readonly onRefresh: () => void;
@@ -111,6 +113,8 @@ function WallLocationForm({
 export function WallsView({
   walls,
   firmware,
+  pairByNumber,
+  waiting,
   sharedPlace,
   onWallsChanged,
   onRefresh,
@@ -121,10 +125,73 @@ export function WallsView({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [locationId, setLocationId] = useState<string | null>(null);
   const [locationBusy, setLocationBusy] = useState(false);
+  const [pairNumber, setPairNumber] = useState('');
+  const [pairName, setPairName] = useState('');
+  const [pairBusy, setPairBusy] = useState(false);
+  const [pairError, setPairError] = useState<string | null>(null);
+  const [confirmPair, setConfirmPair] = useState<{
+    readonly id: string;
+    readonly name: string;
+    readonly number: string;
+    readonly draftName: string;
+  } | null>(null);
   const sharedCoordinates = coordinatesOf(sharedPlace);
 
-  const pending = walls.filter((wall) => !wall.approved);
+  const pending = pairByNumber ? [] : walls.filter((wall) => !wall.approved);
   const approved = walls.filter((wall) => wall.approved);
+  const unnumbered = Math.max(0, waiting.total - waiting.numbered);
+  const waitingSummary =
+    waiting.total === 0
+      ? 'No walls waiting to pair.'
+      : waiting.total === 1
+        ? '1 wall waiting to pair.'
+        : `${waiting.total} walls waiting to pair.`;
+
+  const submitPair = async (number: string, name: string, again: boolean) => {
+    setPairBusy(true);
+    setPairError(null);
+    try {
+      const res = await pairWall(number, name, again);
+      if (res.state === 'confirm') {
+        setConfirmPair({ id: res.id, name: res.name, number, draftName: name });
+        return;
+      }
+      setConfirmPair(null);
+      setPairNumber('');
+      setPairName('');
+      onWallsChanged(res.walls);
+    } catch (cause) {
+      setConfirmPair(null);
+      if (cause instanceof ApiError) {
+        if (cause.status === 400 || cause.status === 404 || cause.status === 429 || cause.status === 503) {
+          setPairError(cause.message);
+        } else {
+          onError(cause.message, cause.status);
+        }
+      } else {
+        setPairError('Could not pair wall.');
+      }
+    } finally {
+      setPairBusy(false);
+    }
+  };
+
+  const handlePairSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const cleaned = pairNumber.replaceAll(/\s/g, '');
+    if (!/^\d{6}$/.test(cleaned)) {
+      setConfirmPair(null);
+      setPairError('Enter the six-digit number shown on the wall.');
+      return;
+    }
+    const trimmedName = pairName.trim();
+    if (!trimmedName) {
+      setConfirmPair(null);
+      setPairError('Enter a name for the wall.');
+      return;
+    }
+    void submitPair(pairNumber, trimmedName, false);
+  };
 
   const handleApprove = async (wall: WallInfo) => {
     const name = (nameDrafts[wall.id] ?? wall.name ?? 'FlightWall').trim() || 'FlightWall';
@@ -214,7 +281,9 @@ export function WallsView({
         <div>
           <h1>Walls</h1>
           <p className="view-subtitle">
-            Approve displays, set their physical locations, and manage firmware.
+            {pairByNumber
+              ? 'Pair displays by their number, set their physical locations, and manage firmware.'
+              : 'Approve displays, set their physical locations, and manage firmware.'}
           </p>
         </div>
         <div className="header-actions">
@@ -240,7 +309,96 @@ export function WallsView({
         </div>
       )}
 
-      {pending.length > 0 && (
+      {pairByNumber && (
+        <section className="pane" style={{ paddingTop: 0 }}>
+          <h3 className="section-title">
+            <span>Pair a wall</span>
+            <span className={`badge${waiting.total > 0 ? ' amber' : ''}`}>{waiting.total}</span>
+          </h3>
+          <div className="pane-surface" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <p className="field-desc" style={{ color: 'var(--text)' }}>
+                {waitingSummary}
+              </p>
+              {unnumbered > 0 && (
+                <p className="field-desc">
+                  {unnumbered === 1
+                    ? '1 wall is waiting for a number and will get one soon.'
+                    : `${unnumbered} walls are waiting for a number and will get one soon.`}
+                </p>
+              )}
+            </div>
+            <form className="pair-form" onSubmit={handlePairSubmit}>
+              <label className="field">
+                <span className="field-label">Pairing number</span>
+                <input
+                  className="input mono"
+                  inputMode="numeric"
+                  autoComplete="off"
+                  placeholder="483 291"
+                  maxLength={32}
+                  disabled={pairBusy}
+                  value={pairNumber}
+                  onChange={(event) => {
+                    setPairNumber(event.target.value);
+                    setConfirmPair(null);
+                    setPairError(null);
+                  }}
+                />
+              </label>
+              <label className="field">
+                <span className="field-label">Wall name</span>
+                <input
+                  className="input"
+                  placeholder="Office Wall"
+                  maxLength={60}
+                  disabled={pairBusy}
+                  value={pairName}
+                  onChange={(event) => {
+                    setPairName(event.target.value);
+                    setPairError(null);
+                  }}
+                />
+              </label>
+              <button type="submit" className="btn btn-primary" disabled={pairBusy}>
+                {pairBusy ? 'Pairing…' : 'Pair wall'}
+              </button>
+            </form>
+            {confirmPair && (
+              <div className="alert-banner warn" role="status" style={{ marginBottom: 0 }}>
+                <span>
+                  <strong>{confirmPair.name}</strong> is already paired. Pair it again with a new key?
+                </span>
+                <div className="row-controls">
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={pairBusy}
+                    onClick={() => void submitPair(confirmPair.number, confirmPair.draftName, true)}
+                  >
+                    {pairBusy ? 'Pairing…' : 'Pair again'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={pairBusy}
+                    onClick={() => setConfirmPair(null)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+            {pairError && (
+              <div className="alert-banner error" role="alert" style={{ marginBottom: 0 }}>
+                <span>{pairError}</span>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {!pairByNumber && pending.length > 0 && (
         <section className="pane" style={{ paddingTop: 0 }}>
           <h3 className="section-title">
             <span>Waiting for approval</span>
@@ -304,15 +462,16 @@ export function WallsView({
         </section>
       )}
 
-      <section className="pane" style={{ paddingTop: pending.length > 0 ? 18 : 0 }}>
+      <section className="pane" style={{ paddingTop: pairByNumber || pending.length > 0 ? 18 : 0 }}>
         <h3 className="section-title">
-          <span>Approved walls</span>
+          <span>{pairByNumber ? 'Paired walls' : 'Approved walls'}</span>
           <span className="mono">{approved.length}</span>
         </h3>
         {approved.length === 0 ? (
           <p className="empty">
-            No approved walls yet. A wall with Flightdeck firmware finds this server by itself during setup. A
-            wall with the original firmware needs this server's address and wall port.
+            {pairByNumber
+              ? 'No paired walls yet. Point a wall at this server, then type the six-digit number shown on its panel above.'
+              : "No approved walls yet. A wall with Flightdeck firmware finds this server by itself during setup. A wall with the original firmware needs this server's address and wall port."}
           </p>
         ) : (
           <div className="row-list">
@@ -320,18 +479,57 @@ export function WallsView({
               const canOffer = firmware.available !== null && wall.version !== firmware.available.version;
               const isQueued = firmware.available !== null && wall.update === firmware.available.version;
               const link = linkLabel(wall);
+              const dotClass =
+                pairByNumber && wall.pairing === 'waiting'
+                  ? 'amber'
+                  : pairByNumber && wall.pairing === 'stalled'
+                    ? 'red'
+                    : wall.connected
+                      ? 'green'
+                      : 'red';
               return (
                 <div key={wall.id} className="row-item" data-wall-id={wall.id}>
                   <div className="row-head">
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                      <span className={`dot ${wall.connected ? 'green' : 'red'}`} />
+                      <span className={`dot ${dotClass}`} />
                       <strong style={{ fontSize: 15 }}>{wall.name ?? wall.id}</strong>
-                      <span className={`badge ${wall.connected ? 'ok' : ''}`}>
-                        {wall.connected ? 'Connected' : 'Offline'}
-                      </span>
-                      <span className={`badge ${link.tone}`} title={link.title} data-wall-link={link.text}>
-                        {link.text}
-                      </span>
+                      {pairByNumber ? (
+                        wall.pairing === 'waiting' ? (
+                          <span className="badge amber" data-wall-pairing="waiting">
+                            Waiting for the wall
+                          </span>
+                        ) : wall.pairing === 'stalled' ? (
+                          <span className="badge error" data-wall-pairing="stalled">
+                            Did not finish
+                          </span>
+                        ) : (
+                          <>
+                            <span className={`badge ${wall.connected ? 'ok' : ''}`}>
+                              {wall.connected ? 'Connected' : 'Offline'}
+                            </span>
+                            <span
+                              className="badge ok"
+                              title="This wall proves who it is with its own key."
+                              data-wall-pairing="paired"
+                            >
+                              Paired
+                            </span>
+                          </>
+                        )
+                      ) : (
+                        <>
+                          <span className={`badge ${wall.connected ? 'ok' : ''}`}>
+                            {wall.connected ? 'Connected' : 'Offline'}
+                          </span>
+                          <span
+                            className={`badge ${link.tone}`}
+                            title={link.title}
+                            data-wall-link={link.text}
+                          >
+                            {link.text}
+                          </span>
+                        </>
+                      )}
                       <span className="signal-key">ID {wall.id}</span>
                     </div>
                     <div className="row-controls">
@@ -352,7 +550,8 @@ export function WallsView({
                       >
                         Rename
                       </button>
-                      {wall.connected &&
+                      {!pairByNumber &&
+                        wall.connected &&
                         wall.address !== null &&
                         wall.caps.includes('hmac') &&
                         !wall.secured &&
@@ -395,6 +594,11 @@ export function WallsView({
                       </button>
                     </div>
                   </div>
+                  {pairByNumber && wall.pairing === 'stalled' && (
+                    <p className="field-desc">
+                      Type the new number shown on the panel to pair it again, or remove this entry.
+                    </p>
+                  )}
                   <div className="row-controls">
                     <button
                       type="button"

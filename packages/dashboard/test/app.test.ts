@@ -13,6 +13,7 @@ import type {
   PluginInfo,
   Settings,
   StateResponse,
+  WaitingWalls,
   WallInfo,
 } from '../src/types.ts';
 import type { LiveViewProps } from '../src/views/LiveView.tsx';
@@ -44,8 +45,14 @@ const state = vi.hoisted(() => ({
     }>
   >(),
   getPlugins: vi.fn<() => Promise<{ readonly revision?: string; readonly plugins: readonly PluginInfo[] }>>(),
-  getWalls:
-    vi.fn<() => Promise<{ readonly walls: readonly WallInfo[]; readonly firmware: FirmwareStatus }>>(),
+  getWalls: vi.fn<
+    () => Promise<{
+      readonly walls: readonly WallInfo[];
+      readonly firmware: FirmwareStatus;
+      readonly pairByNumber: boolean;
+      readonly waiting: WaitingWalls;
+    }>
+  >(),
   listMedia: vi.fn<() => Promise<{ readonly media: readonly MediaInfo[] }>>(),
 }));
 
@@ -365,8 +372,11 @@ function makeWall(id: string, name: string): WallInfo {
     secured: true,
     lostKey: false,
     bound: true,
+    pairing: null,
   };
 }
+
+const noWaiting: WaitingWalls = { total: 0, numbered: 0 };
 
 function makeSettings(): Settings {
   return {
@@ -561,6 +571,8 @@ describe('App session isolation and full-load failure guards', () => {
       panel: { width: 128, height: 64 },
       firmware,
       walls: [],
+      pairByNumber: false,
+      waiting: noWaiting,
     }));
     state.getLogs.mockImplementation(async () => ({ logs: [] }));
     state.getSettings.mockImplementation(async () => ({
@@ -571,7 +583,12 @@ describe('App session isolation and full-load failure guards', () => {
       lostSecrets: {},
     }));
     state.getPlugins.mockImplementation(async () => ({ revision: 'r0', plugins: [] }));
-    state.getWalls.mockImplementation(async () => ({ walls: [makeWall('w1', 'E1 Wall')], firmware }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [makeWall('w1', 'E1 Wall')],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+    }));
     state.listMedia.mockImplementation(async () => ({ media: [] }));
 
     container = fakeDocument.createElement('div');
@@ -607,7 +624,12 @@ describe('App session isolation and full-load failure guards', () => {
       settings: makeSettings(),
       lostSecrets: {},
     }));
-    state.getWalls.mockImplementation(async () => ({ walls: currentWalls, firmware }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: currentWalls,
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+    }));
     state.getAuthStatus.mockResolvedValueOnce({
       setupRequired: false,
       authenticated: true,
@@ -730,6 +752,8 @@ describe('App session isolation and full-load failure guards', () => {
     const firstWallsPromise = new Promise<{
       readonly walls: readonly WallInfo[];
       readonly firmware: FirmwareStatus;
+      readonly pairByNumber: boolean;
+      readonly waiting: WaitingWalls;
     }>((_resolve, reject) => {
       rejectFirstWalls = reject;
     });
@@ -738,6 +762,8 @@ describe('App session isolation and full-load failure guards', () => {
     state.getWalls.mockImplementationOnce(async () => ({
       walls: [makeWall('w1', 'Reloaded Wall')],
       firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
     }));
 
     reloadButton.click();
@@ -793,10 +819,14 @@ describe('App session isolation and full-load failure guards', () => {
     let resolveOrderAFirst!: (res: {
       readonly walls: readonly WallInfo[];
       readonly firmware: FirmwareStatus;
+      readonly pairByNumber: boolean;
+      readonly waiting: WaitingWalls;
     }) => void;
     const orderAFirst = new Promise<{
       readonly walls: readonly WallInfo[];
       readonly firmware: FirmwareStatus;
+      readonly pairByNumber: boolean;
+      readonly waiting: WaitingWalls;
     }>((resolve) => {
       resolveOrderAFirst = resolve;
     });
@@ -811,7 +841,12 @@ describe('App session isolation and full-load failure guards', () => {
 
     expect(findAlerts(container)[0]?.textContent).toContain('Reload 2 failed');
 
-    resolveOrderAFirst({ walls: [makeWall('w1', 'Stale Reload 1')], firmware });
+    resolveOrderAFirst({
+      walls: [makeWall('w1', 'Stale Reload 1')],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+    });
     await flushAll();
 
     expect(findAlerts(container)).toHaveLength(1);
@@ -823,6 +858,8 @@ describe('App session isolation and full-load failure guards', () => {
     const orderBFirst = new Promise<{
       readonly walls: readonly WallInfo[];
       readonly firmware: FirmwareStatus;
+      readonly pairByNumber: boolean;
+      readonly waiting: WaitingWalls;
     }>((_resolve, reject) => {
       rejectOrderBFirst = reject;
     });
@@ -851,10 +888,14 @@ describe('App session isolation and full-load failure guards', () => {
     let resolveHeldReload!: (res: {
       readonly walls: readonly WallInfo[];
       readonly firmware: FirmwareStatus;
+      readonly pairByNumber: boolean;
+      readonly waiting: WaitingWalls;
     }) => void;
     const heldReload = new Promise<{
       readonly walls: readonly WallInfo[];
       readonly firmware: FirmwareStatus;
+      readonly pairByNumber: boolean;
+      readonly waiting: WaitingWalls;
     }>((resolve) => {
       resolveHeldReload = resolve;
     });
@@ -863,6 +904,8 @@ describe('App session isolation and full-load failure guards', () => {
     state.getWalls.mockImplementationOnce(async () => ({
       walls: [makeWall('w1', 'Refreshed Wall')],
       firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
     }));
 
     findButtonByText(container, 'Reload latest').click();
@@ -873,7 +916,12 @@ describe('App session isolation and full-load failure guards', () => {
     onRefresh();
     await flushAll();
 
-    resolveHeldReload({ walls: [makeWall('w1', 'Reloaded Wall')], firmware });
+    resolveHeldReload({
+      walls: [makeWall('w1', 'Reloaded Wall')],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+    });
     await flushAll();
 
     expect(findAlerts(container)).toHaveLength(0);
@@ -925,10 +973,14 @@ describe('App session isolation and full-load failure guards', () => {
     let resolveAttempt0Walls!: (res: {
       readonly walls: readonly WallInfo[];
       readonly firmware: FirmwareStatus;
+      readonly pairByNumber: boolean;
+      readonly waiting: WaitingWalls;
     }) => void;
     const attempt0Walls = new Promise<{
       readonly walls: readonly WallInfo[];
       readonly firmware: FirmwareStatus;
+      readonly pairByNumber: boolean;
+      readonly waiting: WaitingWalls;
     }>((resolve) => {
       resolveAttempt0Walls = resolve;
     });
@@ -937,6 +989,8 @@ describe('App session isolation and full-load failure guards', () => {
     state.getWalls.mockImplementationOnce(async () => ({
       walls: [makeWall('w1', 'Attempt 1 Wall')],
       firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
     }));
 
     findButtonByText(container, 'Reload latest').click();
@@ -953,7 +1007,12 @@ describe('App session isolation and full-load failure guards', () => {
     });
     await flushMicrotasks();
 
-    resolveAttempt0Walls({ walls: [makeWall('w1', 'Attempt 0 Wall')], firmware });
+    resolveAttempt0Walls({
+      walls: [makeWall('w1', 'Attempt 0 Wall')],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+    });
     await flushAll();
 
     expect(findAlerts(container)).toHaveLength(0);
@@ -977,7 +1036,12 @@ describe('App session isolation and full-load failure guards', () => {
         display: { ...makeSettings().display, seconds: 10 + currentVersion },
         changed: true,
       });
-      return { walls: [makeWall('w1', 'Moving Wall')], firmware };
+      return {
+        walls: [makeWall('w1', 'Moving Wall')],
+        firmware,
+        pairByNumber: false,
+        waiting: noWaiting,
+      };
     };
 
     state.getWalls.mockImplementationOnce(advanceDuringWalls);
@@ -998,10 +1062,14 @@ describe('App session isolation and full-load failure guards', () => {
     let resolveCancelledReload!: (res: {
       readonly walls: readonly WallInfo[];
       readonly firmware: FirmwareStatus;
+      readonly pairByNumber: boolean;
+      readonly waiting: WaitingWalls;
     }) => void;
     const cancelledReloadWalls = new Promise<{
       readonly walls: readonly WallInfo[];
       readonly firmware: FirmwareStatus;
+      readonly pairByNumber: boolean;
+      readonly waiting: WaitingWalls;
     }>((resolve) => {
       resolveCancelledReload = resolve;
     });
@@ -1010,6 +1078,8 @@ describe('App session isolation and full-load failure guards', () => {
     state.getWalls.mockImplementationOnce(async () => ({
       walls: [makeWall('w1', 'Reload 2 Wall')],
       firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
     }));
 
     const reloadBtnC = findButtonByText(container, 'Reload latest');
@@ -1034,7 +1104,12 @@ describe('App session isolation and full-load failure guards', () => {
     expect(findAlerts(container)).toHaveLength(0);
     const settingsCallsAfterReload2 = state.getSettings.mock.calls.length;
 
-    resolveCancelledReload({ walls: [makeWall('w1', 'Cancelled Reload Wall')], firmware });
+    resolveCancelledReload({
+      walls: [makeWall('w1', 'Cancelled Reload Wall')],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+    });
     await flushAll();
 
     expect(state.getSettings.mock.calls.length).toBe(settingsCallsAfterReload2);
@@ -1084,10 +1159,14 @@ describe('App session isolation and full-load failure guards', () => {
     let resolveE1Reload!: (res: {
       readonly walls: readonly WallInfo[];
       readonly firmware: FirmwareStatus;
+      readonly pairByNumber: boolean;
+      readonly waiting: WaitingWalls;
     }) => void;
     const e1ReloadWalls = new Promise<{
       readonly walls: readonly WallInfo[];
       readonly firmware: FirmwareStatus;
+      readonly pairByNumber: boolean;
+      readonly waiting: WaitingWalls;
     }>((resolve) => {
       resolveE1Reload = resolve;
     });
@@ -1127,7 +1206,12 @@ describe('App session isolation and full-load failure guards', () => {
     const settingsCallsAfterE2 = state.getSettings.mock.calls.length;
     const e2SnapshotVersion = state.playlistProps?.snapshotVersion;
 
-    resolveE1Reload({ walls: [makeWall('w1', 'Stale E1 Wall')], firmware });
+    resolveE1Reload({
+      walls: [makeWall('w1', 'Stale E1 Wall')],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+    });
     await flushAll();
 
     expect(state.getSettings.mock.calls.length).toBe(settingsCallsAfterE2);
@@ -1141,10 +1225,14 @@ describe('App session isolation and full-load failure guards', () => {
     let resolveUnmountReload!: (res: {
       readonly walls: readonly WallInfo[];
       readonly firmware: FirmwareStatus;
+      readonly pairByNumber: boolean;
+      readonly waiting: WaitingWalls;
     }) => void;
     const unmountReloadWalls = new Promise<{
       readonly walls: readonly WallInfo[];
       readonly firmware: FirmwareStatus;
+      readonly pairByNumber: boolean;
+      readonly waiting: WaitingWalls;
     }>((resolve) => {
       resolveUnmountReload = resolve;
     });
@@ -1169,7 +1257,12 @@ describe('App session isolation and full-load failure guards', () => {
     activeRoot.unmount();
     await flushAll();
 
-    resolveUnmountReload({ walls: [makeWall('w2', 'Unmount Wall')], firmware });
+    resolveUnmountReload({
+      walls: [makeWall('w2', 'Unmount Wall')],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+    });
     await flushAll();
 
     expect(state.getSettings.mock.calls.length).toBe(settingsCallsBeforeUnmount);

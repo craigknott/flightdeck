@@ -9,6 +9,7 @@ import type {
   LiveHandlers,
   LogEntry,
   MediaInfo,
+  PairWallResponse,
   PanelSize,
   PluginConfigEntry,
   PluginInfo,
@@ -18,6 +19,7 @@ import type {
   SettingsResponse,
   StateResponse,
   TokenInfo,
+  WaitingWalls,
   WallInfo,
 } from './types.ts';
 
@@ -242,7 +244,15 @@ export const runPluginAction = (
 export const getWalls = (): Promise<{
   readonly walls: readonly WallInfo[];
   readonly firmware: FirmwareStatus;
+  readonly pairByNumber: boolean;
+  readonly waiting: WaitingWalls;
 }> => request('/api/walls');
+
+export const pairWall = (number: string, name: string, again = false): Promise<PairWallResponse> =>
+  request('/api/walls/pair', {
+    method: 'POST',
+    body: again ? { number, name, again: true } : { number, name },
+  });
 
 export const approveWall = (
   id: string,
@@ -280,6 +290,13 @@ export const deleteMedia = (id: string): Promise<{ readonly ok: true }> =>
   request(`/api/media/${encodeURIComponent(id)}`, { method: 'DELETE' });
 
 type FrameListener = (frame: Uint8Array) => void;
+
+function readWaitingWalls(value: unknown): WaitingWalls | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const obj = value as Record<string, unknown>;
+  if (typeof obj['total'] !== 'number' || typeof obj['numbered'] !== 'number') return undefined;
+  return { total: obj['total'], numbered: obj['numbered'] };
+}
 
 export class LiveSocket {
   private readonly handlers: LiveHandlers;
@@ -332,6 +349,8 @@ export class LiveSocket {
       if (msg['type'] === 'state' && msg['state']) {
         this.handlers.onState?.(msg['state'] as EngineState, {
           walls: Array.isArray(msg['walls']) ? (msg['walls'] as WallInfo[]) : undefined,
+          pairByNumber: typeof msg['pairByNumber'] === 'boolean' ? msg['pairByNumber'] : undefined,
+          waiting: readWaitingWalls(msg['waiting']),
           panel:
             typeof msg['panel'] === 'object' && msg['panel'] !== null
               ? (msg['panel'] as PanelSize)
@@ -341,7 +360,10 @@ export class LiveSocket {
           version: typeof msg['version'] === 'number' ? msg['version'] : undefined,
         });
       } else if (msg['type'] === 'walls' && Array.isArray(msg['walls'])) {
-        this.handlers.onWalls?.(msg['walls'] as WallInfo[]);
+        this.handlers.onWalls?.(msg['walls'] as WallInfo[], {
+          pairByNumber: typeof msg['pairByNumber'] === 'boolean' ? msg['pairByNumber'] : undefined,
+          waiting: readWaitingWalls(msg['waiting']),
+        });
       } else if (
         msg['type'] === 'display' &&
         typeof msg['epoch'] === 'string' &&

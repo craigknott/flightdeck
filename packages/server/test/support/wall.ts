@@ -1,5 +1,6 @@
 import type { WallCard } from '@flightdeck/engine';
 import type { ClockCard, WeatherCard } from '@flightdeck/sdk';
+import { waitingPicture } from '../../src/hub.ts';
 import type { Pipe } from '../../src/link.ts';
 import { streamTag } from '../../src/wall-auth.ts';
 import { pictureBytes } from '../../src/wire.ts';
@@ -72,6 +73,51 @@ export class TagCheck {
 export function rowsIn(body: Buffer): number[] {
   const mask = body.readBigUInt64LE(0);
   return Array.from({ length: 64 }, (_, row) => row).filter((row) => (mask >> BigInt(row)) & 1n);
+}
+
+export function pictureFromFrames(frames: readonly Buffer[]): Buffer {
+  const picture = Buffer.alloc(pictureBytes);
+  for (const frame of frames) {
+    rowsIn(frame).forEach((row, index) => {
+      frame.copy(picture, row * 256, 8 + index * 256, 8 + (index + 1) * 256);
+    });
+  }
+  return picture;
+}
+
+let digitTemplates: readonly Buffer[] | undefined;
+
+export function readWaitingNumber(picture: Uint8Array): string | undefined {
+  digitTemplates ??= Array.from({ length: 10 }, (_, digit) =>
+    Buffer.from(waitingPicture(String(digit).repeat(6), true)),
+  );
+  const actual = Buffer.from(picture);
+  const columns = [22, 35, 48, 67, 80, 93];
+  let decoded = '';
+  for (const startX of columns) {
+    let matched: number | undefined;
+    for (let digit = 0; digit < 10; digit += 1) {
+      const sample = digitTemplates[digit];
+      if (!sample) continue;
+      let same = true;
+      for (let y = 14; y < 44 && same; y += 1) {
+        for (let x = startX; x < startX + 13; x += 1) {
+          const offset = (y * 128 + x) * 2;
+          if (actual[offset] !== sample[offset] || actual[offset + 1] !== sample[offset + 1]) {
+            same = false;
+            break;
+          }
+        }
+      }
+      if (same) {
+        matched = digit;
+        break;
+      }
+    }
+    if (matched === undefined) return undefined;
+    decoded += String(matched);
+  }
+  return actual.equals(Buffer.from(waitingPicture(decoded, true))) ? decoded : undefined;
 }
 
 export class FakeWall implements Pipe {

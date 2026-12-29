@@ -6,6 +6,8 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { expect, type Page, test } from '@playwright/test';
 import sharp from 'sharp';
+import { SimWall } from '../packages/server/test/support/sim-wall.ts';
+import { pictureFromFrames, readWaitingNumber } from '../packages/server/test/support/wall.ts';
 
 interface SpawnedServer {
   readonly apiPort: number;
@@ -29,7 +31,7 @@ const cliPath = join(repoRoot, 'packages', 'server', 'src', 'cli.ts');
 const pluginsDir = join(repoRoot, 'plugins');
 const dashboardDir = join(repoRoot, 'packages', 'dashboard', 'dist');
 
-async function startFlightdeck(): Promise<SpawnedServer> {
+async function startFlightdeck(extraArgs: readonly string[] = []): Promise<SpawnedServer> {
   const dataDir = mkdtempSync(join(tmpdir(), 'flightdeck-e2e-'));
   const child: ChildProcess = spawn(
     process.execPath,
@@ -51,6 +53,7 @@ async function startFlightdeck(): Promise<SpawnedServer> {
       dashboardDir,
       '--plugins',
       pluginsDir,
+      ...extraArgs,
     ],
     {
       cwd: repoRoot,
@@ -853,6 +856,135 @@ test('secret replace/clear safety and revision conflict recovery', async ({ page
       page.getByText('Your playlist is empty. Add a screen above to start rotating.'),
     ).toBeVisible();
   } finally {
+    await server.close();
+  }
+});
+
+test('pair by number flow: waiting count, wrong number, pairing, signing, and pairing again', async ({
+  page,
+}, testInfo) => {
+  const wallHost = 'k7m2q9xw4d.example.com';
+  const wallId = 'ab12cd';
+  const caps = 'state,btn,hmac';
+  const server = await startFlightdeck(['--pair-by-number', '--allow-host', wallHost]);
+  const walls: SimWall[] = [];
+  const pageErrors: string[] = [];
+
+  page.on('pageerror', (error) => {
+    pageErrors.push(error.message);
+  });
+
+  const openWaiting = async () => {
+    const wall = new SimWall(server.wallPort, wallId, '0.6.0');
+    wall.host = wallHost;
+    walls.push(wall);
+    const feed = await wall.open(caps);
+    await feed.until(() => feed.of('F').length >= 1);
+    const number = readWaitingNumber(pictureFromFrames(feed.of('F')));
+    if (!number) throw new Error('Could not read the pairing number from the waiting picture.');
+    return { wall, feed, number };
+  };
+
+  try {
+    const baseUrl = `http://127.0.0.1:${server.apiPort}`;
+    const isMobile = testInfo.project.name === 'mobile';
+    const nav = page.locator(
+      isMobile ? 'nav[aria-label="Mobile navigation"]' : 'aside[aria-label="Main navigation"]',
+    );
+
+    await page.goto(baseUrl);
+    await expect(page.getByRole('heading', { name: 'Set up Flightdeck' })).toBeVisible();
+    await page.getByLabel('Setup code').fill(server.setupCode);
+    await page.getByLabel('New password').fill('flightdeck-test-pass-123');
+    await page.getByLabel('Confirm password').fill('flightdeck-test-pass-123');
+    await page.getByRole('button', { name: 'Finish setup' }).click();
+    await expect(page.getByRole('heading', { name: 'Live console' })).toBeVisible();
+
+    await nav.getByRole('button', { name: 'Walls' }).click();
+    await expect(page.getByRole('heading', { name: 'Walls', exact: true })).toBeVisible();
+    await expect(page.getByText('No walls waiting to pair.')).toBeVisible();
+    await expect(page.getByRole('button', { name: /^Approve/ })).toHaveCount(0);
+    await assertNoHorizontalOverflow(page);
+
+    const first = await openWaiting();
+    const spacedFirst = `${first.number.slice(0, 3)} ${first.number.slice(3)}`;
+    await expect(page.getByText('1 wall waiting to pair.')).toBeVisible();
+    await expect(page.locator(`[data-wall-id="${wallId}"]`)).toHaveCount(0);
+    await expect(page.locator('body')).not.toContainText(first.number);
+    await expect(page.locator('body')).not.toContainText(spacedFirst);
+    await expect(page.getByRole('button', { name: /^Approve/ })).toHaveCount(0);
+
+    const settlingWall = new SimWall(server.wallPort, 'fe98dc', '0.6.0');
+    settlingWall.host = wallHost;
+    walls.push(settlingWall);
+    const settlingFeed = await settlingWall.open('state,card');
+    await settlingFeed.until(() => settlingFeed.of('F').length >= 1);
+    await expect(page.getByText('2 walls waiting to pair.')).toBeVisible();
+    await expect(page.getByText('1 wall is waiting for a number and will get one soon.')).toBeVisible();
+    await expect(page.locator('[data-wall-id="fe98dc"]')).toHaveCount(0);
+    settlingWall.drop();
+    await expect(page.getByText('1 wall waiting to pair.')).toBeVisible();
+    await assertNoHorizontalOverflow(page);
+
+    const wrongNumber = first.number === '000000' ? '111111' : '000000';
+    await page.getByLabel('Pairing number').fill(wrongNumber);
+    await page.getByLabel('Wall name').fill('Office Wall');
+    await page.getByRole('button', { name: 'Pair wall' }).click();
+    await expect(
+      page.getByText('No waiting wall shows that number. Check the panel and try again.'),
+    ).toBeVisible();
+    expect(first.feed.of('K')).toEqual([]);
+
+    await page.getByLabel('Pairing number').fill(spacedFirst);
+    await page.getByRole('button', { name: 'Pair wall' }).click();
+
+    const row = page.locator(`[data-wall-id="${wallId}"]`);
+    await expect(row).toBeVisible();
+    await expect(row).toContainText('Office Wall');
+    await expect(row.locator('[data-wall-pairing="waiting"]')).toHaveText('Waiting for the wall');
+    await expect(row.locator('[data-wall-pairing="paired"]')).toHaveCount(0);
+    await expect(page.getByText('No walls waiting to pair.')).toBeVisible();
+    await assertNoHorizontalOverflow(page);
+
+    await first.feed.until(() => first.feed.ended);
+    first.wall.key = first.feed.of('K')[0];
+    expect(first.wall.key).toBeDefined();
+    const firstSigned = await first.wall.open(caps);
+    await firstSigned.until(() => firstSigned.heard.length >= 3);
+
+    await expect(row.locator('[data-wall-pairing="paired"]')).toHaveText('Paired');
+    await expect(row).toContainText('Connected');
+    await expect(row.locator('[data-wall-pairing="waiting"]')).toHaveCount(0);
+    await assertNoHorizontalOverflow(page);
+
+    const second = await openWaiting();
+    await expect(page.getByText('1 wall waiting to pair.')).toBeVisible();
+    await page.getByLabel('Pairing number').fill(second.number);
+    await page.getByLabel('Wall name').fill('Renamed Attempt');
+    await page.getByRole('button', { name: 'Pair wall' }).click();
+
+    await expect(
+      page.getByText('Office Wall is already paired. Pair it again with a new key?'),
+    ).toBeVisible();
+    expect(second.feed.of('K')).toEqual([]);
+    await assertNoHorizontalOverflow(page);
+
+    await page.getByRole('button', { name: 'Pair again' }).click();
+    await expect(row.locator('[data-wall-pairing="waiting"]')).toHaveText('Waiting for the wall');
+    await expect(row).toContainText('Office Wall');
+
+    await second.feed.until(() => second.feed.ended);
+    second.wall.key = second.feed.of('K')[0];
+    expect(second.wall.key).toBeDefined();
+    const secondSigned = await second.wall.open(caps);
+    await secondSigned.until(() => secondSigned.heard.length >= 3);
+
+    await expect(row.locator('[data-wall-pairing="paired"]')).toHaveText('Paired');
+    await expect(row).toContainText('Connected');
+    await assertNoHorizontalOverflow(page);
+    expect(pageErrors).toEqual([]);
+  } finally {
+    for (const wall of walls) wall.drop();
     await server.close();
   }
 });

@@ -64,6 +64,11 @@ export interface Coordinates {
   readonly longitude: number;
 }
 
+export interface WaitingWalls {
+  readonly total: number;
+  readonly numbered: number;
+}
+
 export interface WallInfo {
   readonly id: string;
   readonly name: string | null;
@@ -94,7 +99,12 @@ export interface WallInfo {
   readonly secured: boolean;
   readonly lostKey: boolean;
   readonly bound: boolean;
+  readonly pairing: 'waiting' | 'stalled' | null;
 }
+
+export type PairWallResponse =
+  | { readonly ok: true; readonly state: 'sent'; readonly id: string; readonly walls: readonly WallInfo[] }
+  | { readonly ok: false; readonly state: 'confirm'; readonly id: string; readonly name: string };
 
 export interface LogEntry {
   readonly at: number;
@@ -247,6 +257,8 @@ export interface StateResponse extends EngineState {
   readonly panel: PanelSize;
   readonly firmware: FirmwareStatus;
   readonly walls: readonly WallInfo[];
+  readonly pairByNumber: boolean;
+  readonly waiting: WaitingWalls;
 }
 
 export type Condition =
@@ -351,13 +363,21 @@ export interface LiveHandlers {
     state: EngineState,
     extra: {
       readonly walls?: readonly WallInfo[];
+      readonly pairByNumber?: boolean;
+      readonly waiting?: WaitingWalls;
       readonly panel?: PanelSize;
       readonly revision?: string;
       readonly epoch?: string;
       readonly version?: number;
     },
   ) => void;
-  readonly onWalls?: (walls: readonly WallInfo[]) => void;
+  readonly onWalls?: (
+    walls: readonly WallInfo[],
+    extra?: {
+      readonly pairByNumber?: boolean;
+      readonly waiting?: WaitingWalls;
+    },
+  ) => void;
   readonly onDisplay?: (update: {
     readonly epoch: string;
     readonly previous: string;

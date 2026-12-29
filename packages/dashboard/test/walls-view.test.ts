@@ -1,0 +1,96 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it, vi } from 'vitest';
+import type { WallInfo } from '../src/types.ts';
+import { WallsView } from '../src/views/WallsView.tsx';
+
+function makeWall(changes: Partial<WallInfo> = {}): WallInfo {
+  return {
+    id: '0a1b2c',
+    name: 'Hall',
+    location: null,
+    approved: true,
+    moved: false,
+    number: null,
+    connected: false,
+    seen: 1,
+    address: null,
+    version: '0.6.0',
+    signal: null,
+    heap: null,
+    lowestHeap: null,
+    largestBlock: null,
+    channel: null,
+    rejoins: null,
+    dropReason: null,
+    uptime: null,
+    slowest: null,
+    theme: null,
+    starts: null,
+    update: null,
+    pictures: 0,
+    cards: null,
+    bytes: 0,
+    caps: ['hmac'],
+    secured: true,
+    lostKey: false,
+    bound: false,
+    pairing: null,
+    ...changes,
+  };
+}
+
+const sharedPlace = { latitude: null, longitude: null };
+const firmware = { available: null, error: null };
+
+describe('WallsView', () => {
+  it('shows waiting counts, unnumbered notice, and waiting/stalled/paired states in pairByNumber mode', () => {
+    const html = renderToStaticMarkup(
+      createElement(WallsView, {
+        walls: [
+          makeWall({ id: '111111', name: 'One', pairing: 'waiting', connected: false }),
+          makeWall({ id: '222222', name: 'Two', pairing: 'stalled', connected: false }),
+          makeWall({ id: '333333', name: 'Three', pairing: null, connected: true }),
+        ],
+        firmware,
+        pairByNumber: true,
+        waiting: { total: 3, numbered: 1 },
+        sharedPlace,
+        onWallsChanged: vi.fn(),
+        onRefresh: vi.fn(),
+        onOpenSharedPlace: vi.fn(),
+        onError: vi.fn(),
+      }),
+    );
+
+    expect(html).toContain('3 walls waiting to pair.');
+    expect(html).toContain('2 walls are waiting for a number and will get one soon.');
+    expect(html).toContain('Waiting for the wall');
+    expect(html).toContain('Did not finish');
+    expect(html).toContain('Type the new number shown on the panel to pair it again, or remove this entry.');
+    expect(html).toContain('data-wall-pairing="paired">Paired<');
+    expect(html).not.toContain('Waiting for approval');
+    expect(html).not.toContain('>Approve<');
+  });
+
+  it('keeps the original approval view when pairByNumber is false', () => {
+    const html = renderToStaticMarkup(
+      createElement(WallsView, {
+        walls: [makeWall({ id: 'abcdef', name: null, approved: false, number: '483 291', secured: false })],
+        firmware,
+        pairByNumber: false,
+        waiting: { total: 0, numbered: 0 },
+        sharedPlace,
+        onWallsChanged: vi.fn(),
+        onRefresh: vi.fn(),
+        onOpenSharedPlace: vi.fn(),
+        onError: vi.fn(),
+      }),
+    );
+
+    expect(html).toContain('Waiting for approval');
+    expect(html).toContain('483 291');
+    expect(html).toContain('>Approve<');
+    expect(html).not.toContain('Pair a wall');
+  });
+});
