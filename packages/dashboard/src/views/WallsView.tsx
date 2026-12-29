@@ -1,5 +1,15 @@
 import { type FormEvent, useState } from 'react';
-import { ApiError, approveWall, dismissWall, pairWall, removeWall, updateWall } from '../api.ts';
+import {
+  ApiError,
+  approveWall,
+  dismissWall,
+  isConsistentPairWallAnswer,
+  pairWall,
+  readWallsUpdate,
+  removeWall,
+  unreadableAnswerMessage,
+  updateWall,
+} from '../api.ts';
 import { Icon } from '../components/Icon.tsx';
 import {
   coordinatesOf,
@@ -8,6 +18,7 @@ import {
   LocationPicker,
   type LocationDraft,
 } from '../components/LocationPicker.tsx';
+import { isFreshWallChangeList, type WallsRequestMark } from '../revision.ts';
 import type { Coordinates, FirmwareStatus, WaitingWalls, WallInfo, WallsUpdate } from '../types.ts';
 
 function formatBytes(bytes: number): string {
@@ -60,7 +71,7 @@ export interface WallsViewProps {
   readonly waiting: WaitingWalls;
   readonly unsure: boolean;
   readonly sharedPlace: LocationDraft;
-  readonly wallsMark: () => number;
+  readonly wallsMark: () => WallsRequestMark;
   readonly onWallsChanged: (update: WallsUpdate, asked?: number) => void;
   readonly onOutcomeUnknown: () => void;
   readonly onRefresh: () => void;
@@ -154,18 +165,28 @@ export function WallsView({
         ? '1 wall waiting to pair.'
         : `${waiting.total} walls waiting to pair.`;
 
-  const takeFailure = (cause: unknown, asked: number) => {
-    if (cause instanceof ApiError && cause.walls) {
-      onWallsChanged(cause.walls, asked);
-    } else {
-      setConfirmPair(null);
-      setPairError(null);
-      setLocationId(null);
-      onOutcomeUnknown();
+  const applyChangeList = (update: WallsUpdate, asked: WallsRequestMark) => {
+    const checked = readWallsUpdate(update);
+    if (!checked || !isFreshWallChangeList(asked, checked.wallsOrder)) {
+      throw new ApiError(200, unreadableAnswerMessage);
     }
+    onWallsChanged(checked, asked.mark);
   };
 
-  const reportFailure = (cause: unknown, fallback: string, asked: number) => {
+  const takeFailure = (cause: unknown, asked: WallsRequestMark): boolean => {
+    const checked = cause instanceof ApiError && cause.walls ? readWallsUpdate(cause.walls) : undefined;
+    if (checked && isFreshWallChangeList(asked, checked.wallsOrder)) {
+      onWallsChanged(checked, asked.mark);
+      return true;
+    }
+    setConfirmPair(null);
+    setPairError(null);
+    setLocationId(null);
+    onOutcomeUnknown();
+    return false;
+  };
+
+  const reportFailure = (cause: unknown, fallback: string, asked: WallsRequestMark) => {
     takeFailure(cause, asked);
     if (cause instanceof ApiError) onError(cause.message, cause.status);
     else onError(fallback);
@@ -177,23 +198,32 @@ export function WallsView({
     const asked = wallsMark();
     try {
       const res = await pairWall(number, name, again);
+      const checked = readWallsUpdate(res);
+      if (
+        !checked ||
+        !isFreshWallChangeList(asked, checked.wallsOrder) ||
+        !isConsistentPairWallAnswer({ again }, res)
+      ) {
+        throw new ApiError(200, unreadableAnswerMessage);
+      }
       if (res.state === 'confirm') {
         setConfirmPair({ id: res.id, name: res.name, number, draftName: name });
-        onWallsChanged(res, asked);
+        onWallsChanged(checked, asked.mark);
         return;
       }
       setConfirmPair(null);
       setPairNumber('');
       setPairName('');
-      onWallsChanged(res, asked);
+      onWallsChanged(checked, asked.mark);
     } catch (cause) {
       setConfirmPair(null);
-      takeFailure(cause, asked);
+      const acceptedFailureList = takeFailure(cause, asked);
       if (
+        acceptedFailureList &&
         !unsure &&
-        wallsMark() === asked &&
+        wallsMark().mark === asked.mark &&
         cause instanceof ApiError &&
-        cause.walls &&
+        cause.walls?.pairByNumber === true &&
         (cause.status === 400 || cause.status === 404 || cause.status === 429 || cause.status === 503)
       ) {
         setPairError(cause.message);
@@ -235,7 +265,7 @@ export function WallsView({
     const asked = wallsMark();
     try {
       const res = await approveWall(wall.id, name, wall.address);
-      onWallsChanged(res, asked);
+      applyChangeList(res, asked);
     } catch (cause) {
       reportFailure(cause, 'Could not approve wall.', asked);
     } finally {
@@ -250,7 +280,7 @@ export function WallsView({
     const asked = wallsMark();
     try {
       const res = await updateWall(wall.id, { name });
-      onWallsChanged(res, asked);
+      applyChangeList(res, asked);
     } catch (cause) {
       reportFailure(cause, 'Could not rename wall.', asked);
     } finally {
@@ -263,7 +293,7 @@ export function WallsView({
     const asked = wallsMark();
     try {
       const res = await updateWall(id, { location });
-      onWallsChanged(res, asked);
+      applyChangeList(res, asked);
       setLocationId(null);
     } catch (cause) {
       reportFailure(cause, 'Could not save wall location.', asked);
@@ -277,7 +307,7 @@ export function WallsView({
     const asked = wallsMark();
     try {
       const res = await updateWall(wall.id, { update: version });
-      onWallsChanged(res, asked);
+      applyChangeList(res, asked);
     } catch (cause) {
       reportFailure(cause, 'Could not schedule update.', asked);
     } finally {
@@ -290,7 +320,7 @@ export function WallsView({
     const asked = wallsMark();
     try {
       const res = await dismissWall(wall.id);
-      onWallsChanged(res, asked);
+      applyChangeList(res, asked);
     } catch (cause) {
       reportFailure(cause, 'Could not dismiss wall.', asked);
     } finally {
@@ -303,7 +333,7 @@ export function WallsView({
     const asked = wallsMark();
     try {
       const res = await removeWall(wall.id);
-      onWallsChanged(res, asked);
+      applyChangeList(res, asked);
     } catch (cause) {
       reportFailure(cause, 'Could not remove wall.', asked);
     } finally {

@@ -60,7 +60,7 @@ const skipUnauthorizedPaths = new Set([
   '/api/auth/password',
 ]);
 
-const unreadableAnswerMessage = "The server's answer could not be read.";
+export const unreadableAnswerMessage = "The server's answer could not be read.";
 
 async function request<T>(
   path: string,
@@ -275,7 +275,7 @@ export const pairWall = (number: string, name: string, again = false): Promise<P
   request('/api/walls/pair', {
     method: 'POST',
     body: again ? { number, name, again: true } : { number, name },
-    parse: readPairWallResponse,
+    parse: (value) => readPairWallResponse(value, { again }),
   });
 
 export const approveWall = (
@@ -420,22 +420,36 @@ function readWallMutationResponse(value: unknown): WallMutationResponse | undefi
   return { ok: true, ...walls };
 }
 
-function readPairWallResponse(value: unknown): PairWallResponse | undefined {
+export function isConsistentPairWallAnswer(
+  request: { readonly again: boolean },
+  answer: PairWallResponse,
+): boolean {
+  const entry = answer.walls.find((wall) => wall.id === answer.id);
+  if (!entry) return false;
+  if (answer.state === 'sent') return entry.pairing !== null;
+  return !request.again;
+}
+
+export function readPairWallResponse(
+  value: unknown,
+  request: { readonly again: boolean } = { again: false },
+): PairWallResponse | undefined {
   const walls = readWallsUpdate(value);
   if (!walls) return undefined;
   const obj = value as Record<string, unknown>;
   const id = obj['id'];
   if (typeof id !== 'string' || id.length === 0) return undefined;
+  let answer: PairWallResponse | undefined;
   if (obj['state'] === 'sent') {
     if (obj['ok'] !== undefined && obj['ok'] !== true) return undefined;
-    return { ok: true, state: 'sent', id, ...walls };
-  }
-  if (obj['state'] === 'confirm') {
+    answer = { ok: true, state: 'sent', id, ...walls };
+  } else if (obj['state'] === 'confirm') {
     if (obj['ok'] !== undefined && obj['ok'] !== false) return undefined;
     if (typeof obj['name'] !== 'string') return undefined;
-    return { ok: false, state: 'confirm', id, name: obj['name'], ...walls };
+    answer = { ok: false, state: 'confirm', id, name: obj['name'], ...walls };
   }
-  return undefined;
+  if (!answer || !isConsistentPairWallAnswer(request, answer)) return undefined;
+  return answer;
 }
 
 export class LiveSocket {

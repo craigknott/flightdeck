@@ -2,6 +2,11 @@ import { isSecretRef, type WallsOrder } from './types.ts';
 
 export type WallsOrderState = WallsOrder | null;
 
+export interface WallsRequestMark {
+  readonly mark: number;
+  readonly order: WallsOrder | null;
+}
+
 export function emptyWallsOrderState(): WallsOrderState {
   return null;
 }
@@ -10,6 +15,10 @@ export function takeWallsList(current: WallsOrder | null, incoming: WallsOrder):
   if (current === null) return true;
   if (incoming.start !== current.start) return incoming.start > current.start;
   return incoming.n > current.n;
+}
+
+export function isFreshWallChangeList(asked: WallsRequestMark, incoming: WallsOrder): boolean {
+  return takeWallsList(asked.order, incoming);
 }
 
 export function isActiveSession(

@@ -3,7 +3,9 @@ import {
   ApiError,
   approveWall,
   dismissWall,
+  isConsistentPairWallAnswer,
   pairWall,
+  readPairWallResponse,
   readWallsUpdate,
   removeWall,
   updateWall,
@@ -222,15 +224,23 @@ describe('the check of a successful wall change answer', () => {
     },
   );
 
-  it('accepts valid wall change answers and rejects unknown pairing states without keeping the list', async () => {
+  it('accepts valid wall change answers and rejects unknown or contradictory pairing answers without keeping the list', async () => {
+    const waitingWall: WallInfo = { ...wall, connected: false, pairing: 'waiting' };
+    const sentWalls = { ...list, walls: [waitingWall] };
     const validWalls = { ...list, walls: [wall] };
 
-    answerWith(200, { ok: true, state: 'sent', id: 'ab12cd', ...validWalls });
+    answerWith(200, { ok: true, state: 'sent', id: 'ab12cd', ...sentWalls });
     expect(await pairWall('592814', 'Office Wall')).toEqual({
       ok: true,
       state: 'sent',
       id: 'ab12cd',
-      ...validWalls,
+      ...sentWalls,
+    });
+    expect(await pairWall('592814', 'Office Wall', true)).toEqual({
+      ok: true,
+      state: 'sent',
+      id: 'ab12cd',
+      ...sentWalls,
     });
 
     answerWith(200, { ok: false, state: 'confirm', id: 'ab12cd', name: 'Office Wall', ...validWalls });
@@ -242,12 +252,22 @@ describe('the check of a successful wall change answer', () => {
       ...validWalls,
     });
 
+    answerWith(200, { ok: false, state: 'confirm', id: 'ab12cd', name: 'Office Wall', ...validWalls });
+    const confirmOnAgain = await failureOf(() => pairWall('592814', 'Office Wall', true));
+    expect(confirmOnAgain.message).toBe("The server's answer could not be read.");
+    expect(confirmOnAgain.walls).toBeUndefined();
+
     for (const badPair of [
-      { ok: true, ...validWalls },
-      { ok: true, state: 'unknown', id: 'ab12cd', ...validWalls },
-      { ok: true, state: 'failed', id: 'ab12cd', ...validWalls },
-      { ok: true, state: 'sent', id: '', ...validWalls },
+      { ok: true, ...sentWalls },
+      { ok: true, state: 'unknown', id: 'ab12cd', ...sentWalls },
+      { ok: true, state: 'failed', id: 'ab12cd', ...sentWalls },
+      { ok: true, state: 'sent', id: '', ...sentWalls },
+      { ok: true, state: 'sent', id: 'ab12cd', ...validWalls },
+      { ok: true, state: 'sent', id: 'ef34ab', ...sentWalls },
+      { ok: true, state: 'sent', id: 'ab12cd', ...list, walls: [] },
       { ok: false, state: 'confirm', id: 'ab12cd', ...validWalls },
+      { ok: false, state: 'confirm', id: 'ef34ab', name: 'Office Wall', ...validWalls },
+      { ok: false, state: 'confirm', id: 'ab12cd', name: 'Office Wall', ...list, walls: [] },
     ]) {
       answerWith(200, badPair);
       const failure = await failureOf(() => pairWall('592814', 'Office Wall'));
@@ -260,5 +280,71 @@ describe('the check of a successful wall change answer', () => {
     expect(await updateWall('ab12cd', { name: 'Office Wall' })).toEqual({ ok: true, ...validWalls });
     expect(await dismissWall('ab12cd')).toEqual({ ok: true, ...validWalls });
     expect(await removeWall('ab12cd')).toEqual({ ok: true, ...validWalls });
+  });
+
+  it('checks pairing answers against the request without React', () => {
+    const waitingWall: WallInfo = { ...wall, connected: false, pairing: 'waiting' };
+    const stalledWall: WallInfo = { ...wall, connected: false, pairing: 'stalled' };
+    const sentWaiting = {
+      ok: true as const,
+      state: 'sent' as const,
+      id: 'ab12cd',
+      ...list,
+      walls: [waitingWall],
+    };
+    const sentStalled = {
+      ok: true as const,
+      state: 'sent' as const,
+      id: 'ab12cd',
+      ...list,
+      walls: [stalledWall],
+    };
+    const sentNullPairing = {
+      ok: true as const,
+      state: 'sent' as const,
+      id: 'ab12cd',
+      ...list,
+      walls: [wall],
+    };
+    const sentMissingWall = {
+      ok: true as const,
+      state: 'sent' as const,
+      id: 'ef34ab',
+      ...list,
+      walls: [waitingWall],
+    };
+    const confirmPresent = {
+      ok: false as const,
+      state: 'confirm' as const,
+      id: 'ab12cd',
+      name: 'Office Wall',
+      ...list,
+      walls: [wall],
+    };
+    const confirmMissingWall = {
+      ok: false as const,
+      state: 'confirm' as const,
+      id: 'ef34ab',
+      name: 'Office Wall',
+      ...list,
+      walls: [wall],
+    };
+
+    expect(isConsistentPairWallAnswer({ again: false }, sentWaiting)).toBe(true);
+    expect(isConsistentPairWallAnswer({ again: true }, sentWaiting)).toBe(true);
+    expect(isConsistentPairWallAnswer({ again: false }, sentStalled)).toBe(true);
+    expect(isConsistentPairWallAnswer({ again: false }, sentNullPairing)).toBe(false);
+    expect(isConsistentPairWallAnswer({ again: true }, sentNullPairing)).toBe(false);
+    expect(isConsistentPairWallAnswer({ again: false }, sentMissingWall)).toBe(false);
+
+    expect(isConsistentPairWallAnswer({ again: false }, confirmPresent)).toBe(true);
+    expect(isConsistentPairWallAnswer({ again: true }, confirmPresent)).toBe(false);
+    expect(isConsistentPairWallAnswer({ again: false }, confirmMissingWall)).toBe(false);
+
+    expect(readPairWallResponse(sentWaiting, { again: true })).toEqual(sentWaiting);
+    expect(readPairWallResponse(sentNullPairing, { again: true })).toBeUndefined();
+    expect(readPairWallResponse(confirmPresent, { again: false })).toEqual(confirmPresent);
+    expect(readPairWallResponse(confirmPresent, { again: true })).toBeUndefined();
+    expect(readPairWallResponse(confirmMissingWall, { again: false })).toBeUndefined();
   });
 });

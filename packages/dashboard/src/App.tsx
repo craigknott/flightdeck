@@ -41,6 +41,7 @@ import {
   type SyncRunner,
   takeWallsList,
   type WallsOrderState,
+  type WallsRequestMark,
 } from './revision.ts';
 import type {
   AuthStatus,
@@ -502,7 +503,10 @@ export function App() {
     void refreshWalls(true);
   }, [sessionToken, refreshWalls]);
 
-  const readWallsMark = useCallback(() => unsureMarkRef.current, []);
+  const readWallsMark = useCallback(
+    (): WallsRequestMark => ({ mark: unsureMarkRef.current, order: wallsOrderRef.current }),
+    [],
+  );
 
   const checkAuth = useCallback(async () => {
     await authCheckRunnerRef.current?.run();
