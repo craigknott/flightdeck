@@ -299,7 +299,6 @@ class FakeElement extends FakeNode {
   readonly listeners = new Map<string, Set<FakeListener>>();
   private rawValue = '';
   type: string;
-  disabled = false;
   selected = false;
   defaultSelected = false;
 
@@ -308,6 +307,15 @@ class FakeElement extends FakeNode {
     this.tagName = tag.toUpperCase();
     this.nodeName = this.tagName;
     this.type = this.tagName === 'INPUT' ? 'text' : '';
+  }
+
+  get disabled(): boolean {
+    return this.attributes.has('disabled');
+  }
+
+  set disabled(next: boolean) {
+    if (next) this.attributes.set('disabled', '');
+    else this.attributes.delete('disabled');
   }
 
   get value(): string {
@@ -2642,10 +2650,20 @@ describe('App session isolation and full-load failure guards', () => {
     await flushAll();
 
     findButtonByText(firstRow, 'Approve').click();
-    await flushMicrotasks();
+    await flushAll();
+    expect(findButtonByText(firstRow, 'Approve').disabled).toBe(true);
+    expect(findButtonByText(firstRow, 'Dismiss').disabled).toBe(true);
+    expect(firstInput.disabled).toBe(true);
+    expect(findButtonByText(secondRow, 'Approve').disabled).toBe(false);
+
     findButtonByText(secondRow, 'Approve').click();
     await flushAll();
     expect(state.approveWall).toHaveBeenCalledTimes(2);
+    expect(findButtonByText(firstRow, 'Approve').disabled).toBe(true);
+    expect(findButtonByText(firstRow, 'Dismiss').disabled).toBe(true);
+    expect(firstInput.disabled).toBe(true);
+    expect(findButtonByText(secondRow, 'Approve').disabled).toBe(true);
+    expect(findButtonByText(secondRow, 'Dismiss').disabled).toBe(true);
 
     resolveSecondApprove({
       ok: true,
@@ -2656,6 +2674,21 @@ describe('App session isolation and full-load failure guards', () => {
     });
     await flushAll();
 
+    const approvedFirstRow = findElements(
+      container,
+      (el) => el.getAttribute('data-wall-id') === 'aa11bb',
+    )[0]!;
+    const approvedSecondRow = findElements(
+      container,
+      (el) => el.getAttribute('data-wall-id') === 'cc22dd',
+    )[0]!;
+    expect(findButtonByText(approvedFirstRow, 'Rename').disabled).toBe(true);
+    expect(findButtonByText(approvedFirstRow, 'Remove').disabled).toBe(true);
+    expect(findButtonByText(approvedFirstRow, 'Set location').disabled).toBe(true);
+    expect(findButtonByText(approvedSecondRow, 'Rename').disabled).toBe(false);
+    expect(findButtonByText(approvedSecondRow, 'Remove').disabled).toBe(false);
+    expect(findButtonByText(approvedSecondRow, 'Set location').disabled).toBe(false);
+
     resolveFirstApprove({
       ok: true,
       walls: [approvedFirst, pendingSecond],
@@ -2664,6 +2697,10 @@ describe('App session isolation and full-load failure guards', () => {
       wallsOrder: { start: 100, n: 3 },
     });
     await flushAll();
+
+    expect(findButtonByText(approvedFirstRow, 'Rename').disabled).toBe(false);
+    expect(findButtonByText(approvedFirstRow, 'Remove').disabled).toBe(false);
+    expect(findButtonByText(approvedFirstRow, 'Set location').disabled).toBe(false);
 
     expect(container.textContent).not.toContain('Waiting for approval');
     expect(
@@ -4955,5 +4992,197 @@ describe('App session isolation and full-load failure guards', () => {
     await flushAll();
     expect(state.wallsProps?.unsure).toBe(false);
     expect(findAlerts(page).map((el) => el.textContent)).toEqual([]);
+  });
+
+  it('keeps wall A controls disabled while wall A approval or location save is still in flight after wall B loses its answer and Refresh succeeds', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const page = container;
+    state.realWallsView = true;
+
+    const firmware: FirmwareStatus = {
+      available: { version: '0.6.1', sha256: 'abc123def456', size: 204_800 },
+      error: null,
+    };
+    const pendingA: WallInfo = {
+      ...makeWall('aa11bb', 'FlightWall'),
+      name: null,
+      approved: false,
+      secured: false,
+      bound: false,
+      moved: true,
+      number: '111 222',
+      version: '0.6.0',
+    };
+    const pendingB: WallInfo = {
+      ...makeWall('cc22dd', 'FlightWall'),
+      name: null,
+      approved: false,
+      secured: false,
+      bound: false,
+      number: '333 444',
+      version: '0.6.0',
+    };
+    const approvedA: WallInfo = {
+      ...pendingA,
+      name: 'Wall A',
+      approved: true,
+      moved: false,
+      number: null,
+    };
+    const approvedB: WallInfo = {
+      ...pendingB,
+      name: 'Wall B',
+      approved: true,
+      number: null,
+    };
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [pendingA, pendingB],
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 2500, n: 1 },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [pendingA, pendingB],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 2500, n: 2 },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-concurrent-busy',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+
+    const setInput = (el: FakeElement, next: string) => {
+      Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    };
+
+    let resolveApproveA!: (res: WallMutationResponse) => void;
+    state.approveWall.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveApproveA = resolve;
+        }),
+    );
+    state.approveWall.mockImplementationOnce(() => Promise.reject(new TypeError('Failed to fetch')));
+    state.getWalls.mockImplementationOnce(() => Promise.reject(new apiErrorCtor(503, 'Recovery failed.')));
+
+    const rowABefore = findElements(page, (el) => el.getAttribute('data-wall-id') === 'aa11bb')[0]!;
+    const rowBBefore = findElements(page, (el) => el.getAttribute('data-wall-id') === 'cc22dd')[0]!;
+    setInput(findElements(rowABefore, (el) => el.tagName === 'INPUT')[0]!, 'Wall A');
+    setInput(findElements(rowBBefore, (el) => el.tagName === 'INPUT')[0]!, 'Wall B');
+    await flushAll();
+
+    findButtonByText(rowABefore, 'Approve').click();
+    await flushAll();
+    findButtonByText(rowBBefore, 'Approve').click();
+    await flushAll();
+
+    expect(state.wallsProps?.unsure).toBe(true);
+
+    state.getWalls.mockImplementationOnce(async () => ({
+      walls: [pendingA, approvedB],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 2500, n: 3 },
+    }));
+    findButtonByText(page, 'Refresh').click();
+    await flushAll();
+
+    expect(state.wallsProps?.unsure).toBe(false);
+    const rowAAfterRefresh = findElements(page, (el) => el.getAttribute('data-wall-id') === 'aa11bb')[0]!;
+    const rowBAfterRefresh = findElements(page, (el) => el.getAttribute('data-wall-id') === 'cc22dd')[0]!;
+    expect(findElements(rowAAfterRefresh, (el) => el.tagName === 'INPUT')[0]?.disabled).toBe(true);
+    expect(findButtonByText(rowAAfterRefresh, 'Approve').disabled).toBe(true);
+    expect(findButtonByText(rowAAfterRefresh, 'Dismiss').disabled).toBe(true);
+    expect(findButtonByText(rowAAfterRefresh, 'Remove wall').disabled).toBe(true);
+
+    expect(findElements(rowBAfterRefresh, (el) => el.tagName === 'INPUT')[0]?.disabled).toBe(false);
+    expect(findButtonByText(rowBAfterRefresh, 'Rename').disabled).toBe(false);
+    expect(findButtonByText(rowBAfterRefresh, 'Update to 0.6.1').disabled).toBe(false);
+    expect(findButtonByText(rowBAfterRefresh, 'Remove').disabled).toBe(false);
+    expect(findButtonByText(rowBAfterRefresh, 'Set location').disabled).toBe(false);
+
+    resolveApproveA({
+      ok: true,
+      walls: [approvedA, approvedB],
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 2500, n: 4 },
+    });
+    await flushAll();
+
+    const rowADone = findElements(page, (el) => el.getAttribute('data-wall-id') === 'aa11bb')[0]!;
+    expect(findElements(rowADone, (el) => el.tagName === 'INPUT')[0]?.disabled).toBe(false);
+    expect(findButtonByText(rowADone, 'Rename').disabled).toBe(false);
+    expect(findButtonByText(rowADone, 'Update to 0.6.1').disabled).toBe(false);
+    expect(findButtonByText(rowADone, 'Remove').disabled).toBe(false);
+    expect(findButtonByText(rowADone, 'Set location').disabled).toBe(false);
+
+    findButtonByText(rowADone, 'Set location').click();
+    await flushAll();
+    const locPicker = findElements(rowADone, (el) => el.getAttribute('class') === 'location-picker')[0]!;
+    const locInputs = findElements(locPicker, (el) => el.tagName === 'INPUT');
+    setInput(locInputs[0]!, '30.27');
+    await flushAll();
+    setInput(findElements(locPicker, (el) => el.tagName === 'INPUT')[1]!, '-97.74');
+    await flushAll();
+
+    let resolveLocA!: (res: WallMutationResponse) => void;
+    state.updateWall.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLocA = resolve;
+        }),
+    );
+    const locFormA = findElements(
+      rowADone,
+      (el) => el.tagName === 'FORM' && (el.getAttribute('class') ?? '').includes('wall-location-form'),
+    )[0]!;
+    locFormA.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushAll();
+
+    const rowBAgain = findElements(page, (el) => el.getAttribute('data-wall-id') === 'cc22dd')[0]!;
+    expect(findButtonByText(rowADone, 'Rename').disabled).toBe(true);
+    expect(findButtonByText(rowBAgain, 'Set location').disabled).toBe(false);
+    findButtonByText(rowBAgain, 'Set location').click();
+    await flushAll();
+    expect(
+      findElements(
+        rowBAgain,
+        (el) => el.tagName === 'FORM' && (el.getAttribute('class') ?? '').includes('wall-location-form'),
+      ),
+    ).toHaveLength(1);
+
+    resolveLocA({
+      ok: true,
+      walls: [{ ...approvedA, location: { latitude: 30.27, longitude: -97.74 } }, approvedB],
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 2500, n: 5 },
+    });
+    await flushAll();
+
+    const rowBAfterLocA = findElements(page, (el) => el.getAttribute('data-wall-id') === 'cc22dd')[0]!;
+    expect(
+      findElements(
+        rowBAfterLocA,
+        (el) => el.tagName === 'FORM' && (el.getAttribute('class') ?? '').includes('wall-location-form'),
+      ),
+    ).toHaveLength(1);
   });
 });

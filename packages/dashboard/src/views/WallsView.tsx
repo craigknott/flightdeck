@@ -140,9 +140,8 @@ export function WallsView({
   onError,
 }: WallsViewProps) {
   const [nameDrafts, setNameDrafts] = useState<Record<string, string>>({});
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyCounts, setBusyCounts] = useState<Record<string, number>>({});
   const [locationId, setLocationId] = useState<string | null>(null);
-  const [locationBusy, setLocationBusy] = useState(false);
   const [pairNumber, setPairNumber] = useState('');
   const [pairName, setPairName] = useState('');
   const [pairBusy, setPairBusy] = useState(false);
@@ -211,12 +210,13 @@ export function WallsView({
         ? '1 wall waiting to pair.'
         : `${waiting.total} walls waiting to pair.`;
 
-  const applyChangeList = (update: WallsUpdate, asked: WallsRequestMark) => {
+  const applyChangeList = (update: WallsUpdate, asked: WallsRequestMark): WallsUpdate => {
     const checked = readWallsUpdate(update);
     if (!checked || !isFreshWallChangeList(asked, checked.wallsOrder)) {
       throw new ApiError(200, unreadableAnswerMessage);
     }
     onWallsChanged(checked, asked.mark);
+    return checked;
   };
 
   const takeFailure = (cause: unknown, asked: WallsRequestMark): boolean => {
@@ -244,16 +244,11 @@ export function WallsView({
     const asked = wallsMark();
     try {
       const res = await pairWall(number, name, again);
-      const checked = readWallsUpdate(res);
-      if (
-        !checked ||
-        !isFreshWallChangeList(asked, checked.wallsOrder) ||
-        !isConsistentPairWallAnswer({ again }, res)
-      ) {
+      if (!isConsistentPairWallAnswer({ again }, res)) {
         throw new ApiError(200, unreadableAnswerMessage);
       }
+      applyChangeList(res, asked);
       if (res.state === 'confirm') {
-        onWallsChanged(checked, asked.mark);
         if (!unsure && wallsMark().mark === asked.mark) {
           setConfirmPair({ id: res.id, name: res.name, number, draftName: name });
         } else {
@@ -264,7 +259,6 @@ export function WallsView({
       setConfirmPair(null);
       setPairNumber('');
       setPairName('');
-      onWallsChanged(checked, asked.mark);
     } catch (cause) {
       setConfirmPair(null);
       const acceptedFailureList = takeFailure(cause, asked);
@@ -309,9 +303,26 @@ export function WallsView({
     void submitPair(pairNumber, trimmedName, false);
   };
 
+  const isWallBusy = (id: string): boolean => (busyCounts[id] ?? 0) > 0;
+
+  const beginWallBusy = (id: string) => {
+    setBusyCounts((prev) => ({ ...prev, [id]: (prev[id] ?? 0) + 1 }));
+  };
+
+  const endWallBusy = (id: string) => {
+    setBusyCounts((prev) => {
+      const remaining = (prev[id] ?? 0) - 1;
+      if (remaining > 0) return { ...prev, [id]: remaining };
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  };
+
   const handleApprove = async (wall: WallInfo) => {
     const name = (nameDrafts[wall.id] ?? wall.name ?? 'FlightWall').trim() || 'FlightWall';
-    setBusyId(wall.id);
+    beginWallBusy(wall.id);
     const asked = wallsMark();
     try {
       const res = await approveWall(wall.id, name, wall.address);
@@ -319,14 +330,14 @@ export function WallsView({
     } catch (cause) {
       reportFailure(cause, 'Could not approve wall.', asked);
     } finally {
-      setBusyId(null);
+      endWallBusy(wall.id);
     }
   };
 
   const handleRename = async (wall: WallInfo) => {
     const name = (nameDrafts[wall.id] ?? wall.name ?? '').trim();
     if (!name) return;
-    setBusyId(wall.id);
+    beginWallBusy(wall.id);
     const asked = wallsMark();
     try {
       const res = await updateWall(wall.id, { name });
@@ -334,26 +345,26 @@ export function WallsView({
     } catch (cause) {
       reportFailure(cause, 'Could not rename wall.', asked);
     } finally {
-      setBusyId(null);
+      endWallBusy(wall.id);
     }
   };
 
   const handleSaveLocation = async (id: string, location: Coordinates | null) => {
-    setLocationBusy(true);
+    beginWallBusy(id);
     const asked = wallsMark();
     try {
       const res = await updateWall(id, { location });
       applyChangeList(res, asked);
-      setLocationId(null);
+      setLocationId((current) => (current === id ? null : current));
     } catch (cause) {
       reportFailure(cause, 'Could not save wall location.', asked);
     } finally {
-      setLocationBusy(false);
+      endWallBusy(id);
     }
   };
 
   const handleOfferUpdate = async (wall: WallInfo, version: string | null) => {
-    setBusyId(wall.id);
+    beginWallBusy(wall.id);
     const asked = wallsMark();
     try {
       const res = await updateWall(wall.id, { update: version });
@@ -361,12 +372,12 @@ export function WallsView({
     } catch (cause) {
       reportFailure(cause, 'Could not schedule update.', asked);
     } finally {
-      setBusyId(null);
+      endWallBusy(wall.id);
     }
   };
 
   const handleDismiss = async (wall: WallInfo) => {
-    setBusyId(wall.id);
+    beginWallBusy(wall.id);
     const asked = wallsMark();
     try {
       const res = await dismissWall(wall.id);
@@ -374,12 +385,12 @@ export function WallsView({
     } catch (cause) {
       reportFailure(cause, 'Could not dismiss wall.', asked);
     } finally {
-      setBusyId(null);
+      endWallBusy(wall.id);
     }
   };
 
   const handleRemove = async (wall: WallInfo) => {
-    setBusyId(wall.id);
+    beginWallBusy(wall.id);
     const asked = wallsMark();
     try {
       const res = await removeWall(wall.id);
@@ -387,7 +398,7 @@ export function WallsView({
     } catch (cause) {
       reportFailure(cause, 'Could not remove wall.', asked);
     } finally {
-      setBusyId(null);
+      endWallBusy(wall.id);
     }
   };
 
@@ -547,59 +558,63 @@ export function WallsView({
             <span className="badge amber">{pending.length}</span>
           </h3>
           <div className="row-list">
-            {pending.map((wall) => (
-              <div key={wall.id} className="row-item" data-wall-id={wall.id}>
-                <div className="row-head">
-                  <div>
-                    <div className="pairing-code">{wall.number ?? '------'}</div>
-                    <div className="signal-key">
-                      ID {wall.id}
-                      {wall.address ? ` · ${wall.address}` : ''}
-                      {wall.version ? ` · fw ${wall.version}` : ''}
-                      {wall.lostKey ? ' · connected without its key' : wall.moved ? ' · moved address' : ''}
+            {pending.map((wall) => {
+              const wallBusy = isWallBusy(wall.id);
+              return (
+                <div key={wall.id} className="row-item" data-wall-id={wall.id}>
+                  <div className="row-head">
+                    <div>
+                      <div className="pairing-code">{wall.number ?? '------'}</div>
+                      <div className="signal-key">
+                        ID {wall.id}
+                        {wall.address ? ` · ${wall.address}` : ''}
+                        {wall.version ? ` · fw ${wall.version}` : ''}
+                        {wall.lostKey ? ' · connected without its key' : wall.moved ? ' · moved address' : ''}
+                      </div>
                     </div>
-                  </div>
-                  <div className="row-controls">
-                    <input
-                      className="input"
-                      aria-label={`Wall name for ${wall.id}`}
-                      style={{ width: 180 }}
-                      placeholder="Office Wall"
-                      value={nameDrafts[wall.id] ?? wall.name ?? 'FlightWall'}
-                      onChange={(event) =>
-                        setNameDrafts((prev) => ({ ...prev, [wall.id]: event.target.value }))
-                      }
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      disabled={busyId === wall.id}
-                      onClick={() => void handleApprove(wall)}
-                    >
-                      {wall.lostKey ? 'Approve again' : 'Approve'}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      disabled={busyId === wall.id}
-                      onClick={() => void handleDismiss(wall)}
-                    >
-                      Dismiss
-                    </button>
-                    {wall.moved && (
+                    <div className="row-controls">
+                      <input
+                        className="input"
+                        aria-label={`Wall name for ${wall.id}`}
+                        style={{ width: 180 }}
+                        placeholder="Office Wall"
+                        disabled={wallBusy}
+                        value={nameDrafts[wall.id] ?? wall.name ?? 'FlightWall'}
+                        onChange={(event) =>
+                          setNameDrafts((prev) => ({ ...prev, [wall.id]: event.target.value }))
+                        }
+                      />
                       <button
                         type="button"
-                        className="btn btn-danger"
-                        disabled={busyId === wall.id}
-                        onClick={() => void handleRemove(wall)}
+                        className="btn btn-primary"
+                        disabled={wallBusy}
+                        onClick={() => void handleApprove(wall)}
                       >
-                        Remove wall
+                        {wall.lostKey ? 'Approve again' : 'Approve'}
                       </button>
-                    )}
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={wallBusy}
+                        onClick={() => void handleDismiss(wall)}
+                      >
+                        Dismiss
+                      </button>
+                      {wall.moved && (
+                        <button
+                          type="button"
+                          className="btn btn-danger"
+                          disabled={wallBusy}
+                          onClick={() => void handleRemove(wall)}
+                        >
+                          Remove wall
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       )}
@@ -618,6 +633,7 @@ export function WallsView({
         ) : (
           <div className="row-list">
             {approved.map((wall) => {
+              const wallBusy = isWallBusy(wall.id);
               const canOffer = firmware.available !== null && wall.version !== firmware.available.version;
               const isQueued = firmware.available !== null && wall.update === firmware.available.version;
               const link = linkLabel(wall);
@@ -683,6 +699,7 @@ export function WallsView({
                         className="input"
                         aria-label={`Rename ${wall.name ?? wall.id}`}
                         style={{ width: 150, minHeight: 32 }}
+                        disabled={wallBusy}
                         value={nameDrafts[wall.id] ?? wall.name ?? ''}
                         onChange={(event) =>
                           setNameDrafts((prev) => ({ ...prev, [wall.id]: event.target.value }))
@@ -691,7 +708,7 @@ export function WallsView({
                       <button
                         type="button"
                         className="btn btn-sm"
-                        disabled={busyId === wall.id}
+                        disabled={wallBusy}
                         onClick={() => void handleRename(wall)}
                       >
                         Rename
@@ -706,7 +723,7 @@ export function WallsView({
                             type="button"
                             className="btn btn-sm btn-primary"
                             title="The wall gets its key once you approve the address it connects from. Check that this is the address of your wall. To check it by the number on the wall instead, remove the wall and approve it again."
-                            disabled={busyId === wall.id}
+                            disabled={wallBusy}
                             onClick={() => void handleApprove(wall)}
                           >
                             Approve {wall.address}
@@ -716,7 +733,7 @@ export function WallsView({
                         <button
                           type="button"
                           className="btn btn-sm btn-primary"
-                          disabled={busyId === wall.id}
+                          disabled={wallBusy}
                           onClick={() =>
                             void handleOfferUpdate(
                               wall,
@@ -733,7 +750,7 @@ export function WallsView({
                       <button
                         type="button"
                         className="btn btn-sm btn-danger"
-                        disabled={busyId === wall.id}
+                        disabled={wallBusy}
                         onClick={() => void handleRemove(wall)}
                       >
                         Remove
@@ -755,7 +772,7 @@ export function WallsView({
                       type="button"
                       className="btn btn-sm"
                       aria-expanded={visibleLocationId === wall.id}
-                      disabled={locationBusy}
+                      disabled={wallBusy}
                       onClick={() => setLocationId(visibleLocationId === wall.id ? null : wall.id)}
                     >
                       {wall.location ? 'Edit location' : 'Set location'}
@@ -770,7 +787,7 @@ export function WallsView({
                     <WallLocationForm
                       location={wall.location}
                       near={sharedCoordinates}
-                      busy={locationBusy}
+                      busy={wallBusy}
                       onSave={(location) => void handleSaveLocation(wall.id, location)}
                       onCancel={() => setLocationId(null)}
                       onOpenSharedPlace={onOpenSharedPlace}

@@ -367,23 +367,23 @@ export function App() {
       setSnapshotVersion((prev) => prev + 1);
       if (errorSeqRef.current === startedErrorSeq) {
         setBanner(null);
-      }
-      const wallsReadable = Boolean(readWallsUpdate(stateRes) && readWallsUpdate(wallsRes));
-      const wallsFirmware =
-        typeof wallsRes === 'object' && wallsRes !== null
-          ? readFirmwareStatus((wallsRes as { readonly firmware?: unknown }).firmware)
-          : undefined;
-      const stateFirmware =
-        typeof stateRes === 'object' && stateRes !== null
-          ? readFirmwareStatus((stateRes as { readonly firmware?: unknown }).firmware)
-          : undefined;
-      if (!wallsReadable) {
-        reportError(invalidWallsMessage);
-      } else if (
-        (!wallsFirmware || !stateFirmware) &&
-        !isGuardedReadSuperseded(firmwareGuardRef.current, firmwareRead.token)
-      ) {
-        reportError(unreadableAnswerMessage);
+        const wallsReadable = Boolean(readWallsUpdate(stateRes) && readWallsUpdate(wallsRes));
+        const wallsFirmware =
+          typeof wallsRes === 'object' && wallsRes !== null
+            ? readFirmwareStatus((wallsRes as { readonly firmware?: unknown }).firmware)
+            : undefined;
+        const stateFirmware =
+          typeof stateRes === 'object' && stateRes !== null
+            ? readFirmwareStatus((stateRes as { readonly firmware?: unknown }).firmware)
+            : undefined;
+        if (!wallsReadable) {
+          reportError(invalidWallsMessage);
+        } else if (
+          (!wallsFirmware || !stateFirmware) &&
+          !isGuardedReadSuperseded(firmwareGuardRef.current, firmwareRead.token)
+        ) {
+          reportError(unreadableAnswerMessage);
+        }
       }
       return { accepted: true, mismatchedPlugins: applied.mismatchedPlugins, cancelled: false };
     },
