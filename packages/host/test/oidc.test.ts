@@ -166,37 +166,95 @@ describe('oidc client', () => {
     }
   });
 
-  it('enforces the 1 MB size limit and 10 second timeout on discovery, JWKS, and token fetches', async () => {
+  it('accepts valid discovery, JWKS, and token responses just under 1 MB and refuses them just over 1 MB, with Content-Length and streamed without Content-Length', async () => {
+    const oneMb = 1_048_576;
+    const justUnder = oneMb - 1;
+    const justOver = oneMb + 1;
+    const redirectUri = 'https://app.example.com/callback';
+    const verifier = 'v'.repeat(43);
+    const challenge = pkceChallenge(verifier);
+    const idp = await startStandInIdp();
+
+    try {
+      const makeClient = () =>
+        createOidcClient({
+          issuer: idp.issuer,
+          clientId: idp.clientId,
+          clientSecret: idp.clientSecret,
+          allowLoopbackHttp: true,
+        });
+
+      const obtainCode = async (nonce: string): Promise<string> => {
+        const authorizeUrl = new URL(`${idp.issuer}/authorize`);
+        authorizeUrl.searchParams.set('response_type', 'code');
+        authorizeUrl.searchParams.set('client_id', idp.clientId);
+        authorizeUrl.searchParams.set('redirect_uri', redirectUri);
+        authorizeUrl.searchParams.set('scope', 'openid email');
+        authorizeUrl.searchParams.set('state', 's'.repeat(43));
+        authorizeUrl.searchParams.set('nonce', nonce);
+        authorizeUrl.searchParams.set('code_challenge', challenge);
+        authorizeUrl.searchParams.set('code_challenge_method', 'S256');
+        const res = await fetch(authorizeUrl, { redirect: 'manual' });
+        const location = res.headers.get('location') ?? '';
+        return new URL(location).searchParams.get('code') ?? '';
+      };
+
+      for (const chunked of [false, true]) {
+        idp.setMisbehavior({ discoveryTargetBytes: justUnder, discoveryChunked: chunked });
+        const discoveryUnder = await makeClient().discover();
+        expect(discoveryUnder.issuer).toBe(idp.issuer);
+
+        idp.setMisbehavior({ discoveryTargetBytes: justOver, discoveryChunked: chunked });
+        await expect(makeClient().discover()).rejects.toThrow(OidcError);
+
+        const nowSeconds = Math.floor(Date.now() / 1000);
+        const sampleToken = await idp.mintCustomToken({
+          iss: idp.issuer,
+          aud: idp.clientId,
+          sub: 'person-size',
+          email: 'someone@example.com',
+          email_verified: true,
+          nonce: 'nonce-size',
+          iat: nowSeconds,
+          exp: nowSeconds + 300,
+        });
+
+        idp.setMisbehavior({ jwksTargetBytes: justUnder, jwksChunked: chunked });
+        const jwksUnder = await makeClient().verifyIdToken(sampleToken, 'nonce-size');
+        expect(jwksUnder.subject).toBe('person-size');
+
+        idp.setMisbehavior({ jwksTargetBytes: justOver, jwksChunked: chunked });
+        await expect(makeClient().verifyIdToken(sampleToken, 'nonce-size')).rejects.toThrow(OidcError);
+
+        const codeUnder = await obtainCode('nonce-token-under');
+        idp.setMisbehavior({ tokenTargetBytes: justUnder, tokenChunked: chunked });
+        const tokenUnder = await makeClient().exchangeCode({
+          code: codeUnder,
+          redirectUri,
+          codeVerifier: verifier,
+          expectedNonce: 'nonce-token-under',
+        });
+        expect(tokenUnder.subject).toBe('subject-1');
+
+        const codeOver = await obtainCode('nonce-token-over');
+        idp.setMisbehavior({ tokenTargetBytes: justOver, tokenChunked: chunked });
+        await expect(
+          makeClient().exchangeCode({
+            code: codeOver,
+            redirectUri,
+            codeVerifier: verifier,
+            expectedNonce: 'nonce-token-over',
+          }),
+        ).rejects.toThrow(OidcError);
+      }
+    } finally {
+      await idp.close();
+    }
+  });
+
+  it('enforces the 10 second timeout on token fetches', async () => {
     const idp = await startStandInIdp();
     try {
-      idp.setMisbehavior({ discoveryOversizeBytes: 1_100_000 });
-      const oversizeClient = createOidcClient({
-        issuer: idp.issuer,
-        clientId: idp.clientId,
-        clientSecret: idp.clientSecret,
-        allowLoopbackHttp: true,
-      });
-      await expect(oversizeClient.discover()).rejects.toThrow(OidcError);
-
-      idp.setMisbehavior({ jwksOversizeBytes: 1_100_000 });
-      const jwksClient = createOidcClient({
-        issuer: idp.issuer,
-        clientId: idp.clientId,
-        clientSecret: idp.clientSecret,
-        allowLoopbackHttp: true,
-      });
-      const sampleToken = await idp.mintCustomToken({
-        iss: idp.issuer,
-        aud: idp.clientId,
-        sub: 'person-1',
-        email: 'someone@example.com',
-        email_verified: true,
-        nonce: 'nonce-1',
-        iat: Math.floor(Date.now() / 1000),
-        exp: Math.floor(Date.now() / 1000) + 300,
-      });
-      await expect(jwksClient.verifyIdToken(sampleToken, 'nonce-1')).rejects.toThrow(OidcError);
-
       idp.setMisbehavior({ tokenHang: true });
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       try {

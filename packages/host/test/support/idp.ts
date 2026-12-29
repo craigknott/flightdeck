@@ -28,12 +28,15 @@ export interface IdpMisbehavior {
   readonly discoveryAuthorizationEndpoint?: string;
   readonly discoveryTokenEndpoint?: string;
   readonly discoveryJwksUri?: string;
-  readonly discoveryOversizeBytes?: number;
+  readonly discoveryTargetBytes?: number;
+  readonly discoveryChunked?: boolean;
   readonly jwksStatus?: number;
-  readonly jwksOversizeBytes?: number;
+  readonly jwksTargetBytes?: number;
+  readonly jwksChunked?: boolean;
   readonly tokenStatus?: number;
   readonly tokenHang?: boolean;
-  readonly tokenOversizeBytes?: number;
+  readonly tokenTargetBytes?: number;
+  readonly tokenChunked?: boolean;
   readonly tokenSignWithUnpublishedKey?: boolean;
   readonly tokenAlgNone?: boolean;
   readonly tokenHs256WithPublicKey?: 'spki' | 'jwk';
@@ -164,22 +167,45 @@ async function readFormBody(req: IncomingMessage): Promise<URLSearchParams> {
   return new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
 }
 
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
-  const body = Buffer.from(JSON.stringify(payload), 'utf8');
+function padJsonToBytes(payload: Record<string, unknown>, targetBytes: number): Buffer {
+  const emptyPadded = JSON.stringify({ ...payload, padding: '' });
+  const overhead = Buffer.byteLength(emptyPadded, 'utf8');
+  if (targetBytes < overhead) {
+    throw new RangeError(`Target byte size ${targetBytes} is smaller than payload overhead ${overhead}`);
+  }
+  const padded = JSON.stringify({ ...payload, padding: 'x'.repeat(targetBytes - overhead) });
+  return Buffer.from(padded, 'utf8');
+}
+
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  payload: Record<string, unknown>,
+  options: { readonly targetBytes?: number; readonly chunked?: boolean } = {},
+): void {
+  const body =
+    options.targetBytes === undefined
+      ? Buffer.from(JSON.stringify(payload), 'utf8')
+      : padJsonToBytes(payload, options.targetBytes);
+
+  if (options.chunked) {
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'transfer-encoding': 'chunked',
+      'cache-control': 'no-store',
+    });
+    const step = 65_536;
+    for (let offset = 0; offset < body.byteLength; offset += step) {
+      res.write(body.subarray(offset, Math.min(body.byteLength, offset + step)));
+    }
+    res.end();
+    return;
+  }
+
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': String(body.byteLength),
     'cache-control': 'no-store',
-  });
-  res.end(body);
-}
-
-function sendOversizeJson(res: ServerResponse, byteCount: number): void {
-  const filler = 'x'.repeat(byteCount);
-  const body = Buffer.from(JSON.stringify({ pad: filler }), 'utf8');
-  res.writeHead(200, {
-    'content-type': 'application/json; charset=utf-8',
-    'content-length': String(body.byteLength),
   });
   res.end(body);
 }
@@ -302,39 +328,47 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
 
       if (req.method === 'GET' && url.pathname === '/.well-known/openid-configuration') {
         counts.discovery += 1;
-        if (misbehavior.discoveryOversizeBytes !== undefined) {
-          sendOversizeJson(res, misbehavior.discoveryOversizeBytes);
-          return;
-        }
         if (misbehavior.discoveryStatus !== undefined && misbehavior.discoveryStatus !== 200) {
           sendJson(res, misbehavior.discoveryStatus, { error: 'discovery_failed' });
           return;
         }
-        sendJson(res, 200, {
-          issuer: misbehavior.discoveryIssuer ?? issuer,
-          authorization_endpoint: misbehavior.discoveryAuthorizationEndpoint ?? `${issuer}/authorize`,
-          token_endpoint: misbehavior.discoveryTokenEndpoint ?? `${issuer}/token`,
-          jwks_uri: misbehavior.discoveryJwksUri ?? `${issuer}/jwks`,
-          response_types_supported: ['code'],
-          subject_types_supported: ['public'],
-          id_token_signing_alg_values_supported: ['RS256', 'ES256'],
-        });
+        sendJson(
+          res,
+          200,
+          {
+            issuer: misbehavior.discoveryIssuer ?? issuer,
+            authorization_endpoint: misbehavior.discoveryAuthorizationEndpoint ?? `${issuer}/authorize`,
+            token_endpoint: misbehavior.discoveryTokenEndpoint ?? `${issuer}/token`,
+            jwks_uri: misbehavior.discoveryJwksUri ?? `${issuer}/jwks`,
+            response_types_supported: ['code'],
+            subject_types_supported: ['public'],
+            id_token_signing_alg_values_supported: ['RS256', 'ES256'],
+          },
+          {
+            targetBytes: misbehavior.discoveryTargetBytes,
+            chunked: misbehavior.discoveryChunked,
+          },
+        );
         return;
       }
 
       if (req.method === 'GET' && url.pathname === '/jwks') {
         counts.jwks += 1;
-        if (misbehavior.jwksOversizeBytes !== undefined) {
-          sendOversizeJson(res, misbehavior.jwksOversizeBytes);
-          return;
-        }
         if (misbehavior.jwksStatus !== undefined && misbehavior.jwksStatus !== 200) {
           sendJson(res, misbehavior.jwksStatus, { error: 'jwks_failed' });
           return;
         }
-        sendJson(res, 200, {
-          keys: publishedKeys.map((entry) => entry.publicJwk),
-        });
+        sendJson(
+          res,
+          200,
+          {
+            keys: publishedKeys.map((entry) => entry.publicJwk),
+          },
+          {
+            targetBytes: misbehavior.jwksTargetBytes,
+            chunked: misbehavior.jwksChunked,
+          },
+        );
         return;
       }
 
@@ -415,10 +449,6 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
         if (misbehavior.tokenHang) {
           return;
         }
-        if (misbehavior.tokenOversizeBytes !== undefined) {
-          sendOversizeJson(res, misbehavior.tokenOversizeBytes);
-          return;
-        }
         if (misbehavior.tokenStatus !== undefined && misbehavior.tokenStatus !== 200) {
           sendJson(res, misbehavior.tokenStatus, { error: 'server_error' });
           return;
@@ -451,12 +481,20 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
         const idToken = await mintIdToken(stored);
         const accessToken = `access_${randomBytes(18).toString('base64url')}`;
         issuedTokens.push(idToken, accessToken);
-        sendJson(res, 200, {
-          access_token: accessToken,
-          token_type: 'Bearer',
-          expires_in: 300,
-          id_token: idToken,
-        });
+        sendJson(
+          res,
+          200,
+          {
+            access_token: accessToken,
+            token_type: 'Bearer',
+            expires_in: 300,
+            id_token: idToken,
+          },
+          {
+            targetBytes: misbehavior.tokenTargetBytes,
+            chunked: misbehavior.tokenChunked,
+          },
+        );
         return;
       }
 
