@@ -530,6 +530,100 @@ describe('createSupervisor', () => {
     await supervisor.close();
   });
 
+  it('restarts an exited home and emits no unhandled rejection when log throws on every call', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const clock = new FakeClock();
+    const fake = createFakeLauncher({ autoExitOnStop: true });
+    let failNextLaunch = false;
+    let logCalls = 0;
+
+    const supervisor = createSupervisor({
+      root: rootDir,
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: (launch) => {
+        if (failNextLaunch) {
+          failNextLaunch = false;
+          throw new Error('transient launch error');
+        }
+        return fake.launcher(launch);
+      },
+      ports: { first: 31_000, count: 4 },
+      probe: async () => true,
+      timers: clock.timers,
+      now: clock.now,
+      log: () => {
+        logCalls += 1;
+        throw new Error(`logger failure ${logCalls}`);
+      },
+    });
+    onTestFinished(() => supervisor.close());
+
+    expect(supervisor.route('alpha')).toEqual({ state: 'unknown' });
+
+    supervisor.start('alpha');
+    expect(fake.processes).toHaveLength(1);
+    expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
+
+    await clock.advance(200);
+    await new Promise<void>((resolveMacro) => setImmediate(resolveMacro));
+    expect(supervisor.route('alpha')).toEqual({
+      state: 'running',
+      ports: fake.processes[0]!.launch.ports,
+    });
+
+    fake.processes[0]!.exit();
+    await flushMicrotasks();
+    await new Promise<void>((resolveMacro) => setImmediate(resolveMacro));
+    expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
+
+    await clock.advance(999);
+    expect(fake.processes).toHaveLength(1);
+    expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
+
+    await clock.advance(1);
+    expect(fake.processes).toHaveLength(2);
+    expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
+
+    await clock.advance(200);
+    await new Promise<void>((resolveMacro) => setImmediate(resolveMacro));
+    expect(supervisor.route('alpha')).toEqual({
+      state: 'running',
+      ports: fake.processes[1]!.launch.ports,
+    });
+
+    failNextLaunch = true;
+    fake.processes[1]!.exit();
+    await flushMicrotasks();
+    await clock.advance(2_000);
+    expect(fake.processes).toHaveLength(2);
+    expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
+
+    await clock.advance(4_000);
+    expect(fake.processes).toHaveLength(3);
+    await clock.advance(200);
+    await new Promise<void>((resolveMacro) => setImmediate(resolveMacro));
+    expect(supervisor.route('alpha')).toEqual({
+      state: 'running',
+      ports: fake.processes[2]!.launch.ports,
+    });
+    expect(logCalls).toBe(7);
+    expect(unhandled).toEqual([]);
+
+    await supervisor.close();
+    expect(supervisor.route('alpha')).toEqual({ state: 'stopped' });
+    expect(unhandled).toEqual([]);
+  });
+
   it('starts the real Flightdeck server, probes /healthz with the home Host header, and frees ports on close', async () => {
     const range = await reserveFreePortRange(2);
     const launcher = nodeLauncher({

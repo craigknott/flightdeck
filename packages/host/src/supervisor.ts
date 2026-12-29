@@ -129,7 +129,8 @@ function defaultProbe(port: number, host: string): Promise<boolean> {
 }
 
 export function createSupervisor(options: SupervisorOptions): Supervisor {
-  const { root, domain, frontDoor, ticketKey, launcher, log } = options;
+  const { root, domain, frontDoor, ticketKey, launcher } = options;
+  const rawLog = options.log;
   const { first, count } = options.ports;
   if (
     !Number.isInteger(first) ||
@@ -150,6 +151,15 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
   const homes = new Map<string, HomeRecord>();
   let cursor = 0;
   let closed = false;
+
+  function writeLog(home: string, line: string): void {
+    if (!rawLog) return;
+    try {
+      rawLog(home, line);
+    } catch {
+      void 0;
+    }
+  }
 
   function clearTimer(slot: TimerSlot): void {
     if (!slot.active) return;
@@ -236,7 +246,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
     }
     const waitMs = home.nextWaitMs;
     home.nextWaitMs = Math.min(home.nextWaitMs * 2, maxBackoffMs);
-    log?.(home.name, `exited; restarting in ${waitMs}ms`);
+    writeLog(home.name, `exited; restarting in ${waitMs}ms`);
     scheduleTimer(home.restartTimer, waitMs, () => {
       if (
         closed ||
@@ -250,7 +260,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
         launchNow(home);
       } catch (cause) {
         const message = cause instanceof Error ? cause.message : String(cause);
-        log?.(home.name, `failed to launch: ${message}`);
+        writeLog(home.name, `failed to launch: ${message}`);
         scheduleRestart(home, undefined);
       }
     });
@@ -296,7 +306,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
         if (ok) {
           home.ready = true;
           run.runningAt = now();
-          log?.(home.name, `running on wall ${run.ports.wall}, dashboard ${run.ports.dashboard}`);
+          writeLog(home.name, `running on wall ${run.ports.wall}, dashboard ${run.ports.dashboard}`);
           return;
         }
         scheduleNextProbe(home, run);
@@ -399,7 +409,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
           launchNow(home);
         } catch (cause) {
           const message = cause instanceof Error ? cause.message : String(cause);
-          log?.(home.name, `failed to launch: ${message}`);
+          writeLog(home.name, `failed to launch: ${message}`);
           scheduleRestart(home, undefined);
         }
         return;
