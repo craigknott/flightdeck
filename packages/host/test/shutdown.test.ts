@@ -2755,6 +2755,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       ChildProcess.prototype,
       'kill',
     );
+    let releaseWithheldChildClose: (() => void) | undefined;
     const killSpy = vi.spyOn(ChildProcess.prototype, 'kill').mockImplementation(function (
       this: ChildProcess,
       signal?: NodeJS.Signals | number,
@@ -2765,8 +2766,17 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         }
         if (signal === 'SIGKILL') {
           const origEmit = this.emit.bind(this);
+          let withheldCloseArgs: [string | symbol, ...unknown[]] | undefined;
+          releaseWithheldChildClose = () => {
+            if (withheldCloseArgs !== undefined) {
+              const argsToEmit = withheldCloseArgs;
+              withheldCloseArgs = undefined;
+              origEmit(...argsToEmit);
+            }
+          };
           this.emit = ((event: string | symbol, ...rest: unknown[]): boolean => {
             if (event === 'close') {
+              withheldCloseArgs = [event, ...rest];
               return false;
             }
             return origEmit(event, ...rest);
@@ -2777,6 +2787,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     });
     onTestFinished(() => {
       killSpy.mockRestore();
+      releaseWithheldChildClose?.();
     });
 
     const rangeChildren = await reserveFreePortRange(4);
@@ -2796,6 +2807,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     const homeTwoDataDir = join(childDataDir, 'homes', homeTwo);
     onTestFinished(async () => {
       killSpy.mockRestore();
+      releaseWithheldChildClose?.();
       await hostChildren.close().catch(() => undefined);
       for (const pid of [...findHomePids(homeOneDataDir), ...findHomePids(homeTwoDataDir)]) {
         try {
