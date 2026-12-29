@@ -11,6 +11,7 @@ export {
   type FrontDoor,
   type FrontDoorOptions,
   type FrontDoorServer,
+  type RunningFrontDoor,
   serveFrontDoor,
 } from './front-door.ts';
 export {

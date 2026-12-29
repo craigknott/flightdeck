@@ -38,6 +38,11 @@ export interface FrontDoorOptions {
 
 export interface FrontDoor {
   readonly handle: (request: Request) => Promise<Response>;
+  readonly stop?: () => Promise<void>;
+}
+
+export interface RunningFrontDoor extends FrontDoor {
+  readonly stop: () => Promise<void>;
 }
 
 export interface FrontDoorServer {
@@ -192,7 +197,7 @@ function parseSignInQuery(
   return { ok: true, home, bind };
 }
 
-export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
+export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
   const allowLoopbackHttp = options.allowLoopbackHttp === true;
   const originUrl = parseOriginSetting(options.origin, allowLoopbackHttp);
   if (!domainPattern.test(options.domain) || options.domain.length > 253) {
@@ -245,6 +250,12 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
     cookieKey = Buffer.from(randomBuffer(cookieKeyLength));
   }
 
+  const stopController = new AbortController();
+  let stopped = false;
+  let stopPromise: Promise<void> | undefined;
+  const activeHandlers = new Set<Promise<void>>();
+  const readyAbortWaiters = new Set<() => void>();
+
   const oidc = createOidcClient({
     issuer,
     clientId: options.clientId,
@@ -252,6 +263,7 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
     now,
     fetch: options.fetch,
     allowLoopbackHttp,
+    signal: stopController.signal,
   });
 
   let activeExchanges = 0;
@@ -383,6 +395,9 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
     if (!parsedQuery.ok) {
       return htmlResponse(400, startAgainPage());
     }
+    if (stopped) {
+      return busyResponse();
+    }
 
     const state = randomToken(32);
     const nonce = randomToken(32);
@@ -396,9 +411,16 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
         state,
         nonce,
         codeChallenge,
+        signal: stopController.signal,
       });
     } catch {
+      if (stopped) {
+        return busyResponse();
+      }
       return htmlResponse(400, startAgainPage());
+    }
+    if (stopped) {
+      return busyResponse();
     }
 
     const cookieValue = sealDoorCookie({
@@ -422,8 +444,14 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
 
   const awaitHomeReady = async (homeName: string): Promise<boolean> => {
     const checkReady = options.ready;
-    if (!checkReady) return true;
+    if (!checkReady) return !stopped;
+    if (stopped) return false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let onStop: (() => void) | undefined;
+    const stopWait = new Promise<boolean>((resolve) => {
+      onStop = () => resolve(false);
+      readyAbortWaiters.add(onStop);
+    });
     const timeoutPromise = new Promise<boolean>((resolve) => {
       timer = setTimeout(() => {
         resolve(false);
@@ -436,10 +464,13 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
           (ok) => ok === true,
           () => false,
         );
-      return await Promise.race([readyPromise, timeoutPromise]);
+      return await Promise.race([readyPromise, timeoutPromise, stopWait]);
     } finally {
       if (timer !== undefined) {
         clearTimeout(timer);
+      }
+      if (onStop !== undefined) {
+        readyAbortWaiters.delete(onStop);
       }
     }
   };
@@ -488,7 +519,7 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
       return failAfterStateMatch();
     }
 
-    if (activeExchanges >= maxExchanges) {
+    if (stopped || activeExchanges >= maxExchanges) {
       return busyResponse();
     }
     if (rememberedStates.size + activeExchanges >= maxRememberedStates) {
@@ -510,15 +541,22 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
           redirectUri,
           codeVerifier: entry.verifier,
           expectedNonce: entry.nonce,
+          signal: stopController.signal,
         });
-        verifiedToken = true;
-        admittedAt = now();
+        if (!stopped) {
+          verifiedToken = true;
+          admittedAt = now();
+        }
       } finally {
         if (verifiedToken) {
           rememberState(entry.state, admittedAt);
         }
         inFlightStates.delete(entry.state);
         activeExchanges -= 1;
+      }
+
+      if (stopped) {
+        return busyResponse();
       }
 
       const person = {
@@ -546,12 +584,17 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
 
       if (options.ready !== undefined) {
         const isReady = await awaitHomeReady(homeName);
-        if (!isReady) {
+        if (!isReady || stopped) {
           return htmlResponse(503, homeStartingPage(), {
             'Retry-After': busyRetryAfterSeconds,
             'Set-Cookie': clearDoorCookieHeader,
           });
         }
+      } else if (stopped) {
+        return htmlResponse(503, homeStartingPage(), {
+          'Retry-After': busyRetryAfterSeconds,
+          'Set-Cookie': clearDoorCookieHeader,
+        });
       }
 
       const homeHost = `${homeName}.${domain}`;
@@ -575,11 +618,14 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
 
       return redirectResponse(`https://${homeHost}/`, clearDoorCookieHeader);
     } catch {
+      if (stopped) {
+        return busyResponse();
+      }
       return failAfterStateMatch();
     }
   };
 
-  const handle = async (request: Request): Promise<Response> => {
+  const handleInner = async (request: Request): Promise<Response> => {
     let url: URL;
     try {
       url = new URL(request.url);
@@ -620,7 +666,38 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
     }
   };
 
-  return { handle };
+  const handle = (request: Request): Promise<Response> => {
+    const responsePromise = handleInner(request);
+    const tracked = responsePromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    activeHandlers.add(tracked);
+    void tracked.finally(() => {
+      activeHandlers.delete(tracked);
+    });
+    return responsePromise;
+  };
+
+  const stop = (): Promise<void> => {
+    if (stopPromise !== undefined) {
+      return stopPromise;
+    }
+    stopped = true;
+    stopController.abort();
+    for (const wake of [...readyAbortWaiters]) {
+      wake();
+    }
+    stopPromise = (async () => {
+      while (activeHandlers.size > 0) {
+        await Promise.allSettled([...activeHandlers]);
+      }
+      await Promise.resolve();
+    })();
+    return stopPromise;
+  };
+
+  return { handle, stop };
 }
 
 function extractSingleHostHeader(req: IncomingMessage): string | undefined {

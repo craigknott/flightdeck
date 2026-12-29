@@ -5,7 +5,12 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseHttpsOrigin, sealTicket, ticketKeyText } from '@flightdeck/server';
 import { openDirectory } from './directory.ts';
-import { createFrontDoor, type FrontDoorServer, serveFrontDoor } from './front-door.ts';
+import {
+  createFrontDoor,
+  type FrontDoorServer,
+  type RunningFrontDoor,
+  serveFrontDoor,
+} from './front-door.ts';
 import { nodeLauncher } from './launcher.ts';
 import { createRouter } from './router.ts';
 import { createSupervisor, NoFreePortsError, type Supervisor } from './supervisor.ts';
@@ -249,6 +254,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
   let directory: Directory | undefined;
   let directoryClosed = false;
   let supervisor: Supervisor | undefined;
+  let frontDoor: RunningFrontDoor | undefined;
   let frontDoorServer: FrontDoorServer | undefined;
   let router: NetServer | undefined;
   const routerSockets = new Set<Socket>();
@@ -270,7 +276,11 @@ export async function startHost(options: HostOptions): Promise<Host> {
       }
       await routerClosed;
 
-      const results = await Promise.allSettled([supervisor?.close(), frontDoorServer?.close()]);
+      const results = await Promise.allSettled([
+        supervisor?.close(),
+        frontDoor?.stop(),
+        frontDoorServer?.close(),
+      ]);
       if (!directoryClosed && directory !== undefined) {
         directoryClosed = true;
         directory.close();
@@ -306,7 +316,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
     });
     const activeSupervisor = supervisor;
 
-    const frontDoor = createFrontDoor({
+    frontDoor = createFrontDoor({
       origin: frontDoorOrigin,
       domain,
       issuer: options.oidc.issuer,

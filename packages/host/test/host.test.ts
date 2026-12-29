@@ -1233,4 +1233,76 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
       }),
     ).rejects.toThrow();
   });
+
+  it('aborts an in-flight token exchange on close so releasing the token afterwards sends no JWKS request and touches no closed directory', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const hostLogs: Array<{ readonly home: string; readonly line: string }> = [];
+    const range = await reserveFreePortRange(4);
+    const host = await startHost({
+      dataDir,
+      domain,
+      ports: range,
+      oidc: {
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+      },
+      allowLoopbackHttp: true,
+      log: (home, line) => {
+        hostLogs.push({ home, line });
+      },
+    });
+    onTestFinished(() => host.close());
+
+    inviteEmail(dataDir, 'alice@example.test');
+    idp.setAccount({ sub: 'sub-close-inflight', email: 'alice@example.test', emailVerified: true });
+
+    const jar = new CookieJar();
+    const startRes = await routerHttp(host.port, {
+      host: frontDoorHost,
+      path: '/sign-in',
+      jar,
+    });
+    expect(startRes.status).toBe(302);
+    const cbUrl = await authorizeAtStandIn(String(startRes.headers['location'] ?? ''));
+
+    const heldTokenPromise = idp.holdNextToken();
+    const pendingCallback = routerHttp(host.port, {
+      host: frontDoorHost,
+      path: `${cbUrl.pathname}${cbUrl.search}`,
+      jar,
+    }).catch(() => undefined);
+
+    const heldToken = await heldTokenPromise;
+    const countsAtHold = { ...idp.counts };
+    expect(countsAtHold.jwks).toBe(0);
+
+    await host.close();
+    await pendingCallback;
+
+    heldToken.release();
+    await heldToken.settled;
+    await fetch(`${idp.issuer}/_flush1`);
+    await fetch(`${idp.issuer}/_flush2`);
+
+    expect(idp.counts).toEqual(countsAtHold);
+    expect(unhandled).toEqual([]);
+    expect(hostLogs).toEqual([]);
+
+    const checkDir = openDirectory(join(dataDir, 'directory.sqlite'));
+    try {
+      expect(checkDir.homes()).toEqual([]);
+      expect(checkDir.invitations()).toEqual(['alice@example.test']);
+    } finally {
+      checkDir.close();
+    }
+  });
 });

@@ -2,7 +2,13 @@ import { createCipheriv, createHash } from 'node:crypto';
 import { type OutgoingHttpHeaders, request as httpRequest } from 'node:http';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createFrontDoor, doorCookieAad, type FrontDoor, serveFrontDoor } from '../src/front-door.ts';
+import {
+  createFrontDoor,
+  doorCookieAad,
+  type FrontDoor,
+  type RunningFrontDoor,
+  serveFrontDoor,
+} from '../src/front-door.ts';
 import { openDirectory } from '../src/directory.ts';
 import { isName } from '../src/names.ts';
 import { escapeHtml, renderPage } from '../src/pages.ts';
@@ -184,7 +190,7 @@ describe('front door', () => {
     await idp.close();
   });
 
-  function makeDoor(directory: MemoryDirectory, seal: Sealer): FrontDoor {
+  function makeDoor(directory: MemoryDirectory, seal: Sealer): RunningFrontDoor {
     return createFrontDoor({
       origin,
       domain,
@@ -1345,7 +1351,7 @@ describe('front door', () => {
     const claims = decode(ticketUrl.searchParams.get('t') ?? '');
     expect(claims.home).toBe(`${plannedHome}.${domain}`);
     expect(claims.bind).toBe(sampleBind);
-    expect(Object.keys(door)).toEqual(['handle']);
+    expect(Object.keys(door)).toEqual(['handle', 'stop']);
   });
 
   it('answers 400 without clearing the cookie on a forged callback with a wrong state and completes the honest callback afterward', async () => {
@@ -2878,5 +2884,207 @@ describe('front door', () => {
     expect(replay2.status).toBe(400);
     expect(idp.counts.token).toBe(tokensBeforeSecond + 1);
     expect(sealed).toHaveLength(1);
+  });
+
+  it('aborts held discovery, token, and JWKS requests, cancels ready waits without sealing or admitting, and resolves stop only after handlers end with no timers left', async () => {
+    const activeHostTimeouts = new Map<ReturnType<typeof setTimeout>, string>();
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      callback: (...args: unknown[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => {
+      const stack = new Error().stack ?? '';
+      const handle: ReturnType<typeof realSetTimeout> = realSetTimeout(
+        (...cbArgs: unknown[]) => {
+          activeHostTimeouts.delete(handle);
+          callback(...cbArgs);
+        },
+        ms,
+        ...args,
+      );
+      if (!stack.includes('node:internal/deps/undici')) {
+        activeHostTimeouts.set(handle, stack);
+      }
+      return handle;
+    }) as typeof setTimeout);
+
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout').mockImplementation(((
+      handle?: ReturnType<typeof setTimeout>,
+    ) => {
+      if (handle !== undefined) {
+        activeHostTimeouts.delete(handle);
+      }
+      realClearTimeout(handle);
+    }) as typeof clearTimeout);
+
+    try {
+      {
+        const directory = new MemoryDirectory({ homeNames: [fixtureHomes.first] });
+        directory.invite('alice@example.test', clock);
+        const { seal, sealed } = makeTestSealer();
+        const door = makeDoor(directory, seal);
+        const browser = new BrowserSession();
+
+        const heldDiscPromise = idp.holdNextDiscovery();
+        let handlerEnded = false;
+        const signInPromise = browser
+          .get(door, `/sign-in?home=${fixtureHomes.first}&bind=${sampleBind}`)
+          .finally(() => {
+            handlerEnded = true;
+          });
+        const heldDisc = await heldDiscPromise;
+        expect(handlerEnded).toBe(false);
+        expect(activeHostTimeouts.size).toBe(1);
+
+        await door.stop().then(() => {
+          expect(handlerEnded).toBe(true);
+        });
+        const signInRes = await signInPromise;
+        expect(signInRes.status).toBeGreaterThanOrEqual(400);
+        await heldDisc.aborted;
+        heldDisc.release();
+        await heldDisc.settled;
+        expect(directory.admitCalls).toEqual([]);
+        expect(sealed).toEqual([]);
+        expect([...activeHostTimeouts.values()]).toEqual([]);
+      }
+
+      {
+        const directory = new MemoryDirectory({ homeNames: [fixtureHomes.first] });
+        directory.invite('alice@example.test', clock);
+        const { seal, sealed } = makeTestSealer();
+        const door = makeDoor(directory, seal);
+        const browser = new BrowserSession();
+
+        idp.setAccount({ sub: 'sub-stop-token', email: 'alice@example.test', emailVerified: true });
+        const start = await browser.get(door, `/sign-in?home=${fixtureHomes.first}&bind=${sampleBind}`);
+        const cbPath = callbackPathFromUrl(await authorizeAtIdp(start.headers.get('location') ?? ''));
+
+        const jwksBefore = idp.counts.jwks;
+        const heldTokenPromise = idp.holdNextToken();
+        let handlerEnded = false;
+        const cbPromise = browser.get(door, cbPath).finally(() => {
+          handlerEnded = true;
+        });
+        const heldToken = await heldTokenPromise;
+        expect(handlerEnded).toBe(false);
+        expect(activeHostTimeouts.size).toBe(1);
+
+        await door.stop().then(() => {
+          expect(handlerEnded).toBe(true);
+        });
+        await cbPromise;
+        await heldToken.aborted;
+        heldToken.release();
+        await heldToken.settled;
+
+        await fetch(`${idp.issuer}/_flush`);
+        expect(idp.counts.jwks).toBe(jwksBefore);
+        expect(directory.admitCalls).toEqual([]);
+        expect(sealed).toEqual([]);
+        expect([...activeHostTimeouts.values()]).toEqual([]);
+
+        const countsAfterStop = { ...idp.counts };
+        const afterStopSignIn = await door.handle(new Request(`${origin}/sign-in`));
+        expect(afterStopSignIn.status).toBe(503);
+        expect(idp.counts).toEqual(countsAfterStop);
+        await expect(door.stop()).resolves.toBeUndefined();
+      }
+
+      {
+        const directory = new MemoryDirectory({ homeNames: [fixtureHomes.second] });
+        directory.invite('bob@example.test', clock);
+        const { seal, sealed } = makeTestSealer();
+        const door = makeDoor(directory, seal);
+        const browser = new BrowserSession();
+
+        idp.setAccount({ sub: 'sub-stop-jwks', email: 'bob@example.test', emailVerified: true });
+        const start = await browser.get(door, `/sign-in?home=${fixtureHomes.second}&bind=${secondBind}`);
+        const cbPath = callbackPathFromUrl(await authorizeAtIdp(start.headers.get('location') ?? ''));
+
+        const heldJwksPromise = idp.holdNextJwks();
+        let handlerEnded = false;
+        const cbPromise = browser.get(door, cbPath).finally(() => {
+          handlerEnded = true;
+        });
+        const heldJwks = await heldJwksPromise;
+        expect(handlerEnded).toBe(false);
+        expect(activeHostTimeouts.size).toBe(1);
+
+        await door.stop().then(() => {
+          expect(handlerEnded).toBe(true);
+        });
+        await cbPromise;
+        await heldJwks.aborted;
+        heldJwks.release();
+        await heldJwks.settled;
+
+        await fetch(`${idp.issuer}/_flush`);
+        expect(directory.admitCalls).toEqual([]);
+        expect(sealed).toEqual([]);
+        expect([...activeHostTimeouts.values()]).toEqual([]);
+      }
+
+      {
+        const directory = new MemoryDirectory({ homeNames: [fixtureHomes.primary] });
+        directory.invite('carol@example.test', clock);
+        const { seal, sealed } = makeTestSealer();
+        let releaseReady: ((ok: boolean) => void) | undefined;
+        let markReadyEntered!: () => void;
+        const readyEntered = new Promise<void>((resolve) => {
+          markReadyEntered = resolve;
+        });
+
+        const door = createFrontDoor({
+          origin,
+          domain,
+          issuer: idp.issuer,
+          clientId: idp.clientId,
+          clientSecret: idp.clientSecret,
+          directory,
+          seal,
+          readyTimeoutMs: 15_000,
+          ready: () => {
+            markReadyEntered();
+            return new Promise<boolean>((resolve) => {
+              releaseReady = resolve;
+            });
+          },
+          now: () => clock,
+          allowLoopbackHttp: true,
+        });
+
+        idp.setAccount({ sub: 'sub-stop-ready', email: 'carol@example.test', emailVerified: true });
+        const browser = new BrowserSession();
+        const start = await browser.get(door, `/sign-in?home=${fixtureHomes.primary}&bind=${sampleBind}`);
+        const cbPath = callbackPathFromUrl(await authorizeAtIdp(start.headers.get('location') ?? ''));
+
+        let handlerEnded = false;
+        const cbPromise = browser.get(door, cbPath).finally(() => {
+          handlerEnded = true;
+        });
+        await readyEntered;
+        expect(handlerEnded).toBe(false);
+        expect(sealed).toHaveLength(0);
+        expect(activeHostTimeouts.size).toBe(1);
+
+        await door.stop().then(() => {
+          expect(handlerEnded).toBe(true);
+        });
+        const cbRes = await cbPromise;
+        expect(cbRes.status).toBe(503);
+
+        releaseReady?.(true);
+        await Promise.resolve();
+        expect(sealed).toHaveLength(0);
+        expect([...activeHostTimeouts.values()]).toEqual([]);
+      }
+    } finally {
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
+    }
   });
 });
