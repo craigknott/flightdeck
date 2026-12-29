@@ -418,6 +418,50 @@ describe('the host directory', () => {
     expect(second.invitations()).toEqual(['alice@example.com']);
   });
 
+  it('opens cleanly when the -wal and -shm files disappear between lstat and chmod', () => {
+    const file = temporaryFile();
+    const first = openDirectory(file);
+    let firstClosed = false;
+    onTestFinished(() => {
+      if (!firstClosed) first.close();
+    });
+    first.invite('alice@example.com', 1_000);
+    for (const path of [file, `${file}-wal`, `${file}-shm`]) {
+      expect(existsSync(path)).toBe(true);
+      chmodSync(path, 0o644);
+    }
+
+    const chmodAttempts: string[] = [];
+    const second = openDirectory(file, {
+      chmod: (targetPath, mode) => {
+        chmodAttempts.push(targetPath);
+        if (targetPath === file && !firstClosed) {
+          firstClosed = true;
+          first.close();
+        }
+        chmodSync(targetPath, mode);
+      },
+    });
+    onTestFinished(() => second.close());
+
+    expect(chmodAttempts).toEqual([file, `${file}-wal`, `${file}-shm`]);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(second.invitations()).toEqual(['alice@example.com']);
+
+    for (const path of [file, `${file}-wal`, `${file}-shm`]) chmodSync(path, 0o644);
+    expect(() =>
+      openDirectory(file, {
+        chmod: (targetPath) => {
+          if (targetPath === `${file}-wal`) {
+            const denied: NodeJS.ErrnoException = new Error('operation not permitted');
+            denied.code = 'EPERM';
+            throw denied;
+          }
+        },
+      }),
+    ).toThrow(/operation not permitted/);
+  });
+
   it('refuses a database or a file next to it that is a link, and changes no mode', () => {
     const real = temporaryFile();
     const first = openDirectory(real);
@@ -469,6 +513,7 @@ describe('the host directory', () => {
       if (ending !== '') openDirectory(file).close();
       const sample = join(temporaryFile(), '..', 'sample.txt');
       writeFileSync(sample, 'sample data', { mode: 0o644 });
+      chmodSync(sample, 0o644);
       linkSync(sample, `${file}${ending}`);
       expect(() => openDirectory(file)).toThrow(/one name/);
       expect(readFileSync(sample, 'utf8')).toBe('sample data');
@@ -534,20 +579,32 @@ describe('the host directory', () => {
     expect(admitted?.account.email).toBe('bob@example.com');
   });
 
+  const invalidClaimedEmails = [
+    ' victim@example.com',
+    'victim@example.com\t',
+    ' alice@example.org ',
+    '\u00a0\u3000Victim@Example.com\ufeff\u2028',
+    'victim@example.com\n',
+    'victim@example.com\u001b[2J',
+    'victim@example.com\x7f',
+    `${'v'.repeat(100_000)}@example.com`,
+    `${'a'.repeat(100_000)}\u001b@example.com`,
+    `${'a'.repeat(243)}@example.com`,
+    'victim@@example.com',
+    'no-at',
+    '@example.com',
+    'user@',
+    'a b@example.com',
+    'zo\u00eb@example.com',
+    '\u212aate@example.com',
+    '   ',
+    '',
+  ];
+
   it('admits nobody whose claimed address is not a plain address as it stands', () => {
     const { directory } = openTemp(sequence(['k7m2q9xw4d']));
     directory.invite('victim@example.com', 1_000);
-    const claims = [
-      ' victim@example.com',
-      'victim@example.com\t',
-      '\u00a0\u3000Victim@Example.com\ufeff\u2028',
-      'victim@example.com\n',
-      'victim@example.com\u001b[2J',
-      `${'v'.repeat(100_000)}@example.com`,
-      'victim@@example.com',
-      '',
-    ];
-    for (const [at, email] of claims.entries()) {
+    for (const [at, email] of invalidClaimedEmails.entries()) {
       expect(directory.admit({ issuer: issuerA, subject: `sub-${at}`, email }, 2_000 + at)).toBeUndefined();
     }
     expect(directory.invitations()).toEqual(['victim@example.com']);
@@ -562,7 +619,7 @@ describe('the host directory', () => {
     directory.invite('alice@example.com', 1_000);
     const person = { issuer: issuerA, subject: 'sub-a', email: 'alice@example.com' };
     directory.admit(person, 2_000);
-    for (const email of [`${'a'.repeat(100_000)}\u001b@example.com`, ' alice@example.org ', '']) {
+    for (const email of invalidClaimedEmails) {
       const again = directory.admit({ ...person, email }, 3_000);
       expect([again?.created, again?.account.email]).toEqual([false, 'alice@example.com']);
       expect(directory.account(issuerA, 'sub-a')?.email).toBe('alice@example.com');
