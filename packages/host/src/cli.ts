@@ -753,7 +753,11 @@ if (isEntryPoint()) {
     process.exitCode = 1;
     startWatchdog();
     stderrTracker.write(formatUnexpectedErrorLine(cause));
-    fatalStopTrigger?.();
+    try {
+      fatalStopTrigger?.();
+    } catch {
+      void 0;
+    }
     void (async () => {
       await mainSettled;
       await flushTrackedStreams([stdoutTracker, stderrTracker], defaultFlushTimeoutMs);
