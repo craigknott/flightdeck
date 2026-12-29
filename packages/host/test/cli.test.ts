@@ -1,4 +1,4 @@
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -189,12 +189,13 @@ describe('the host command line', () => {
     const root = temporaryFolder();
     const dataDir = join(root, 'host-data');
     const secretValue = 'oidc-secret-must-never-appear-7e4b1c';
+    const fileSecretValue = 'oidc-file-secret-must-never-appear-3a9d2f';
     const looseFile = join(root, 'loose-secret.txt');
-    writeFileSync(looseFile, `${secretValue}\n`, { mode: 0o644 });
+    writeFileSync(looseFile, `${fileSecretValue}\n`, { mode: 0o644 });
     chmodSync(looseFile, 0o644);
 
     const goodSecretFile = join(root, 'good-secret.txt');
-    writeFileSync(goodSecretFile, `${secretValue}\n`, { mode: 0o600 });
+    writeFileSync(goodSecretFile, `${fileSecretValue}\n`, { mode: 0o600 });
     chmodSync(goodSecretFile, 0o600);
 
     const symlinkSecret = join(root, 'link-secret.txt');
@@ -222,92 +223,234 @@ describe('the host command line', () => {
       'client-1',
     ];
 
-    const looseRes = spawnSync(
-      process.execPath,
-      [cliPath, ...baseArgs, '--oidc-client-secret-file', looseFile],
+    const runBoundedStart = (
+      args: readonly string[],
+      extraEnv: Readonly<Record<string, string>> = {},
+      boundMs = 5_000,
+    ): Promise<{ readonly code: number | null; readonly stdout: string; readonly stderr: string }> =>
+      new Promise((resolveRun, rejectRun) => {
+        const proc = spawn(process.execPath, [cliPath, ...args], {
+          env: { PATH: process.env['PATH'] ?? '', HOME: root, ...extraEnv },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let out = '';
+        let err = '';
+        proc.stdout.on('data', (chunk: Buffer) => {
+          out += chunk.toString('utf8');
+        });
+        proc.stderr.on('data', (chunk: Buffer) => {
+          err += chunk.toString('utf8');
+        });
+        let timedOut = false;
+        const timer = setTimeout(() => {
+          timedOut = true;
+          proc.kill('SIGKILL');
+        }, boundMs);
+        proc.once('error', (cause) => {
+          clearTimeout(timer);
+          rejectRun(cause);
+        });
+        proc.once('exit', (code) => {
+          clearTimeout(timer);
+          if (timedOut) {
+            rejectRun(new Error(`Command stayed alive past ${boundMs}ms bound for args: ${args.join(' ')}`));
+            return;
+          }
+          resolveRun({ code, stdout: out, stderr: err });
+        });
+      });
+
+    const invalidCases: ReadonlyArray<{
+      readonly args: readonly string[];
+      readonly env?: Readonly<Record<string, string>>;
+      readonly expectedError: string;
+    }> = [
+      ...(process.platform === 'win32'
+        ? []
+        : [
+            {
+              args: [...baseArgs, '--oidc-client-secret-file', looseFile],
+              expectedError: 'The OIDC client secret file loose-secret.txt must have mode 0600.\n',
+            },
+            {
+              args: [...baseArgs, '--oidc-client-secret-file', symlinkSecret],
+              expectedError:
+                'The OIDC client secret file link-secret.txt must be a plain file of this user under one name.\n',
+            },
+          ]),
       {
-        encoding: 'utf8',
-        env: { PATH: process.env['PATH'] ?? '', HOME: root },
+        args: [...baseArgs, `--oidc-client-secret=${secretValue}`],
+        expectedError:
+          'Do not pass the OIDC client secret on the command line. Use FLIGHTDECK_HOST_OIDC_CLIENT_SECRET or --oidc-client-secret-file <path>.\n',
       },
-    );
-    expect(looseRes.status).toBe(1);
-    expect(`${looseRes.stdout}${looseRes.stderr}`).toMatch(/0600/);
-    expect(`${looseRes.stdout}${looseRes.stderr}`).not.toContain(secretValue);
+      {
+        args: [...baseArgs, '--oidc-client-secret-file', goodSecretFile],
+        env: { FLIGHTDECK_HOST_OIDC_CLIENT_SECRET: secretValue },
+        expectedError:
+          'Give the OIDC client secret either in FLIGHTDECK_HOST_OIDC_CLIENT_SECRET or with --oidc-client-secret-file, not both.\n',
+      },
+      {
+        args: [...baseArgs],
+        expectedError:
+          'flightdeck-host start requires FLIGHTDECK_HOST_OIDC_CLIENT_SECRET or --oidc-client-secret-file <path>.\n',
+      },
+      {
+        args: ['start', '--data', dataDir],
+        env: { FLIGHTDECK_HOST_OIDC_CLIENT_SECRET: secretValue },
+        expectedError: 'flightdeck-host start requires --domain <name>.\n',
+      },
+      {
+        args: baseArgs.filter((arg) => arg !== '--oidc-issuer' && arg !== 'https://accounts.example.test'),
+        env: { FLIGHTDECK_HOST_OIDC_CLIENT_SECRET: secretValue },
+        expectedError: 'flightdeck-host start requires --oidc-issuer <https url>.\n',
+      },
+      {
+        args: [
+          'start',
+          '--data',
+          dataDir,
+          '--domain',
+          'UPPER.example.test',
+          '--listen',
+          String(listenPort),
+          '--port-first',
+          String(portFirst),
+          '--port-count',
+          '2',
+          '--oidc-issuer',
+          'https://accounts.example.test',
+          '--oidc-client-id',
+          'client-1',
+        ],
+        env: { FLIGHTDECK_HOST_OIDC_CLIENT_SECRET: secretValue },
+        expectedError: 'Invalid host domain "UPPER.example.test".\n',
+      },
+      {
+        args: [
+          'start',
+          '--data',
+          dataDir,
+          '--domain',
+          'example.test',
+          '--listen',
+          String(portFirst),
+          '--port-first',
+          String(portFirst),
+          '--port-count',
+          '2',
+          '--oidc-issuer',
+          'https://accounts.example.test',
+          '--oidc-client-id',
+          'client-1',
+        ],
+        env: { FLIGHTDECK_HOST_OIDC_CLIENT_SECRET: secretValue },
+        expectedError: 'The --listen port must not fall inside the home port range.\n',
+      },
+      {
+        args: [
+          'start',
+          '--data',
+          dataDir,
+          '--domain',
+          'example.test',
+          '--listen',
+          String(listenPort),
+          '--port-first',
+          String(portFirst),
+          '--port-count',
+          '2',
+          '--oidc-issuer',
+          'http://127.0.0.1:8080',
+          '--oidc-client-id',
+          'client-1',
+        ],
+        env: { FLIGHTDECK_HOST_OIDC_CLIENT_SECRET: secretValue },
+        expectedError: 'Invalid --oidc-issuer: expected an https:// URL without query or credentials.\n',
+      },
+    ];
+
+    for (const testCase of invalidCases) {
+      const res = await runBoundedStart(testCase.args, testCase.env);
+      expect(res.code).toBe(1);
+      expect(res.stderr).toBe(testCase.expectedError);
+      expect(res.stdout).toBe('');
+      expect(res.stdout).not.toContain(secretValue);
+      expect(res.stderr).not.toContain(secretValue);
+      expect(res.stdout).not.toContain(fileSecretValue);
+      expect(res.stderr).not.toContain(fileSecretValue);
+    }
     expect(existsSync(dataDir)).toBe(false);
 
-    const symlinkRes = invoke([...baseArgs, '--oidc-client-secret-file', symlinkSecret]);
-    expect(symlinkRes.code).toBe(1);
-    expect(symlinkRes.output).not.toContain(secretValue);
-
-    const cliSecretFlagRes = invoke([...baseArgs, `--oidc-client-secret=${secretValue}`]);
-    expect(cliSecretFlagRes.code).toBe(1);
-    expect(cliSecretFlagRes.output).not.toContain(secretValue);
-
-    const bothSecretsRes = invoke([...baseArgs, '--oidc-client-secret-file', goodSecretFile], {
-      FLIGHTDECK_HOST_OIDC_CLIENT_SECRET: secretValue,
+    const emptyDataDir = join(root, 'empty-control-data');
+    const controlArgs = [
+      'start',
+      '--data',
+      emptyDataDir,
+      '--domain',
+      'example.test',
+      '--listen',
+      String(listenPort),
+      '--port-first',
+      String(portFirst),
+      '--port-count',
+      '2',
+      '--oidc-issuer',
+      'https://accounts.example.test',
+      '--oidc-client-id',
+      'client-1',
+      '--oidc-client-secret-file',
+      goodSecretFile,
+    ];
+    const controlChild = spawn(process.execPath, [cliPath, ...controlArgs], {
+      env: { PATH: process.env['PATH'] ?? '', HOME: root },
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
-    expect(bothSecretsRes.code).toBe(1);
-    expect(bothSecretsRes.output).not.toContain(secretValue);
+    onTestFinished(async () => {
+      if (controlChild.exitCode === null && controlChild.signalCode === null) {
+        controlChild.kill('SIGKILL');
+        await new Promise<void>((resolveExit) => controlChild.once('exit', () => resolveExit()));
+      }
+    });
 
-    for (const badArgs of [
-      ['start', '--data', dataDir],
-      [...baseArgs.filter((arg) => arg !== '--oidc-issuer' && arg !== 'https://accounts.example.test')],
-      [
-        'start',
-        '--data',
-        dataDir,
-        '--domain',
-        'UPPER.example.test',
-        '--listen',
-        String(listenPort),
-        '--port-first',
-        String(portFirst),
-        '--port-count',
-        '2',
-        '--oidc-issuer',
-        'https://accounts.example.test',
-        '--oidc-client-id',
-        'client-1',
-      ],
-      [
-        'start',
-        '--data',
-        dataDir,
-        '--domain',
-        'example.test',
-        '--listen',
-        String(portFirst),
-        '--port-first',
-        String(portFirst),
-        '--port-count',
-        '2',
-        '--oidc-issuer',
-        'https://accounts.example.test',
-        '--oidc-client-id',
-        'client-1',
-      ],
-      [
-        'start',
-        '--data',
-        dataDir,
-        '--domain',
-        'example.test',
-        '--listen',
-        String(listenPort),
-        '--port-first',
-        String(portFirst),
-        '--port-count',
-        '2',
-        '--oidc-issuer',
-        'http://127.0.0.1:8080',
-        '--oidc-client-id',
-        'client-1',
-      ],
-    ]) {
-      const res = invoke(badArgs, { FLIGHTDECK_HOST_OIDC_CLIENT_SECRET: secretValue });
-      expect(res.code).toBe(1);
-      expect(res.output).not.toContain(secretValue);
-    }
+    let controlOut = '';
+    let controlErr = '';
+    await new Promise<void>((resolveRunning, rejectRunning) => {
+      const timer = setTimeout(
+        () => rejectRunning(new Error(`Control start did not reach running:\n${controlOut}\n${controlErr}`)),
+        5_000,
+      );
+      controlChild.stderr.on('data', (chunk: Buffer) => {
+        controlErr += chunk.toString('utf8');
+      });
+      controlChild.stdout.on('data', (chunk: Buffer) => {
+        controlOut += chunk.toString('utf8');
+        if (controlOut.includes('Flightdeck host is running.\n')) {
+          clearTimeout(timer);
+          resolveRunning();
+        }
+      });
+      controlChild.once('exit', (code) => {
+        if (!controlOut.includes('Flightdeck host is running.\n')) {
+          clearTimeout(timer);
+          rejectRunning(new Error(`Control start exited early (${String(code)}): ${controlErr}`));
+        }
+      });
+    });
+
+    const controlExit = await new Promise<number | null>((resolveExit, rejectExit) => {
+      const timer = setTimeout(() => rejectExit(new Error('Control start did not exit on SIGTERM')), 5_000);
+      controlChild.once('exit', (code) => {
+        clearTimeout(timer);
+        resolveExit(code);
+      });
+      controlChild.kill('SIGTERM');
+    });
+    expect(controlExit).toBe(0);
+    expect(controlOut).toBe('Flightdeck host is running.\n');
+    expect(controlErr).toBe('');
+    expect(controlOut).not.toContain(fileSecretValue);
+    expect(controlErr).not.toContain(fileSecretValue);
+    await assertPortFree(listenPort);
 
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     const seededHome = 'k7m2q9xw4d';
@@ -394,6 +537,7 @@ describe('the host command line', () => {
 
     expect(exitCode).toBe(0);
     expect(`${stdout}${stderr}`).not.toContain(secretValue);
+    expect(`${stdout}${stderr}`).not.toContain(fileSecretValue);
     await assertPortFree(listenPort);
     await assertPortFree(portFirst);
     await assertPortFree(portFirst + 1);

@@ -266,11 +266,15 @@ type PreparedCommand =
   | { readonly kind: 'done'; readonly code: number }
   | { readonly kind: 'start'; readonly options: HostOptions };
 
-function prepareOrRunSync(argv: readonly string[], io: CliIo): PreparedCommand {
+function prepareOrRunSync(
+  argv: readonly string[],
+  io: CliIo,
+  writeErr: (text: string) => void = io.out,
+): PreparedCommand {
   for (const arg of argv) {
     if (arg === '--') break;
     if (arg === '--oidc-client-secret' || arg.startsWith('--oidc-client-secret=')) {
-      io.out(
+      writeErr(
         'Do not pass the OIDC client secret on the command line. Use FLIGHTDECK_HOST_OIDC_CLIENT_SECRET or --oidc-client-secret-file <path>.\n',
       );
       return { kind: 'done', code: 1 };
@@ -297,7 +301,7 @@ function prepareOrRunSync(argv: readonly string[], io: CliIo): PreparedCommand {
       },
     }));
   } catch (cause) {
-    io.out(`${cause instanceof Error ? cause.message : String(cause)}\n`);
+    writeErr(`${cause instanceof Error ? cause.message : String(cause)}\n`);
     return { kind: 'done', code: 1 };
   }
 
@@ -308,7 +312,7 @@ function prepareOrRunSync(argv: readonly string[], io: CliIo): PreparedCommand {
 
   const command = positionals[0];
   if (command === undefined) {
-    io.out(usage);
+    writeErr(usage);
     return { kind: 'done', code: 1 };
   }
 
@@ -317,28 +321,28 @@ function prepareOrRunSync(argv: readonly string[], io: CliIo): PreparedCommand {
       const startOptions = parseStartOptions(values, positionals, io.env);
       return { kind: 'start', options: startOptions };
     } catch (cause) {
-      io.out(`${cause instanceof Error ? cause.message : String(cause)}\n`);
+      writeErr(`${cause instanceof Error ? cause.message : String(cause)}\n`);
       return { kind: 'done', code: 1 };
     }
   }
 
   if (command !== 'invite' && command !== 'uninvite' && command !== 'invitations' && command !== 'homes') {
-    io.out(`Unknown command "${command}". Run with --help for usage.\n`);
+    writeErr(`Unknown command "${command}". Run with --help for usage.\n`);
     return { kind: 'done', code: 1 };
   }
 
   if (hasStartOnlyFlags(values)) {
-    io.out(`Start options cannot be used with "${command}".\n`);
+    writeErr(`Start options cannot be used with "${command}".\n`);
     return { kind: 'done', code: 1 };
   }
 
   if (command === 'invite' || command === 'uninvite') {
     if (positionals.length !== 2) {
-      io.out(`Usage: flightdeck-host ${command} <e-mail>\n`);
+      writeErr(`Usage: flightdeck-host ${command} <e-mail>\n`);
       return { kind: 'done', code: 1 };
     }
   } else if (positionals.length !== 1) {
-    io.out(`Usage: flightdeck-host ${command}\n`);
+    writeErr(`Usage: flightdeck-host ${command}\n`);
     return { kind: 'done', code: 1 };
   }
 
@@ -347,7 +351,7 @@ function prepareOrRunSync(argv: readonly string[], io: CliIo): PreparedCommand {
     dataDir = resolveDataDir(values.data, io.env);
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   } catch (cause) {
-    io.out(`${cause instanceof Error ? cause.message : String(cause)}\n`);
+    writeErr(`${cause instanceof Error ? cause.message : String(cause)}\n`);
     return { kind: 'done', code: 1 };
   }
 
@@ -355,7 +359,7 @@ function prepareOrRunSync(argv: readonly string[], io: CliIo): PreparedCommand {
   try {
     directory = openDirectory(join(dataDir, 'directory.sqlite'));
   } catch (cause) {
-    io.out(`${cause instanceof Error ? cause.message : String(cause)}\n`);
+    writeErr(`${cause instanceof Error ? cause.message : String(cause)}\n`);
     return { kind: 'done', code: 1 };
   }
 
@@ -400,7 +404,7 @@ function prepareOrRunSync(argv: readonly string[], io: CliIo): PreparedCommand {
     }
     return { kind: 'done', code: 0 };
   } catch (cause) {
-    io.out(`${cause instanceof Error ? cause.message : String(cause)}\n`);
+    writeErr(`${cause instanceof Error ? cause.message : String(cause)}\n`);
     return { kind: 'done', code: 1 };
   } finally {
     directory.close();
@@ -422,8 +426,12 @@ function isAbortError(cause: unknown): boolean {
 
 const cleanStopFailureLine = 'Failed to stop Flightdeck host cleanly.\n';
 
-export async function runMain(argv: readonly string[], io: CliIo): Promise<number> {
-  const prepared = prepareOrRunSync(argv, io);
+export async function runMain(
+  argv: readonly string[],
+  io: CliIo,
+  writeErr: (text: string) => void = io.out,
+): Promise<number> {
+  const prepared = prepareOrRunSync(argv, io, writeErr);
   if (prepared.kind === 'done') {
     return prepared.code;
   }
@@ -471,10 +479,10 @@ export async function runMain(argv: readonly string[], io: CliIo): Promise<numbe
         return 0;
       }
       if (stopping) {
-        io.out(cleanStopFailureLine);
+        writeErr(cleanStopFailureLine);
         return 1;
       }
-      io.out(`${cause instanceof Error ? cause.message : String(cause)}\n`);
+      writeErr(`${cause instanceof Error ? cause.message : String(cause)}\n`);
       return 1;
     }
 
@@ -483,7 +491,7 @@ export async function runMain(argv: readonly string[], io: CliIo): Promise<numbe
         await host.close();
         return 0;
       } catch {
-        io.out(cleanStopFailureLine);
+        writeErr(cleanStopFailureLine);
         return 1;
       }
     }
@@ -506,7 +514,7 @@ export async function runMain(argv: readonly string[], io: CliIo): Promise<numbe
       await (closePromise ?? host.close());
       return 0;
     } catch {
-      io.out(cleanStopFailureLine);
+      writeErr(cleanStopFailureLine);
       return 1;
     }
   } finally {
@@ -531,13 +539,15 @@ if (isEntryPoint()) {
     env: process.env,
     now: () => Date.now(),
   };
-  void runMain(process.argv.slice(2), io).then(
+  void runMain(process.argv.slice(2), io, (text) => {
+    process.stderr.write(text);
+  }).then(
     (code) => {
       process.exitCode = code;
     },
     (cause: unknown) => {
       const message = cause instanceof Error ? cause.message : String(cause);
-      process.stdout.write(`${message}\n`);
+      process.stderr.write(`${message}\n`);
       process.exitCode = 1;
     },
   );
