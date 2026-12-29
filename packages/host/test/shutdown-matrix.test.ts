@@ -1544,6 +1544,45 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
       },
     }),
   },
+  {
+    id: 'r6-finding-3-watchdog-full-stderr-drained',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: true,
+    waitEvent: 'running-and-home',
+    signal: 'SIGTERM',
+    fullPipe: 'stderr-manual-drain',
+    expectedStatus: 1,
+    expectedStderr: `Flightdeck host did not stop within ${stopWatchdogMs()} ms.\n`,
+    minElapsedMs: stopWatchdogMs() - 1_500,
+    maxElapsedMs: stopWatchdogMs() + 10_000,
+    setup: (ctx) => {
+      const writeAckFile = join(ctx.root, 'f3-watchdog-write-ack.txt');
+      return {
+        preloadLines: [
+          "import { writeFileSync } from 'node:fs';",
+          `const writeAckFile = ${JSON.stringify(writeAckFile)};`,
+          'const leaked = setInterval(() => {}, 60_000);',
+          'void leaked;',
+          'const origStderrWrite = process.stderr.write.bind(process.stderr);',
+          'let recorded = false;',
+          'process.stderr.write = function (...args) {',
+          '  const res = origStderrWrite(...args);',
+          '  if (!recorded) {',
+          '    recorded = true;',
+          '    writeFileSync(writeAckFile, String(process.stderr.writableLength));',
+          '  }',
+          '  return res;',
+          '};',
+        ],
+        afterSignal: async () => {
+          await vi.waitFor(() => expect(existsSync(writeAckFile)).toBe(true), {
+            timeout: stopWatchdogMs() + 8_000,
+          });
+          expect(Number(readFileSync(writeAckFile, 'utf8'))).toBeGreaterThan(0);
+        },
+      };
+    },
+  },
 ];
 
 async function runMatrixRow(row: MatrixRow): Promise<void> {

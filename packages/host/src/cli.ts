@@ -621,6 +621,7 @@ export async function runMain(
 interface OutputStreamTracker {
   write(text: string): void;
   waitFlushed(): Promise<void>;
+  isFlushed(): boolean;
   isDead(): boolean;
   markDead(): void;
 }
@@ -691,6 +692,7 @@ function trackOutputStream(stream: ExitStreamLike): OutputStreamTracker {
   stream.on('error', markDead);
 
   return {
+    isFlushed: () => dead || (pendingWrites === 0 && stream.writableLength === 0),
     isDead: () => dead,
     markDead,
     write(text: string) {
@@ -854,6 +856,8 @@ export function createExit(deps?: ExitDeps): ExitController {
   let activeOptions: StopWatchdogOptions | undefined;
   let isStartCommand = false;
   let fatalActive = false;
+  let watchdogActive = false;
+  let processExited = false;
   let fatalDuringFlush = false;
   let inFinalFlush = false;
   let postExitIdle = false;
@@ -864,6 +868,15 @@ export function createExit(deps?: ExitDeps): ExitController {
   let stopTrigger: (() => void) | undefined;
   let stopInvoked = false;
   let watchdogTimer: ExitTimerHandle | undefined;
+
+  const allStreamsFlushed = (): boolean => stdoutTracker.isFlushed() && stderrTracker.isFlushed();
+
+  const exitProcess = (code: number): void => {
+    if (processExited) return;
+    processExited = true;
+    proc.exitCode = code;
+    proc.exit(code);
+  };
 
   const claimDiagnostic = (): boolean => {
     if (diagnosticClaimed) return false;
@@ -885,15 +898,22 @@ export function createExit(deps?: ExitDeps): ExitController {
     if (watchdogTimer !== undefined) return;
     const limitMs = stopWatchdogMs(activeOptions);
     const timer = setTimer(() => {
-      if (claimDiagnostic() && !stderrTracker.isDead()) {
-        try {
-          stderr.write(`Flightdeck host did not stop within ${limitMs} ms.\n`);
-        } catch {
-          stderrTracker.markDead();
-        }
-      }
+      if (watchdogActive || processExited) return;
+      watchdogActive = true;
+      proc.exitCode = 1;
       killUnreaped();
-      proc.exit(1);
+      if (claimDiagnostic()) {
+        stderrTracker.write(`Flightdeck host did not stop within ${limitMs} ms.\n`);
+      }
+      if (allStreamsFlushed()) {
+        exitProcess(1);
+        return;
+      }
+      void (async () => {
+        await flushTrackedStreams([stdoutTracker, stderrTracker], flushTimeoutMs, setTimer, clearTimer);
+        killUnreaped();
+        exitProcess(1);
+      })();
     }, limitMs);
     watchdogTimer = timer;
     if (mainDone) {
@@ -935,13 +955,13 @@ export function createExit(deps?: ExitDeps): ExitController {
       stderrTracker.write(line);
     }
     invokeStopTrigger();
-    if (postExitIdle) {
+    if (postExitIdle && !watchdogActive) {
       void (async () => {
         await flushTrackedStreams([stdoutTracker, stderrTracker], flushTimeoutMs, setTimer, clearTimer);
         if (isStartCommand) {
           killUnreaped();
         }
-        proc.exit(1);
+        exitProcess(1);
       })();
     }
   };
@@ -992,7 +1012,7 @@ export function createExit(deps?: ExitDeps): ExitController {
       if (unconfirmedFailure && claimDiagnostic()) {
         stderrTracker.write(cleanStopFailureLine);
       }
-      proc.exitCode = fatalActive || unconfirmedFailure ? 1 : code;
+      proc.exitCode = fatalActive || watchdogActive || unconfirmedFailure ? 1 : code;
       inFinalFlush = true;
       let flushed = await flushTrackedStreams(
         [stdoutTracker, stderrTracker],
@@ -1023,13 +1043,18 @@ export function createExit(deps?: ExitDeps): ExitController {
           }
         }
       }
-      const finalStatus = fatalActive || unconfirmedFailure ? 1 : code;
+      const finalStatus = fatalActive || watchdogActive || unconfirmedFailure ? 1 : code;
       proc.exitCode = finalStatus;
+      if (watchdogActive) {
+        killUnreaped();
+        exitProcess(1);
+        return;
+      }
       if (forceExit || unconfirmedFailure || !flushed || fatalActive) {
         if (isStartCommand && finalStatus !== 0) {
           killUnreaped();
         }
-        proc.exit(finalStatus);
+        exitProcess(finalStatus);
         return;
       }
       postExitIdle = true;

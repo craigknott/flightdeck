@@ -1936,4 +1936,120 @@ describe('the host command line', () => {
     expect(mainRejects.fakeProc.exitCode).toBe(1);
     expect(mainRejects.exitedCodes).toEqual([1]);
   });
+
+  it('rule D3 stand-in: watchdog locks status 1 and sweeps immediately, drains its tracked stderr line up to flushTimeoutMs, and prevents main completion from overriding status 1', async () => {
+    class FakeDrainStream extends EventEmitter implements ExitStreamLike {
+      writableLength = 0;
+      holdFlush = false;
+      readonly written: string[] = [];
+      readonly callbacks: Array<(error?: Error | null) => void> = [];
+      write(chunk: string, cb?: (error?: Error | null) => void): boolean {
+        this.written.push(chunk);
+        if (this.holdFlush) {
+          this.writableLength += Math.max(1, chunk.length);
+          if (cb !== undefined) {
+            this.callbacks.push(cb);
+          }
+          return false;
+        }
+        cb?.(null);
+        return true;
+      }
+      drainAll(): void {
+        this.holdFlush = false;
+        this.writableLength = 0;
+        for (const cb of this.callbacks.splice(0)) {
+          cb(null);
+        }
+      }
+    }
+
+    const makeWatchdogHarness = () => {
+      const procEmitter = new EventEmitter();
+      const exitedCodes: number[] = [];
+      let sweeps = 0;
+      const fakeProc: ExitProcessLike = {
+        exitCode: undefined,
+        on: (ev, listener) => procEmitter.on(ev, listener),
+        exit: (code) => {
+          exitedCodes.push(code);
+        },
+      };
+      const stdout = new FakeDrainStream();
+      const stderr = new FakeDrainStream();
+      const timers: Array<{ readonly ms: number; readonly run: () => void; cleared: boolean }> = [];
+      const exit = createExit({
+        proc: fakeProc,
+        stdout,
+        stderr,
+        setTimer: (runTimer, ms) => {
+          const entry = { ms, run: runTimer, cleared: false };
+          timers.push(entry);
+          return entry as unknown as ExitTimerHandle;
+        },
+        clearTimer: (handle) => {
+          const entry = handle as unknown as { cleared: boolean };
+          entry.cleared = true;
+        },
+        flushTimeoutMs: 2_000,
+        killUnreaped: () => {
+          sweeps += 1;
+        },
+        hasUnconfirmed: () => false,
+      });
+      exit.markStartCommand();
+      return { procEmitter, fakeProc, stdout, stderr, timers, exitedCodes, exit, getSweeps: () => sweeps };
+    };
+
+    const hDrained = makeWatchdogHarness();
+    hDrained.stderr.holdFlush = true;
+    let resolveMain!: (value: { readonly code: number; readonly forceExit: boolean }) => void;
+    const runPromise = hDrained.exit.run(
+      () =>
+        new Promise((resolve) => {
+          resolveMain = resolve;
+        }),
+    );
+    hDrained.exit.registerStop(() => undefined);
+    hDrained.procEmitter.emit('SIGTERM');
+
+    const wd = hDrained.timers.find((t) => t.ms === stopWatchdogMs());
+    expect(wd).toBeDefined();
+    wd!.run();
+
+    expect(hDrained.fakeProc.exitCode).toBe(1);
+    expect(hDrained.getSweeps()).toBe(1);
+    expect(hDrained.stderr.written).toEqual([
+      `Flightdeck host did not stop within ${stopWatchdogMs()} ms.\n`,
+    ]);
+    expect(hDrained.exitedCodes).toEqual([]);
+
+    resolveMain({ code: 0, forceExit: false });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(hDrained.fakeProc.exitCode).toBe(1);
+    expect(hDrained.exitedCodes).toEqual([]);
+
+    hDrained.stderr.drainAll();
+    await runPromise;
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(hDrained.fakeProc.exitCode).toBe(1);
+    expect(hDrained.exitedCodes).toEqual([1]);
+
+    const hTimedOut = makeWatchdogHarness();
+    hTimedOut.stderr.holdFlush = true;
+    void hTimedOut.exit.run(() => new Promise(() => undefined));
+    hTimedOut.exit.registerStop(() => undefined);
+    hTimedOut.procEmitter.emit('SIGTERM');
+    const wd2 = hTimedOut.timers.find((t) => t.ms === stopWatchdogMs());
+    wd2!.run();
+    expect(hTimedOut.exitedCodes).toEqual([]);
+    const flushTimer = hTimedOut.timers.find((t) => t.ms === 2_000 && !t.cleared);
+    expect(flushTimer).toBeDefined();
+    flushTimer!.run();
+    await new Promise<void>((resolveImmediate) => setImmediate(resolveImmediate));
+    expect(hTimedOut.fakeProc.exitCode).toBe(1);
+    expect(hTimedOut.exitedCodes).toEqual([1]);
+  });
 });
