@@ -403,10 +403,10 @@ describe('tickets and TicketGate', () => {
       `{"bad": "${secretMarker}"}`,
       '[]',
       'null',
-      JSON.stringify({ version: 2, tickets: {} }),
-      JSON.stringify({ version: 1, tickets: { [secretMarker]: now } }),
-      JSON.stringify({ version: 1, tickets: { [ticketIdFor(1)]: secretMarker } }),
-      JSON.stringify({ version: 1, tickets: {}, extra: secretMarker }),
+      JSON.stringify({ version: 2, floor: 0, tickets: {} }),
+      JSON.stringify({ version: 1, floor: 0, tickets: { [secretMarker]: now } }),
+      JSON.stringify({ version: 1, floor: 0, tickets: { [ticketIdFor(1)]: secretMarker } }),
+      JSON.stringify({ version: 1, floor: 0, tickets: {}, extra: secretMarker }),
     ];
 
     for (const body of malformedBodies) {
@@ -423,6 +423,13 @@ describe('tickets and TicketGate', () => {
       expect(message).toContain(badFile);
       expect(message).not.toContain(secretMarker);
     }
+    const goodFile = join(folder, 'tickets.json');
+    writeFileSync(goodFile, JSON.stringify({ version: 1, floor: 0, tickets: { [ticketIdFor(1)]: now } }), {
+      mode: 0o600,
+    });
+    expect(
+      () => new TicketGate({ key: publicKey, home, startedAt, now: () => now, file: goodFile }),
+    ).not.toThrow();
   });
 
   it('drops entries more than 65 seconds past their at from tickets.json at the next write and drops nothing when the clock goes backwards', () => {
@@ -654,22 +661,65 @@ describe('tickets and TicketGate', () => {
     const { publicKey, privateKey } = generateKeyPairSync('ed25519');
     const t0 = startedAt + 10_000;
     let now = t0;
+    let reports = 0;
     const gate = new TicketGate({
       key: publicKey,
       home,
       startedAt,
       now: () => now,
       onClockBehind: () => {
+        reports += 1;
         throw new Error('log is full');
       },
     });
     const first = makeClaims({}, t0);
     expect(gate.accept(sealTicket(first, privateKey), bind)).toEqual(first);
+    expect(reports).toBe(0);
     now = t0 - 60_000;
     const second = makeClaims({}, t0);
     const secondTicket = sealTicket(second, privateKey);
     expect(gate.accept(secondTicket, bind)).toEqual(second);
+    expect(reports).toBe(1);
     expect(gate.accept(secondTicket, bind)).toBeUndefined();
+    expect(reports).toBe(1);
+  });
+
+  it('reports once at the start when the saved lower bound is more than five seconds ahead of the clock', () => {
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const folder = mkdtempSync(join(tmpdir(), 'flightdeck-tickets-ahead-'));
+    onTestFinished(() => rmSync(folder, { recursive: true, force: true }));
+    const file = join(folder, 'tickets.json');
+    const t0 = startedAt + 10_000;
+    const startWith = (floor: number, hook: () => void) => {
+      writeFileSync(file, JSON.stringify({ version: 1, floor, tickets: {} }), { mode: 0o600 });
+      return new TicketGate({ key: publicKey, home, startedAt, now: () => t0, file, onClockBehind: hook });
+    };
+    let reports = 0;
+    const count = () => {
+      reports += 1;
+    };
+
+    startWith(0, count);
+    startWith(t0, count);
+    startWith(t0 + 5000, count);
+    expect(reports).toBe(0);
+
+    const gate = startWith(t0 + 5001, count);
+    expect(reports).toBe(1);
+    expect(gate.accept(sealTicket(makeClaims({}, t0), privateKey), bind)).toBeUndefined();
+    expect(gate.accept(sealTicket(makeClaims({}, t0 + 5000), privateKey), bind)).toBeUndefined();
+    expect(reports).toBe(1);
+
+    startWith(t0 + 120_000, count);
+    expect(reports).toBe(2);
+
+    let thrown = 0;
+    const quiet = startWith(t0 + 120_000, () => {
+      thrown += 1;
+      throw new Error('log is full');
+    });
+    expect(thrown).toBe(1);
+    expect(quiet.accept(sealTicket(makeClaims({}, t0), privateKey), bind)).toBeUndefined();
   });
 
   it('never takes one ticket twice in random orders of use, clock steps, restarts, and failed writes', () => {

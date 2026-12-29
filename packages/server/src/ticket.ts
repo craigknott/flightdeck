@@ -221,6 +221,15 @@ export class TicketGate {
         }
       }
     }
+    if (this.floor - this.highestNow > maxFutureSkewMs) this.reportClockBehind();
+  }
+
+  private reportClockBehind(): void {
+    try {
+      this.onClockBehind?.();
+    } catch {
+      return;
+    }
   }
 
   private currentTime(): number {
@@ -230,11 +239,7 @@ export class TicketGate {
       this.clockBehind = false;
     } else if (!this.clockBehind && this.highestNow - current > maxFutureSkewMs) {
       this.clockBehind = true;
-      try {
-        this.onClockBehind?.();
-      } catch {
-        return this.highestNow;
-      }
+      this.reportClockBehind();
     }
     return this.highestNow;
   }
