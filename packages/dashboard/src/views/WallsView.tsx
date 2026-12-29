@@ -72,6 +72,7 @@ export interface PairFormError {
 export interface PairRequestHandle {
   readonly end: () => void;
   readonly setError: (message: string, start: number | null) => void;
+  readonly setBannerError: (message: string, status: number | undefined, start: number | null) => void;
 }
 
 export interface WallsBusyState {
@@ -346,22 +347,24 @@ export function WallsView({
       const stillPairsByNumber = current.pairByNumber ?? pairByNumber;
       const issuedStart =
         asked.order?.start ?? (cause instanceof ApiError ? cause.walls?.wallsOrder.start : undefined) ?? null;
-      const sameStartAsIssued =
-        issuedStart === null ? true : current.order !== null && current.order.start === issuedStart;
-      if (
-        acceptedFailureList &&
-        stillKnown &&
-        current.mark === asked.mark &&
-        stillPairsByNumber &&
-        sameStartAsIssued &&
-        cause instanceof ApiError &&
-        (cause.status === 400 || cause.status === 404 || cause.status === 429 || cause.status === 503)
-      ) {
-        pairHandle.setError(cause.message, current.order?.start ?? currentWallsStart);
-      } else if (cause instanceof ApiError) {
-        onError(cause.message, cause.status);
-      } else {
-        onError('Could not pair wall.');
+      const replacedByNewerStart =
+        issuedStart !== null && current.order !== null && current.order.start !== issuedStart;
+      if (!replacedByNewerStart) {
+        const feedbackStart = current.order?.start ?? issuedStart ?? currentWallsStart;
+        if (
+          acceptedFailureList &&
+          stillKnown &&
+          current.mark === asked.mark &&
+          stillPairsByNumber &&
+          cause instanceof ApiError &&
+          (cause.status === 400 || cause.status === 404 || cause.status === 429 || cause.status === 503)
+        ) {
+          pairHandle.setError(cause.message, feedbackStart);
+        } else if (cause instanceof ApiError) {
+          pairHandle.setBannerError(cause.message, cause.status, feedbackStart);
+        } else {
+          pairHandle.setBannerError('Could not pair wall.', undefined, feedbackStart);
+        }
       }
     } finally {
       pairHandle.end();

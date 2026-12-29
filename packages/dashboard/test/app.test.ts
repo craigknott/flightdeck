@@ -5908,14 +5908,7 @@ describe('App session isolation and full-load failure guards', () => {
     );
     await flushAll();
 
-    expect(findAlerts(page)).toHaveLength(1);
-    expect(findAlerts(page)[0]?.textContent).toContain(
-      'No waiting wall shows that number. Check the panel and try again.',
-    );
-
-    findButtonByText(page, 'Dismiss').click();
-    await flushAll();
-    expect(findAlerts(page)).toHaveLength(0);
+    expect(findAlerts(page).map((el) => el.textContent)).toEqual([]);
 
     state.getWalls.mockImplementationOnce(async () => ({
       walls: [{ ...paired, name: 'Study Wall' }],
@@ -6027,10 +6020,36 @@ describe('App session isolation and full-load failure guards', () => {
       (el) => el.tagName === 'SECTION' && (el.textContent ?? '').includes('Pair a wall'),
     )[0]!;
     expect(pairSection.textContent).not.toContain('No waiting wall shows that number.');
-    expect(findAlerts(page)).toHaveLength(1);
-    expect(findAlerts(page)[0]?.textContent).toContain(
-      'No waiting wall shows that number. Check the panel and try again.',
+    expect(findAlerts(page).map((el) => el.textContent)).toEqual([]);
+
+    state.pairWall.mockImplementationOnce(() =>
+      Promise.reject(
+        new apiErrorCtor(409, 'This server does not pair walls by number.', [], undefined, {
+          walls: [{ ...paired, name: 'Study Wall' }],
+          pairByNumber: false,
+          waiting: noWaiting,
+          wallsOrder: { start: 5500, n: 2 },
+        }),
+      ),
     );
+    const [num5, name5] = pairInputs();
+    setInput(num5!, '333333');
+    setInput(name5!, 'Study Wall');
+    await flushAll();
+    submitPairForm();
+    await flushAll();
+
+    expect(findAlerts(page)).toHaveLength(1);
+    expect(findAlerts(page)[0]?.textContent).toContain('This server does not pair walls by number.');
+
+    socket.handlers.onWalls?.([{ ...paired, name: 'Study Wall' }], {
+      wallsOrder: { start: 5600, n: 1 },
+      pairByNumber: true,
+      waiting: oneWaiting,
+    });
+    await flushAll();
+
+    expect(findAlerts(page).map((el) => el.textContent)).toEqual([]);
   });
 
   it('drops a trimmed rename draft after the rename succeeds while keeping a draft edited while the rename was in flight', async () => {

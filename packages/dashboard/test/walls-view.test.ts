@@ -48,7 +48,7 @@ const idleBusy = {
   pairError: null,
   setPairError: () => undefined,
   beginWall: () => () => undefined,
-  beginPair: () => ({ end: () => undefined, setError: () => undefined }),
+  beginPair: () => ({ end: () => undefined, setError: () => undefined, setBannerError: () => undefined }),
 };
 
 describe('WallsView', () => {

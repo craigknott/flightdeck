@@ -114,7 +114,12 @@ export function App() {
   const [firmware, setFirmware] = useState<FirmwareStatus>({ available: null, error: null });
   const [media, setMedia] = useState<readonly MediaInfo[]>([]);
   const [logs, setLogs] = useState<readonly LogEntry[]>([]);
-  const [banner, setBanner] = useState<{ readonly message: string; readonly conflict: boolean } | null>(null);
+  const [banner, setBanner] = useState<{
+    readonly message: string;
+    readonly conflict: boolean;
+    readonly fromPairing?: boolean;
+    readonly pairingStart?: number | null;
+  } | null>(null);
   const socketRef = useRef<LiveSocket | null>(null);
   const dashboardRef = useRef(dashboard);
   const authRef = useRef(false);
@@ -214,6 +219,7 @@ export function App() {
         } else {
           setPairFormError((prev) => (prev !== null && prev.start !== next.wallsOrder.start ? null : prev));
         }
+        setBanner((prev) => (prev?.fromPairing && prev.pairingStart !== next.wallsOrder.start ? null : prev));
       }
       return true;
     },
@@ -568,6 +574,7 @@ export function App() {
     wallsUnsureRef.current = true;
     setWallsUnsure(true);
     setPairFormError(null);
+    setBanner((prev) => (prev?.fromPairing ? null : prev));
     void refreshWalls(true);
   }, [sessionToken, refreshWalls]);
 
@@ -616,11 +623,12 @@ export function App() {
 
   const beginPairBusy = useCallback((): PairRequestHandle => {
     if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) {
-      return { end: () => undefined, setError: () => undefined };
+      return { end: () => undefined, setError: () => undefined, setBannerError: () => undefined };
     }
     const startedAuthSession = authSessionRef.current;
     let finished = false;
     setPairFormError(null);
+    setBanner((prev) => (prev?.fromPairing ? null : prev));
     setPairBusyCount((prev) => prev + 1);
     return {
       end: () => {
@@ -634,6 +642,14 @@ export function App() {
         if (wallsUnsureRef.current || !pairByNumberRef.current) return;
         if (wallsOrderRef.current !== null && wallsOrderRef.current.start !== start) return;
         setPairFormError({ message, start });
+      },
+      setBannerError: (message: string, status: number | undefined, start: number | null) => {
+        if (!authRef.current || authSessionRef.current !== startedAuthSession) return;
+        if (start !== null && wallsOrderRef.current !== null && wallsOrderRef.current.start !== start) {
+          return;
+        }
+        errorSeqRef.current += 1;
+        setBanner({ message, conflict: status === 409, fromPairing: true, pairingStart: start });
       },
     };
   }, [sessionToken]);
