@@ -38,6 +38,7 @@ export interface HostOptions {
 
 export interface Host {
   readonly port: number;
+  readonly frontDoorPort?: number;
   stopHome(name: string): Promise<void>;
   close(): Promise<void>;
 }
@@ -373,6 +374,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 
     return {
       port: boundPort,
+      frontDoorPort: frontDoorServer.port,
       stopHome: (name) => activeSupervisor.stop(name),
       close,
     };

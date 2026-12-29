@@ -777,6 +777,10 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
         }
       },
     });
+    onTestFinished(() => host.close());
+
+    expect(host.frontDoorPort).toEqual(expect.any(Number));
+    expect(host.frontDoorPort).toBeGreaterThan(0);
 
     inviteEmail(dataDir, 'one@example.test');
     inviteEmail(dataDir, 'two@example.test');
@@ -814,6 +818,7 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
 
     const portsToVerify = [
       host.port,
+      host.frontDoorPort!,
       portsOne!.wall,
       portsOne!.dashboard,
       portsTwo!.wall,
