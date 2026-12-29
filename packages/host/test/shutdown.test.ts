@@ -1,12 +1,6 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import {
-  type AddressInfo,
-  connect as tcpConnect,
-  createServer,
-  Server as NetServer,
-  type Socket,
-} from 'node:net';
+import { type AddressInfo, connect as tcpConnect, createServer, Server as NetServer, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -14,7 +8,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type * as DirectoryModule from '../src/directory.ts';
 import type * as FrontDoorModule from '../src/front-door.ts';
 import type * as SupervisorModule from '../src/supervisor.ts';
-import { openDirectory, startHost } from '../src/index.ts';
+import { closeRouter, createRouter, openDirectory, routerOpenConnections, startHost } from '../src/index.ts';
 import { rawHttp10Get, reserveFreePortRange } from './support/harness.ts';
 
 interface ShutdownSeamHooks {
@@ -1570,5 +1564,324 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     expect(receivedStopErr.endsWith('Failed to stop Flightdeck host cleanly.\n')).toBe(true);
     expect(receivedStopErr.length).toBe(fillerLength + 'Failed to stop Flightdeck host cleanly.\n'.length);
     await expectPortRefused(rangeTwo.first);
+  });
+
+  it('keeps closeRouter() pending while either client or upstream end is open while a second router keeps its connection and count', async () => {
+    const holdSocketClose = (
+      socket: Socket,
+    ): {
+      readonly entered: Promise<void>;
+      readonly release: () => void;
+      readonly closed: Promise<void>;
+    } => {
+      const origDestroy = socket._destroy.bind(socket);
+      let markEntered!: () => void;
+      const entered = new Promise<void>((resolveEntered) => {
+        markEntered = resolveEntered;
+      });
+      let closedDone = socket.closed;
+      const closed = socket.closed
+        ? Promise.resolve()
+        : new Promise<void>((resolveClosed) => {
+            socket.once('close', () => {
+              closedDone = true;
+              resolveClosed();
+            });
+          });
+      let released = false;
+      let pending: (() => void) | undefined;
+
+      socket._destroy = (error, callback) => {
+        markEntered();
+        const finish = () => {
+          origDestroy(error, callback);
+        };
+        if (released) {
+          finish();
+        } else {
+          pending = finish;
+        }
+      };
+
+      const release = () => {
+        if (released) return;
+        released = true;
+        const run = pending;
+        pending = undefined;
+        if (run !== undefined) {
+          run();
+        }
+      };
+
+      onTestFinished(() => {
+        release();
+        if (!closedDone && !socket.destroyed) {
+          socket.destroy();
+        }
+      });
+
+      return { entered, release, closed };
+    };
+
+    const extractConnectPort = (args: readonly unknown[]): number | undefined => {
+      const first = args[0];
+      if (typeof first === 'number') return first;
+      if (Array.isArray(first)) {
+        const inner = first[0] as { readonly port?: unknown } | number | undefined;
+        if (typeof inner === 'number') return inner;
+        if (inner && typeof inner === 'object' && typeof inner.port === 'number') return inner.port;
+      }
+      if (first && typeof first === 'object') {
+        const port = (first as { readonly port?: unknown }).port;
+        if (typeof port === 'number') return port;
+      }
+      return undefined;
+    };
+
+    const startEchoUpstream = async (
+      tag: string,
+    ): Promise<{
+      readonly port: number;
+      readonly close: () => Promise<void>;
+    }> => {
+      const sockets = new Set<Socket>();
+      const server = createServer({ allowHalfOpen: true }, (sock) => {
+        sockets.add(sock);
+        sock.on('close', () => sockets.delete(sock));
+        sock.on('error', () => undefined);
+        let headSeen = false;
+        let headBuf = '';
+        sock.on('data', (chunk: Buffer) => {
+          if (!headSeen) {
+            headBuf += chunk.toString('latin1');
+            const endIdx = headBuf.indexOf('\r\n\r\n');
+            if (endIdx === -1) return;
+            headSeen = true;
+            sock.write(`HTTP/1.1 200 OK\r\n\r\nready-${tag}\n`);
+            const rest = headBuf.slice(endIdx + 4);
+            if (rest.length > 0) {
+              sock.write(`echo-${tag}:${rest}`);
+            }
+            return;
+          }
+          sock.write(`echo-${tag}:${chunk.toString('utf8')}`);
+        });
+      });
+      await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+      const close = async () => {
+        for (const sock of sockets) {
+          sock.destroy();
+        }
+        if (server.listening) {
+          await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+        }
+      };
+      onTestFinished(close);
+      return {
+        port: (server.address() as AddressInfo).port,
+        close,
+      };
+    };
+
+    const waitForSocketText = (
+      socket: Socket,
+      state: { text: string },
+      expectedSubstring: string,
+    ): Promise<void> =>
+      new Promise<void>((resolveWait, rejectWait) => {
+        if (state.text.includes(expectedSubstring)) {
+          resolveWait();
+          return;
+        }
+        const timer = setTimeout(
+          () => rejectWait(new Error(`Timed out waiting for "${expectedSubstring}" in "${state.text}"`)),
+          10_000,
+        );
+        const onData = () => {
+          if (state.text.includes(expectedSubstring)) {
+            clearTimeout(timer);
+            socket.off('data', onData);
+            resolveWait();
+          }
+        };
+        socket.on('data', onData);
+      });
+
+    const upstreamA = await startEchoUpstream('a');
+    const upstreamB = await startEchoUpstream('b');
+
+    const routerA = createRouter({
+      domain: 'example.test',
+      frontDoor: { name: 'app.example.test', port: upstreamA.port },
+      lookup: () => ({ state: 'unknown' }),
+    });
+    const routerB = createRouter({
+      domain: 'example.test',
+      frontDoor: { name: 'app.example.test', port: upstreamB.port },
+      lookup: () => ({ state: 'unknown' }),
+    });
+    const routerC = createRouter({
+      domain: 'example.test',
+      frontDoor: { name: 'app.example.test', port: upstreamA.port },
+      lookup: () => ({ state: 'unknown' }),
+    });
+
+    await new Promise<void>((resolveListen) => routerA.listen(0, '127.0.0.1', resolveListen));
+    await new Promise<void>((resolveListen) => routerB.listen(0, '127.0.0.1', resolveListen));
+    await new Promise<void>((resolveListen) => routerC.listen(0, '127.0.0.1', resolveListen));
+
+    onTestFinished(async () => {
+      await Promise.allSettled([
+        closeRouter(routerA, { timeoutMs: 200 }),
+        closeRouter(routerB, { timeoutMs: 200 }),
+        closeRouter(routerC, { timeoutMs: 200 }),
+      ]);
+    });
+
+    const routerAPort = (routerA.address() as AddressInfo).port;
+    const routerBPort = (routerB.address() as AddressInfo).port;
+    const routerCPort = (routerC.address() as AddressInfo).port;
+
+    const acceptedOnA: Socket[] = [];
+    routerA.on('connection', (sock) => acceptedOnA.push(sock));
+    const acceptedOnC: Socket[] = [];
+    routerC.on('connection', (sock) => acceptedOnC.push(sock));
+
+    const origConnect = Reflect.get(Socket.prototype, 'connect') as (
+      this: Socket,
+      ...args: unknown[]
+    ) => Socket;
+    const outboundToA: Socket[] = [];
+    const seenOutbound = new WeakSet<Socket>();
+    const connectSpy = vi.spyOn(Socket.prototype, 'connect').mockImplementation(function (
+      this: Socket,
+      ...args: unknown[]
+    ) {
+      if (extractConnectPort(args) === upstreamA.port && !seenOutbound.has(this)) {
+        seenOutbound.add(this);
+        outboundToA.push(this);
+      }
+      return origConnect.apply(this, args);
+    });
+    onTestFinished(() => connectSpy.mockRestore());
+
+    const openForwardedClient = async (
+      routerPort: number,
+      tag: string,
+    ): Promise<{
+      readonly client: Socket;
+      readonly buffer: { text: string };
+    }> => {
+      const client = tcpConnect({ port: routerPort, host: '127.0.0.1' });
+      client.on('error', () => undefined);
+      onTestFinished(() => {
+        client.destroy();
+      });
+      const buffer = { text: '' };
+      client.on('data', (chunk: Buffer) => {
+        buffer.text += chunk.toString('utf8');
+      });
+      await new Promise<void>((resolveConn, rejectConn) => {
+        client.once('connect', () => resolveConn());
+        client.once('error', rejectConn);
+      });
+      client.write('GET /stream HTTP/1.1\r\nHost: app.example.test\r\n\r\n');
+      await waitForSocketText(client, buffer, `ready-${tag}\n`);
+      return { client, buffer };
+    };
+
+    const connB = await openForwardedClient(routerBPort, 'b');
+    const roundTripB = async (token: string): Promise<void> => {
+      connB.client.write(token);
+      await waitForSocketText(connB.client, connB.buffer, `echo-b:${token}`);
+    };
+
+    expect(routerOpenConnections(routerB)).toBe(1);
+
+    await openForwardedClient(routerAPort, 'a');
+    expect(acceptedOnA).toHaveLength(1);
+    expect(outboundToA).toHaveLength(1);
+    expect(routerOpenConnections(routerA)).toBe(1);
+
+    const heldClientA = holdSocketClose(acceptedOnA[0]!);
+    const heldUpstreamA = holdSocketClose(outboundToA[0]!);
+
+    let settledA = false;
+    let errorA: unknown;
+    const closingA = closeRouter(routerA, { timeoutMs: 10_000 }).then(
+      () => {
+        settledA = true;
+      },
+      (cause: unknown) => {
+        settledA = true;
+        errorA = cause;
+      },
+    );
+
+    await Promise.all([heldClientA.entered, heldUpstreamA.entered]);
+    await roundTripB('ping-both-open');
+
+    expect(settledA).toBe(false);
+    expect(routerOpenConnections(routerA)).toBe(1);
+    expect(routerOpenConnections(routerB)).toBe(1);
+
+    heldClientA.release();
+    await heldClientA.closed;
+    await roundTripB('ping-upstream-still-open');
+
+    expect(settledA).toBe(false);
+    expect(routerOpenConnections(routerA)).toBe(1);
+    expect(routerOpenConnections(routerB)).toBe(1);
+
+    heldUpstreamA.release();
+    await heldUpstreamA.closed;
+    await closingA;
+
+    expect(errorA).toBeUndefined();
+    expect(settledA).toBe(true);
+    expect(routerOpenConnections(routerA)).toBe(0);
+    expect(routerOpenConnections(routerB)).toBe(1);
+
+    await openForwardedClient(routerCPort, 'a');
+    expect(acceptedOnC).toHaveLength(1);
+    expect(outboundToA).toHaveLength(2);
+    expect(routerOpenConnections(routerC)).toBe(1);
+
+    const heldClientC = holdSocketClose(acceptedOnC[0]!);
+    const heldUpstreamC = holdSocketClose(outboundToA[1]!);
+
+    let settledC = false;
+    let errorC: unknown;
+    const closingC = closeRouter(routerC, { timeoutMs: 10_000 }).then(
+      () => {
+        settledC = true;
+      },
+      (cause: unknown) => {
+        settledC = true;
+        errorC = cause;
+      },
+    );
+
+    await Promise.all([heldClientC.entered, heldUpstreamC.entered]);
+    heldUpstreamC.release();
+    await heldUpstreamC.closed;
+    await roundTripB('ping-client-still-open');
+
+    expect(settledC).toBe(false);
+    expect(routerOpenConnections(routerC)).toBe(1);
+    expect(routerOpenConnections(routerB)).toBe(1);
+
+    heldClientC.release();
+    await heldClientC.closed;
+    await closingC;
+
+    expect(errorC).toBeUndefined();
+    expect(settledC).toBe(true);
+    expect(routerOpenConnections(routerC)).toBe(0);
+    expect(routerOpenConnections(routerB)).toBe(1);
+
+    connectSpy.mockRestore();
+    await closeRouter(routerB, { timeoutMs: 10_000 });
+    expect(routerOpenConnections(routerB)).toBe(0);
   });
 });
