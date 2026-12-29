@@ -10,6 +10,7 @@ import type {
   LiveHandlers,
   LogEntry,
   MediaInfo,
+  PairWallResponse,
   PluginInfo,
   Settings,
   StateResponse,
@@ -18,7 +19,7 @@ import type {
 } from '../src/types.ts';
 import type { LiveViewProps } from '../src/views/LiveView.tsx';
 import type { PlaylistViewProps } from '../src/views/PlaylistView.tsx';
-import type { WallsViewProps } from '../src/views/WallsView.tsx';
+import type { WallsView, WallsViewProps } from '../src/views/WallsView.tsx';
 
 interface MockSocketInstance {
   connected: boolean;
@@ -32,6 +33,7 @@ const state = vi.hoisted(() => ({
   liveProps: null as LiveViewProps | null,
   playlistProps: null as PlaylistViewProps | null,
   wallsProps: null as WallsViewProps | null,
+  realWallsView: false,
   getAuthStatus: vi.fn<() => Promise<AuthStatus>>(),
   getState: vi.fn<() => Promise<StateResponse>>(),
   getLogs: vi.fn<(limit?: number) => Promise<{ readonly logs: readonly LogEntry[] }>>(),
@@ -53,6 +55,7 @@ const state = vi.hoisted(() => ({
       readonly waiting: WaitingWalls;
     }>
   >(),
+  pairWall: vi.fn<(number: string, name: string, again?: boolean) => Promise<PairWallResponse>>(),
   listMedia: vi.fn<() => Promise<{ readonly media: readonly MediaInfo[] }>>(),
 }));
 
@@ -103,6 +106,11 @@ vi.mock('../src/api.ts', () => {
     getSettings: () => state.getSettings(),
     getPlugins: () => state.getPlugins(),
     getWalls: () => state.getWalls(),
+    pairWall: (number: string, name: string, again?: boolean) => state.pairWall(number, name, again),
+    approveWall: vi.fn(),
+    dismissWall: vi.fn(),
+    removeWall: vi.fn(),
+    updateWall: vi.fn(),
     listMedia: () => state.listMedia(),
     patchSettings: vi.fn(),
     setupAccount: vi.fn(),
@@ -126,16 +134,24 @@ vi.mock('../src/views/PlaylistView.tsx', () => ({
   },
 }));
 
-vi.mock('../src/views/WallsView.tsx', () => ({
-  WallsView: (props: WallsViewProps) => {
-    state.wallsProps = props;
-    return createElement(
-      'div',
-      { 'data-view': 'walls' },
-      props.walls.map((wall) => wall.name ?? wall.id).join(','),
-    );
-  },
-}));
+vi.mock('../src/views/WallsView.tsx', async () => {
+  const actual = await vi.importActual<{ readonly WallsView: typeof WallsView }>(
+    '../src/views/WallsView.tsx',
+  );
+  return {
+    WallsView: (props: WallsViewProps) => {
+      state.wallsProps = props;
+      if (state.realWallsView) {
+        return createElement(actual.WallsView, props);
+      }
+      return createElement(
+        'div',
+        { 'data-view': 'walls' },
+        props.walls.map((wall) => wall.name ?? wall.id).join(','),
+      );
+    },
+  };
+});
 
 class FakeNode {
   readonly nodeType: number;
@@ -229,13 +245,23 @@ class FakeElement extends FakeNode {
   readonly attributes = new Map<string, string>();
   readonly style: Record<string, string> = {};
   readonly listeners = new Map<string, Set<FakeListener>>();
-  value = '';
+  private rawValue = '';
+  type: string;
   disabled = false;
 
   constructor(tag: string, ownerDocument: FakeDocument) {
     super(1, ownerDocument);
     this.tagName = tag.toUpperCase();
     this.nodeName = this.tagName;
+    this.type = this.tagName === 'INPUT' ? 'text' : '';
+  }
+
+  get value(): string {
+    return this.rawValue;
+  }
+
+  set value(next: string) {
+    this.rawValue = String(next);
   }
 
   setAttribute(name: string, value: string): void {
@@ -293,6 +319,8 @@ class FakeDocument extends FakeNode {
   body: FakeElement;
   defaultView: unknown;
   activeElement: FakeElement | null = null;
+  oninput: null = null;
+  onchange: null = null;
 
   constructor(view: unknown) {
     super(9, null);
@@ -560,6 +588,7 @@ describe('App session isolation and full-load failure guards', () => {
     state.liveProps = null;
     state.playlistProps = null;
     state.wallsProps = null;
+    state.realWallsView = false;
     state.unauthorizedHandler = null;
     scheduled.clear();
     deferScheduler = true;
@@ -1266,5 +1295,106 @@ describe('App session isolation and full-load failure guards', () => {
     await flushAll();
 
     expect(state.getSettings.mock.calls.length).toBe(settingsCallsBeforeUnmount);
+  });
+
+  it('keeps a live paired wall when a delayed POST /api/walls/pair response resolves afterwards', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    state.realWallsView = true;
+    const firmware: FirmwareStatus = { available: null, error: null };
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [],
+      pairByNumber: true,
+      waiting: { total: 1, numbered: 1 },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [],
+      firmware,
+      pairByNumber: true,
+      waiting: { total: 1, numbered: 1 },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-pair',
+    });
+
+    let resolvePair!: (res: PairWallResponse) => void;
+    state.pairWall.mockImplementationOnce(
+      () =>
+        new Promise<PairWallResponse>((resolve) => {
+          resolvePair = resolve;
+        }),
+    );
+
+    root.render(createElement(appComponent));
+    await flushAll();
+
+    findButtonByText(container, 'Walls').click();
+    await flushAll();
+
+    const inputs = findElements(container, (el) => el.tagName === 'INPUT');
+    const numberInput = inputs[0];
+    const nameInput = inputs[1];
+    if (!numberInput || !nameInput) throw new Error('Expected pairing inputs');
+
+    const setInput = (el: FakeElement, next: string) => {
+      Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    };
+    setInput(numberInput, '483 291');
+    setInput(nameInput, 'Office Wall');
+    await flushAll();
+
+    const form = findElements(container, (el) => el.tagName === 'FORM')[0];
+    if (!form) throw new Error('Expected pair form');
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushAll();
+
+    expect(state.pairWall).toHaveBeenCalledWith('483 291', 'Office Wall', false);
+
+    const socket = state.sockets[0];
+    if (!socket) throw new Error('Expected active socket');
+    const pairedWall: WallInfo = {
+      ...makeWall('ab12cd', 'Office Wall'),
+      connected: true,
+      secured: true,
+      pairing: null,
+    };
+    socket.handlers.onWalls?.([pairedWall], {
+      pairByNumber: true,
+      waiting: noWaiting,
+    });
+    await flushAll();
+
+    expect(findElements(container, (el) => el.getAttribute('data-wall-pairing') === 'paired')).toHaveLength(
+      1,
+    );
+
+    const staleWaitingWall: WallInfo = {
+      ...pairedWall,
+      connected: false,
+      secured: false,
+      pairing: 'waiting',
+    };
+    resolvePair({
+      ok: true,
+      state: 'sent',
+      id: 'ab12cd',
+      walls: [staleWaitingWall],
+    });
+    await flushAll();
+
+    expect(findElements(container, (el) => el.getAttribute('data-wall-pairing') === 'paired')).toHaveLength(
+      1,
+    );
+    expect(findElements(container, (el) => el.getAttribute('data-wall-pairing') === 'waiting')).toHaveLength(
+      0,
+    );
   });
 });

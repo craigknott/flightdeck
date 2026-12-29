@@ -36,6 +36,7 @@ import {
   recordGuardedWrite,
   resetDashboardState,
   shouldClearAuthSession,
+  type StaleGuardToken,
   type SyncRunner,
 } from './revision.ts';
 import type {
@@ -165,9 +166,20 @@ export function App() {
     [sessionToken, reportError],
   );
 
+  const beginWallsRead = useCallback((): StaleGuardToken => {
+    const read = beginGuardedRead(wallsGuardRef.current);
+    wallsGuardRef.current = read.state;
+    return read.token;
+  }, []);
+
   const handleWallsChanged = useCallback(
-    (nextWalls: readonly WallInfo[]) => {
+    (nextWalls: readonly WallInfo[], token?: StaleGuardToken) => {
       if (!isActiveSession(authRef.current, sessionToken, authSessionRef.current)) return;
+      if (token !== undefined) {
+        const applied = finishGuardedRead(wallsGuardRef.current, token);
+        wallsGuardRef.current = applied.state;
+        if (!applied.accepted) return;
+      }
       wallsGuardRef.current = recordGuardedWrite(wallsGuardRef.current);
       setWalls(nextWalls);
     },
@@ -876,6 +888,7 @@ export function App() {
                 pairByNumber={pairByNumber}
                 waiting={waitingWalls}
                 sharedPlace={settings.place}
+                onBeginWallsRead={beginWallsRead}
                 onWallsChanged={handleWallsChanged}
                 onRefresh={() => void refreshWalls()}
                 onOpenSharedPlace={() => {

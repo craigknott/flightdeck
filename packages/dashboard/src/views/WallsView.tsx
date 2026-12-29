@@ -8,6 +8,7 @@ import {
   LocationPicker,
   type LocationDraft,
 } from '../components/LocationPicker.tsx';
+import type { StaleGuardToken } from '../revision.ts';
 import type { Coordinates, FirmwareStatus, WaitingWalls, WallInfo } from '../types.ts';
 
 function formatBytes(bytes: number): string {
@@ -58,7 +59,8 @@ export interface WallsViewProps {
   readonly pairByNumber: boolean;
   readonly waiting: WaitingWalls;
   readonly sharedPlace: LocationDraft;
-  readonly onWallsChanged: (walls: readonly WallInfo[]) => void;
+  readonly onBeginWallsRead?: () => StaleGuardToken;
+  readonly onWallsChanged: (walls: readonly WallInfo[], token?: StaleGuardToken) => void;
   readonly onRefresh: () => void;
   readonly onOpenSharedPlace: () => void;
   readonly onError: (message: string, status?: number) => void;
@@ -116,6 +118,7 @@ export function WallsView({
   pairByNumber,
   waiting,
   sharedPlace,
+  onBeginWallsRead,
   onWallsChanged,
   onRefresh,
   onOpenSharedPlace,
@@ -147,9 +150,15 @@ export function WallsView({
         ? '1 wall waiting to pair.'
         : `${waiting.total} walls waiting to pair.`;
 
+  const commitWalls = (nextWalls: readonly WallInfo[], token: StaleGuardToken | undefined) => {
+    if (token !== undefined) onWallsChanged(nextWalls, token);
+    else onWallsChanged(nextWalls);
+  };
+
   const submitPair = async (number: string, name: string, again: boolean) => {
     setPairBusy(true);
     setPairError(null);
+    const token = onBeginWallsRead?.();
     try {
       const res = await pairWall(number, name, again);
       if (res.state === 'confirm') {
@@ -159,7 +168,7 @@ export function WallsView({
       setConfirmPair(null);
       setPairNumber('');
       setPairName('');
-      onWallsChanged(res.walls);
+      commitWalls(res.walls, token);
     } catch (cause) {
       setConfirmPair(null);
       if (cause instanceof ApiError) {
@@ -196,9 +205,10 @@ export function WallsView({
   const handleApprove = async (wall: WallInfo) => {
     const name = (nameDrafts[wall.id] ?? wall.name ?? 'FlightWall').trim() || 'FlightWall';
     setBusyId(wall.id);
+    const token = onBeginWallsRead?.();
     try {
       const res = await approveWall(wall.id, name, wall.address);
-      onWallsChanged(res.walls);
+      commitWalls(res.walls, token);
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);
       else onError('Could not approve wall.');
@@ -211,9 +221,10 @@ export function WallsView({
     const name = (nameDrafts[wall.id] ?? wall.name ?? '').trim();
     if (!name) return;
     setBusyId(wall.id);
+    const token = onBeginWallsRead?.();
     try {
       const res = await updateWall(wall.id, { name });
-      onWallsChanged(res.walls);
+      commitWalls(res.walls, token);
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);
       else onError('Could not rename wall.');
@@ -224,9 +235,10 @@ export function WallsView({
 
   const handleSaveLocation = async (id: string, location: Coordinates | null) => {
     setLocationBusy(true);
+    const token = onBeginWallsRead?.();
     try {
       const res = await updateWall(id, { location });
-      onWallsChanged(res.walls);
+      commitWalls(res.walls, token);
       setLocationId(null);
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);
@@ -238,9 +250,10 @@ export function WallsView({
 
   const handleOfferUpdate = async (wall: WallInfo, version: string | null) => {
     setBusyId(wall.id);
+    const token = onBeginWallsRead?.();
     try {
       const res = await updateWall(wall.id, { update: version });
-      onWallsChanged(res.walls);
+      commitWalls(res.walls, token);
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);
       else onError('Could not schedule update.');
@@ -251,9 +264,10 @@ export function WallsView({
 
   const handleDismiss = async (wall: WallInfo) => {
     setBusyId(wall.id);
+    const token = onBeginWallsRead?.();
     try {
       const res = await dismissWall(wall.id);
-      onWallsChanged(res.walls);
+      commitWalls(res.walls, token);
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);
       else onError('Could not dismiss wall.');
@@ -264,9 +278,10 @@ export function WallsView({
 
   const handleRemove = async (wall: WallInfo) => {
     setBusyId(wall.id);
+    const token = onBeginWallsRead?.();
     try {
       const res = await removeWall(wall.id);
-      onWallsChanged(res.walls);
+      commitWalls(res.walls, token);
     } catch (cause) {
       if (cause instanceof ApiError) onError(cause.message, cause.status);
       else onError('Could not remove wall.');
