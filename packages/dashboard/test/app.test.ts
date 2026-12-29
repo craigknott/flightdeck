@@ -5964,4 +5964,111 @@ describe('App session isolation and full-load failure guards', () => {
       'No waiting wall shows that number. Check the panel and try again.',
     );
   });
+
+  it('drops a trimmed rename draft after the rename succeeds while keeping a draft edited while the rename was in flight', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const page = container;
+    state.realWallsView = true;
+
+    const firmware: FirmwareStatus = { available: null, error: null };
+    const initial = makeWall('ab12cd', 'Office Wall');
+    let seq = 1;
+
+    const setInput = (el: FakeElement, next: string) => {
+      Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    };
+    const rowInput = () => {
+      const row = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')[0]!;
+      return findElements(row, (el) => el.tagName === 'INPUT')[0]!;
+    };
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [initial],
+      pairByNumber: true,
+      waiting: noWaiting,
+      wallsOrder: { start: 6100, n: ++seq },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [initial],
+      firmware,
+      pairByNumber: true,
+      waiting: noWaiting,
+      wallsOrder: { start: 6100, n: ++seq },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-trimmed-draft',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+
+    state.updateWall.mockResolvedValueOnce({
+      ok: true,
+      walls: [{ ...initial, name: 'Hall' }],
+      pairByNumber: true,
+      waiting: noWaiting,
+      wallsOrder: { start: 6100, n: ++seq },
+    });
+
+    setInput(rowInput(), ' Hall ');
+    await flushAll();
+    const row1 = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')[0]!;
+    findButtonByText(row1, 'Rename').click();
+    await flushAll();
+
+    expect(rowInput().value).toBe('Hall');
+
+    const socket = state.sockets.at(-1)!;
+    socket.handlers.onWalls?.([{ ...initial, name: 'Study' }], {
+      wallsOrder: { start: 6100, n: ++seq },
+      pairByNumber: true,
+      waiting: noWaiting,
+    });
+    await flushAll();
+
+    const rowAfterExternal = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')[0]!;
+    expect(rowAfterExternal.textContent).toContain('Study');
+    expect(rowInput().value).toBe('Study');
+
+    let resolveHeldRename!: (res: WallMutationResponse) => void;
+    state.updateWall.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveHeldRename = resolve;
+        }),
+    );
+
+    setInput(rowInput(), ' Porch ');
+    await flushAll();
+    findButtonByText(rowAfterExternal, 'Rename').click();
+    await flushAll();
+
+    expect(rowInput().disabled).toBe(false);
+    expect(findButtonByText(rowAfterExternal, 'Rename').disabled).toBe(true);
+    setInput(rowInput(), 'Garden');
+    await flushAll();
+
+    resolveHeldRename({
+      ok: true,
+      walls: [{ ...initial, name: 'Porch' }],
+      pairByNumber: true,
+      waiting: noWaiting,
+      wallsOrder: { start: 6100, n: ++seq },
+    });
+    await flushAll();
+
+    const rowAfterInFlightEdit = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')[0]!;
+    expect(rowAfterInFlightEdit.textContent).toContain('Porch');
+    expect(rowInput().value).toBe('Garden');
+  });
 });

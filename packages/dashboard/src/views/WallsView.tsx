@@ -185,11 +185,11 @@ export function WallsView({
       prev !== null && walls.some((wall) => wall.id === prev && wall.approved) ? prev : null,
     );
     setNameDrafts((prev) => {
-      const ids = new Map(walls.map((wall) => [wall.id, wall.name]));
+      const ids = new Set(walls.map((wall) => wall.id));
       let changed = false;
       const next: Record<string, string> = {};
       for (const [id, draft] of Object.entries(prev)) {
-        if (!ids.has(id) || ids.get(id) === draft) {
+        if (!ids.has(id)) {
           changed = true;
         } else {
           next[id] = draft;
@@ -366,13 +366,25 @@ export function WallsView({
 
   const isWallBusy = (id: string): boolean => (busy.walls[id] ?? 0) > 0;
 
+  const dropSentDraft = (id: string, sentDraft: string | undefined) => {
+    if (sentDraft === undefined) return;
+    setNameDrafts((prev) => {
+      if (prev[id] !== sentDraft) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  };
+
   const handleApprove = async (wall: WallInfo) => {
-    const name = (nameDrafts[wall.id] ?? wall.name ?? 'FlightWall').trim() || 'FlightWall';
+    const sentDraft = nameDrafts[wall.id];
+    const name = (sentDraft ?? wall.name ?? 'FlightWall').trim() || 'FlightWall';
     const endWallBusy = busy.beginWall(wall.id);
     const asked = wallsMark();
     try {
       const res = await approveWall(wall.id, name, wall.address);
       applyChangeList(res, asked);
+      dropSentDraft(wall.id, sentDraft);
     } catch (cause) {
       reportFailure(cause, 'Could not approve wall.', asked);
     } finally {
@@ -381,13 +393,15 @@ export function WallsView({
   };
 
   const handleRename = async (wall: WallInfo) => {
-    const name = (nameDrafts[wall.id] ?? wall.name ?? '').trim();
+    const sentDraft = nameDrafts[wall.id];
+    const name = (sentDraft ?? wall.name ?? '').trim();
     if (!name) return;
     const endWallBusy = busy.beginWall(wall.id);
     const asked = wallsMark();
     try {
       const res = await updateWall(wall.id, { name });
       applyChangeList(res, asked);
+      dropSentDraft(wall.id, sentDraft);
     } catch (cause) {
       reportFailure(cause, 'Could not rename wall.', asked);
     } finally {
@@ -745,7 +759,6 @@ export function WallsView({
                         className="input"
                         aria-label={`Rename ${wall.name ?? wall.id}`}
                         style={{ width: 150, minHeight: 32 }}
-                        disabled={wallBusy}
                         value={nameDrafts[wall.id] ?? wall.name ?? ''}
                         onChange={(event) =>
                           setNameDrafts((prev) => ({ ...prev, [wall.id]: event.target.value }))
