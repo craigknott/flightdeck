@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from 'node:child_process';
+import { Socket } from 'node:net';
 import { StringDecoder } from 'node:string_decoder';
 import type { Launch, Launched, Launcher } from './types.ts';
 
@@ -143,7 +144,7 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
 
     if (child.stdin) {
       child.stdin.on('error', () => undefined);
-      (child.stdin as { unref?: () => unknown }).unref?.();
+      if (child.stdin instanceof Socket) child.stdin.unref();
     }
 
     let ended = false;
