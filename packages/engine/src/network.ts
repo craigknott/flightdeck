@@ -39,41 +39,47 @@ export function isPrivateAddress(address: string): boolean {
 const homeEndings = ['.local', '.lan', '.home', '.internal', '.localhost', '.home.arpa'];
 
 export function isHomeName(host: string): boolean {
-  const name = bare(host).toLowerCase().replace(/\.$/, '');
+  const name = bare(host).toLowerCase().replace(/\.+$/, '');
   if (isIP(name) !== 0) return isPrivateAddress(name);
   return !name.includes('.') || homeEndings.some((ending) => name.endsWith(ending));
 }
 
-export function reachOf(host: string, patterns: readonly string[]): Reach | undefined {
+export function reachOf(host: string, patterns: readonly string[], publicOnly = false): Reach | undefined {
   const home = isHomeName(host);
+  if (publicOnly && home) return undefined;
   const named = patterns.includes(host);
   const listed =
     named ||
     patterns.some(
       (pattern) => pattern === '*' || (pattern.startsWith('*.') && host.endsWith(pattern.slice(1))),
     );
+  if (publicOnly) return listed ? 'public' : undefined;
   if (patterns.includes('home') && (home || listed)) return 'any';
   if (home) return named ? 'any' : undefined;
   return listed ? 'public' : undefined;
 }
 
-const publicOnly: LookupFunction = (host, options, callback) => {
-  resolve(host, options, (cause, address, family) => {
-    const found = Array.isArray(address) ? address.map((entry) => entry.address) : [address];
-    if (cause === null && found.some(isPrivateAddress)) {
-      const refusal: NodeJS.ErrnoException = new Error(`${host} leads to an address inside the home network`);
-      refusal.code = 'EHOMEADDRESS';
-      callback(refusal, '', 4);
-      return;
-    }
-    callback(cause, address, family);
-  });
-};
+function createPublicLookup(lookup: typeof resolve): LookupFunction {
+  return (host, options, callback) => {
+    lookup(host, options, (cause, address, family) => {
+      const found = Array.isArray(address) ? address.map((entry) => entry.address) : [address];
+      if (cause === null && found.some(isPrivateAddress)) {
+        const refusal: NodeJS.ErrnoException = new Error(
+          `${host} leads to an address inside the home network`,
+        );
+        refusal.code = 'EHOMEADDRESS';
+        callback(refusal, '', 4);
+        return;
+      }
+      callback(cause, address, family);
+    });
+  };
+}
 
-export function createRequester(): Requester {
+export function createRequester(lookup: typeof resolve = resolve): Requester {
   const agents = {
-    public: new Agent({ connect: { lookup: publicOnly } }),
-    any: new Agent(),
+    public: new Agent({ connect: { lookup: createPublicLookup(lookup) } }),
+    any: new Agent({ connect: { lookup } }),
   };
   return async (url, init, reach) => await send(url, { ...init, dispatcher: agents[reach] });
 }

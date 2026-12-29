@@ -1,8 +1,10 @@
+import { Socket as DgramSocket } from 'node:dgram';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
 import { Engine } from './engine.ts';
 import { loadPlugins } from './loader.ts';
+import { isHomeName } from './network.ts';
 import type { FromWorker, ToWorker, WorkerSetup } from './protocol.ts';
 import { openStore } from './store.ts';
 import { SharedWatch } from './watch.ts';
@@ -13,7 +15,78 @@ if (!port) throw new Error('worker.ts runs only as a worker thread.');
 
 const beatMs = 200;
 const mediaName = /^[\w-]{1,80}\.[a-z0-9]{1,8}$/;
-const { folders, held, store: storePath, media, memory, life } = workerData as WorkerSetup;
+const {
+  folders,
+  held,
+  store: storePath,
+  media,
+  publicOnly = false,
+  memory,
+  life,
+} = workerData as WorkerSetup;
+
+if (publicOnly) {
+  const homeDatagramError = (target: string): NodeJS.ErrnoException => {
+    const refusal: NodeJS.ErrnoException = new Error(`${target} leads to an address inside the home network`);
+    refusal.code = 'EHOMEADDRESS';
+    return refusal;
+  };
+  const connectedPublic = new WeakSet<DgramSocket>();
+  const rawSend = Object.getOwnPropertyDescriptor(DgramSocket.prototype, 'send')?.value as
+    ((this: DgramSocket, ...args: readonly unknown[]) => void) | undefined;
+  const rawConnect = Object.getOwnPropertyDescriptor(DgramSocket.prototype, 'connect')?.value as
+    ((this: DgramSocket, ...args: readonly unknown[]) => void) | undefined;
+
+  DgramSocket.prototype.connect = function (
+    this: DgramSocket,
+    port: number,
+    address?: string | (() => void),
+    callback?: () => void,
+  ) {
+    const host = typeof address === 'string' ? address : '127.0.0.1';
+    const done = typeof address === 'function' ? address : callback;
+    if (isHomeName(host)) {
+      const refusal = homeDatagramError(host);
+      queueMicrotask(() => {
+        this.emit('error', refusal);
+      });
+      return;
+    }
+    connectedPublic.add(this);
+    rawConnect?.call(this, port, host, done);
+  };
+
+  DgramSocket.prototype.send = function (this: DgramSocket, ...args: readonly unknown[]) {
+    const sliced = typeof args[1] === 'number' && typeof args[2] === 'number';
+    const addrArg = sliced ? args[4] : args[2];
+    const cbArg = sliced
+      ? typeof args[4] === 'function'
+        ? args[4]
+        : args[5]
+      : typeof args[1] === 'function'
+        ? args[1]
+        : typeof args[2] === 'function'
+          ? args[2]
+          : args[3];
+    const host = typeof addrArg === 'string' && addrArg.length > 0 ? addrArg : undefined;
+    const blocked = host === undefined ? !connectedPublic.has(this) : isHomeName(host);
+    if (blocked) {
+      const refusal = homeDatagramError(host ?? '127.0.0.1');
+      if (typeof cbArg === 'function') {
+        const done = cbArg as (error: Error | null, bytes: number) => void;
+        queueMicrotask(() => done(refusal, 0));
+      } else {
+        queueMicrotask(() => this.emit('error', refusal));
+      }
+      return;
+    }
+    rawSend?.call(this, ...args);
+  };
+
+  DgramSocket.prototype.addMembership = function (multicastAddress: string) {
+    throw homeDatagramError(multicastAddress);
+  };
+}
 const watch = new SharedWatch(memory);
 const post = (message: FromWorker) => port.postMessage(message);
 const current: { engine?: Engine } = {};
@@ -42,6 +115,7 @@ const engine = new Engine({
   store,
   watch,
   life,
+  publicOnly,
   media: {
     read: async (id) => {
       if (!mediaName.test(id)) return undefined;

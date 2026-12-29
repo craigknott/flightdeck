@@ -135,6 +135,7 @@ export interface EngineOptions {
   readonly store: Store;
   readonly media: Media;
   readonly request?: Requester;
+  readonly publicOnly?: boolean;
   readonly now?: () => number;
   readonly watch?: Watch;
   readonly life?: number;
@@ -190,6 +191,7 @@ export class Engine extends EventEmitter<EngineEvents> {
   private readonly store: Store;
   private readonly media: Media;
   private readonly request: Requester;
+  private readonly publicOnly: boolean;
   private readonly clock: () => number;
   private readonly watch: Watch;
   private readonly lanes = new Lanes();
@@ -223,6 +225,7 @@ export class Engine extends EventEmitter<EngineEvents> {
     store,
     media,
     request = createRequester(),
+    publicOnly = false,
     now = Date.now,
     watch = quietWatch,
     life = 0,
@@ -232,6 +235,7 @@ export class Engine extends EventEmitter<EngineEvents> {
     this.store = store;
     this.media = media;
     this.request = request;
+    this.publicOnly = publicOnly;
     this.clock = now;
     this.watch = watch;
     this.life = life;
@@ -573,6 +577,7 @@ export class Engine extends EventEmitter<EngineEvents> {
       place,
       format,
       request: this.request,
+      publicOnly: this.publicOnly,
       now: () => new Date(this.clock()),
       isOff: () => !this.display.on,
       alert: (request) => {

@@ -37,6 +37,7 @@ export interface TestOptions {
   readonly store?: Store;
   readonly answer?: (request: TestRequest) => TestAnswer | Promise<TestAnswer>;
   readonly network?: Requester;
+  readonly publicOnly?: boolean;
 }
 
 export interface TestLog {
@@ -130,6 +131,7 @@ export function hostPlugin(plugin: Plugin, options: TestOptions = {}): TestHost 
       place,
       format,
       request,
+      publicOnly: options.publicOnly,
       watch: quietWatch,
       now: () => new Date(clock.now),
       isOff: () => false,
