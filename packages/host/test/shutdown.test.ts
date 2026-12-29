@@ -817,4 +817,160 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     await expectPortRefused(frontDoorPort);
     await expectPortRefused(listenPort);
   });
+
+  it('keeps host.close() pending and keeps the directory open while frontDoor.stop() is held, and closes the original directory on close and on aborted start', async () => {
+    const root = makeTempDir();
+    const rangeOne = await reserveFreePortRange(4);
+
+    let closeOriginalDirectory: ReturnType<typeof openDirectory> | undefined;
+    let closeDirCalls = 0;
+    let markStopEntered!: () => void;
+    const stopEntered = new Promise<void>((resolve) => {
+      markStopEntered = resolve;
+    });
+    let releaseFrontDoorStop!: () => void;
+    const frontDoorStopGate = new Promise<void>((resolve) => {
+      releaseFrontDoorStop = resolve;
+    });
+
+    seamHooks.onDirectory = (dir) => {
+      closeOriginalDirectory = dir;
+      const origClose = dir.close.bind(dir);
+      return {
+        ...dir,
+        close: () => {
+          closeDirCalls += 1;
+          origClose();
+        },
+      };
+    };
+
+    seamHooks.onFrontDoor = (door) => ({
+      ...door,
+      stop: async () => {
+        await door.stop();
+        markStopEntered();
+        await frontDoorStopGate;
+      },
+    });
+
+    const host = await startHost({
+      dataDir: join(root, 'held-stop-data'),
+      domain: 'example.test',
+      ports: rangeOne,
+      oidc: {
+        issuer: 'https://accounts.example.test',
+        clientId: 'client-1',
+        clientSecret: 'secret-1',
+      },
+    });
+    onTestFinished(async () => {
+      releaseFrontDoorStop();
+      await host.close().catch(() => undefined);
+    });
+
+    expect(closeOriginalDirectory).toBeDefined();
+    expect(closeOriginalDirectory!.homes()).toEqual([]);
+
+    let closeSettled = false;
+    const closing = host.close().then(() => {
+      closeSettled = true;
+    });
+
+    await stopEntered;
+    for (let turn = 0; turn < 5; turn += 1) {
+      await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+    }
+
+    expect(closeSettled).toBe(false);
+    expect(closeDirCalls).toBe(0);
+    expect(closeOriginalDirectory!.homes()).toEqual([]);
+
+    releaseFrontDoorStop();
+    await closing;
+
+    expect(closeSettled).toBe(true);
+    expect(closeDirCalls).toBe(1);
+    expect(() => closeOriginalDirectory!.homes()).toThrow();
+
+    delete seamHooks.onDirectory;
+    delete seamHooks.onFrontDoor;
+
+    const rangeTwo = await reserveFreePortRange(3);
+    const abortDataDir = join(root, 'abort-dir-data');
+    mkdirSync(abortDataDir, { recursive: true, mode: 0o700 });
+    const seededHome = 'k7m2q9xw4d';
+    const seedDir = openDirectory(join(abortDataDir, 'directory.sqlite'), { draw: () => seededHome });
+    try {
+      seedDir.invite('alice@example.test', 1_000);
+      seedDir.admit(
+        { issuer: 'https://accounts.example.test', subject: 'sub-abort-dir', email: 'alice@example.test' },
+        1_000,
+      );
+    } finally {
+      seedDir.close();
+    }
+
+    let abortedOriginalDirectory: ReturnType<typeof openDirectory> | undefined;
+    let abortedDirCalls = 0;
+    seamHooks.onDirectory = (dir) => {
+      abortedOriginalDirectory = dir;
+      const origClose = dir.close.bind(dir);
+      return {
+        ...dir,
+        close: () => {
+          abortedDirCalls += 1;
+          origClose();
+        },
+      };
+    };
+
+    const origListen = Reflect.get(NetServer.prototype, 'listen') as (
+      this: NetServer,
+      ...args: unknown[]
+    ) => NetServer;
+    let markRouterListenEntered!: () => void;
+    const routerListenEntered = new Promise<void>((resolve) => {
+      markRouterListenEntered = resolve;
+    });
+    const listenSpy = vi.spyOn(NetServer.prototype, 'listen').mockImplementation(function (
+      this: NetServer,
+      ...args: unknown[]
+    ) {
+      if (args[0] === rangeTwo.first) {
+        markRouterListenEntered();
+        return this;
+      }
+      return origListen.apply(this, args);
+    });
+    onTestFinished(() => {
+      listenSpy.mockRestore();
+    });
+
+    const controller = new AbortController();
+    const startPromise = startHost({
+      dataDir: abortDataDir,
+      domain: 'example.test',
+      listen: rangeTwo.first,
+      ports: { first: rangeTwo.first + 1, count: 2 },
+      oidc: {
+        issuer: 'https://accounts.example.test',
+        clientId: 'client-1',
+        clientSecret: 'secret-1',
+      },
+      signal: controller.signal,
+    });
+
+    await routerListenEntered;
+    expect(abortedOriginalDirectory).toBeDefined();
+    expect(abortedOriginalDirectory!.homes().map((home) => home.name)).toEqual([seededHome]);
+
+    controller.abort();
+    await expect(startPromise).rejects.toMatchObject({ name: 'AbortError' });
+    listenSpy.mockRestore();
+
+    expect(abortedDirCalls).toBe(1);
+    expect(() => abortedOriginalDirectory!.homes()).toThrow();
+    expect(findHomePids(join(abortDataDir, 'homes', seededHome))).toEqual([]);
+  });
 });

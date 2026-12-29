@@ -12,6 +12,7 @@ import { request as httpRequest } from 'node:http';
 import { type AddressInfo, connect as tcpConnect, Server as NetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { ticketKeyFrom } from '@flightdeck/server';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { openDirectory, run, startHost } from '../src/index.ts';
@@ -1020,6 +1021,11 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
       sawFirstHomeLog = resolve;
     });
 
+    const dbCloseSpy = vi.spyOn(DatabaseSync.prototype, 'close');
+    onTestFinished(() => {
+      dbCloseSpy.mockRestore();
+    });
+
     const controller = new AbortController();
     const startPromise = startHost({
       dataDir,
@@ -1073,6 +1079,9 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     } finally {
       listenSpy.mockRestore();
     }
+
+    expect(dbCloseSpy).toHaveBeenCalledTimes(1);
+    dbCloseSpy.mockRestore();
 
     for (const pid of pidsWhileStarting) {
       expect(isPidAlive(pid)).toBe(false);
