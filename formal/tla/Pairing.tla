@@ -36,12 +36,13 @@ First(S) == CHOOSE i \in S : \A j \in S : i <= j
 Without(i) == SubSeq(room, 1, i - 1) \o SubSeq(room, i + 1, Len(room))
 TargetId == room[cur].id
 TrustsUnsigned(i) == FALSE
+Excused == IF room[cur].own = "wall" THEN [excuse EXCEPT ![TargetId] = TRUE] ELSE excuse
 Perms == Permutations(Nums)
 SafetyView == <<vault, rec, wkey, ikeys, room, retired, issued, sess, stream, pc, cur, typed, nextKey, submits,
                 crashes, fails, offers, hot, reused, spent, wrongK, badK, signed, lost, hadRec, hadKey, recWrites,
                 leak>>
 
-TypeOK ==
+StateOK ==
   /\ vault \in [Ids -> [s : {"none", "waiting", "inuse"}, k : Keys \cup {NoKey}]]
   /\ rec \in [Ids -> BOOLEAN]
   /\ wkey \in [Ids -> Keys \cup {NoKey}]
@@ -64,11 +65,16 @@ TypeOK ==
   /\ offers \in 0..MaxOffers
   /\ hot \subseteq Nums
   /\ spent \subseteq Nums
+  /\ {reused, wrongK, badK, leak} \subseteq BOOLEAN
+  /\ {signed, lost, hadRec, hadKey} \subseteq [Ids -> BOOLEAN]
+  /\ recWrites \in [Ids -> 0..MaxSubmits]
+
+HistoryOK ==
   /\ sent \in 0..MaxSubmits
   /\ kTo \subseteq Owners
-  /\ {reused, wrongK, badK, leak} \subseteq BOOLEAN
-  /\ {signed, lost, hadRec, hadKey, excuse} \subseteq [Ids -> BOOLEAN]
-  /\ recWrites \in [Ids -> 0..MaxSubmits]
+  /\ excuse \in [Ids -> BOOLEAN]
+
+TypeOK == StateOK /\ HistoryOK
 
 Init ==
   \E mode \in {"new", "paired", "lost"} :
@@ -223,7 +229,9 @@ Submit(n, again) ==
              /\ typed' = n
              /\ submits' = submits + 1
              /\ pc' = IF rec[room[First(hit)].id] THEN "revoke" ELSE "saveKey"
-             /\ excuse' = [excuse EXCEPT ![room[First(hit)].id] = (room[First(hit)].own # "wall")]
+             /\ excuse' = IF room[First(hit)].own = "wall"
+                          THEN [excuse EXCEPT ![room[First(hit)].id] = FALSE]
+                          ELSE excuse
   /\ UNCHANGED <<files, device, room, numbers, links, nextKey, crashes, fails, offers, sending, signed, lost,
                  start, recWrites, leak>>
 
@@ -243,8 +251,8 @@ SaveKeyOk ==
   /\ lost' = [lost EXCEPT ![TargetId] = FALSE]
   /\ nextKey' = nextKey + 1
   /\ pc' = IF rec[TargetId] THEN "sendK" ELSE "saveRec"
-  /\ UNCHANGED <<rec, device, room, numbers, links, cur, typed, counts, sending, start, recWrites, leak,
-                 excuse>>
+  /\ excuse' = IF room[cur].own = "wall" THEN excuse ELSE [excuse EXCEPT ![TargetId] = TRUE]
+  /\ UNCHANGED <<rec, device, room, numbers, links, cur, typed, counts, sending, start, recWrites, leak>>
 
 Stop ==
   /\ pc' = "idle"
@@ -255,10 +263,23 @@ SaveKeyFail ==
   /\ pc = "saveKey"
   /\ fails < MaxFails
   /\ fails' = fails + 1
-  /\ excuse' = [excuse EXCEPT ![TargetId] = TRUE]
+  /\ excuse' = Excused
   /\ Stop
   /\ UNCHANGED <<files, device, room, numbers, links, nextKey, submits, crashes, offers, sending, signed, lost,
                  start, recWrites, leak>>
+
+SaveKeyLanded ==
+  /\ pc = "saveKey"
+  /\ nextKey <= MaxKeys
+  /\ fails < MaxFails
+  /\ fails' = fails + 1
+  /\ vault' = [vault EXCEPT ![TargetId] = [s |-> "waiting", k |-> nextKey]]
+  /\ signed' = [signed EXCEPT ![TargetId] = FALSE]
+  /\ lost' = [lost EXCEPT ![TargetId] = FALSE]
+  /\ nextKey' = nextKey + 1
+  /\ excuse' = [excuse EXCEPT ![TargetId] = TRUE]
+  /\ Stop
+  /\ UNCHANGED <<rec, device, room, numbers, links, submits, crashes, offers, sending, start, recWrites, leak>>
 
 SaveRecOk ==
   /\ pc = "saveRec"
@@ -274,15 +295,16 @@ SaveRecLanded ==
   /\ fails' = fails + 1
   /\ rec' = [rec EXCEPT ![TargetId] = TRUE]
   /\ recWrites' = [recWrites EXCEPT ![TargetId] = @ + 1]
-  /\ pc' = "sendK"
-  /\ UNCHANGED <<vault, device, room, numbers, links, cur, typed, nextKey, submits, crashes, offers, sending,
-                 signed, lost, start, leak, excuse>>
+  /\ excuse' = Excused
+  /\ Stop
+  /\ UNCHANGED <<vault, device, room, numbers, links, nextKey, submits, crashes, offers, sending, signed, lost,
+                 start, leak>>
 
 SaveRecFail ==
   /\ pc = "saveRec"
   /\ fails < MaxFails
   /\ fails' = fails + 1
-  /\ excuse' = [excuse EXCEPT ![TargetId] = TRUE]
+  /\ excuse' = Excused
   /\ pc' = "undoKey"
   /\ UNCHANGED <<files, device, room, numbers, links, cur, typed, nextKey, submits, crashes, offers, sending,
                  signed, lost, start, recWrites, leak>>
@@ -316,7 +338,7 @@ SendK(keeps) ==
           /\ UNCHANGED ikeys
      ELSE /\ ikeys' = IF keeps THEN ikeys \cup {vault[TargetId].k} ELSE ikeys
           /\ UNCHANGED wkey
-  /\ excuse' = IF keeps THEN excuse ELSE [excuse EXCEPT ![TargetId] = TRUE]
+  /\ excuse' = IF keeps THEN excuse ELSE Excused
   /\ Stop
   /\ UNCHANGED <<files, issued, hot, reused, links, nextKey, counts, signed, lost, start, recWrites, leak>>
 
@@ -330,7 +352,7 @@ Crash ==
   /\ issued' = 0
   /\ sess' = [i \in Ids |-> NoSess]
   /\ stream' = [i \in Ids |-> "none"]
-  /\ excuse' = IF pc = "idle" THEN excuse ELSE [excuse EXCEPT ![TargetId] = TRUE]
+  /\ excuse' = IF pc = "idle" THEN excuse ELSE Excused
   /\ Stop
   /\ UNCHANGED <<files, device, reused, nextKey, submits, fails, offers, sending, signed, lost, start, recWrites,
                  leak>>
@@ -342,7 +364,7 @@ PairStep ==
   \/ UndoKeyOk
   \/ \E keeps \in BOOLEAN : SendK(keeps)
 
-PairFault == SaveKeyFail \/ SaveRecLanded \/ SaveRecFail \/ UndoKeyFail
+PairFault == SaveKeyFail \/ SaveKeyLanded \/ SaveRecLanded \/ SaveRecFail \/ UndoKeyFail
 
 Next ==
   \/ \E o \in Owners, id \in Ids, e \in BOOLEAN : OpenUnsigned(o, id, e)
@@ -386,6 +408,12 @@ NoHalfChange ==
   /\ \A id \in Ids : (vault[id].s = "none") = (vault[id].k = NoKey)
   /\ \A id \in Ids : rec[id] => (vault[id].k # NoKey \/ lost[id])
   /\ \A id \in Ids : recWrites[id] <= (IF hadRec[id] THEN 0 ELSE 1)
+
+NumberOnlyIfCanTake == \A i \in Places : room[i].num # NoNum => room[i].elig
+
+ShownNumberWorks ==
+  (pc = "idle" /\ submits < MaxSubmits) =>
+    \A n \in Shown : ENABLED <<Submit(n, TRUE)>>_vars
 
 WallQueued(id) == \E i \in Queued : room[i].own = "wall" /\ room[i].id = id
 
