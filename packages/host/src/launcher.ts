@@ -27,6 +27,7 @@ export function homeCommand(launch: Launch, cli: string): { file: string; args: 
       '--wall-host=127.0.0.1',
       '--no-mdns',
       '--hosted',
+      '--stop-with-stdin',
       `--origin=${launch.origin}`,
       `--front-door=${launch.frontDoor}`,
       `--ticket-key=${launch.ticketKey}`,
@@ -131,13 +132,18 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
       child = spawn(file, args, {
         detached: false,
         shell: false,
-        stdio: ['ignore', 'pipe', log ? 'pipe' : 'ignore'],
+        stdio: ['pipe', 'pipe', log ? 'pipe' : 'ignore'],
         env: childEnvironment(),
       });
     } catch {
       const done = Promise.resolve();
       const never = new Promise<void>(() => undefined);
       return { ready: never, exited: done, stop: () => done };
+    }
+
+    if (child.stdin) {
+      child.stdin.on('error', () => undefined);
+      (child.stdin as { unref?: () => unknown }).unref?.();
     }
 
     let ended = false;
@@ -183,6 +189,7 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
         clearTimeout(killTimer);
         killTimer = undefined;
       }
+      child.stdin?.destroy();
       resolveExited();
     };
 
@@ -190,6 +197,9 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
       if (child.pid === undefined) {
         finish();
       }
+    });
+    child.once('exit', () => {
+      child.stdin?.destroy();
     });
     child.on('close', finish);
 

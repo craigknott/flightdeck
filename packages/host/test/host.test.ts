@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -11,7 +11,7 @@ import {
 import { request as httpRequest } from 'node:http';
 import { type AddressInfo, connect as tcpConnect, Server as NetServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { ticketKeyFrom } from '@flightdeck/server';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { openDirectory, run, startHost } from '../src/index.ts';
@@ -309,6 +309,8 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
   let rootDir = '';
   let dataDir = '';
   let idp: StandInIdp;
+  const spawnedChildren = new Set<ChildProcess>();
+  const trackedPids = new Set<number>();
 
   beforeEach(async () => {
     rootDir = mkdtempSync(join(tmpdir(), 'flightdeck-host-live-'));
@@ -320,6 +322,39 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
   });
 
   afterEach(async () => {
+    for (const child of spawnedChildren) {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          void 0;
+        }
+        await new Promise<void>((resolveExit) => {
+          child.once('exit', () => resolveExit());
+        });
+      }
+    }
+    spawnedChildren.clear();
+
+    const homesRoot = join(dataDir, 'homes');
+    if (existsSync(homesRoot)) {
+      for (const entry of readdirSync(homesRoot, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          for (const pid of findHomePids(join(homesRoot, entry.name))) {
+            trackedPids.add(pid);
+          }
+        }
+      }
+    }
+    for (const pid of trackedPids) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        void 0;
+      }
+    }
+    trackedPids.clear();
+
     await idp.close();
     rmSync(rootDir, { recursive: true, force: true });
   });
@@ -1309,5 +1344,157 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     } finally {
       checkDir.close();
     }
+  });
+
+  it('stops a supervised home within 10 seconds when flightdeck-host start is killed with SIGKILL and answers /healthz after restart on the same data folder', async () => {
+    const seededHome = 'k7m2q9xw4d';
+    const homeHost = `${seededHome}.${domain}`;
+    const homeDataDir = join(dataDir, 'homes', seededHome);
+    const hostCliPath = resolve(import.meta.dirname, '..', 'src', 'cli.ts');
+    const secretFile = join(rootDir, 'oidc-secret.txt');
+    writeFileSync(secretFile, `${idp.clientSecret}\n`, { mode: 0o600 });
+
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    const seededDir = openDirectory(join(dataDir, 'directory.sqlite'), { draw: () => seededHome });
+    try {
+      seededDir.invite('alice@example.test', 1_000);
+      seededDir.admit(
+        { issuer: 'https://accounts.example.test', subject: 'sub-alice', email: 'alice@example.test' },
+        1_000,
+      );
+    } finally {
+      seededDir.close();
+    }
+
+    const spawnRealHost = async (): Promise<{
+      readonly child: ChildProcess;
+      readonly routerPort: number;
+    }> => {
+      const range = await reserveFreePortRange(3);
+      const routerPort = range.first;
+      const child = spawn(
+        process.execPath,
+        [
+          hostCliPath,
+          'start',
+          '--data',
+          dataDir,
+          '--domain',
+          domain,
+          '--listen',
+          String(routerPort),
+          '--port-first',
+          String(range.first + 1),
+          '--port-count',
+          '2',
+          '--oidc-issuer',
+          'https://accounts.example.test',
+          '--oidc-client-id',
+          idp.clientId,
+          '--oidc-client-secret-file',
+          secretFile,
+        ],
+        {
+          env: { PATH: process.env['PATH'] ?? '', HOME: rootDir },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+      spawnedChildren.add(child);
+      if (child.pid !== undefined) {
+        trackedPids.add(child.pid);
+      }
+
+      let stdout = '';
+      let stderr = '';
+      await new Promise<void>((resolveReady, rejectReady) => {
+        const timer = setTimeout(
+          () =>
+            rejectReady(
+              new Error(`flightdeck-host start timed out:\nstdout:\n${stdout}\nstderr:\n${stderr}`),
+            ),
+          25_000,
+        );
+        const checkReady = () => {
+          if (
+            stdout.includes('Flightdeck host is running.\n') &&
+            stdout.includes(`[${seededHome}] running on wall `)
+          ) {
+            clearTimeout(timer);
+            resolveReady();
+          }
+        };
+        child.stdout?.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString('utf8');
+          checkReady();
+        });
+        child.stderr?.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString('utf8');
+        });
+        child.once('exit', (code, signal) => {
+          clearTimeout(timer);
+          rejectReady(
+            new Error(
+              `flightdeck-host exited early (${String(code)}, ${String(signal)}):\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+            ),
+          );
+        });
+      });
+
+      return { child, routerPort };
+    };
+
+    const firstHost = await spawnRealHost();
+    const firstPids = findHomePids(homeDataDir);
+    expect(firstPids).toHaveLength(1);
+    const firstHomePid = firstPids[0]!;
+    trackedPids.add(firstHomePid);
+
+    const firstHealth = await routerHttp(firstHost.routerPort, {
+      host: homeHost,
+      path: '/healthz',
+    });
+    expect(firstHealth.status).toBe(200);
+    expect(firstHealth.body).toBe('ok');
+
+    await new Promise<void>((resolveKilled) => {
+      firstHost.child.once('exit', () => resolveKilled());
+      firstHost.child.kill('SIGKILL');
+    });
+
+    const deadline = Date.now() + 10_000;
+    while (isPidAlive(firstHomePid) && Date.now() < deadline) {
+      await new Promise<void>((resolveTick) => setTimeout(resolveTick, 20));
+    }
+    expect(isPidAlive(firstHomePid)).toBe(false);
+    trackedPids.delete(firstHomePid);
+
+    const secondHost = await spawnRealHost();
+    const secondPids = findHomePids(homeDataDir);
+    expect(secondPids).toHaveLength(1);
+    const secondHomePid = secondPids[0]!;
+    trackedPids.add(secondHomePid);
+    expect(secondHomePid).not.toBe(firstHomePid);
+
+    const secondHealth = await routerHttp(secondHost.routerPort, {
+      host: homeHost,
+      path: '/healthz',
+    });
+    expect(secondHealth.status).toBe(200);
+    expect(secondHealth.body).toBe('ok');
+
+    const secondExit = await new Promise<{
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
+    }>((resolveExit, rejectExit) => {
+      const timer = setTimeout(() => rejectExit(new Error('Second host did not stop on SIGTERM')), 20_000);
+      secondHost.child.once('exit', (code, signal) => {
+        clearTimeout(timer);
+        resolveExit({ code, signal });
+      });
+      secondHost.child.kill('SIGTERM');
+    });
+    expect(secondExit).toEqual({ code: 0, signal: null });
+    expect(findHomePids(homeDataDir)).toEqual([]);
+    trackedPids.delete(secondHomePid);
   });
 });

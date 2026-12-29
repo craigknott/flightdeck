@@ -1,7 +1,9 @@
+import { spawn } from 'node:child_process';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { ticketKeyText } from '@flightdeck/server';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
@@ -20,13 +22,31 @@ const sampleLaunch: Launch = {
   },
 };
 
+const trackedPids = new Set<number>();
 let tempDir = '';
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 beforeEach(() => {
   tempDir = mkdtempSync(join(tmpdir(), 'flightdeck-host-launcher-'));
 });
 
 afterEach(() => {
+  for (const pid of trackedPids) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      void 0;
+    }
+  }
+  trackedPids.clear();
   rmSync(tempDir, { recursive: true, force: true });
 });
 
@@ -45,6 +65,7 @@ describe('homeCommand and nodeLauncher', () => {
         '--wall-host=127.0.0.1',
         '--no-mdns',
         '--hosted',
+        '--stop-with-stdin',
         '--origin=https://k7m2q9xw4d.example.com',
         '--front-door=https://app.example.com',
         '--ticket-key=ed25519-public-ticket-key',
@@ -87,6 +108,7 @@ describe('homeCommand and nodeLauncher', () => {
           plugins: { type: 'string' },
           'stream-only': { type: 'boolean' },
           hosted: { type: 'boolean' },
+          'stop-with-stdin': { type: 'boolean' },
           origin: { type: 'string' },
           'front-door': { type: 'string' },
           'ticket-key': { type: 'string' },
@@ -103,6 +125,7 @@ describe('homeCommand and nodeLauncher', () => {
         'wall-host': '127.0.0.1',
         'no-mdns': true,
         hosted: true,
+        'stop-with-stdin': true,
         origin: launch.origin,
         'front-door': launch.frontDoor,
         'ticket-key': launch.ticketKey,
@@ -183,6 +206,9 @@ describe('homeCommand and nodeLauncher', () => {
     writeFileSync(
       stubbornScript,
       [
+        "process.stdin.on('data', () => undefined);",
+        "process.stdin.on('end', () => { process.stdout.write('stdin-ended-before-kill\\n'); });",
+        'process.stdin.resume();',
         "process.on('SIGTERM', () => { process.stdout.write('ignored-sigterm\\n'); });",
         "process.stdout.write('ready\\n');",
         'setInterval(() => undefined, 1000);',
@@ -210,6 +236,7 @@ describe('homeCommand and nodeLauncher', () => {
     await stubbornRun.stop();
     await stubbornRun.exited;
     expect(stubbornLines).toContain('ignored-sigterm');
+    expect(stubbornLines).not.toContain('stdin-ended-before-kill');
 
     const missingBinary = join(tempDir, 'no-such-executable');
     const launchMissing = nodeLauncher({
@@ -632,5 +659,108 @@ describe('homeCommand and nodeLauncher', () => {
 
     expect(stopFirstSettled).toBe(false);
     expect(unhandled).toEqual([]);
+  });
+
+  it('gives a launched child a live stdin pipe that ends and stops the child when the launching process dies by SIGKILL', async () => {
+    const launcherUrl = pathToFileURL(resolve(import.meta.dirname, '..', 'src', 'launcher.ts')).href;
+    const childScript = join(tempDir, 'stdin-child.mjs');
+    const parentScript = join(tempDir, 'stdin-parent.mjs');
+
+    writeFileSync(
+      childScript,
+      [
+        "process.stdin.on('data', () => undefined);",
+        "process.stdin.on('end', () => process.exit(0));",
+        "process.stdin.on('close', () => process.exit(0));",
+        "process.stdin.on('error', () => process.exit(0));",
+        'process.stdin.resume();',
+        'setTimeout(() => {',
+        '  process.stdout.write(`CHILD_PID=${process.pid}\\n`);',
+        '}, 30);',
+        'setInterval(() => undefined, 60_000);',
+      ].join('\n'),
+    );
+
+    writeFileSync(
+      parentScript,
+      [
+        `import { nodeLauncher } from ${JSON.stringify(launcherUrl)};`,
+        'const launch = nodeLauncher({',
+        `  cli: ${JSON.stringify(childScript)},`,
+        '  command: (_launch, cli) => ({ file: process.execPath, args: [cli] }),',
+        '  log: (_home, line) => {',
+        "    if (line.startsWith('CHILD_PID=')) {",
+        '      process.stdout.write(`${line}\\n`);',
+        '    }',
+        '  },',
+        '});',
+        'const run = launch({',
+        "  name: 'k7m2q9xw4d',",
+        `  dataDir: ${JSON.stringify(join(tempDir, 'home-sigkill'))},`,
+        "  origin: 'https://k7m2q9xw4d.example.com',",
+        "  frontDoor: 'https://app.example.com',",
+        "  ticketKey: 'ed25519-public-ticket-key',",
+        '  ports: { wall: 29000, dashboard: 29001 },',
+        '});',
+        'void run.exited.then(() => {',
+        '  process.exit(1);',
+        '});',
+        'setInterval(() => undefined, 60_000);',
+      ].join('\n'),
+    );
+
+    const parent = spawn(process.execPath, [parentScript], {
+      env: { PATH: process.env['PATH'] ?? '' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (parent.pid !== undefined) {
+      trackedPids.add(parent.pid);
+    }
+
+    let parentOut = '';
+    let parentErr = '';
+    const childPid = await new Promise<number>((resolvePid, rejectPid) => {
+      const timer = setTimeout(
+        () => rejectPid(new Error(`Timed out waiting for CHILD_PID:\n${parentOut}\n${parentErr}`)),
+        5_000,
+      );
+      parent.stderr?.on('data', (chunk: Buffer) => {
+        parentErr += chunk.toString('utf8');
+      });
+      parent.stdout?.on('data', (chunk: Buffer) => {
+        parentOut += chunk.toString('utf8');
+        const match = /CHILD_PID=(\d+)/.exec(parentOut);
+        if (match?.[1]) {
+          clearTimeout(timer);
+          resolvePid(Number(match[1]));
+        }
+      });
+      parent.once('exit', (code, signal) => {
+        clearTimeout(timer);
+        rejectPid(
+          new Error(
+            `Parent exited before CHILD_PID (${String(code)}, ${String(signal)}):\n${parentOut}\n${parentErr}`,
+          ),
+        );
+      });
+    });
+
+    trackedPids.add(childPid);
+    expect(isPidAlive(childPid)).toBe(true);
+
+    await new Promise<void>((resolveParentExit) => {
+      parent.once('exit', () => resolveParentExit());
+      parent.kill('SIGKILL');
+    });
+
+    const deadline = Date.now() + 5_000;
+    while (isPidAlive(childPid) && Date.now() < deadline) {
+      await new Promise<void>((resolveTick) => setTimeout(resolveTick, 15));
+    }
+    expect(isPidAlive(childPid)).toBe(false);
+    trackedPids.delete(childPid);
+    if (parent.pid !== undefined) {
+      trackedPids.delete(parent.pid);
+    }
   });
 });
