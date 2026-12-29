@@ -88,8 +88,17 @@ function ensureFile(file: string): void {
   });
 }
 
+function lowerEmail(raw: string): string {
+  return raw.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+}
+
 function normalizeEmail(raw: string): string {
-  return raw.trim().replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+  return lowerEmail(raw.trim());
+}
+
+function claimedEmail(raw: string): string | undefined {
+  const email = lowerEmail(raw);
+  return isValidEmail(email) ? email : undefined;
 }
 
 function isValidEmail(email: string): boolean {
@@ -239,10 +248,11 @@ export function openDirectory(file: string, options?: DirectoryOptions): Directo
 
     admit: (person: Person, now: number): Admission | undefined =>
       transact(database, () => {
-        const email = normalizeEmail(person.email);
+        const claimed = claimedEmail(person.email);
         const existing = statements.findAccount.get(person.issuer, person.subject);
         if (existing !== undefined) {
           const account = toAccount(existing);
+          const email = claimed ?? account.email;
           statements.updateAccount.run(email, now, account.id);
           const homeRow = statements.homeOf.get(account.id);
           if (homeRow === undefined) {
@@ -255,7 +265,8 @@ export function openDirectory(file: string, options?: DirectoryOptions): Directo
           };
         }
 
-        if (statements.hasInvite.get(email) === undefined) {
+        const email = claimed;
+        if (email === undefined || statements.hasInvite.get(email) === undefined) {
           return undefined;
         }
 

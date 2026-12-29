@@ -165,7 +165,7 @@ describe('the host directory', () => {
     directory.invite('alice.new@example.com', 2_500);
 
     const again = directory.admit(
-      { issuer: issuerA, subject: 'sub-1', email: '  Alice.New@Example.COM  ' },
+      { issuer: issuerA, subject: 'sub-1', email: 'Alice.New@Example.COM' },
       5_000,
     );
     expect(again).toEqual({
@@ -520,7 +520,7 @@ describe('the host directory', () => {
     expect(existsSync(file)).toBe(false);
   });
 
-  it('matches e-mail addresses without regard to case and outer spaces', () => {
+  it('matches an invited address without regard to case, and outer spaces only where the operator types', () => {
     const { directory } = openTemp(sequence(['k7m2q9xw4d']));
     expect(directory.invite('  Alice@Example.COM  ', 1_000)).toBe(true);
     expect(directory.invite('alice@example.com', 1_100)).toBe(false);
@@ -529,12 +529,47 @@ describe('the host directory', () => {
     expect(directory.uninvite('alice@example.com')).toBe(false);
 
     expect(directory.invite('  BOB@Example.COM ', 1_200)).toBe(true);
-    const admitted = directory.admit(
-      { issuer: issuerA, subject: 'sub-b', email: '\t bob@EXAMPLE.com  ' },
-      2_000,
-    );
+    const admitted = directory.admit({ issuer: issuerA, subject: 'sub-b', email: 'bob@EXAMPLE.com' }, 2_000);
     expect(admitted?.created).toBe(true);
     expect(admitted?.account.email).toBe('bob@example.com');
+  });
+
+  it('admits nobody whose claimed address is not a plain address as it stands', () => {
+    const { directory } = openTemp(sequence(['k7m2q9xw4d']));
+    directory.invite('victim@example.com', 1_000);
+    const claims = [
+      ' victim@example.com',
+      'victim@example.com\t',
+      '\u00a0\u3000Victim@Example.com\ufeff\u2028',
+      'victim@example.com\n',
+      'victim@example.com\u001b[2J',
+      `${'v'.repeat(100_000)}@example.com`,
+      'victim@@example.com',
+      '',
+    ];
+    for (const [at, email] of claims.entries()) {
+      expect(directory.admit({ issuer: issuerA, subject: `sub-${at}`, email }, 2_000 + at)).toBeUndefined();
+    }
+    expect(directory.invitations()).toEqual(['victim@example.com']);
+    expect(directory.homes()).toEqual([]);
+    expect(
+      directory.admit({ issuer: issuerA, subject: 'sub-v', email: 'Victim@Example.com' }, 3_000)?.created,
+    ).toBe(true);
+  });
+
+  it('keeps the address of an account when a later claim is not a plain address', () => {
+    const { directory } = openTemp(sequence(['k7m2q9xw4d']));
+    directory.invite('alice@example.com', 1_000);
+    const person = { issuer: issuerA, subject: 'sub-a', email: 'alice@example.com' };
+    directory.admit(person, 2_000);
+    for (const email of [`${'a'.repeat(100_000)}\u001b@example.com`, ' alice@example.org ', '']) {
+      const again = directory.admit({ ...person, email }, 3_000);
+      expect([again?.created, again?.account.email]).toEqual([false, 'alice@example.com']);
+      expect(directory.account(issuerA, 'sub-a')?.email).toBe('alice@example.com');
+    }
+    expect(directory.admit({ ...person, email: 'Alice@Example.org' }, 4_000)?.account.email).toBe(
+      'alice@example.org',
+    );
   });
 
   it('validates e-mail addresses on invite and on uninvite', () => {
