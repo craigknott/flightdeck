@@ -12,6 +12,7 @@ import WebSocket from 'ws';
 import {
   bindOf,
   type HostedOptions,
+  parseHttpsOrigin,
   realDisk,
   type RunningServer,
   sealTicket,
@@ -566,6 +567,81 @@ describe('hosted start-up options and CLI validation', () => {
           });
         }
       }
+    }
+  });
+
+  it('never repeats rejected --origin or --front-door values in error messages or CLI output', () => {
+    const validKey = hostedOptions.ticketKey;
+    const userMarker = 'USER_SECRET_MARKER_11';
+    const passMarker = 'PASS_SECRET_MARKER_22';
+    const pathMarker = 'PATH_SECRET_MARKER_33';
+
+    const invalidInputs = [
+      `https://${userMarker}:${passMarker}@${homeHost}/${pathMarker}`,
+      `https://${userMarker}@${homeHost}`,
+      `https://${homeHost}/${pathMarker}`,
+      `http://${userMarker}.${homeHost}`,
+      ` https://${pathMarker}.${homeHost} `,
+      `https://bad..${userMarker}.example.com`,
+    ];
+
+    for (const raw of invalidInputs) {
+      let caught: unknown;
+      try {
+        parseHttpsOrigin(raw, 'origin');
+      } catch (cause) {
+        caught = cause;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      const msg = (caught as Error).message;
+      expect(msg).toMatch(/origin/i);
+      expect(msg).not.toContain(userMarker);
+      expect(msg).not.toContain(passMarker);
+      expect(msg).not.toContain(pathMarker);
+    }
+
+    for (const badOrigin of [
+      `https://${userMarker}:${passMarker}@${homeHost}/${pathMarker}`,
+      `https://${homeHost}/${pathMarker}`,
+    ]) {
+      const res = runCli([
+        'start',
+        '--data',
+        dataDir,
+        '--hosted',
+        `--origin=${badOrigin}`,
+        `--front-door=${frontDoorOrigin}`,
+        `--ticket-key=${validKey}`,
+      ]);
+      expect(res.status).toBe(1);
+      const combined = `${res.stdout}${res.stderr}`;
+      expect(combined).toMatch(/origin/i);
+      expect(combined).toContain('https://<hostname>');
+      expect(combined).not.toContain(userMarker);
+      expect(combined).not.toContain(passMarker);
+      expect(combined).not.toContain(pathMarker);
+    }
+
+    for (const badFrontDoor of [
+      `https://${userMarker}:${passMarker}@app.example.com/${pathMarker}`,
+      `https://app.example.com/${pathMarker}`,
+    ]) {
+      const res = runCli([
+        'start',
+        '--data',
+        dataDir,
+        '--hosted',
+        `--origin=${homeOrigin}`,
+        `--front-door=${badFrontDoor}`,
+        `--ticket-key=${validKey}`,
+      ]);
+      expect(res.status).toBe(1);
+      const combined = `${res.stdout}${res.stderr}`;
+      expect(combined).toMatch(/front door/i);
+      expect(combined).toContain('https://<hostname>');
+      expect(combined).not.toContain(userMarker);
+      expect(combined).not.toContain(passMarker);
+      expect(combined).not.toContain(pathMarker);
     }
   });
 });

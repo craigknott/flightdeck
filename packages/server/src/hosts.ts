@@ -45,28 +45,28 @@ export interface ParsedHttpsOrigin {
 
 export function parseHttpsOrigin(raw: string, label = 'origin'): ParsedHttpsOrigin {
   if (typeof raw !== 'string' || raw.length === 0 || raw.trim() !== raw || hasControlChars(raw)) {
-    throw new Error(`Invalid ${label} "${raw}": use https://<hostname> with nothing after the host name.`);
+    throw new Error(`Invalid ${label}: use https://<hostname> with nothing after the host name.`);
   }
   const prefix = 'https://';
   if (!raw.toLowerCase().startsWith(prefix)) {
-    throw new Error(`Invalid ${label} "${raw}": ${label} must start with https://.`);
+    throw new Error(`Invalid ${label}: ${label} must start with https:// (https://<hostname>).`);
   }
   const rest = raw.slice(prefix.length);
   if (rest.length === 0 || /[/?#@:\\]/.test(rest)) {
-    throw new Error(`Invalid ${label} "${raw}": use https://<hostname> without a path, port, or user.`);
+    throw new Error(`Invalid ${label}: use https://<hostname> without a path, port, or user.`);
   }
   const host = rest.toLowerCase();
   if (host.length > 253 || isIP(host) !== 0 || !hostnamePattern.test(host)) {
-    throw new Error(`Invalid ${label} "${raw}": expected a valid host name.`);
+    throw new Error(`Invalid ${label}: expected https://<hostname> with a valid host name.`);
   }
   let parsed: URL;
   try {
     parsed = new URL(`https://${host}`);
   } catch (cause) {
-    throw new Error(`Invalid ${label} "${raw}": expected a valid https:// host name.`, { cause });
+    throw new Error(`Invalid ${label}: expected https://<hostname> with a valid host name.`, { cause });
   }
   if (parsed.hostname !== host || parsed.origin !== `https://${host}`) {
-    throw new Error(`Invalid ${label} "${raw}": expected a valid https:// host name.`);
+    throw new Error(`Invalid ${label}: expected https://<hostname> with a valid host name.`);
   }
   return { origin: `https://${host}`, host };
 }
