@@ -24,7 +24,12 @@ import {
   startHost,
   validateHostDomain,
 } from './host.ts';
-import { defaultGraceMs, defaultPostKillTimeoutMs, killUnreapedChildren } from './launcher.ts';
+import {
+  defaultGraceMs,
+  defaultPostKillTimeoutMs,
+  hasUnconfirmedChildren,
+  killUnreapedChildren,
+} from './launcher.ts';
 import { isAllowedOidcUrl } from './oidc.ts';
 import { defaultRouterCloseTimeoutMs } from './router.ts';
 
@@ -649,6 +654,7 @@ export interface ExitDeps {
   readonly clearTimer?: (handle: ExitTimerHandle) => void;
   readonly flushTimeoutMs?: number;
   readonly killUnreaped?: () => void;
+  readonly hasUnconfirmed?: () => boolean;
 }
 
 export interface ExitController {
@@ -840,6 +846,7 @@ export function createExit(deps?: ExitDeps): ExitController {
     });
   const flushTimeoutMs = deps?.flushTimeoutMs ?? defaultFlushTimeoutMs;
   const killUnreaped = deps?.killUnreaped ?? killUnreapedChildren;
+  const hasUnconfirmed = deps?.hasUnconfirmed ?? hasUnconfirmedChildren;
 
   const stdoutTracker = trackOutputStream(stdout);
   const stderrTracker = trackOutputStream(stderr);
@@ -981,7 +988,11 @@ export function createExit(deps?: ExitDeps): ExitController {
       } else {
         ensureWatchdog();
       }
-      proc.exitCode = fatalActive ? 1 : code;
+      let unconfirmedFailure = isStartCommand && hasUnconfirmed();
+      if (unconfirmedFailure && claimDiagnostic()) {
+        stderrTracker.write(cleanStopFailureLine);
+      }
+      proc.exitCode = fatalActive || unconfirmedFailure ? 1 : code;
       inFinalFlush = true;
       let flushed = await flushTrackedStreams(
         [stdoutTracker, stderrTracker],
@@ -998,9 +1009,23 @@ export function createExit(deps?: ExitDeps): ExitController {
           clearTimer,
         );
       }
-      const finalStatus = fatalActive ? 1 : code;
+      if (!unconfirmedFailure && isStartCommand && hasUnconfirmed()) {
+        unconfirmedFailure = true;
+        if (claimDiagnostic()) {
+          stderrTracker.write(cleanStopFailureLine);
+          if (flushed) {
+            flushed = await flushTrackedStreams(
+              [stdoutTracker, stderrTracker],
+              flushTimeoutMs,
+              setTimer,
+              clearTimer,
+            );
+          }
+        }
+      }
+      const finalStatus = fatalActive || unconfirmedFailure ? 1 : code;
       proc.exitCode = finalStatus;
-      if (forceExit || !flushed || fatalActive) {
+      if (forceExit || unconfirmedFailure || !flushed || fatalActive) {
         if (isStartCommand && finalStatus !== 0) {
           killUnreaped();
         }

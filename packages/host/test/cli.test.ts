@@ -1646,6 +1646,55 @@ describe('the host command line', () => {
     expect(hTimeout.fakeProc.exitCode).toBe(0);
     expect(hTimeout.exitedCodes).toEqual([0]);
     expect(hTimeout.getKills()).toBe(0);
+
+    for (const holdStdout of [false, true] as const) {
+      const procEmitter = new EventEmitter();
+      const exitedCodes: number[] = [];
+      let unreapedKills = 0;
+      const fakeProc: ExitProcessLike = {
+        exitCode: undefined,
+        on: (ev, listener) => procEmitter.on(ev, listener),
+        exit: (code) => {
+          exitedCodes.push(code);
+        },
+      };
+      const stdout = new FakeExitStream();
+      const stderr = new FakeExitStream();
+      const timers: Array<{ readonly ms: number; readonly run: () => void }> = [];
+      const exit = createExit({
+        proc: fakeProc,
+        stdout,
+        stderr,
+        setTimer: (runTimer, ms) => {
+          const entry = { ms, run: runTimer };
+          timers.push(entry);
+          return {};
+        },
+        clearTimer: () => undefined,
+        flushTimeoutMs: 2_000,
+        killUnreaped: () => {
+          unreapedKills += 1;
+        },
+        hasUnconfirmed: () => true,
+      });
+      exit.markStartCommand();
+      if (holdStdout) {
+        stdout.holdFlush = true;
+        exit.writeOut('running\n');
+      }
+      const unconfirmedRun = exit.run(async () => ({ code: 0, forceExit: false }));
+      await Promise.resolve();
+      if (holdStdout) {
+        const timer = timers.find((t) => t.ms === 2_000);
+        expect(timer).toBeDefined();
+        timer!.run();
+      }
+      await unconfirmedRun;
+      expect(fakeProc.exitCode).toBe(1);
+      expect(exitedCodes).toEqual([1]);
+      expect(unreapedKills).toBe(1);
+      expect(stderr.written).toEqual(['Failed to stop Flightdeck host cleanly.\n']);
+    }
   });
 
   it('rule E6 stand-in: handles first fatal event only, never throws from malformed Error message/name accessors, normalizes line breaks, and truncates at 500 chars', async () => {

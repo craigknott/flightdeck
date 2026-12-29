@@ -6357,4 +6357,114 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       expect(recordedProcessKills, faultMode).toEqual([]);
     }
   });
+
+  it('requires confirmed process exit before premature close settles exited or cancels escalation while preserving no-PID spawn failure', async () => {
+    const root = makeTempDir();
+    const childScript = join(root, 'premature-close-child.mjs');
+    writeFileSync(
+      childScript,
+      ["process.stdout.write('Flightdeck is running.\\n');", 'setInterval(() => {}, 1000);'].join('\n'),
+    );
+
+    const origChildSpawn = Reflect.get(ChildProcess.prototype, 'spawn') as (
+      this: ChildProcess,
+      ...args: unknown[]
+    ) => unknown;
+    const origChildKill: (this: ChildProcess, signal?: NodeJS.Signals | number) => boolean = Reflect.get(
+      ChildProcess.prototype,
+      'kill',
+    );
+    const spawnedChildren: ChildProcess[] = [];
+
+    const wrappedSpawn = function (this: ChildProcess, ...args: unknown[]) {
+      const res = origChildSpawn.apply(this, args);
+      const cmdArgs = (args[0] as { args?: string[] } | undefined)?.args ?? [];
+      if (cmdArgs.includes(childScript)) {
+        spawnedChildren.push(this);
+      }
+      return res;
+    };
+    Reflect.set(ChildProcess.prototype, 'spawn', wrappedSpawn);
+
+    const childKillSpy = vi.spyOn(ChildProcess.prototype, 'kill').mockImplementation(function (
+      this: ChildProcess,
+      signal?: NodeJS.Signals | number,
+    ) {
+      const res = origChildKill.call(this, signal);
+      if (this === spawnedChildren[0] && (signal === 'SIGTERM' || signal === undefined)) {
+        setImmediate(() => {
+          this.emit('close', 0, null);
+        });
+      }
+      return res;
+    });
+
+    onTestFinished(() => {
+      Reflect.set(ChildProcess.prototype, 'spawn', origChildSpawn);
+      childKillSpy.mockRestore();
+      const activeChild = spawnedChildren[0];
+      if (activeChild?.pid !== undefined && isConfirmedFixturePid(activeChild.pid, childScript)) {
+        try {
+          process.kill(activeChild.pid, 'SIGKILL');
+        } catch {
+          void 0;
+        }
+      }
+    });
+
+    const directLauncher = nodeLauncher({
+      cli: childScript,
+      command: (_launch, cli) => ({ file: process.execPath, args: [cli] }),
+      graceMs: 80,
+      postKillTimeoutMs: 250,
+    });
+
+    const launched = directLauncher({
+      name: 'f2-premature-close',
+      dataDir: join(root, 'dir-f2'),
+      origin: 'https://alpha.example.test',
+      frontDoor: 'https://app.example.test',
+      ticketKey: 'ed25519-public-key',
+      ports: { wall: 29_420, dashboard: 29_421 },
+    });
+    await launched.ready;
+    const targetChild = spawnedChildren[0]!;
+    const targetPid = targetChild.pid!;
+    process.kill(targetPid, 'SIGSTOP');
+
+    let exitedSettled = false;
+    void launched.exited.then(() => {
+      exitedSettled = true;
+    });
+    const stopPromise = launched.stop();
+    await new Promise<void>((resolveImmediate) => setImmediate(resolveImmediate));
+    await Promise.resolve();
+    expect(exitedSettled).toBe(false);
+    expect(hasUnconfirmedChildren()).toBe(true);
+
+    await stopPromise;
+    await launched.exited;
+    expect(hasUnconfirmedChildren()).toBe(false);
+    await vi.waitFor(() => expect(isPidAlive(targetPid)).toBe(false), { timeout: 5_000 });
+
+    Reflect.set(ChildProcess.prototype, 'spawn', origChildSpawn);
+    childKillSpy.mockRestore();
+
+    const missingBinaryLauncher = nodeLauncher({
+      cli: childScript,
+      command: () => ({ file: join(root, 'does-not-exist-binary'), args: [] }),
+      graceMs: 80,
+      postKillTimeoutMs: 80,
+    });
+    const failedSpawn = missingBinaryLauncher({
+      name: 'f2-no-pid',
+      dataDir: join(root, 'dir-no-pid'),
+      origin: 'https://nopid.example.test',
+      frontDoor: 'https://app.example.test',
+      ticketKey: 'ed25519-public-key',
+      ports: { wall: 29_422, dashboard: 29_423 },
+    });
+    await expect(failedSpawn.exited).resolves.toBeUndefined();
+    await expect(failedSpawn.stop()).resolves.toBeUndefined();
+  });
 });

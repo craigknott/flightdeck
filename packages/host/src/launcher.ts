@@ -193,6 +193,7 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
     }
 
     let ended = false;
+    let closeObserved = false;
     let exitListenerRan = false;
     const isExitConfirmed = (): boolean => {
       if (exitListenerRan || isChildProcessExited(child)) {
@@ -268,8 +269,16 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
       if (child.stdin) {
         destroySocket(child.stdin);
       }
+      if (closeObserved) {
+        finish();
+      }
     });
-    child.on('close', finish);
+    child.on('close', () => {
+      closeObserved = true;
+      if (childPid === undefined || isExitConfirmed()) {
+        finish();
+      }
+    });
 
     return {
       ready,
@@ -325,6 +334,10 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
           postKillTimer = setTimeout(() => {
             postKillTimer = undefined;
             if (ended) return;
+            if (closeObserved && isExitConfirmed()) {
+              finish();
+              return;
+            }
             resolveReady = undefined;
             if (child.stdin) {
               destroySocket(child.stdin);
@@ -341,6 +354,10 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
           killTimer = setTimeout(() => {
             killTimer = undefined;
             if (ended) return;
+            if (closeObserved && isExitConfirmed()) {
+              finish();
+              return;
+            }
             sendSignal('SIGKILL');
             startPostKillTimer();
           }, graceMs);

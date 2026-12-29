@@ -1169,6 +1169,7 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
           '    leakedHandle = setInterval(() => {}, 60_000);',
           '    void leakedHandle;',
           '    setImmediate(() => {',
+          "      this.emit('exit', 0, null);",
           "      this.emit('close', 0, null);",
           "      writeFileSync(fakedCloseFile, '1');",
           '    });',
@@ -1499,6 +1500,49 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
         },
       };
     },
+  },
+  {
+    id: 'r6-finding-2-premature-child-close-full-stdout',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: true,
+    waitEvent: 'router-home-ready',
+    signal: 'SIGTERM',
+    fullPipe: 'stdout',
+    expectedStatus: 0,
+    expectedStderr: '',
+    minElapsedMs: 10_000,
+    maxElapsedMs: stopWatchdogMs() + 5_000,
+    setup: (ctx) => ({
+      preloadLines: [
+        "import { ChildProcess } from 'node:child_process';",
+        'let homeChild;',
+        'const origSpawn = ChildProcess.prototype.spawn;',
+        'ChildProcess.prototype.spawn = function (...args) {',
+        '  const res = origSpawn.apply(this, args);',
+        '  homeChild = this;',
+        '  return res;',
+        '};',
+        'const origKill = ChildProcess.prototype.kill;',
+        'ChildProcess.prototype.kill = function (signal) {',
+        '  const res = origKill.call(this, signal);',
+        "  if (this === homeChild && (signal === 'SIGTERM' || signal === undefined)) {",
+        '    setImmediate(() => {',
+        "      this.emit('close', 0, null);",
+        '    });',
+        '  }',
+        '  return res;',
+        '};',
+      ],
+      beforeWait: async ({ homePids }) => {
+        for (const pid of homePids) {
+          process.kill(pid, 'SIGSTOP');
+        }
+      },
+      afterSignal: async () => {
+        const hostPid = Number(readFileSync(join(ctx.root, 'host.pid'), 'utf8'));
+        process.kill(hostPid, 'SIGINT');
+      },
+    }),
   },
 ];
 
