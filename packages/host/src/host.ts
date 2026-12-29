@@ -22,6 +22,16 @@ export interface HostOidcOptions {
   readonly clientSecret: string;
 }
 
+export class ListenerPortRangeError extends Error {
+  override readonly name = 'ListenerPortRangeError';
+  readonly listener: 'router' | 'frontDoor';
+
+  constructor(listener: 'router' | 'frontDoor', message: string) {
+    super(message);
+    this.listener = listener;
+  }
+}
+
 export interface HostOptions {
   readonly dataDir: string;
   readonly domain: string;
@@ -29,6 +39,7 @@ export interface HostOptions {
   readonly oidc: HostOidcOptions;
   readonly listen?: number;
   readonly listenHost?: string;
+  readonly frontDoorPort?: number;
   readonly readyTimeoutMs?: number;
   readonly startupTimeoutMs?: number;
   readonly allowLoopbackHttp?: boolean;
@@ -46,6 +57,7 @@ export interface Host {
 const defaultListenHost = '127.0.0.1';
 const defaultReadyTimeoutMs = 20_000;
 const longestTimerMs = 2_147_483_647;
+const maxPortAttempts = 8;
 const maxDomainLength = 242;
 const domainPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
 
@@ -170,6 +182,17 @@ export async function startHost(options: HostOptions): Promise<Host> {
     throw new Error(`Invalid listen port "${String(options.listen)}". Use a port between 0 and 65535.`);
   }
 
+  const requestedFrontDoorPort = options.frontDoorPort ?? 0;
+  if (
+    !Number.isInteger(requestedFrontDoorPort) ||
+    requestedFrontDoorPort < 0 ||
+    requestedFrontDoorPort > 65535
+  ) {
+    throw new Error(
+      `Invalid front door port "${String(options.frontDoorPort)}". Use a port between 0 and 65535.`,
+    );
+  }
+
   const listenHost = options.listenHost ?? defaultListenHost;
   if (
     typeof listenHost !== 'string' ||
@@ -191,8 +214,12 @@ export async function startHost(options: HostOptions): Promise<Host> {
   ) {
     throw new Error('Invalid home port range: need at least 2 ports within 1..65535.');
   }
-  if (listenPort > 0 && listenPort >= first && listenPort < first + count) {
+  const isHomePort = (port: number): boolean => port >= first && port < first + count;
+  if (listenPort > 0 && isHomePort(listenPort)) {
     throw new Error('The router listen port must not fall inside the home port range.');
+  }
+  if (requestedFrontDoorPort > 0 && isHomePort(requestedFrontDoorPort)) {
+    throw new Error('The front door listen port must not fall inside the home port range.');
   }
 
   const readyTimeoutMs = options.readyTimeoutMs ?? defaultReadyTimeoutMs;
@@ -329,9 +356,35 @@ export async function startHost(options: HostOptions): Promise<Host> {
       },
     });
 
-    throwIfAborted();
-    frontDoorServer = await serveFrontDoor(frontDoor, 0, { signal: options.signal });
-    throwIfAborted();
+    if (requestedFrontDoorPort > 0) {
+      throwIfAborted();
+      frontDoorServer = await serveFrontDoor(frontDoor, requestedFrontDoorPort, {
+        signal: options.signal,
+      });
+      throwIfAborted();
+    } else {
+      for (let attempt = 0; attempt < maxPortAttempts; attempt += 1) {
+        throwIfAborted();
+        const candidate = await serveFrontDoor(frontDoor, 0, {
+          signal: options.signal,
+        });
+        if (options.signal?.aborted) {
+          await candidate.close();
+          throw makeAbortError();
+        }
+        if (!isHomePort(candidate.port)) {
+          frontDoorServer = candidate;
+          break;
+        }
+        await candidate.close();
+      }
+      if (frontDoorServer === undefined) {
+        throw new ListenerPortRangeError(
+          'frontDoor',
+          'The front door listener found no port outside the home port range.',
+        );
+      }
+    }
 
     router = createRouter({
       domain,
@@ -363,9 +416,32 @@ export async function startHost(options: HostOptions): Promise<Host> {
       }
     }
 
-    throwIfAborted();
-    const boundPort = await listenNetServer(router, listenPort, listenHost, options.signal);
-    throwIfAborted();
+    let boundPort: number | undefined;
+    if (listenPort > 0) {
+      throwIfAborted();
+      boundPort = await listenNetServer(router, listenPort, listenHost, options.signal);
+      throwIfAborted();
+    } else {
+      for (let attempt = 0; attempt < maxPortAttempts; attempt += 1) {
+        throwIfAborted();
+        const candidatePort = await listenNetServer(router, 0, listenHost, options.signal);
+        if (options.signal?.aborted) {
+          await closeRouter(router);
+          throw makeAbortError();
+        }
+        if (!isHomePort(candidatePort)) {
+          boundPort = candidatePort;
+          break;
+        }
+        await closeRouter(router);
+      }
+      if (boundPort === undefined) {
+        throw new ListenerPortRangeError(
+          'router',
+          'The router listener found no port outside the home port range.',
+        );
+      }
+    }
 
     return {
       port: boundPort,

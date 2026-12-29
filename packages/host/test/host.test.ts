@@ -15,7 +15,7 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ticketKeyFrom } from '@flightdeck/server';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import { openDirectory, run, startHost } from '../src/index.ts';
+import { ListenerPortRangeError, openDirectory, run, startHost } from '../src/index.ts';
 import { assertPortFree, reserveFreePortRange } from './support/harness.ts';
 import { type StandInIdp, startStandInIdp } from './support/idp.ts';
 
@@ -1511,5 +1511,260 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     expect(secondExit).toEqual({ code: 0, signal: null });
     expect(findHomePids(homeDataDir)).toEqual([]);
     trackedPids.delete(secondHomePid);
+  });
+
+  it('refuses an explicit front-door port in the home range, retries ephemeral ports inside the range, and fails after 8 collisions with ListenerPortRangeError', async () => {
+    const range = await reserveFreePortRange(6);
+    const homeRangeTwo = { first: range.first, count: 2 };
+    const outsideDoorPort = range.first + 2;
+    const explicitRouterPort = range.first + 3;
+
+    const untouchedDir = join(rootDir, 'explicit-door-in-range');
+    const explicitDoorAttempt = startHost({
+      dataDir: untouchedDir,
+      domain,
+      listen: explicitRouterPort,
+      frontDoorPort: homeRangeTwo.first,
+      ports: homeRangeTwo,
+      oidc: {
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+      },
+      allowLoopbackHttp: true,
+    });
+    onTestFinished(async () => {
+      const leaked = await explicitDoorAttempt.catch(() => undefined);
+      await leaked?.close();
+    });
+    await expect(explicitDoorAttempt).rejects.toThrow(
+      'The front door listen port must not fall inside the home port range.',
+    );
+    expect(existsSync(untouchedDir)).toBe(false);
+
+    const seededHome = 'k7m2q9xw4d';
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    const seededDir = openDirectory(join(dataDir, 'directory.sqlite'), { draw: () => seededHome });
+    try {
+      seededDir.invite('alice@example.test', 1_000);
+      seededDir.admit({ issuer: idp.issuer, subject: 'sub-alice', email: 'alice@example.test' }, 1_000);
+    } finally {
+      seededDir.close();
+    }
+    const seededHomeDir = join(dataDir, 'homes', seededHome);
+
+    const originalListen = Reflect.get(NetServer.prototype, 'listen') as (
+      this: NetServer,
+      ...args: unknown[]
+    ) => NetServer;
+
+    const installPortZeroQueue = (plannedPorts: readonly number[]) => {
+      let cursor = 0;
+      const spy = vi.spyOn(NetServer.prototype, 'listen').mockImplementation(function (
+        this: NetServer,
+        ...args: unknown[]
+      ) {
+        if (args[0] === 0 && cursor < plannedPorts.length) {
+          const forcedPort = plannedPorts[cursor++]!;
+          return originalListen.apply(this, [forcedPort, ...args.slice(1)]);
+        }
+        return originalListen.apply(this, args);
+      });
+      return {
+        spy,
+        attempts: () => cursor,
+      };
+    };
+
+    const retryDoorQueue = installPortZeroQueue([
+      homeRangeTwo.first,
+      homeRangeTwo.first + 1,
+      homeRangeTwo.first,
+      outsideDoorPort,
+    ]);
+    try {
+      const started = await startHost({
+        dataDir,
+        domain,
+        listen: explicitRouterPort,
+        ports: homeRangeTwo,
+        oidc: {
+          issuer: idp.issuer,
+          clientId: idp.clientId,
+          clientSecret: idp.clientSecret,
+        },
+        allowLoopbackHttp: true,
+      });
+      onTestFinished(() => started.close());
+      expect(retryDoorQueue.attempts()).toBe(4);
+      expect(started.frontDoorPort).toBe(outsideDoorPort);
+      expect(started.port).toBe(explicitRouterPort);
+
+      await vi.waitFor(
+        async () => {
+          const health = await routerHttp(started.port, {
+            host: `${seededHome}.${domain}`,
+            path: '/healthz',
+          });
+          expect(health.status).toBe(200);
+          expect(health.body).toBe('ok');
+        },
+        { timeout: 25_000 },
+      );
+
+      const doorLanding = await routerHttp(started.port, {
+        host: frontDoorHost,
+        path: '/',
+      });
+      expect(doorLanding.status).toBe(200);
+      await started.close();
+    } finally {
+      retryDoorQueue.spy.mockRestore();
+    }
+
+    const failDoorQueue = installPortZeroQueue([
+      homeRangeTwo.first,
+      homeRangeTwo.first + 1,
+      homeRangeTwo.first,
+      homeRangeTwo.first + 1,
+      homeRangeTwo.first,
+      homeRangeTwo.first + 1,
+      homeRangeTwo.first,
+      homeRangeTwo.first + 1,
+      outsideDoorPort,
+    ]);
+    let doorRangeErr: unknown;
+    let leakedDoorHost: Awaited<ReturnType<typeof startHost>> | undefined;
+    try {
+      leakedDoorHost = await startHost({
+        dataDir,
+        domain,
+        listen: explicitRouterPort,
+        ports: homeRangeTwo,
+        oidc: {
+          issuer: idp.issuer,
+          clientId: idp.clientId,
+          clientSecret: idp.clientSecret,
+        },
+        allowLoopbackHttp: true,
+      });
+    } catch (cause) {
+      doorRangeErr = cause;
+    } finally {
+      failDoorQueue.spy.mockRestore();
+      await leakedDoorHost?.close();
+    }
+    expect(doorRangeErr).toBeInstanceOf(ListenerPortRangeError);
+    expect((doorRangeErr as ListenerPortRangeError).listener).toBe('frontDoor');
+    expect((doorRangeErr as Error).message).toMatch(/front door/i);
+    expect(failDoorQueue.attempts()).toBe(8);
+    expect(findHomePids(seededHomeDir)).toEqual([]);
+    for (const port of [homeRangeTwo.first, homeRangeTwo.first + 1, outsideDoorPort, explicitRouterPort]) {
+      await expectPortRefused(port);
+      await assertPortFree(port);
+    }
+
+    const homeRangeFour = { first: range.first, count: 4 };
+    const explicitDoorPort = range.first + 4;
+    const outsideRouterPort = range.first + 5;
+
+    const retryRouterQueue = installPortZeroQueue([
+      homeRangeFour.first + 2,
+      homeRangeFour.first + 3,
+      outsideRouterPort,
+    ]);
+    try {
+      const started = await startHost({
+        dataDir,
+        domain,
+        listen: 0,
+        frontDoorPort: explicitDoorPort,
+        ports: homeRangeFour,
+        oidc: {
+          issuer: idp.issuer,
+          clientId: idp.clientId,
+          clientSecret: idp.clientSecret,
+        },
+        allowLoopbackHttp: true,
+      });
+      onTestFinished(() => started.close());
+      expect(retryRouterQueue.attempts()).toBe(3);
+      expect(started.port).toBe(outsideRouterPort);
+      expect(started.frontDoorPort).toBe(explicitDoorPort);
+
+      inviteEmail(dataDir, 'bob@example.test');
+      idp.setAccount({ sub: 'sub-bob', email: 'bob@example.test', emailVerified: true });
+      const { homeHost: bobHost } = await signInFromFrontDoor(started.port, new CookieJar());
+
+      await vi.waitFor(
+        async () => {
+          const resA = await routerHttp(started.port, {
+            host: `${seededHome}.${domain}`,
+            path: '/healthz',
+          });
+          const resB = await routerHttp(started.port, { host: bobHost, path: '/healthz' });
+          expect(resA.status).toBe(200);
+          expect(resB.status).toBe(200);
+        },
+        { timeout: 25_000 },
+      );
+
+      await started.close();
+    } finally {
+      retryRouterQueue.spy.mockRestore();
+    }
+
+    const routerFailDir = join(rootDir, 'router-fail-data');
+    mkdirSync(routerFailDir, { recursive: true, mode: 0o700 });
+    const routerSeed = openDirectory(join(routerFailDir, 'directory.sqlite'), { draw: () => seededHome });
+    try {
+      routerSeed.invite('alice@example.test', 1_000);
+      routerSeed.admit({ issuer: idp.issuer, subject: 'sub-alice', email: 'alice@example.test' }, 1_000);
+    } finally {
+      routerSeed.close();
+    }
+
+    const failRouterQueue = installPortZeroQueue([
+      homeRangeFour.first + 2,
+      homeRangeFour.first + 3,
+      homeRangeFour.first + 2,
+      homeRangeFour.first + 3,
+      homeRangeFour.first + 2,
+      homeRangeFour.first + 3,
+      homeRangeFour.first + 2,
+      homeRangeFour.first + 3,
+      outsideRouterPort,
+    ]);
+    let routerRangeErr: unknown;
+    let leakedRouterHost: Awaited<ReturnType<typeof startHost>> | undefined;
+    try {
+      leakedRouterHost = await startHost({
+        dataDir: routerFailDir,
+        domain,
+        listen: 0,
+        frontDoorPort: explicitDoorPort,
+        ports: homeRangeFour,
+        oidc: {
+          issuer: idp.issuer,
+          clientId: idp.clientId,
+          clientSecret: idp.clientSecret,
+        },
+        allowLoopbackHttp: true,
+      });
+    } catch (cause) {
+      routerRangeErr = cause;
+    } finally {
+      failRouterQueue.spy.mockRestore();
+      await leakedRouterHost?.close();
+    }
+    expect(routerRangeErr).toBeInstanceOf(ListenerPortRangeError);
+    expect((routerRangeErr as ListenerPortRangeError).listener).toBe('router');
+    expect((routerRangeErr as Error).message).toMatch(/router/i);
+    expect(failRouterQueue.attempts()).toBe(8);
+    expect(findHomePids(join(routerFailDir, 'homes', seededHome))).toEqual([]);
+    for (let offset = 0; offset < 6; offset += 1) {
+      await expectPortRefused(range.first + offset);
+      await assertPortFree(range.first + offset);
+    }
   });
 });
