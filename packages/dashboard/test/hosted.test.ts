@@ -231,6 +231,10 @@ class FakeElement extends FakeNode {
     return this.attributes.get(name) ?? null;
   }
 
+  getAttributeNames(): string[] {
+    return [...this.attributes.keys()];
+  }
+
   addEventListener(type: string, listener: FakeListener): void {
     const existing = this.listeners.get(type) ?? new Set<FakeListener>();
     existing.add(listener);
@@ -559,5 +563,96 @@ describe('Dashboard hosted sign-in and security screens', () => {
       (el) => el.tagName === 'INPUT' && (el.type || el.getAttribute('type')) === 'password',
     );
     expect(localPasswordInputs).toHaveLength(3);
+  });
+
+  it('shows status unavailable without a password form when /api/auth/status fails, retries into hosted or local sign-in, and preserves a previously read hosted value', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+
+    state.getAuthStatus.mockRejectedValueOnce(new Error('network down'));
+    root.render(createElement(appComponent));
+    await flushUi();
+
+    expect(
+      findElements(
+        container,
+        (el) => el.tagName === 'INPUT' && (el.type || el.getAttribute('type')) === 'password',
+      ).length,
+    ).toBe(0);
+    expect(findElements(container, (el) => el.tagName === 'INPUT').length).toBe(0);
+    expect(
+      findElements(
+        container,
+        (el) => (el.tagName === 'BUTTON' || el.tagName === 'A') && el.textContent.trim() === 'Sign in',
+      ).length,
+    ).toBe(0);
+    expect(container.textContent.toLowerCase()).toContain('did not answer');
+
+    state.getAuthStatus.mockResolvedValueOnce({
+      hosted: true,
+      setupRequired: false,
+      authenticated: false,
+      role: null,
+      sessionId: null,
+    });
+    findButtonByText(container, 'Try again').click();
+    await flushUi();
+
+    expect(findElements(container, (el) => el.tagName === 'INPUT').length).toBe(0);
+    const hostedSignIn = findButtonByText(container, 'Sign in');
+    hostedSignIn.click();
+    expect(assignMock).toHaveBeenCalledWith('/auth/sign-in');
+
+    state.getAuthStatus.mockRejectedValueOnce(new Error('transient drop'));
+    state.unauthorizedHandler?.();
+    await flushUi();
+
+    expect(findElements(container, (el) => el.tagName === 'INPUT').length).toBe(0);
+    findButtonByText(container, 'Try again');
+
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: false,
+      role: null,
+      sessionId: null,
+    });
+    findButtonByText(container, 'Try again').click();
+    await flushUi();
+
+    expect(findElements(container, (el) => el.tagName === 'INPUT').length).toBe(0);
+    findButtonByText(container, 'Sign in');
+
+    root.unmount();
+    await flushUi();
+    root = createRootFn(container as unknown as Element);
+
+    state.getAuthStatus.mockRejectedValueOnce(new Error('local server starting'));
+    root.render(createElement(appComponent));
+    await flushUi();
+
+    expect(findElements(container, (el) => el.tagName === 'INPUT').length).toBe(0);
+    expect(
+      findElements(
+        container,
+        (el) => (el.tagName === 'BUTTON' || el.tagName === 'A') && el.textContent.trim() === 'Sign in',
+      ).length,
+    ).toBe(0);
+
+    state.getAuthStatus.mockResolvedValueOnce({
+      hosted: false,
+      setupRequired: false,
+      authenticated: false,
+      role: null,
+      sessionId: null,
+    });
+    findButtonByText(container, 'Try again').click();
+    await flushUi();
+
+    const retryPasswordInputs = findElements(
+      container,
+      (el) => el.tagName === 'INPUT' && (el.type || el.getAttribute('type')) === 'password',
+    );
+    expect(retryPasswordInputs.length).toBe(1);
+    expect(container.textContent).toContain('Enter your password');
+    findButtonByText(container, 'Sign in');
   });
 });

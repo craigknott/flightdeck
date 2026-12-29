@@ -17,6 +17,7 @@ export function isSecretRef(value: unknown): value is SecretRef {
 
 export interface AuthStatus {
   readonly hosted?: boolean;
+  readonly unavailable?: boolean;
   readonly setupRequired: boolean;
   readonly authenticated: boolean;
   readonly role: string | null;

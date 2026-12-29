@@ -112,6 +112,7 @@ export function App() {
   const authSessionRef = useRef(0);
   const activeSessionIdRef = useRef<string | null>(null);
   const wasAuthenticatedRef = useRef(false);
+  const lastHostedRef = useRef<boolean | undefined>(undefined);
   const syncRunnerRef = useRef<SyncRunner | null>(null);
   const authCheckRunnerRef = useRef<AuthCheckRunner | null>(null);
   const fullLoadSeqRef = useRef(0);
@@ -225,35 +226,43 @@ export function App() {
     authCheckRunnerRef.current = createAuthCheckRunner<AuthStatus>({
       fetchStatus: getAuthStatus,
       fallbackStatus: () => ({
-        hosted: false,
+        ...(lastHostedRef.current !== undefined ? { hosted: lastHostedRef.current } : {}),
+        unavailable: true,
         setupRequired: false,
         authenticated: false,
         role: null,
         sessionId: null,
       }),
       onResult: (status, opts) => {
+        if (!status.unavailable && status.hosted !== undefined) {
+          lastHostedRef.current = status.hosted;
+        }
+        const nextStatus =
+          status.hosted === undefined && lastHostedRef.current !== undefined
+            ? { ...status, hosted: lastHostedRef.current }
+            : status;
         const cleared = shouldClearAuthSession(
           wasAuthenticatedRef.current,
           activeSessionIdRef.current,
-          status,
+          nextStatus,
         );
         if (cleared) {
           clearSessionState();
         }
-        if (!status.authenticated) {
+        if (!nextStatus.authenticated) {
           activeSessionIdRef.current = null;
           authRef.current = false;
           if (opts.closeSocketIfUnauthenticated) {
             socketRef.current?.close();
             socketRef.current = null;
           }
-          setAuth(status);
+          setAuth(nextStatus);
           return;
         }
-        activeSessionIdRef.current = status.sessionId;
+        activeSessionIdRef.current = nextStatus.sessionId;
         authRef.current = !signingOutRef.current;
         wasAuthenticatedRef.current = !signingOutRef.current;
-        setAuth(status);
+        setAuth(nextStatus);
         if (!cleared && opts.reconnectIfAuthenticated && !socketRef.current) {
           setWsEpoch((prev) => prev + 1);
         }
@@ -700,8 +709,10 @@ export function App() {
     return (
       <AuthGate
         hosted={auth.hosted === true}
+        unavailable={auth.unavailable === true}
         setupRequired={auth.setupRequired}
         onAuthenticated={() => void checkAuth()}
+        onRetry={() => void checkAuth()}
       />
     );
   }
