@@ -388,7 +388,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
       };
 
       const results = await Promise.allSettled([
-        runStep(() => supervisor?.close()),
+        runStep(() => supervisor?.close({ timeoutMs: remainingCloseMs() })),
         runFrontDoorStop(),
         runFrontDoorServerClose(),
       ]);
@@ -452,6 +452,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
       launcher,
       ports: { first, count },
       startupTimeoutMs: options.startupTimeoutMs,
+      closeTimeoutMs,
       log: options.log,
     });
     const activeSupervisor = supervisor;

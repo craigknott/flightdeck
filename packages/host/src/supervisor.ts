@@ -1,7 +1,7 @@
 import { chmodSync, mkdirSync } from 'node:fs';
 import { connect as tcpConnect } from 'node:net';
 import { join } from 'node:path';
-import { destroySocket, flattenCloseErrors, toCloseError } from './sockets.ts';
+import { destroySocket, flattenCloseErrors, hasSocketDestroyFailed, toCloseError } from './sockets.ts';
 import type { HomePorts, Launched, Launcher, Lookup, Route } from './types.ts';
 
 const probeIntervalMs = 200;
@@ -27,10 +27,15 @@ export interface SupervisorOptions {
   readonly launcher: Launcher;
   readonly ports: { readonly first: number; readonly count: number };
   readonly startupTimeoutMs?: number;
+  readonly closeTimeoutMs?: number;
   readonly probe?: (port: number, host: string) => Promise<boolean>;
   readonly timers?: { set: (run: () => void, ms: number) => unknown; clear: (timer: unknown) => void };
   readonly now?: () => number;
   readonly log?: (home: string, line: string) => void;
+}
+
+export interface CloseSupervisorOptions {
+  readonly timeoutMs?: number;
 }
 
 export interface Supervisor {
@@ -44,6 +49,14 @@ export interface Supervisor {
 export interface HomeSupervisor extends Supervisor {
   waitReady(name: string, timeoutMs?: number): Promise<boolean>;
   park(name: string): void;
+  close(options?: CloseSupervisorOptions): Promise<void>;
+}
+
+interface RunningProbe {
+  readonly result: Promise<boolean>;
+  readonly closed: Promise<void>;
+  readonly isClosed: () => boolean;
+  readonly cancel: () => void;
 }
 
 interface ReadyWaiter {
@@ -73,6 +86,8 @@ interface ActiveRun {
   stopError: Error | undefined;
   stopSettlement: Promise<void> | undefined;
   stopFailed: Promise<never> | undefined;
+  readonly activeProbes: Set<RunningProbe>;
+  readonly probeFailures: Set<Error>;
 }
 
 interface HomeRecord {
@@ -110,47 +125,95 @@ function isHealthzOk(raw: Buffer): boolean {
   return body.length === 2 && body[0] === 0x6f && body[1] === 0x6b;
 }
 
-function defaultProbe(port: number, host: string): Promise<boolean> {
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return Promise.resolve(false);
-  if (host.length === 0 || /[\r\n\0]/.test(host)) return Promise.resolve(false);
-
-  return new Promise<boolean>((resolve) => {
-    let settled = false;
-    let ended = false;
-    let bytes = 0;
-    const chunks: Buffer[] = [];
-    const socket = tcpConnect({ port, host: '127.0.0.1' });
-
-    const finish = (ok: boolean) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      destroySocket(socket);
-      resolve(ok);
+function createDefaultProbe(port: number, host: string, onFailure: (err: Error) => void): RunningProbe {
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || host.length === 0 || /[\r\n\0]/.test(host)) {
+    return {
+      result: Promise.resolve(false),
+      closed: Promise.resolve(),
+      isClosed: () => true,
+      cancel: () => undefined,
     };
+  }
 
-    const timer = setTimeout(() => finish(false), probeTimeoutMs);
+  let settled = false;
+  let ended = false;
+  let socketClosed = false;
+  let bytes = 0;
+  const chunks: Buffer[] = [];
+  const socket = tcpConnect({ port, host: '127.0.0.1' });
 
-    socket.on('connect', () => {
-      socket.write(`GET /healthz HTTP/1.0\r\nHost: ${host}\r\n\r\n`);
-    });
-    socket.on('data', (chunk: Buffer) => {
-      bytes += chunk.length;
-      if (bytes > maxProbeBytes) {
-        finish(false);
-        return;
-      }
-      chunks.push(Buffer.from(chunk));
-    });
-    socket.on('end', () => {
-      ended = true;
-      finish(isHealthzOk(Buffer.concat(chunks)));
-    });
-    socket.on('error', () => finish(false));
-    socket.on('close', () => {
-      if (!ended) finish(false);
-    });
+  let resolveClosed!: () => void;
+  const closedPromise = new Promise<void>((resolve) => {
+    resolveClosed = resolve;
   });
+  const markSocketClosed = () => {
+    if (socketClosed) return;
+    socketClosed = true;
+    resolveClosed();
+  };
+  socket.once('close', markSocketClosed);
+
+  let resolveResult!: (ok: boolean) => void;
+  const result = new Promise<boolean>((resolve) => {
+    resolveResult = resolve;
+  });
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const clearProbeTimer = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+
+  const closeProbeSocket = () => {
+    const err = destroySocket(socket);
+    if (err !== undefined) {
+      onFailure(err);
+      markSocketClosed();
+    } else if (socket.closed || hasSocketDestroyFailed(socket)) {
+      markSocketClosed();
+    }
+  };
+
+  const finish = (ok: boolean) => {
+    clearProbeTimer();
+    closeProbeSocket();
+    if (settled) return;
+    settled = true;
+    resolveResult(ok);
+  };
+
+  timer = setTimeout(() => finish(false), probeTimeoutMs);
+
+  socket.on('connect', () => {
+    if (settled || socket.destroyed) return;
+    socket.write(`GET /healthz HTTP/1.0\r\nHost: ${host}\r\n\r\n`);
+  });
+  socket.on('data', (chunk: Buffer) => {
+    bytes += chunk.length;
+    if (bytes > maxProbeBytes) {
+      finish(false);
+      return;
+    }
+    chunks.push(Buffer.from(chunk));
+  });
+  socket.on('end', () => {
+    ended = true;
+    finish(isHealthzOk(Buffer.concat(chunks)));
+  });
+  socket.on('error', () => finish(false));
+  socket.on('close', () => {
+    markSocketClosed();
+    if (!ended) finish(false);
+  });
+
+  return {
+    result,
+    closed: closedPromise,
+    isClosed: () => socketClosed,
+    cancel: () => finish(false),
+  };
 }
 
 export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
@@ -177,13 +240,24 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     throw new Error('Invalid supervisor startup timeout.');
   }
 
-  const probe = options.probe ?? defaultProbe;
+  const defaultCloseTimeoutMs = options.closeTimeoutMs ?? probeTimeoutMs;
+  if (
+    !Number.isFinite(defaultCloseTimeoutMs) ||
+    defaultCloseTimeoutMs < 0 ||
+    defaultCloseTimeoutMs > longestTimerMs
+  ) {
+    throw new Error('Invalid supervisor close timeout.');
+  }
+
+  const customProbe = options.probe;
   const timers = options.timers ?? defaultTimers;
   const now = options.now ?? (() => Date.now());
   const maxPairs = Math.floor(count / 2);
   const usedPorts = new Set<number>();
   const homes = new Map<string, HomeRecord>();
   const readyWaiters = new Set<ReadyWaiter>();
+  const allActiveProbes = new Set<RunningProbe>();
+  const supervisorProbeFailures = new Set<Error>();
   let cursor = 0;
   let closed = false;
 
@@ -279,6 +353,47 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     clearTimer(run.startupDeadlineTimer);
     clearTimer(run.probeTimer);
     clearTimer(run.probeDeadlineTimer);
+    for (const activeProbe of [...run.activeProbes]) {
+      activeProbe.cancel();
+    }
+  }
+
+  async function drainProbes(
+    probes: Set<RunningProbe>,
+    budgetMs: number,
+    failuresOut: Error[],
+  ): Promise<void> {
+    for (const activeProbe of [...probes]) {
+      activeProbe.cancel();
+    }
+    const pendingCloses: Promise<void>[] = [];
+    for (const activeProbe of [...probes]) {
+      if (!activeProbe.isClosed()) {
+        pendingCloses.push(activeProbe.closed);
+      }
+    }
+    if (pendingCloses.length === 0) {
+      return;
+    }
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolveDeadline) => {
+      timer = setTimeout(() => {
+        timer = undefined;
+        timedOut = true;
+        resolveDeadline();
+      }, budgetMs);
+    });
+    try {
+      await Promise.race([Promise.allSettled(pendingCloses), deadline]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+    if (timedOut && [...probes].some((item) => !item.isClosed())) {
+      failuresOut.push(new Error(`Health probe close timed out after ${budgetMs}ms.`));
+    }
   }
 
   function stopRun(run: ActiveRun, byOwner: boolean): void {
@@ -310,16 +425,47 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     }
   }
 
-  async function waitRunStopped(run: ActiveRun): Promise<void> {
-    if (run.ended) return;
-    if (run.stopError !== undefined) {
-      throw run.stopError;
+  async function waitRunStopped(run: ActiveRun, probeBudgetMs = defaultCloseTimeoutMs): Promise<void> {
+    const probeDrainErrors: Error[] = [];
+    const childWait = (async () => {
+      if (run.ended) return;
+      if (run.stopError !== undefined) {
+        throw run.stopError;
+      }
+      if (run.stopFailed !== undefined) {
+        await Promise.race([Promise.all([run.done, run.stopSettlement]), run.stopFailed]);
+        return;
+      }
+      await Promise.all([run.done, run.stopSettlement]);
+    })();
+
+    const [childOutcome] = await Promise.allSettled([
+      childWait,
+      drainProbes(run.activeProbes, probeBudgetMs, probeDrainErrors),
+    ]);
+
+    const errors: Error[] = [];
+    const seen = new Set<Error>();
+    const add = (err: Error) => {
+      if (!seen.has(err)) {
+        seen.add(err);
+        errors.push(err);
+      }
+    };
+    if (childOutcome.status === 'rejected') {
+      const flat: Error[] = [];
+      flattenCloseErrors(childOutcome.reason, flat);
+      for (const item of flat) add(item);
     }
-    if (run.stopFailed !== undefined) {
-      await Promise.race([Promise.all([run.done, run.stopSettlement]), run.stopFailed]);
-      return;
+    for (const err of run.probeFailures) add(err);
+    for (const err of probeDrainErrors) add(err);
+
+    if (errors.length === 1) {
+      throw errors[0]!;
     }
-    await Promise.all([run.done, run.stopSettlement]);
+    if (errors.length > 1) {
+      throw new AggregateError(errors, 'Failed to stop supervised home cleanly.', { cause: errors[0] });
+    }
   }
 
   function scheduleRestart(home: HomeRecord, runningAt: number | undefined): void {
@@ -405,11 +551,27 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
 
       const host = `${home.name}.${domain}`;
       let pending: Promise<boolean>;
-      try {
-        pending = probe(run.ports.wall, host);
-      } catch {
-        finishAttempt(false);
-        return;
+      if (customProbe !== undefined) {
+        try {
+          pending = customProbe(run.ports.wall, host);
+        } catch {
+          finishAttempt(false);
+          return;
+        }
+      } else {
+        const runningProbe = createDefaultProbe(run.ports.wall, host, (err) => {
+          run.probeFailures.add(err);
+          supervisorProbeFailures.add(err);
+        });
+        if (!runningProbe.isClosed()) {
+          run.activeProbes.add(runningProbe);
+          allActiveProbes.add(runningProbe);
+          void runningProbe.closed.then(() => {
+            run.activeProbes.delete(runningProbe);
+            allActiveProbes.delete(runningProbe);
+          });
+        }
+        pending = runningProbe.result;
       }
       pending.then(
         (result) => finishAttempt(result === true),
@@ -459,6 +621,8 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       stopError: undefined,
       stopSettlement: undefined,
       stopFailed: undefined,
+      activeProbes: new Set(),
+      probeFailures: new Set(),
     };
 
     home.active = run;
@@ -676,9 +840,16 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     return { state: 'starting' };
   };
 
-  async function close(): Promise<void> {
+  async function close(closeOptions?: CloseSupervisorOptions): Promise<void> {
+    const budgetMs = closeOptions?.timeoutMs ?? defaultCloseTimeoutMs;
+    if (!Number.isFinite(budgetMs) || budgetMs < 0 || budgetMs > longestTimerMs) {
+      throw new Error('Invalid supervisor close timeout.');
+    }
     closed = true;
     settleWaiters(undefined, false);
+    for (const activeProbe of [...allActiveProbes]) {
+      activeProbe.cancel();
+    }
     const waits: Promise<void>[] = [];
     for (const home of homes.values()) {
       if (home.desired !== 'removed') {
@@ -689,14 +860,33 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       const active = home.active;
       if (active) {
         stopRun(active, true);
-        waits.push(waitRunStopped(active));
+        waits.push(waitRunStopped(active, budgetMs));
       }
     }
+    const probeDrainErrors: Error[] = [];
+    waits.push(drainProbes(allActiveProbes, budgetMs, probeDrainErrors));
     const results = await Promise.allSettled(waits);
     const failures: Error[] = [];
+    const seen = new Set<Error>();
+    const addFailure = (cause: unknown) => {
+      const flat: Error[] = [];
+      flattenCloseErrors(cause, flat);
+      for (const item of flat) {
+        if (!seen.has(item)) {
+          seen.add(item);
+          failures.push(item);
+        }
+      }
+    };
+    for (const err of supervisorProbeFailures) {
+      addFailure(err);
+    }
+    for (const err of probeDrainErrors) {
+      addFailure(err);
+    }
     for (const result of results) {
       if (result.status === 'rejected') {
-        flattenCloseErrors(result.reason, failures);
+        addFailure(result.reason);
       }
     }
     if (failures.length === 1) {

@@ -4530,4 +4530,217 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     await launched.exited;
     expect(exitedSettled).toBe(true);
   });
+
+  it('cancels an in-flight default health probe socket and timer before host.close() resolves and reports a probe destroy() failure from startup', async () => {
+    const root = makeTempDir();
+    const heldRange = await reserveFreePortRange(4);
+    const scriptPath = join(root, 'held-probe-child.mjs');
+
+    writeFileSync(
+      scriptPath,
+      [
+        "import { mkdirSync } from 'node:fs';",
+        "import { createServer, Socket } from 'node:net';",
+        "import { join } from 'node:path';",
+        `import { openDirectory, startHost } from ${JSON.stringify(hostIndexUrl)};`,
+        '',
+        'const rootDir = process.argv[2];',
+        'const portFirst = Number(process.argv[3]);',
+        'const count = (items, kind) => items.filter((item) => item === kind).length;',
+        'const snapshot = () => {',
+        '  const info = process.getActiveResourcesInfo();',
+        '  return {',
+        "    timeouts: count(info, 'Timeout'),",
+        "    sockets: count(info, 'TCPSocketWrap'),",
+        '  };',
+        '};',
+        '',
+        'const dataDir = join(rootDir, "held-probe-data");',
+        'mkdirSync(dataDir, { recursive: true, mode: 0o700 });',
+        'const seededHome = "k7m2q9xw4d";',
+        'const seedDir = openDirectory(join(dataDir, "directory.sqlite"), { draw: () => seededHome });',
+        'seedDir.invite("probe@example.test", 1000);',
+        'seedDir.admit({ issuer: "https://accounts.example.test", subject: "sub-probe", email: "probe@example.test" }, 1000);',
+        'seedDir.close();',
+        '',
+        'let resolveProbeHeld;',
+        'const probeHeld = new Promise((resolve) => {',
+        '  resolveProbeHeld = resolve;',
+        '});',
+        'const heldServerSockets = new Set();',
+        'const holdServer = createServer((sock) => {',
+        '  heldServerSockets.add(sock);',
+        '  sock.on("close", () => heldServerSockets.delete(sock));',
+        '  sock.on("error", () => undefined);',
+        '  let buf = "";',
+        '  sock.on("data", (chunk) => {',
+        '    buf += chunk.toString("latin1");',
+        '    if (buf.includes("\\r\\n\\r\\n")) {',
+        '      resolveProbeHeld();',
+        '    }',
+        '  });',
+        '});',
+        'await new Promise((resolve) => holdServer.listen(0, "127.0.0.1", resolve));',
+        'const holdPort = holdServer.address().port;',
+        '',
+        'const origConnect = Socket.prototype.connect;',
+        'let probeClientSocket;',
+        'Socket.prototype.connect = function (...args) {',
+        '  const first = args[0];',
+        '  const port = typeof first === "number" ? first : Array.isArray(first) ? first[0]?.port : first?.port;',
+        '  if (port === portFirst || port === portFirst + 1) {',
+        '    probeClientSocket = this;',
+        '    return origConnect.call(this, { port: holdPort, host: "127.0.0.1" });',
+        '  }',
+        '  return origConnect.apply(this, args);',
+        '};',
+        '',
+        'const before = snapshot();',
+        'const host = await startHost({',
+        '  dataDir,',
+        '  domain: "example.test",',
+        '  ports: { first: portFirst, count: 2 },',
+        '  oidc: {',
+        '    issuer: "https://accounts.example.test",',
+        '    clientId: "client-1",',
+        '    clientSecret: "secret-1",',
+        '  },',
+        '});',
+        '',
+        'await probeHeld;',
+        'Socket.prototype.connect = origConnect;',
+        'const closeStart = Date.now();',
+        'await host.close();',
+        'const closeElapsedMs = Date.now() - closeStart;',
+        'const probeDestroyedAtResolve = Boolean(probeClientSocket?.destroyed);',
+        'const probeClosedAtResolve = Boolean(probeClientSocket?.closed);',
+        'const afterHostClose = snapshot();',
+        'for (const s of heldServerSockets) s.destroy();',
+        'await new Promise((resolve) => holdServer.close(resolve));',
+        'await new Promise((resolve) => setImmediate(resolve));',
+        'const afterAll = snapshot();',
+        'process.stdout.write(`RESULT:${JSON.stringify({ before, afterHostClose, afterAll, closeElapsedMs, probeDestroyedAtResolve, probeClosedAtResolve })}\\n`);',
+      ].join('\n'),
+    );
+
+    const scriptRes = await runNodeScript(scriptPath, [root, String(heldRange.first)]);
+    expect(scriptRes.stderr).toBe('');
+    expect(scriptRes.code).toBe(0);
+    const resultJson = /^RESULT:(.+)$/m.exec(scriptRes.stdout)?.[1];
+    expect(resultJson).toBeDefined();
+    const parsed = JSON.parse(resultJson ?? '{}') as {
+      before: { timeouts: number; sockets: number };
+      afterHostClose: { timeouts: number; sockets: number };
+      afterAll: { timeouts: number; sockets: number };
+      closeElapsedMs: number;
+      probeDestroyedAtResolve: boolean;
+      probeClosedAtResolve: boolean;
+    };
+    expect(parsed.probeDestroyedAtResolve).toBe(true);
+    expect(parsed.probeClosedAtResolve).toBe(true);
+    expect(parsed.closeElapsedMs).toBeLessThan(1_800);
+    expect(parsed.afterHostClose.timeouts).toBe(parsed.before.timeouts);
+    expect(parsed.afterAll.sockets).toBe(parsed.before.sockets);
+
+    const throwRange = await reserveFreePortRange(4);
+    const throwDataDir = join(root, 'probe-throw-data');
+    mkdirSync(throwDataDir, { recursive: true, mode: 0o700 });
+    const seededHome = 'k7m2q9xw4d';
+    const seedDir = openDirectory(join(throwDataDir, 'directory.sqlite'), { draw: () => seededHome });
+    try {
+      seedDir.invite('owner@example.test', 1_000);
+      seedDir.admit(
+        { issuer: 'https://accounts.example.test', subject: 'sub-probe-throw', email: 'owner@example.test' },
+        1_000,
+      );
+    } finally {
+      seedDir.close();
+    }
+
+    const origConnect = Reflect.get(Socket.prototype, 'connect') as (
+      this: Socket,
+      ...args: unknown[]
+    ) => Socket;
+    const realProbeDestroys: Array<() => void> = [];
+    let poisonedProbeOnce = false;
+    const connectSpy = vi.spyOn(Socket.prototype, 'connect').mockImplementation(function (
+      this: Socket,
+      ...args: unknown[]
+    ) {
+      const first = args[0] as { readonly port?: unknown } | number | readonly unknown[] | undefined;
+      const port =
+        typeof first === 'number'
+          ? first
+          : Array.isArray(first)
+            ? typeof first[0] === 'number'
+              ? first[0]
+              : (first[0] as { readonly port?: number } | undefined)?.port
+            : (first as { readonly port?: number } | undefined)?.port;
+      if (!poisonedProbeOnce && (port === throwRange.first || port === throwRange.first + 1)) {
+        poisonedProbeOnce = true;
+        const realDestroy = this.destroy.bind(this);
+        realProbeDestroys.push(() => {
+          realDestroy();
+        });
+        this.destroy = () => {
+          throw new Error('startup-probe-destroy-boom');
+        };
+      }
+      return origConnect.apply(this, args);
+    });
+    onTestFinished(() => {
+      connectSpy.mockRestore();
+      for (const cleanup of realProbeDestroys) cleanup();
+    });
+
+    const host = await startHost({
+      dataDir: throwDataDir,
+      domain: 'example.test',
+      ports: { first: throwRange.first, count: 2 },
+      oidc: {
+        issuer: 'https://accounts.example.test',
+        clientId: 'client-1',
+        clientSecret: 'secret-1',
+      },
+    });
+    const homeDataDir = join(throwDataDir, 'homes', seededHome);
+    onTestFinished(async () => {
+      connectSpy.mockRestore();
+      for (const cleanup of realProbeDestroys) cleanup();
+      await host.close().catch(() => undefined);
+      for (const pid of findHomePids(homeDataDir)) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          void 0;
+        }
+      }
+    });
+
+    await vi.waitFor(
+      async () => {
+        const res = await rawHttp10Get(host.port, '/healthz', `${seededHome}.example.test`);
+        expect(res.statusLine).toContain('200');
+      },
+      { timeout: 25_000 },
+    );
+    connectSpy.mockRestore();
+
+    let closeCaught: unknown;
+    try {
+      await host.close();
+    } catch (cause) {
+      closeCaught = cause;
+    }
+    for (const cleanup of realProbeDestroys) cleanup();
+
+    expect(closeCaught).toBeInstanceOf(AggregateError);
+    const msgs = (closeCaught as AggregateError).errors.map((err: unknown) =>
+      err instanceof Error ? err.message : String(err),
+    );
+    expect(msgs).toContain('startup-probe-destroy-boom');
+    expect(findHomePids(homeDataDir)).toEqual([]);
+    await expectPortRefused(host.port);
+    await expectPortRefused(host.frontDoorPort!);
+  });
 });
