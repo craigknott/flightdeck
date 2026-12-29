@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
+import { z } from 'zod';
 import { type RunningServer, startServer } from '../src/index.ts';
+import { NumberBook } from '../src/numbers.ts';
 import { type Feed, SimWall } from './support/sim-wall.ts';
 import { pictureFromFrames, readWaitingNumber } from './support/wall.ts';
 
@@ -108,6 +110,149 @@ async function connectWaitingWall(
 
 function differentNumber(avoid: string): string {
   return avoid === '000000' ? '111111' : '000000';
+}
+
+const strictShowing = z
+  .object({
+    kind: z.enum(['turn', 'alert', 'asked', 'idle']),
+    screen: z.string().nullable(),
+    item: z.string().nullable(),
+    title: z.string(),
+    plugin: z.string().nullable(),
+    began: z.number(),
+    until: z.number().nullable(),
+  })
+  .strict();
+
+const strictDisplay = z
+  .object({
+    on: z.boolean(),
+    brightness: z.number(),
+    theme: z.string(),
+    by: z.record(z.string(), z.string()),
+  })
+  .strict();
+
+const strictSignal = z
+  .object({
+    key: z.string(),
+    name: z.string(),
+    type: z.string(),
+    unit: z.string().nullable(),
+    choices: z.array(z.string()).nullable(),
+    value: z.union([z.boolean(), z.number(), z.string()]).nullable(),
+  })
+  .strict();
+
+const strictJob = z
+  .object({
+    id: z.string(),
+    running: z.boolean(),
+    startedAt: z.number().nullable(),
+    finishedAt: z.number().nullable(),
+    nextAt: z.number().nullable(),
+    failures: z.number(),
+    error: z.string().nullable(),
+  })
+  .strict();
+
+const strictPluginStatus = z
+  .object({
+    status: z.enum(['off', 'needs-setup', 'running', 'broken', 'held']),
+    message: z.string().nullable(),
+  })
+  .strict();
+
+const strictPanel = z
+  .object({
+    width: z.number(),
+    height: z.number(),
+  })
+  .strict();
+
+const strictFirmware = z
+  .object({
+    available: z
+      .object({
+        version: z.string(),
+        sha256: z.string(),
+        size: z.number(),
+      })
+      .strict()
+      .nullable(),
+    error: z.string().nullable(),
+  })
+  .strict();
+
+const strictWaiting = z
+  .object({
+    total: z.number(),
+    numbered: z.number(),
+  })
+  .strict();
+
+const strictEngineStateFields = {
+  at: z.number(),
+  showing: strictShowing,
+  display: strictDisplay,
+  automations: z.array(z.string()),
+  signals: z.array(strictSignal),
+  jobs: z.record(z.string(), z.array(strictJob)),
+  statuses: z.record(z.string(), strictPluginStatus),
+};
+
+const strictEngineState = z.object(strictEngineStateFields).strict();
+
+const strictStateResponse = z
+  .object({
+    ...strictEngineStateFields,
+    revision: z.string(),
+    panel: strictPanel,
+    firmware: strictFirmware,
+    walls: z.array(z.unknown()),
+    pairByNumber: z.boolean(),
+    waiting: strictWaiting,
+  })
+  .strict();
+
+const strictLiveStateSnapshot = z
+  .object({
+    type: z.literal('state'),
+    state: strictEngineState,
+    walls: z.array(z.unknown()),
+    pairByNumber: z.boolean(),
+    waiting: strictWaiting,
+    panel: strictPanel,
+    revision: z.string(),
+    epoch: z.string(),
+    version: z.number(),
+  })
+  .strict();
+
+function escapePattern(raw: string): string {
+  return raw.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function containsBoundedToken(text: string, token: string): boolean {
+  return new RegExp(`(?<![0-9a-zA-Z])${escapePattern(token)}(?![0-9a-zA-Z])`).test(text);
+}
+
+function hasSecretInPayload(value: unknown, digits: string, tokens: readonly string[]): boolean {
+  if (typeof value === 'number') {
+    return String(value) === digits;
+  }
+  if (typeof value === 'string') {
+    return tokens.some((token) => value === token || containsBoundedToken(value, token));
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => hasSecretInPayload(item, digits, tokens));
+  }
+  if (typeof value === 'object' && value !== null) {
+    return Object.entries(value as Record<string, unknown>).some(
+      ([key, entry]) => hasSecretInPayload(key, digits, tokens) || hasSecretInPayload(entry, digits, tokens),
+    );
+  }
+  return false;
 }
 
 beforeEach(() => {
@@ -393,11 +538,16 @@ describe('POST /api/walls/pair authorization and mode guard', () => {
 
     const stateRes = await customRequest(server.apiPort, 'GET', '/api/state', sameOriginHeaders());
     expect(stateRes.status).toBe(200);
-    expect(JSON.parse(stateRes.body.toString('utf8'))).toMatchObject({
+    const stateBody = JSON.parse(stateRes.body.toString('utf8')) as Record<string, unknown>;
+    expect(strictStateResponse.parse(stateBody)).toMatchObject({
+      revision: server.deck.vault.revision,
+      panel: server.deck.vault.settings.panel,
+      firmware: server.deck.firmware.status(),
       pairByNumber: false,
       waiting: { total: 0, numbered: 0 },
       walls: [],
     });
+    expect(() => strictStateResponse.parse({ ...stateBody, extra: true })).toThrow();
 
     const wallsRes = await customRequest(server.apiPort, 'GET', '/api/walls', sameOriginHeaders());
     expect(wallsRes.status).toBe(200);
@@ -407,6 +557,36 @@ describe('POST /api/walls/pair authorization and mode guard', () => {
       pairByNumber: false,
       waiting: { total: 0, numbered: 0 },
     });
+
+    const ws = new WebSocket(`ws://${hostHeader}/api/live`, {
+      headers: { Host: hostHeader, Origin: baseUrl, Cookie: cookieHeader },
+    });
+    const wsMessages: Record<string, unknown>[] = [];
+    ws.on('message', (data, isBinary) => {
+      if (isBinary || !Buffer.isBuffer(data)) return;
+      wsMessages.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', resolve);
+      ws.once('error', reject);
+    });
+    try {
+      await vi.waitFor(() => expect(wsMessages.some((msg) => msg['type'] === 'state')).toBe(true));
+      const firstSnapshot = wsMessages.find((msg) => msg['type'] === 'state') ?? {};
+      expect(strictLiveStateSnapshot.parse(firstSnapshot)).toMatchObject({
+        type: 'state',
+        walls: [],
+        pairByNumber: false,
+        waiting: { total: 0, numbered: 0 },
+        panel: server.deck.vault.settings.panel,
+        revision: server.deck.vault.revision,
+        epoch: server.deck.vault.epoch,
+        version: server.deck.vault.version,
+      });
+      expect(() => strictLiveStateSnapshot.parse({ ...firstSnapshot, extra: true })).toThrow();
+    } finally {
+      ws.terminate();
+    }
   });
 });
 
@@ -495,6 +675,16 @@ describe('dashboard payloads and live socket in pair mode', () => {
     });
 
     try {
+      const wallsMessages = () => messages.filter((msg) => msg['type'] === 'walls');
+      const latestWalls = () => messages.findLast((msg) => msg['type'] === 'walls');
+      const interleaveState = async () => {
+        const statesBefore = messages.filter((msg) => msg['type'] === 'state').length;
+        server.deck.emit('state', server.deck.state());
+        await vi.waitFor(() =>
+          expect(messages.filter((msg) => msg['type'] === 'state').length).toBeGreaterThan(statesBefore),
+        );
+      };
+
       await vi.waitFor(() => expect(messages.some((msg) => msg['type'] === 'state')).toBe(true));
       const initial = messages.find((msg) => msg['type'] === 'state');
       expect(initial).toMatchObject({
@@ -503,61 +693,70 @@ describe('dashboard payloads and live socket in pair mode', () => {
         walls: [],
       });
 
+      const timestampPrefix = String((initial?.['state'] as { readonly at: number }).at).slice(0, 6);
+      expect(timestampPrefix).toMatch(/^\d{6}$/);
+      const wallsBeforeFirst = wallsMessages().length;
+      const issueSpy = vi.spyOn(NumberBook.prototype, 'issue').mockReturnValueOnce(timestampPrefix);
       const first = await connectWaitingWall(server.wallPort, 'fe12dc', caps);
+      issueSpy.mockRestore();
+      await vi.waitFor(() => expect(wallsMessages().length).toBeGreaterThan(wallsBeforeFirst));
+      await interleaveState();
       const firstNumber = first.number ?? '';
-      expect(firstNumber).toMatch(/^\d{6}$/);
+      expect(firstNumber).toBe(timestampPrefix);
       const firstSpaced = `${firstNumber.slice(0, 3)} ${firstNumber.slice(3)}`;
 
-      await vi.waitFor(() =>
-        expect(messages.at(-1)).toMatchObject({
-          type: 'walls',
-          pairByNumber: true,
-          waiting: { total: 1, numbered: 1 },
-          walls: [],
-        }),
-      );
+      expect(messages.at(-1)?.['type']).toBe('state');
+      expect(latestWalls()).toMatchObject({
+        type: 'walls',
+        pairByNumber: true,
+        waiting: { total: 1, numbered: 1 },
+        walls: [],
+      });
 
+      const wallsBeforeSecond = wallsMessages().length;
       const unnumbered = await connectWaitingWall(server.wallPort, 'ab34ef', 'state,card');
       expect(unnumbered.number).toBeUndefined();
-      await vi.waitFor(() =>
-        expect(messages.at(-1)).toMatchObject({
-          type: 'walls',
-          pairByNumber: true,
-          waiting: { total: 2, numbered: 1 },
-          walls: [],
-        }),
-      );
-
-      const stateText = (
-        await customRequest(server.apiPort, 'GET', '/api/state', sameOriginHeaders())
-      ).body.toString('utf8');
-      const wallsText = (
-        await customRequest(server.apiPort, 'GET', '/api/walls', sameOriginHeaders())
-      ).body.toString('utf8');
-      expect(JSON.parse(stateText)).toMatchObject({
-        pairByNumber: true,
-        waiting: { total: 2, numbered: 1 },
-        walls: [],
-      });
-      expect(JSON.parse(wallsText)).toMatchObject({
+      await vi.waitFor(() => expect(wallsMessages().length).toBeGreaterThan(wallsBeforeSecond));
+      await interleaveState();
+      expect(latestWalls()).toMatchObject({
+        type: 'walls',
         pairByNumber: true,
         waiting: { total: 2, numbered: 1 },
         walls: [],
       });
 
-      const allPayloads = [stateText, wallsText, JSON.stringify(messages)].join('\n');
-      for (const secret of ['fe12dc', 'ab34ef', '127.0.0.1', firstNumber, firstSpaced]) {
-        expect(allPayloads).not.toContain(secret);
-      }
+      const statePayload = JSON.parse(
+        (await customRequest(server.apiPort, 'GET', '/api/state', sameOriginHeaders())).body.toString('utf8'),
+      ) as unknown;
+      const wallsPayload = JSON.parse(
+        (await customRequest(server.apiPort, 'GET', '/api/walls', sameOriginHeaders())).body.toString('utf8'),
+      ) as unknown;
+      expect(statePayload).toMatchObject({
+        pairByNumber: true,
+        waiting: { total: 2, numbered: 1 },
+        walls: [],
+      });
+      expect(wallsPayload).toMatchObject({
+        pairByNumber: true,
+        waiting: { total: 2, numbered: 1 },
+        walls: [],
+      });
 
+      const secrets = ['fe12dc', 'ab34ef', '127.0.0.1', firstNumber, firstSpaced];
+      expect(JSON.stringify(statePayload)).toContain(firstNumber);
+      expect(hasSecretInPayload([statePayload, wallsPayload, messages], firstNumber, secrets)).toBe(false);
+      expect(hasSecretInPayload({ leaked: Number(firstNumber) }, firstNumber, secrets)).toBe(true);
+      expect(hasSecretInPayload({ note: `Number ${firstSpaced}` }, firstNumber, secrets)).toBe(true);
+
+      const wallsBeforeDrop = wallsMessages().length;
       unnumbered.wall.drop();
-      await vi.waitFor(() =>
-        expect(messages.at(-1)).toMatchObject({
-          type: 'walls',
-          pairByNumber: true,
-          waiting: { total: 1, numbered: 1 },
-        }),
-      );
+      await vi.waitFor(() => expect(wallsMessages().length).toBeGreaterThan(wallsBeforeDrop));
+      await interleaveState();
+      expect(latestWalls()).toMatchObject({
+        type: 'walls',
+        pairByNumber: true,
+        waiting: { total: 1, numbered: 1 },
+      });
     } finally {
       ws.terminate();
     }
