@@ -3943,4 +3943,99 @@ describe('App session isolation and full-load failure guards', () => {
     expect(page.textContent).toContain('Office Wall (ab12cd)');
     expect(page.textContent).toContain('Office Wall supplies the show’s coordinates.');
   });
+
+  it('keeps the change error and firmware read guard when a quiet recovery read returns an unreadable 200, then reports a concurrent manual refresh failure', async () => {
+    if (!root || !container) throw new Error('Test root not initialized');
+    const page = container;
+    state.realWallsView = true;
+    const firmware: FirmwareStatus = { available: null, error: null };
+    const existingWall = makeWall('ab12cd', 'Office Wall');
+
+    state.getState.mockImplementation(async () => ({
+      ...makeEngineState(),
+      revision: 'r0',
+      panel: { width: 128, height: 64 },
+      firmware,
+      walls: [existingWall],
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 1500, n: 1 },
+    }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [existingWall],
+      firmware,
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 1500, n: 2 },
+    }));
+    state.getAuthStatus.mockResolvedValueOnce({
+      setupRequired: false,
+      authenticated: true,
+      role: 'owner',
+      sessionId: 'sess-quiet-malformed',
+    });
+
+    root.render(createElement(appComponent));
+    await flushAll();
+    findButtonByText(page, 'Walls').click();
+    await flushAll();
+
+    let rejectManualRefresh!: (reason: unknown) => void;
+    state.getWalls.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectManualRefresh = reject;
+        }),
+    );
+    findButtonByText(page, 'Refresh').click();
+    await flushMicrotasks();
+
+    let resolveQuietRead!: (res: WallsResponse) => void;
+    state.getWalls.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveQuietRead = resolve;
+        }),
+    );
+    state.updateWall.mockImplementationOnce(() => Promise.reject(new apiErrorCtor(502, 'Change failed.')));
+
+    const row = findElements(page, (el) => el.getAttribute('data-wall-id') === 'ab12cd')[0]!;
+    const input = findElements(row, (el) => el.tagName === 'INPUT')[0]!;
+    Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')?.set?.call(input, 'New Name');
+    input.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    await flushAll();
+    findButtonByText(row, 'Rename').click();
+    await flushAll();
+
+    const alertTexts = () => findAlerts(page).map((el) => el.textContent);
+    expect(state.wallsProps?.unsure).toBe(true);
+    expect(alertTexts()).toHaveLength(1);
+    expect(alertTexts()[0]).toContain('Change failed.');
+
+    resolveQuietRead({
+      walls: [null],
+      firmware: {
+        available: { version: '9.9.9', sha256: 'bad', size: 123_456 },
+        error: null,
+      },
+      pairByNumber: false,
+      waiting: noWaiting,
+      wallsOrder: { start: 1500, n: 99 },
+    } as unknown as WallsResponse);
+    await flushAll();
+
+    expect(state.wallsProps?.unsure).toBe(true);
+    expect(state.wallsProps?.firmware).toEqual(firmware);
+    expect(alertTexts()).toHaveLength(1);
+    expect(alertTexts()[0]).toContain('Change failed.');
+    expect(alertTexts()[0]).not.toContain('cannot read');
+
+    rejectManualRefresh(new apiErrorCtor(503, 'Manual refresh failed.'));
+    await flushAll();
+
+    expect(state.wallsProps?.unsure).toBe(true);
+    expect(alertTexts()).toHaveLength(1);
+    expect(alertTexts()[0]).toContain('Manual refresh failed.');
+    expect(alertTexts()[0]).not.toContain('cannot read');
+  });
 });

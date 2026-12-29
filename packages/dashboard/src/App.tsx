@@ -175,18 +175,20 @@ export function App() {
   );
 
   const applyWallsList = useCallback(
-    (raw: unknown, source: 'http' | 'live', asked?: number) => {
+    (raw: unknown, source: 'http' | 'quiet' | 'live', asked?: number): boolean => {
       const next = readWallsUpdate(raw);
       if (!next) {
         if (source === 'http') reportError(invalidWallsMessage);
-        return;
+        return false;
       }
       if (asked === unsureMarkRef.current) setWallsUnsure(false);
-      if (!takeWallsList(wallsOrderRef.current, next.wallsOrder)) return;
-      wallsOrderRef.current = next.wallsOrder;
-      setWalls(next.walls);
-      setPairByNumber(next.pairByNumber);
-      setWaitingWalls(next.waiting);
+      if (takeWallsList(wallsOrderRef.current, next.wallsOrder)) {
+        wallsOrderRef.current = next.wallsOrder;
+        setWalls(next.walls);
+        setPairByNumber(next.pairByNumber);
+        setWaitingWalls(next.waiting);
+      }
+      return true;
     },
     [reportError],
   );
@@ -451,10 +453,16 @@ export function App() {
       try {
         const res = await getWalls();
         if (!authRef.current || startedAuthSession !== authSessionRef.current) return;
-        applyWallsList(res, 'http', askedWalls);
+        if (!applyWallsList(res, quiet ? 'quiet' : 'http', askedWalls)) return;
         const firmwareApplied = finishGuardedRead(firmwareGuardRef.current, firmwareRead.token);
         firmwareGuardRef.current = firmwareApplied.state;
-        if (firmwareApplied.accepted && typeof res === 'object' && res !== null && res.firmware) {
+        if (
+          firmwareApplied.accepted &&
+          typeof res === 'object' &&
+          res !== null &&
+          typeof res.firmware === 'object' &&
+          res.firmware !== null
+        ) {
           setFirmware(res.firmware);
         }
       } catch (cause) {
