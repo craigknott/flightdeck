@@ -1,12 +1,12 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import { claimFolder as exportedClaimFolder } from '../src/index.ts';
-import { AlreadyRunningError, claimFolder, lockFolder } from '../src/lock.ts';
+import { AlreadyRunningError, claimFolder, LockFileError, lockFolder } from '../src/lock.ts';
 
 let folder = '';
 const file = () => join(folder, 'lock.db');
@@ -166,5 +166,83 @@ describe('claimFolder start numbering', () => {
     expect(next.start).toBeGreaterThan(killedStart);
     expect(next.start).toBe(9_000_001);
     next.release();
+  });
+
+  it('takes over an empty lock file of an older Flightdeck and leaves only lock.db after release', () => {
+    writeFileSync(file(), '');
+    const first = claimFolder(folder, file(), () => 4000);
+    expect(first.start).toBe(4000);
+    expect(() => claimFolder(folder, file(), () => 4000)).toThrow(AlreadyRunningError);
+    first.release();
+    expect(readdirSync(folder)).toEqual(['lock.db']);
+    const second = claimFolder(folder, file(), () => 0);
+    expect(second.start).toBe(4001);
+    second.release();
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'names the lock file when it cannot be written, and claims it once it can',
+    () => {
+      writeFileSync(file(), '');
+      chmodSync(file(), 0o444);
+      let refusal: unknown;
+      try {
+        claimFolder(folder, file(), () => 7000);
+      } catch (cause) {
+        refusal = cause;
+      }
+      expect(refusal).toBeInstanceOf(LockFileError);
+      expect(refusal).not.toBeInstanceOf(AlreadyRunningError);
+      expect((refusal as Error).message).toBe(
+        `Flightdeck cannot write its lock file ${file()}. Give the user that runs Flightdeck permission to write it.`,
+      );
+
+      chmodSync(file(), 0o644);
+      const first = claimFolder(folder, file(), () => 7000);
+      expect(first.start).toBe(7000);
+      expect(() => claimFolder(folder, file(), () => 7000)).toThrow(AlreadyRunningError);
+      first.release();
+      const second = claimFolder(folder, file(), () => 0);
+      expect(second.start).toBe(7001);
+      second.release();
+    },
+  );
+
+  it('keeps an error of the clock as it is, whatever its words, and leaves the folder free', () => {
+    const clockError = new Error('The clock is busy and locked.');
+    let thrown: unknown;
+    try {
+      claimFolder(folder, file(), () => {
+        throw clockError;
+      });
+    } catch (cause) {
+      thrown = cause;
+    }
+    expect(thrown).toBe(clockError);
+    const next = claimFolder(folder, file(), () => 300);
+    expect(next.start).toBe(300);
+    next.release();
+  });
+
+  it('keeps an error of the database that is not about another process as it is', () => {
+    const raw = new DatabaseSync(file());
+    raw.exec('CREATE TABLE starts (id INTEGER PRIMARY KEY CHECK (id = 1), start INTEGER)');
+    raw.exec(
+      "CREATE TRIGGER refuse BEFORE INSERT ON starts BEGIN SELECT RAISE(ABORT, 'the database is busy and locked'); END",
+    );
+    raw.close();
+    let thrown: unknown;
+    try {
+      claimFolder(folder, file(), () => 300);
+    } catch (cause) {
+      thrown = cause;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    expect(thrown).not.toBeInstanceOf(AlreadyRunningError);
+    expect(thrown).not.toBeInstanceOf(LockFileError);
+    expect((thrown as Error).message).toBe('the database is busy and locked');
+    const free = new DatabaseSync(file());
+    free.exec('BEGIN EXCLUSIVE');
+    free.close();
   });
 });

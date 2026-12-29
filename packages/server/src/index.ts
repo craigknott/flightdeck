@@ -39,7 +39,7 @@ export type {
   WallKeys,
   WallReport,
 } from './hub.ts';
-export { AlreadyRunningError, claimFolder, lockFolder } from './lock.ts';
+export { AlreadyRunningError, claimFolder, LockFileError, lockFolder } from './lock.ts';
 export { flightdeckServiceType, MdnsAdvertiser } from './mdns.ts';
 export type { MdnsAdvertiserOptions, MdnsInterface, MdnsService } from './mdns.ts';
 export { ConflictError, SecretUseError, Vault, VaultError } from './vault.ts';

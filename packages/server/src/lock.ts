@@ -8,6 +8,27 @@ export class AlreadyRunningError extends Error {
   }
 }
 
+export class LockFileError extends Error {
+  override readonly name = 'LockFileError';
+
+  constructor(file: string, cause: unknown) {
+    super(
+      `Flightdeck cannot write its lock file ${file}. Give the user that runs Flightdeck permission to write it.`,
+      { cause },
+    );
+  }
+}
+
+const sqliteBusy = 5;
+const sqliteLocked = 6;
+const sqliteReadOnly = 8;
+
+function sqliteCode(cause: unknown): number | undefined {
+  if (!(cause instanceof Error) || !('errcode' in cause)) return undefined;
+  const { errcode } = cause;
+  return typeof errcode === 'number' ? errcode & 0xff : undefined;
+}
+
 function closeQuietly(database: DatabaseSync): void {
   try {
     database.close();
@@ -16,21 +37,18 @@ function closeQuietly(database: DatabaseSync): void {
   }
 }
 
-function failClaim(database: DatabaseSync, folder: string, cause: unknown): never {
-  closeQuietly(database);
-  const busy = cause instanceof Error && /locked|busy/i.test(cause.message);
-  throw busy ? new AlreadyRunningError(folder) : cause;
-}
-
 export function claimFolder(
   folder: string,
   file: string,
   now: () => number = Date.now,
 ): { readonly start: number; readonly release: () => void } {
+  const floored = Math.floor(now());
+  const clock = Number.isFinite(floored) ? floored : 1;
   const database = new DatabaseSync(file);
   let start: number;
   try {
     database.exec('PRAGMA busy_timeout = 0');
+    database.exec('PRAGMA locking_mode = EXCLUSIVE');
     database.exec('BEGIN EXCLUSIVE');
     database.exec('CREATE TABLE IF NOT EXISTS starts (id INTEGER PRIMARY KEY CHECK (id = 1), start INTEGER)');
     const row = database
@@ -43,8 +61,6 @@ export function claimFolder(
       typeof rawPrevious === 'number' && Number.isSafeInteger(rawPrevious) && rawPrevious >= 0
         ? rawPrevious
         : 0;
-    const floored = Math.floor(now());
-    const clock = Number.isFinite(floored) ? floored : 1;
     const next = Math.max(1, previous + 1, clock);
     if (!Number.isSafeInteger(next)) {
       throw new RangeError('The start number exceeded the safe integer range.');
@@ -58,9 +74,12 @@ export function claimFolder(
     }
     start = readBack;
     database.exec('COMMIT');
-    database.exec('BEGIN EXCLUSIVE');
   } catch (cause) {
-    return failClaim(database, folder, cause);
+    closeQuietly(database);
+    const code = sqliteCode(cause);
+    if (code === sqliteBusy || code === sqliteLocked) throw new AlreadyRunningError(folder);
+    if (code === sqliteReadOnly) throw new LockFileError(file, cause);
+    throw cause;
   }
   let closed = false;
   return {
