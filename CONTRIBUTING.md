@@ -93,6 +93,9 @@ Note on plugin trust: plugins run inside the Flightdeck server worker process wi
    pnpm verify
    ```
 
+   The last step, `pnpm verify:formal`, checks the models in `formal/` and needs Java 17 or newer on the `PATH`. The
+   steps before it are `pnpm verify:code`.
+
    If you changed firmware shell scripts, also run:
 
    ```sh

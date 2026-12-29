@@ -8,7 +8,7 @@ Attach screenshots or plugin contact sheets (`contact-sheets/<id>.png`) for scre
 
 ## Verification
 
-- [ ] `pnpm verify` passed (formatting, lint, typecheck, dashboard build, Vitest, Playwright E2E)
+- [ ] `pnpm verify` passed (formatting, lint, typecheck, dashboard build, Vitest, Playwright E2E, model checks)
 - [ ] Zero comments added to `.ts`, `.tsx`, `.js`, or `.mjs` files (`local/no-comments`)
 - [ ] For plugin changes: `pnpm check:plugin <id>` passed and contact sheet inspected
 - [ ] For firmware shell script changes: `for s in firmware/backup.sh firmware/flash.sh firmware/restore.sh; do bash -n "$s" || exit 1; done` passed

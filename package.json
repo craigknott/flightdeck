@@ -25,7 +25,9 @@
     "lint": "eslint .",
     "test": "vitest run",
     "test:e2e": "playwright test",
-    "verify": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm typecheck:dashboard && pnpm build:dashboard && pnpm test && pnpm test:e2e",
+    "verify": "pnpm verify:code && pnpm verify:formal",
+    "verify:code": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm typecheck:dashboard && pnpm build:dashboard && pnpm test && pnpm test:e2e",
+    "verify:formal": "sh formal/verify.sh",
     "sheet": "node scripts/sheet.ts",
     "try": "node scripts/try.ts",
     "check:plugin": "node scripts/check.ts"
