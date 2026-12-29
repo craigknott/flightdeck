@@ -1,3 +1,4 @@
+import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 export class AlreadyRunningError extends Error {
@@ -13,7 +14,7 @@ export class LockFileError extends Error {
 
   constructor(file: string, cause: unknown) {
     super(
-      `Flightdeck cannot write its lock file ${file}. Give the user that runs Flightdeck permission to write it.`,
+      `Flightdeck cannot write its lock file ${file}. Give the user that runs Flightdeck permission to write that file and its folder ${dirname(file)}.`,
       { cause },
     );
   }

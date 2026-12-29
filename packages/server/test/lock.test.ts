@@ -194,7 +194,7 @@ describe('claimFolder start numbering', () => {
       expect(refusal).toBeInstanceOf(LockFileError);
       expect(refusal).not.toBeInstanceOf(AlreadyRunningError);
       expect((refusal as Error).message).toBe(
-        `Flightdeck cannot write its lock file ${file()}. Give the user that runs Flightdeck permission to write it.`,
+        `Flightdeck cannot write its lock file ${file()}. Give the user that runs Flightdeck permission to write that file and its folder ${folder}.`,
       );
 
       chmodSync(file(), 0o644);
@@ -205,6 +205,34 @@ describe('claimFolder start numbering', () => {
       const second = claimFolder(folder, file(), () => 0);
       expect(second.start).toBe(7001);
       second.release();
+    },
+  );
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'names the folder when an old lock file can be written but its folder cannot, and claims after the folder can',
+    () => {
+      writeFileSync(file(), '');
+      chmodSync(file(), 0o644);
+      chmodSync(folder, 0o500);
+      let refusal: unknown;
+      try {
+        claimFolder(folder, file(), () => 9000);
+      } catch (cause) {
+        refusal = cause;
+      } finally {
+        chmodSync(folder, 0o700);
+      }
+      expect(refusal).toBeInstanceOf(LockFileError);
+      expect(refusal).not.toBeInstanceOf(AlreadyRunningError);
+      expect((refusal as Error).message).toBe(
+        `Flightdeck cannot write its lock file ${file()}. Give the user that runs Flightdeck permission to write that file and its folder ${folder}.`,
+      );
+      expect((refusal as Error & { cause: { errcode: number } }).cause.errcode & 0xff).toBe(8);
+
+      const claim = claimFolder(folder, file(), () => 9000);
+      expect(claim.start).toBe(9000);
+      expect(() => claimFolder(folder, file(), () => 9000)).toThrow(AlreadyRunningError);
+      claim.release();
     },
   );
 
