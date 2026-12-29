@@ -170,8 +170,9 @@ front of wall port `8770`: it must end TLS for `k7m2q9xw4d.example.com`, pass ev
 unchanged without buffering, chunking, or changing `Host`, pass the `101` reply of `Upgrade: flightdeck-wall`, add no
 proxy or CORS headers (the wall server refuses them), and reach the server from a private address.
 
-To pair, enter `https://k7m2q9xw4d.example.com` on the wall's setup page. The panel shows a 6-digit number for that
-connection; type the number and a name in the dashboard. Pairing a wall that already has a record asks you to confirm
+To pair, enter `https://k7m2q9xw4d.example.com` under **More** on the wall's setup page. If the wall was paired before,
+also tick **Pair with the server again** under **More**. The panel shows a 6-digit number for that connection; type the
+number and a name in the dashboard. Pairing a wall that already has a record asks you to confirm
 first. Nothing is trusted by network address, and the key goes only to the connection that showed the typed number. The
 rules cannot prove you typed your own panel's number: a mistyped digit meets at most eight live numbers in a million
 (or up to 600 in a million right after a server restart), in which case your wall stays on its number and you remove the
