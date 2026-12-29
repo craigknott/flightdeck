@@ -967,7 +967,14 @@ export function createExit(deps?: ExitDeps): ExitController {
       }
     },
     run: async (execute) => {
-      const { code, forceExit } = await execute();
+      let outcome: RunMainOutcome;
+      try {
+        outcome = await execute();
+      } catch (cause) {
+        onFatal(cause);
+        outcome = { code: 1, forceExit: true };
+      }
+      const { code, forceExit } = outcome;
       mainDone = true;
       if (watchdogTimer !== undefined) {
         watchdogTimer.unref?.();

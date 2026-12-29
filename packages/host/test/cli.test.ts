@@ -1878,5 +1878,13 @@ describe('the host command line', () => {
       'Flightdeck host stopped after an unexpected error: flush-fatal-boom\n',
     ]);
     expect(cleanStopThenFatalDuringFlush.exitedCodes.at(-1)).toBe(1);
+
+    const mainRejects = makeHarness();
+    await mainRejects.exit.run(() => Promise.reject(new Error('main-boom')));
+    expect(mainRejects.stderr.written).toEqual([
+      'Flightdeck host stopped after an unexpected error: main-boom\n',
+    ]);
+    expect(mainRejects.fakeProc.exitCode).toBe(1);
+    expect(mainRejects.exitedCodes).toEqual([1]);
   });
 });
