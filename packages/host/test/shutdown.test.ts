@@ -3134,6 +3134,112 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     expect(cliExit).toEqual({ code: 1, signal: null });
     expect(stdout).toBe('');
     expect(stderr).toMatch(/^[^\n]*EADDRINUSE[^\n]*\n$/);
+
+    const runRejectedCandidateCase = async (target: 'front-door' | 'router'): Promise<void> => {
+      const candRange = await reserveFreePortRange(3);
+      const forcedHomePort = candRange.first;
+      const candPreloadPath = join(root, `fail-candidate-${target}.mjs`);
+      writeFileSync(
+        candPreloadPath,
+        [
+          "import { Server as NetServer } from 'node:net';",
+          `const target = ${JSON.stringify(target)};`,
+          `const forcedPort = ${forcedHomePort};`,
+          'const origListen = NetServer.prototype.listen;',
+          'const origClose = NetServer.prototype.close;',
+          'let zeroListenCalls = 0;',
+          'let poisonedServer;',
+          'NetServer.prototype.listen = function (...args) {',
+          '  if (args[0] === 0) {',
+          '    zeroListenCalls += 1;',
+          "    const match = (target === 'front-door' && zeroListenCalls === 1) || (target === 'router' && zeroListenCalls === 2);",
+          '    if (match) {',
+          '      poisonedServer = this;',
+          '      const nextArgs = [...args];',
+          '      nextArgs[0] = forcedPort;',
+          '      return origListen.apply(this, nextArgs);',
+          '    }',
+          '  }',
+          '  return origListen.apply(this, args);',
+          '};',
+          'NetServer.prototype.close = function (...args) {',
+          '  if (this === poisonedServer) {',
+          `    throw new Error(${JSON.stringify(`${target}-candidate-close-boom`)});`,
+          '  }',
+          '  return origClose.apply(this, args);',
+          '};',
+        ].join('\n'),
+      );
+
+      const candChild = spawn(
+        process.execPath,
+        [
+          '--import',
+          pathToFileURL(candPreloadPath).href,
+          hostCliPath,
+          'start',
+          '--data',
+          join(root, `cli-cand-${target}`),
+          '--domain',
+          'example.test',
+          '--listen',
+          '0',
+          '--port-first',
+          String(forcedHomePort),
+          '--port-count',
+          '2',
+          '--oidc-issuer',
+          'https://accounts.example.test',
+          '--oidc-client-id',
+          'client-1',
+          '--oidc-client-secret-file',
+          secretFile,
+        ],
+        {
+          env: { PATH: process.env['PATH'] ?? '', HOME: root },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+      onTestFinished(async () => {
+        if (candChild.exitCode === null && candChild.signalCode === null) {
+          candChild.kill('SIGKILL');
+          await new Promise<void>((resolveExit) => candChild.once('exit', () => resolveExit()));
+        }
+      });
+
+      let candOut = '';
+      let candErr = '';
+      candChild.stdout.on('data', (chunk: Buffer) => {
+        candOut += chunk.toString('utf8');
+      });
+      candChild.stderr.on('data', (chunk: Buffer) => {
+        candErr += chunk.toString('utf8');
+      });
+
+      const candExit = await new Promise<{
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+      }>((resolveClose, rejectClose) => {
+        const timer = setTimeout(
+          () =>
+            rejectClose(
+              new Error(`Candidate-${target} CLI stayed alive:\nstdout:\n${candOut}\nstderr:\n${candErr}`),
+            ),
+          3_500,
+        );
+        candChild.once('close', (code, signal) => {
+          clearTimeout(timer);
+          resolveClose({ code, signal });
+        });
+      });
+
+      expect(candExit).toEqual({ code: 1, signal: null });
+      expect(candOut).toBe('');
+      expect(candErr).toBe(`${target}-candidate-close-boom\n`);
+    };
+
+    await runRejectedCandidateCase('front-door');
+    await runRejectedCandidateCase('router');
   });
 
   it('exits with status 1 when router close fails after closing its handle and stderr is corked in the child', async () => {

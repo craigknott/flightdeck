@@ -72,6 +72,7 @@ interface ActiveRun {
   runningAt: number | undefined;
   stopError: Error | undefined;
   stopSettlement: Promise<void> | undefined;
+  forceEnd: () => void;
 }
 
 interface HomeRecord {
@@ -296,10 +297,12 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
         () => undefined,
         (cause: unknown) => {
           run.stopError = toError(cause);
+          run.forceEnd();
         },
       );
     } catch (cause) {
       run.stopError = toError(cause);
+      run.forceEnd();
       run.stopSettlement = Promise.resolve();
     }
   }
@@ -447,6 +450,7 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       runningAt: undefined,
       stopError: undefined,
       stopSettlement: undefined,
+      forceEnd: () => undefined,
     };
 
     home.active = run;
@@ -506,6 +510,7 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       stopRun(run, false);
     };
 
+    run.forceEnd = onExit;
     launched.exited.then(onExit, onExit);
     scheduleTimer(run.startupDeadlineTimer, startupTimeoutMs, failStartup);
     launched.ready.then(

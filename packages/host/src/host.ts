@@ -280,6 +280,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
   let frontDoorServer: FrontDoorServer | undefined;
   let router: NetServer | undefined;
   const routerSockets = new Set<Socket>();
+  const startupCleanupFailures: unknown[] = [];
   let closing = false;
   let closePromise: Promise<void> | undefined;
 
@@ -297,6 +298,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
           failures.push(cause);
         }
       };
+      for (const item of startupCleanupFailures) {
+        pushFailure(item);
+      }
 
       const closeDeadlineAt = Date.now() + closeTimeoutMs;
       const remainingCloseMs = (): number => Math.max(0, closeDeadlineAt - Date.now());
@@ -475,14 +479,23 @@ export async function startHost(options: HostOptions): Promise<Host> {
           signal: options.signal,
         });
         if (options.signal?.aborted) {
-          await candidate.close({ timeoutMs: closeTimeoutMs });
+          try {
+            await candidate.close({ timeoutMs: closeTimeoutMs });
+          } catch (closeCause) {
+            startupCleanupFailures.push(closeCause);
+          }
           throw makeAbortError();
         }
         if (!isHomePort(candidate.port) && (listenPort === 0 || candidate.port !== listenPort)) {
           frontDoorServer = candidate;
           break;
         }
-        await candidate.close({ timeoutMs: closeTimeoutMs });
+        try {
+          await candidate.close({ timeoutMs: closeTimeoutMs });
+        } catch (closeCause) {
+          startupCleanupFailures.push(closeCause);
+          throw closeCause;
+        }
         throwIfAborted();
       }
       if (frontDoorServer === undefined) {
@@ -535,14 +548,25 @@ export async function startHost(options: HostOptions): Promise<Host> {
         throwIfAborted();
         const candidatePort = await listenNetServer(router, 0, listenHost, options.signal);
         if (options.signal?.aborted) {
-          await closeRouter(router, { timeoutMs: closeTimeoutMs });
+          try {
+            await closeRouter(router, { timeoutMs: closeTimeoutMs });
+          } catch (closeCause) {
+            startupCleanupFailures.push(closeCause);
+            router = undefined;
+          }
           throw makeAbortError();
         }
         if (!isHomePort(candidatePort) && candidatePort !== frontDoorServer.port) {
           boundPort = candidatePort;
           break;
         }
-        await closeRouter(router, { timeoutMs: closeTimeoutMs });
+        try {
+          await closeRouter(router, { timeoutMs: closeTimeoutMs });
+        } catch (closeCause) {
+          startupCleanupFailures.push(closeCause);
+          router = undefined;
+          throw closeCause;
+        }
         throwIfAborted();
       }
       if (boundPort === undefined) {
@@ -570,8 +594,15 @@ export async function startHost(options: HostOptions): Promise<Host> {
         throw closeCause;
       }
       const startMessage = cause instanceof Error ? cause.message : String(cause);
-      const cleanupErrors =
+      const rawCleanupErrors =
         closeCause instanceof AggregateError ? (closeCause.errors as unknown[]) : [closeCause];
+      const cleanupErrors = rawCleanupErrors.filter((item) => item !== cause);
+      if (cleanupErrors.length === 0) {
+        if (cause !== null && typeof cause === 'object') {
+          errorsWithCleanupFailure.add(cause);
+        }
+        throw cause;
+      }
       const combined = new AggregateError([cause, ...cleanupErrors], startMessage, { cause });
       errorsWithCleanupFailure.add(combined);
       throw combined;

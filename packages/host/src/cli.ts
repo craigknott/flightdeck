@@ -465,6 +465,7 @@ async function runMainOutcome(
     stopping = true;
     if (host !== undefined) {
       closePromise = host.close();
+      closePromise.catch(() => undefined);
       resolveStopSignal?.();
     } else {
       abortController.abort();
