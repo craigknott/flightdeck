@@ -459,6 +459,8 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
 
     try {
       let verified: Awaited<ReturnType<typeof oidc.exchangeCode>>;
+      let verifiedToken = false;
+      let admittedAt = currentTime;
       activeExchanges += 1;
       inFlightStates.add(entry.state);
       try {
@@ -468,12 +470,16 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
           codeVerifier: entry.verifier,
           expectedNonce: entry.nonce,
         });
+        verifiedToken = true;
+        admittedAt = now();
       } finally {
+        if (verifiedToken) {
+          rememberState(entry.state, admittedAt);
+        }
         inFlightStates.delete(entry.state);
         activeExchanges -= 1;
       }
 
-      const admittedAt = now();
       const admission = directory.admit(
         {
           issuer: verified.issuer,
@@ -484,7 +490,6 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
       );
 
       if (!admission) {
-        rememberState(entry.state, admittedAt);
         return htmlResponse(403, noInvitationPage(), { 'Set-Cookie': clearDoorCookieHeader });
       }
 
@@ -492,8 +497,6 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
       if (!isName(homeName)) {
         return failAfterStateMatch();
       }
-
-      rememberState(entry.state, admittedAt);
 
       const homeHost = `${homeName}.${domain}`;
       if (entry.home !== undefined && entry.bind !== undefined && entry.home === homeName) {
