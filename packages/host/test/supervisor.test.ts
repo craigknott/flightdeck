@@ -1026,7 +1026,7 @@ describe('createSupervisor', () => {
     expect(clock.pendingCount()).toBe(0);
   });
 
-  it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648])(
+  it.each([0, -1, 199, 200, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648])(
     'refuses a start-up deadline of %s',
     (startupTimeoutMs) => {
       const fake = createFakeLauncher({ autoReady: false, autoExitOnStop: true });
@@ -1043,6 +1043,34 @@ describe('createSupervisor', () => {
       ).toThrow('Invalid supervisor startup timeout.');
     },
   );
+
+  it('accepts a start-up deadline of 201 ms and completes the first probe before the deadline', async () => {
+    const clock = new FakeClock();
+    const fake = createFakeLauncher({ autoExitOnStop: true });
+    const supervisor = createSupervisor({
+      root: rootDir,
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: fake.launcher,
+      ports: { first: 35_100, count: 4 },
+      startupTimeoutMs: 201,
+      probe: async () => true,
+      timers: clock.timers,
+      now: clock.now,
+    });
+    onTestFinished(() => supervisor.close());
+
+    supervisor.start('alpha');
+    await clock.advance(200);
+    expect(supervisor.route('alpha')).toEqual({
+      state: 'running',
+      ports: { wall: 35_100, dashboard: 35_101 },
+    });
+    await clock.advance(10);
+    expect(fake.processes[0]!.stopCalls).toBe(0);
+    expect(supervisor.route('alpha').state).toBe('running');
+  });
 
   it('treats a rejected ready promise and custom startupTimeoutMs as startup failures with backoff and recovery', async () => {
     const unhandled: unknown[] = [];
