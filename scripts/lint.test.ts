@@ -7,7 +7,7 @@ const eslint = new ESLint({
   cwd: root,
   overrideConfig: [
     {
-      files: ['**/*.ts'],
+      files: ['**/*.ts', '**/*.tsx'],
       ...tseslint.configs.disableTypeChecked,
       languageOptions: { parserOptions: { projectService: false, program: null } },
     },
@@ -46,5 +46,32 @@ describe('the lint rules for plugins', () => {
   it('accept a sound plugin', async () => {
     const code = "import { ink } from '@flightdeck/sdk';\nexport const a = new Date(ink.white[0]);\n";
     expect(await rulesFor(code, 'plugins/planted/index.ts')).toEqual([]);
+  });
+});
+
+describe('the lint rule for dashboard wall setters', () => {
+  it.each([
+    ['setWalls', 'setWalls([]);'],
+    ['setPairByNumber', 'setPairByNumber(false);'],
+    ['setWaitingWalls', 'setWaitingWalls({ total: 0, numbered: 0 });'],
+    ['setWallsStart', 'setWallsStart(null);'],
+  ])('refuses %s outside applyWallsList and clearSessionState', async (_setter, call) => {
+    const code = `export function refreshWalls(setWalls: (v: unknown) => void, setPairByNumber: (v: unknown) => void, setWaitingWalls: (v: unknown) => void, setWallsStart: (v: unknown) => void) { ${call} }\n`;
+    expect(await rulesFor(code, 'packages/dashboard/src/App.tsx')).toContain('no-restricted-syntax');
+  });
+
+  it('accepts wall setters inside applyWallsList and clearSessionState', async () => {
+    const code = [
+      'export function App(setWalls: (v: unknown) => void, setPairByNumber: (v: unknown) => void, setWaitingWalls: (v: unknown) => void, setWallsStart: (v: unknown) => void) {',
+      '  const applyWallsList = () => { setWallsStart(1); setWalls([]); setPairByNumber(true); setWaitingWalls({ total: 0, numbered: 0 }); };',
+      '  const clearSessionState = () => { setWallsStart(null); setWalls([]); setPairByNumber(false); setWaitingWalls({ total: 0, numbered: 0 }); };',
+      '  return [applyWallsList, clearSessionState];',
+      '}',
+      '',
+    ].join('\n');
+    expect(await rulesFor(code, 'packages/dashboard/src/App.tsx')).toEqual([]);
+    expect(await rulesFor(code, 'packages/dashboard/src/views/WallsView.tsx')).toContain(
+      'no-restricted-syntax',
+    );
   });
 });

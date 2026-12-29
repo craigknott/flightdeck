@@ -41,6 +41,7 @@ export interface SettingsViewProps {
   readonly hosted?: boolean;
   readonly settings: Settings;
   readonly walls: readonly WallInfo[];
+  readonly wallsUnsure: boolean;
   readonly revision: string;
   readonly epochSeq: number;
   readonly snapshotVersion: number;
@@ -77,6 +78,7 @@ export function SettingsView({
   hosted = false,
   settings,
   walls,
+  wallsUnsure,
   revision,
   epochSeq,
   snapshotVersion,
@@ -200,12 +202,13 @@ export function SettingsView({
     })),
   );
 
-  const wallsWithPins = walls.filter((wall) => wall.location !== null);
+  const wallsWithPins = wallsUnsure ? [] : walls.filter((wall) => wall.location !== null);
   const locationWalls = wallsWithPins.filter(
     (wall) => locationSource === 'auto' || wall.id === locationSource,
   );
   const sourceWall = locationWalls.length === 1 ? locationWalls[0] : undefined;
-  const unavailableSource = locationSource !== 'auto' && locationSource !== 'manual' && !sourceWall;
+  const customLocationWall = locationSource !== 'auto' && locationSource !== 'manual';
+  const unavailableSource = !wallsUnsure && customLocationWall && !sourceWall;
 
   const savePlace = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -431,7 +434,7 @@ export function SettingsView({
                 className="select"
                 value={locationSource}
                 disabled={generalBusy}
-                aria-describedby="show-location-source"
+                aria-describedby={wallsUnsure ? undefined : 'show-location-source'}
                 onChange={(event) => {
                   setLocationSource(event.target.value);
                   setPlaceDirty(true);
@@ -444,16 +447,21 @@ export function SettingsView({
                     {wall.name ?? wall.id} ({wall.id})
                   </option>
                 ))}
+                {wallsUnsure && customLocationWall && (
+                  <option value={locationSource}>{locationSource}</option>
+                )}
                 {unavailableSource && (
                   <option value={locationSource}>Selected wall has no saved location</option>
                 )}
               </select>
             </label>
-            <p id="show-location-source" className="field-desc">
-              {sourceWall
-                ? `${sourceWall.name ?? sourceWall.id} supplies the show’s coordinates.`
-                : 'The show uses the manual coordinates below. Automatic uses a wall pin when exactly one wall has a saved location.'}
-            </p>
+            {!wallsUnsure && (
+              <p id="show-location-source" className="field-desc">
+                {sourceWall
+                  ? `${sourceWall.name ?? sourceWall.id} supplies the show’s coordinates.`
+                  : 'The show uses the manual coordinates below. Automatic uses a wall pin when exactly one wall has a saved location.'}
+              </p>
+            )}
             <div className="field-grid">
               <label className="field">
                 <span className="field-label">Place name</span>

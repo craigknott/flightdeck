@@ -39,7 +39,8 @@ const state = vi.hoisted(() => ({
   listTokens: vi.fn<() => Promise<{ readonly tokens: readonly TokenInfo[] }>>(),
 }));
 
-vi.mock('../src/api.ts', () => {
+vi.mock('../src/api.ts', async () => {
+  const actual = await vi.importActual<Record<string, unknown>>('../src/api.ts');
   class MockApiError extends Error {
     override readonly name = 'ApiError';
     readonly status: number;
@@ -73,6 +74,7 @@ vi.mock('../src/api.ts', () => {
   }
 
   return {
+    ...actual,
     ApiError: MockApiError,
     LiveSocket: MockLiveSocket,
     setUnauthorizedHandler: (handler: (() => void) | null) => {
@@ -449,6 +451,7 @@ describe('Dashboard hosted sign-in and security screens', () => {
       walls: [],
       pairByNumber: true,
       waiting: { total: 0, numbered: 0 },
+      wallsOrder: { start: 1, n: 1 },
     }));
     state.getLogs.mockImplementation(async () => ({ logs: [] }));
     state.getSettings.mockImplementation(async () => ({
@@ -459,7 +462,13 @@ describe('Dashboard hosted sign-in and security screens', () => {
       lostSecrets: {},
     }));
     state.getPlugins.mockImplementation(async () => ({ revision: 'r0', plugins: [] }));
-    state.getWalls.mockImplementation(async () => ({ walls: [], firmware }));
+    state.getWalls.mockImplementation(async () => ({
+      walls: [],
+      firmware,
+      pairByNumber: true,
+      waiting: { total: 0, numbered: 0 },
+      wallsOrder: { start: 1, n: 2 },
+    }));
     state.listMedia.mockImplementation(async () => ({ media: [] }));
     state.listSessions.mockImplementation(async () => ({
       sessions: [

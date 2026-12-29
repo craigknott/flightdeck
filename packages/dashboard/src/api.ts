@@ -4,6 +4,7 @@ import type {
   ConfigIssue,
   DisplaySettings,
   EngineState,
+  FirmwareOffer,
   FirmwareStatus,
   LiveConnection,
   LiveHandlers,
@@ -21,6 +22,8 @@ import type {
   TokenInfo,
   WaitingWalls,
   WallInfo,
+  WallsOrder,
+  WallsUpdate,
 } from './types.ts';
 
 export class ApiError extends Error {
@@ -28,12 +31,20 @@ export class ApiError extends Error {
   readonly status: number;
   readonly issues: readonly ConfigIssue[];
   readonly retryAfter: number | undefined;
+  readonly walls: WallsUpdate | undefined;
 
-  constructor(status: number, message: string, issues: readonly ConfigIssue[] = [], retryAfter?: number) {
+  constructor(
+    status: number,
+    message: string,
+    issues: readonly ConfigIssue[] = [],
+    retryAfter?: number,
+    walls?: WallsUpdate,
+  ) {
     super(message);
     this.status = status;
     this.issues = issues;
     this.retryAfter = retryAfter;
+    this.walls = walls;
   }
 }
 
@@ -50,12 +61,15 @@ const skipUnauthorizedPaths = new Set([
   '/api/auth/password',
 ]);
 
+export const unreadableAnswerMessage = "The server's answer could not be read.";
+
 async function request<T>(
   path: string,
   init: {
     readonly method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
     readonly body?: unknown;
     readonly formData?: FormData;
+    readonly parse?: (value: unknown) => T | undefined;
   } = {},
 ): Promise<T> {
   const headers: Record<string, string> = {};
@@ -96,7 +110,20 @@ async function request<T>(
     const issues = Array.isArray(obj['issues']) ? (obj['issues'] as ConfigIssue[]) : [];
     const retryRaw = response.headers.get('retry-after');
     const retryAfter = retryRaw && /^\d+$/.test(retryRaw) ? Number(retryRaw) : undefined;
-    throw new ApiError(response.status, message, issues, retryAfter);
+    throw new ApiError(
+      response.status,
+      message,
+      issues,
+      retryAfter,
+      readErrorWallsUpdate(parsed, { path, status: response.status }),
+    );
+  }
+  if (init.parse) {
+    const checked = init.parse(parsed);
+    if (checked === undefined) {
+      throw new ApiError(response.status, unreadableAnswerMessage);
+    }
+    return checked;
   }
   return parsed as T;
 }
@@ -241,42 +268,55 @@ export const runPluginAction = (
     body: input,
   });
 
-export const getWalls = (): Promise<{
-  readonly walls: readonly WallInfo[];
+export interface WallsResponse extends WallsUpdate {
   readonly firmware: FirmwareStatus;
-  readonly pairByNumber: boolean;
-  readonly waiting: WaitingWalls;
-}> => request('/api/walls');
+}
+
+export interface WallMutationResponse extends WallsUpdate {
+  readonly ok: true;
+}
+
+export const getWalls = (): Promise<WallsResponse> => request('/api/walls');
 
 export const pairWall = (number: string, name: string, again = false): Promise<PairWallResponse> =>
   request('/api/walls/pair', {
     method: 'POST',
     body: again ? { number, name, again: true } : { number, name },
+    parse: (value) => readPairWallResponse(value, { again }),
   });
 
 export const approveWall = (
   id: string,
   name: string,
   address?: string | null,
-): Promise<{ readonly ok: true; readonly walls: readonly WallInfo[] }> =>
+): Promise<WallMutationResponse> =>
   request(`/api/walls/${encodeURIComponent(id)}/approve`, {
     method: 'POST',
     body: address === undefined ? { name } : { name, address },
+    parse: readWallMutationResponse,
   });
 
 export const updateWall = (
   id: string,
   change: Partial<Pick<WallInfo, 'name' | 'update' | 'location'>>,
-): Promise<{ readonly ok: true; readonly walls: readonly WallInfo[] }> =>
-  request(`/api/walls/${encodeURIComponent(id)}`, { method: 'PATCH', body: change });
+): Promise<WallMutationResponse> =>
+  request(`/api/walls/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: change,
+    parse: readWallMutationResponse,
+  });
 
-export const dismissWall = (
-  id: string,
-): Promise<{ readonly ok: true; readonly walls: readonly WallInfo[] }> =>
-  request(`/api/walls/${encodeURIComponent(id)}/dismiss`, { method: 'POST' });
+export const dismissWall = (id: string): Promise<WallMutationResponse> =>
+  request(`/api/walls/${encodeURIComponent(id)}/dismiss`, {
+    method: 'POST',
+    parse: readWallMutationResponse,
+  });
 
-export const removeWall = (id: string): Promise<{ readonly ok: true; readonly walls: readonly WallInfo[] }> =>
-  request(`/api/walls/${encodeURIComponent(id)}`, { method: 'DELETE' });
+export const removeWall = (id: string): Promise<WallMutationResponse> =>
+  request(`/api/walls/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    parse: readWallMutationResponse,
+  });
 
 export const listMedia = (): Promise<{ readonly media: readonly MediaInfo[] }> => request('/api/media');
 
@@ -291,11 +331,195 @@ export const deleteMedia = (id: string): Promise<{ readonly ok: true }> =>
 
 type FrameListener = (frame: Uint8Array) => void;
 
+function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
 function readWaitingWalls(value: unknown): WaitingWalls | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
   const obj = value as Record<string, unknown>;
-  if (typeof obj['total'] !== 'number' || typeof obj['numbered'] !== 'number') return undefined;
-  return { total: obj['total'], numbered: obj['numbered'] };
+  const total = obj['total'];
+  const numbered = obj['numbered'];
+  if (
+    typeof total !== 'number' ||
+    !Number.isSafeInteger(total) ||
+    total < 0 ||
+    typeof numbered !== 'number' ||
+    !Number.isSafeInteger(numbered) ||
+    numbered < 0 ||
+    numbered > total
+  ) {
+    return undefined;
+  }
+  return { total, numbered };
+}
+
+function readWallsOrder(value: unknown): WallsOrder | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const obj = value as Record<string, unknown>;
+  const start = obj['start'];
+  const n = obj['n'];
+  if (!isPositiveSafeInteger(start) || !isPositiveSafeInteger(n)) return undefined;
+  return { start, n };
+}
+
+const wallTextOrNull = ['name', 'number', 'address', 'version', 'starts', 'update'] as const;
+const wallFlags = ['approved', 'moved', 'connected', 'secured', 'lostKey', 'bound'] as const;
+const wallNumbers = ['seen', 'pictures', 'bytes'] as const;
+const wallNumbersOrNull = [
+  'signal',
+  'heap',
+  'lowestHeap',
+  'largestBlock',
+  'channel',
+  'rejoins',
+  'dropReason',
+  'uptime',
+  'slowest',
+  'cards',
+] as const;
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isWallInfo(value: unknown): value is WallInfo {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const wall = value as Record<string, unknown>;
+  if (typeof wall['id'] !== 'string' || wall['id'].length === 0) return false;
+  if (!wallTextOrNull.every((key) => wall[key] === null || typeof wall[key] === 'string')) return false;
+  if (!wallFlags.every((key) => typeof wall[key] === 'boolean')) return false;
+  if (!wallNumbers.every((key) => isFiniteNumber(wall[key]))) return false;
+  if (!wallNumbersOrNull.every((key) => wall[key] === null || isFiniteNumber(wall[key]))) return false;
+  const { location, theme, pairing, caps } = wall;
+  if (location !== null) {
+    if (typeof location !== 'object' || Array.isArray(location)) return false;
+    const place = location as Record<string, unknown>;
+    if (!isFiniteNumber(place['latitude']) || !isFiniteNumber(place['longitude'])) return false;
+  }
+  if (theme !== null && theme !== 'stored' && theme !== 'streamed') return false;
+  if (pairing !== null && pairing !== 'waiting' && pairing !== 'stalled') return false;
+  return Array.isArray(caps) && caps.every((cap) => typeof cap === 'string');
+}
+
+function readFirmwareOffer(value: unknown): FirmwareOffer | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const obj = value as Record<string, unknown>;
+  const version = obj['version'];
+  const sha256 = obj['sha256'];
+  const size = obj['size'];
+  if (
+    typeof version !== 'string' ||
+    version.length === 0 ||
+    typeof sha256 !== 'string' ||
+    sha256.length === 0 ||
+    typeof size !== 'number' ||
+    !Number.isSafeInteger(size) ||
+    size < 0
+  ) {
+    return undefined;
+  }
+  return { version, sha256, size };
+}
+
+export function readFirmwareStatus(value: unknown): FirmwareStatus | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const obj = value as Record<string, unknown>;
+  if (!('available' in obj) || !('error' in obj)) return undefined;
+  const rawError = obj['error'];
+  if (rawError !== null && typeof rawError !== 'string') return undefined;
+  const rawAvailable = obj['available'];
+  if (rawAvailable === null) {
+    return { available: null, error: rawError };
+  }
+  const available = readFirmwareOffer(rawAvailable);
+  if (!available) return undefined;
+  return { available, error: rawError };
+}
+
+export function readWallsUpdate(value: unknown): WallsUpdate | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const obj = value as Record<string, unknown>;
+  const walls: unknown = obj['walls'];
+  if (!Array.isArray(walls) || !walls.every(isWallInfo)) return undefined;
+  const seenIds = new Set<string>();
+  for (const wall of walls) {
+    if (seenIds.has(wall.id)) return undefined;
+    seenIds.add(wall.id);
+  }
+  if (typeof obj['pairByNumber'] !== 'boolean') return undefined;
+  const waiting = readWaitingWalls(obj['waiting']);
+  if (!waiting) return undefined;
+  const wallsOrder = readWallsOrder(obj['wallsOrder']);
+  if (!wallsOrder) return undefined;
+  return {
+    walls,
+    wallsOrder,
+    waiting,
+    pairByNumber: obj['pairByNumber'],
+  };
+}
+
+export function readErrorWallsUpdate(
+  value: unknown,
+  options: { readonly path?: string; readonly status?: number } = {},
+): WallsUpdate | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const obj = value as Record<string, unknown>;
+  if (typeof obj['error'] !== 'string' || obj['error'].length === 0) return undefined;
+  if ('ok' in obj) return undefined;
+  const walls = readWallsUpdate(value);
+  if (!walls) return undefined;
+  if ('state' in obj) {
+    const validPairErrorState =
+      options.path === '/api/walls/pair' &&
+      walls.pairByNumber &&
+      ((obj['state'] === 'failed' && options.status === 503) ||
+        (obj['state'] === 'unknown' && options.status === 404));
+    if (!validPairErrorState) return undefined;
+  }
+  return walls;
+}
+
+function readWallMutationResponse(value: unknown): WallMutationResponse | undefined {
+  const walls = readWallsUpdate(value);
+  if (!walls) return undefined;
+  const obj = value as Record<string, unknown>;
+  if (obj['ok'] !== undefined && obj['ok'] !== true) return undefined;
+  return { ok: true, ...walls };
+}
+
+export function isConsistentPairWallAnswer(
+  request: { readonly again: boolean },
+  answer: PairWallResponse,
+): boolean {
+  if (!answer.pairByNumber) return false;
+  const entry = answer.walls.find((wall) => wall.id === answer.id);
+  if (!entry) return false;
+  if (answer.state === 'sent') return entry.pairing !== null;
+  return !request.again;
+}
+
+export function readPairWallResponse(
+  value: unknown,
+  request: { readonly again: boolean } = { again: false },
+): PairWallResponse | undefined {
+  const walls = readWallsUpdate(value);
+  if (!walls) return undefined;
+  const obj = value as Record<string, unknown>;
+  const id = obj['id'];
+  if (typeof id !== 'string' || id.length === 0) return undefined;
+  let answer: PairWallResponse | undefined;
+  if (obj['state'] === 'sent') {
+    if (obj['ok'] !== undefined && obj['ok'] !== true) return undefined;
+    answer = { ok: true, state: 'sent', id, ...walls };
+  } else if (obj['state'] === 'confirm') {
+    if (obj['ok'] !== undefined && obj['ok'] !== false) return undefined;
+    if (typeof obj['name'] !== 'string') return undefined;
+    answer = { ok: false, state: 'confirm', id, name: obj['name'], ...walls };
+  }
+  if (!answer || !isConsistentPairWallAnswer(request, answer)) return undefined;
+  return answer;
 }
 
 export class LiveSocket {
@@ -347,10 +571,9 @@ export class LiveSocket {
       if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return;
       const msg = parsed as Record<string, unknown>;
       if (msg['type'] === 'state' && msg['state']) {
+        const wallsUpdate = readWallsUpdate(msg);
         this.handlers.onState?.(msg['state'] as EngineState, {
-          walls: Array.isArray(msg['walls']) ? (msg['walls'] as WallInfo[]) : undefined,
-          pairByNumber: typeof msg['pairByNumber'] === 'boolean' ? msg['pairByNumber'] : undefined,
-          waiting: readWaitingWalls(msg['waiting']),
+          ...(wallsUpdate ?? {}),
           panel:
             typeof msg['panel'] === 'object' && msg['panel'] !== null
               ? (msg['panel'] as PanelSize)
@@ -359,11 +582,15 @@ export class LiveSocket {
           epoch: typeof msg['epoch'] === 'string' ? msg['epoch'] : undefined,
           version: typeof msg['version'] === 'number' ? msg['version'] : undefined,
         });
-      } else if (msg['type'] === 'walls' && Array.isArray(msg['walls'])) {
-        this.handlers.onWalls?.(msg['walls'] as WallInfo[], {
-          pairByNumber: typeof msg['pairByNumber'] === 'boolean' ? msg['pairByNumber'] : undefined,
-          waiting: readWaitingWalls(msg['waiting']),
-        });
+      } else if (msg['type'] === 'walls') {
+        const wallsUpdate = readWallsUpdate(msg);
+        if (wallsUpdate) {
+          this.handlers.onWalls?.(wallsUpdate.walls, {
+            wallsOrder: wallsUpdate.wallsOrder,
+            pairByNumber: wallsUpdate.pairByNumber,
+            waiting: wallsUpdate.waiting,
+          });
+        }
       } else if (
         msg['type'] === 'display' &&
         typeof msg['epoch'] === 'string' &&

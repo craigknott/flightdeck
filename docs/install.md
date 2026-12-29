@@ -278,6 +278,7 @@ All mutable state lives in `FLIGHTDECK_DATA` (`~/.flightdeck` by default, `/data
 - `secrets.json` — mode `0600` secret values referenced by ID from `settings.json`
 - `access.json` — mode `0600` scrypt password hash, hashed sessions/tokens, and approved walls
 - `flightdeck.db` — SQLite plugin storage and HTTP cache
+- `lock.db` — keeps a second server off the folder and counts the starts of the server; the server must be able to write it (`lock.db-journal` is next to it while a server runs). A backup does not need it
 - `media/`, `plugins/`, `firmware/` — uploaded pictures, custom user plugins, and staged OTA firmware
 
 Back up the entire data directory periodically (keeping `secrets.json` and `access.json` private).

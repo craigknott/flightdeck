@@ -6,6 +6,7 @@ import type { Account, Admission, Directory, Home, Person } from './types.ts';
 
 export interface DirectoryOptions {
   readonly draw?: () => string;
+  readonly chmod?: (path: string, mode: number) => void;
 }
 
 const schemaVersion = 1;
@@ -65,7 +66,7 @@ function plainFile(path: string, user: number): Stats | undefined {
   return found;
 }
 
-function ensureFile(file: string): void {
+function ensureFile(file: string, chmod: (path: string, mode: number) => void): void {
   if (file === ':memory:') return;
   const user = process.getuid?.();
   if (user === undefined) {
@@ -84,7 +85,15 @@ function ensureFile(file: string): void {
   }
   paths.forEach((path, at) => {
     const mode = found[at]?.mode;
-    if (mode !== undefined && (mode & 0o777) !== 0o600) chmodSync(path, 0o600);
+    if (mode !== undefined && (mode & 0o777) !== 0o600) {
+      try {
+        chmod(path, 0o600);
+      } catch (cause) {
+        if (at === 0 || (cause as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw cause;
+        }
+      }
+    }
   });
 }
 
@@ -144,7 +153,8 @@ function toHome(row: Record<string, unknown>): Home {
 
 export function openDirectory(file: string, options?: DirectoryOptions): Directory {
   const draw = options?.draw ?? (() => drawName());
-  ensureFile(file);
+  const chmod = options?.chmod ?? chmodSync;
+  ensureFile(file, chmod);
   const database = new DatabaseSync(file);
 
   try {

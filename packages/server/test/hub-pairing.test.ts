@@ -920,6 +920,50 @@ describe('pairing a wall again', () => {
     }
   });
 
+  it('never lists the wall as paired after a second pairing whose key landed without a sync and could not be read back', () => {
+    const { disk, vault, hub, join, numberOn, sign, key } = paired();
+    const again = join();
+    vi.advanceTimersByTime(100);
+    const number = numberOn(again.wall) ?? '';
+    const [syncFolder, read] = [disk.syncFolder.bind(disk), disk.read.bind(disk)];
+    let blind = false;
+    disk.syncFolder = (path) => {
+      syncFolder(path);
+      blind = true;
+      throw new Error('The folder could not be synced.');
+    };
+    disk.read = (path) => {
+      if (blind) throw new Error('The file could not be read.');
+      return read(path);
+    };
+    expect(hub.pair(number, 'Hall', true)).toEqual({ state: 'failed' });
+    disk.syncFolder = syncFolder;
+    disk.read = read;
+    expect(again.wall.of('K')).toEqual([]);
+    expect(vault.wallKey(id)).toBeUndefined();
+    expect(vault.waitingWallKey(id)).toBeDefined();
+    expect(sign(id, key)).toBeUndefined();
+    expect(hub.list()).toMatchObject([{ id, secured: false, pairing: 'stalled' }]);
+    const back = setUp({ disk: disk.restart('nothing') });
+    expect(back.hub.list()).toMatchObject([{ id, secured: false, pairing: 'stalled' }]);
+    expect(hub.pair(number, 'Hall', true)).toEqual({ state: 'sent', id });
+    expect(hub.list()).toMatchObject([{ id, secured: false, pairing: 'waiting' }]);
+  });
+
+  it('lists a recorded wall whose key file was lost as a wall without a key, never as paired', () => {
+    const { disk, hub, join, numberOn } = setUp();
+    const { wall } = join();
+    vi.advanceTimersByTime(100);
+    expect(hub.pair(numberOn(wall) ?? '', 'Hall', false)).toEqual({ state: 'sent', id });
+    expect(hub.list()).toMatchObject([{ id, secured: false, pairing: 'waiting' }]);
+    disk.remove(files.secrets);
+    const back = setUp({ disk: disk.restart('nothing') });
+    expect(back.access.wall(id)).toMatchObject({ name: 'Hall', secured: true });
+    expect(back.vault.wallKey(id)).toBeUndefined();
+    expect(back.vault.waitingWallKey(id)).toBeUndefined();
+    expect(back.hub.list()).toMatchObject([{ id, secured: false, pairing: null, connected: false }]);
+  });
+
   it.each(losses)('keeps a key for the record when the power goes at any write (%s lost)', (loss) => {
     for (let cut = 0; cut <= 4; cut += 1) {
       const run = paired();

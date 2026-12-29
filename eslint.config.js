@@ -50,5 +50,30 @@ export default defineConfig([
   {
     files: ['packages/dashboard/src/**'],
     languageOptions: { globals: globals.browser },
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector:
+            'CallExpression[callee.name=/^(setWalls|setPairByNumber|setWaitingWalls|setWallsStart)$/]:not(VariableDeclarator[id.name=/^(applyWallsList|clearSessionState)$/] CallExpression):not(FunctionDeclaration[id.name=/^(applyWallsList|clearSessionState)$/] CallExpression)',
+          message:
+            'Update wall list state only inside applyWallsList (which validates readWallsUpdate and order freshness) or clearSessionState.',
+        },
+      ],
+    },
+  },
+  {
+    files: ['packages/dashboard/src/**'],
+    ignores: ['packages/dashboard/src/App.tsx'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector:
+            'CallExpression[callee.name=/^(setWalls|setPairByNumber|setWaitingWalls|setWallsStart)$/]',
+          message: 'Update wall list state only inside applyWallsList or clearSessionState in App.tsx.',
+        },
+      ],
+    },
   },
 ]);

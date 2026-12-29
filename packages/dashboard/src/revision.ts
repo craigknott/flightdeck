@@ -1,4 +1,27 @@
-import { isSecretRef } from './types.ts';
+import { isSecretRef, type WallsOrder } from './types.ts';
+
+export type WallsOrderState = WallsOrder | null;
+
+export interface WallsRequestMark {
+  readonly mark: number;
+  readonly order: WallsOrder | null;
+  readonly pairByNumber?: boolean;
+  readonly unsure?: boolean;
+}
+
+export function emptyWallsOrderState(): WallsOrderState {
+  return null;
+}
+
+export function takeWallsList(current: WallsOrder | null, incoming: WallsOrder): boolean {
+  if (current === null) return true;
+  if (incoming.start !== current.start) return incoming.start > current.start;
+  return incoming.n > current.n;
+}
+
+export function isFreshWallChangeList(asked: WallsRequestMark, incoming: WallsOrder): boolean {
+  return takeWallsList(asked.order, incoming);
+}
 
 export function isActiveSession(
   authenticated: boolean,
@@ -76,6 +99,10 @@ export function finishGuardedRead(
 
 export function isGuardedReadSuperseded(state: StaleGuardState, token: StaleGuardToken): boolean {
   return token.readSeq <= state.appliedReadSeq;
+}
+
+export function isGuardedReadOutdated(state: StaleGuardState, token: StaleGuardToken): boolean {
+  return token.writeSeq !== state.writeSeq || token.readSeq < state.appliedReadSeq;
 }
 
 export function revisionAfter(current: string, previous: string, next: string): string {

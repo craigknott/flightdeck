@@ -4,6 +4,27 @@ export { drawName, isName } from './names.ts';
 export { homeCommand, type NodeLauncherOptions, nodeLauncher } from './launcher.ts';
 export { createSupervisor, type Supervisor, type SupervisorOptions } from './supervisor.ts';
 export { createRouter, type RouterOptions } from './router.ts';
+export {
+  createFrontDoor,
+  createFrontDoorServer,
+  type FrontDoor,
+  type FrontDoorOptions,
+  type FrontDoorServer,
+  serveFrontDoor,
+} from './front-door.ts';
+export {
+  type AuthorizationUrlInput,
+  createOidcClient,
+  type ExchangeCodeInput,
+  isAllowedOidcUrl,
+  type OidcClient,
+  type OidcClientOptions,
+  type OidcDiscovery,
+  OidcError,
+  pkceChallenge,
+  safeEqualText,
+  type VerifiedIdToken,
+} from './oidc.ts';
 export type {
   Account,
   Admission,
