@@ -1533,4 +1533,118 @@ describe('the host command line', () => {
       expect(parseErr).toBe('');
     }
   });
+
+  it('rules E4, E5a, and E7 stand-ins: sets exitCode=1 immediately on stop begin, keeps watchdog referenced until main settles and unreferences it upon settlement, and exits naturally only on clean flushed completion', async () => {
+    class FakeExitStream extends EventEmitter implements ExitStreamLike {
+      writableLength = 0;
+      holdFlush = false;
+      readonly written: string[] = [];
+      write(chunk: string, cb?: (error?: Error | null) => void): boolean {
+        this.written.push(chunk);
+        if (this.holdFlush) {
+          this.writableLength += Math.max(1, chunk.length);
+          return false;
+        }
+        cb?.(null);
+        return true;
+      }
+    }
+
+    const makeHarness = () => {
+      const procEmitter = new EventEmitter();
+      const exitedCodes: number[] = [];
+      let unreapedKills = 0;
+      const fakeProc: ExitProcessLike = {
+        exitCode: undefined,
+        on: (ev, listener) => procEmitter.on(ev, listener),
+        exit: (code) => {
+          exitedCodes.push(code);
+        },
+      };
+      const stdout = new FakeExitStream();
+      const stderr = new FakeExitStream();
+      const timers: Array<{
+        readonly ms: number;
+        readonly run: () => void;
+        unrefCount: number;
+        cleared: boolean;
+      }> = [];
+      const exit = createExit({
+        proc: fakeProc,
+        stdout,
+        stderr,
+        setTimer: (runTimer, ms) => {
+          const entry = { ms, run: runTimer, unrefCount: 0, cleared: false };
+          timers.push(entry);
+          const handle: ExitTimerHandle = {
+            unref: () => {
+              entry.unrefCount += 1;
+            },
+          };
+          return handle;
+        },
+        clearTimer: (handle) => {
+          void handle;
+        },
+        flushTimeoutMs: 2_000,
+        killUnreaped: () => {
+          unreapedKills += 1;
+        },
+      });
+      return {
+        procEmitter,
+        fakeProc,
+        stdout,
+        stderr,
+        timers,
+        exitedCodes,
+        exit,
+        getKills: () => unreapedKills,
+      };
+    };
+
+    const hPending = makeHarness();
+    hPending.exit.markStartCommand();
+    let resolveMain!: (value: { readonly code: number; readonly forceExit: boolean }) => void;
+    const runPromise = hPending.exit.run(
+      () =>
+        new Promise((resolve) => {
+          resolveMain = resolve;
+        }),
+    );
+    hPending.exit.registerStop(() => undefined);
+    expect(hPending.fakeProc.exitCode).toBeUndefined();
+
+    hPending.procEmitter.emit('SIGTERM');
+    expect(hPending.fakeProc.exitCode).toBe(1);
+    const watchdog = hPending.timers.find((t) => t.ms === stopWatchdogMs());
+    expect(watchdog).toBeDefined();
+    expect(watchdog!.unrefCount).toBe(0);
+
+    resolveMain({ code: 0, forceExit: false });
+    await runPromise;
+    expect(watchdog!.unrefCount).toBe(1);
+    expect(hPending.fakeProc.exitCode).toBe(0);
+    expect(hPending.exitedCodes).toEqual([]);
+
+    const hTimeout = makeHarness();
+    hTimeout.exit.markStartCommand();
+    hTimeout.stdout.holdFlush = true;
+    hTimeout.exit.writeOut('running\n');
+    let timeoutDone = false;
+    const timeoutRun = hTimeout.exit
+      .run(async () => ({ code: 0, forceExit: false }))
+      .then(() => {
+        timeoutDone = true;
+      });
+    await Promise.resolve();
+    expect(timeoutDone).toBe(false);
+    const flushTimer = hTimeout.timers.find((t) => t.ms === 2_000);
+    expect(flushTimer).toBeDefined();
+    flushTimer!.run();
+    await timeoutRun;
+    expect(hTimeout.fakeProc.exitCode).toBe(0);
+    expect(hTimeout.exitedCodes).toEqual([0]);
+    expect(hTimeout.getKills()).toBe(0);
+  });
 });

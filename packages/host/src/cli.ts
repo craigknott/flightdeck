@@ -801,9 +801,11 @@ export function createExit(deps?: ExitDeps): ExitController {
   let isStartCommand = false;
   let fatalActive = false;
   let signalReceived = false;
+  let stopBegun = false;
+  let mainDone = false;
   let stopTrigger: (() => void) | undefined;
   let stopInvoked = false;
-  let watchdogStarted = false;
+  let watchdogTimer: ExitTimerHandle | undefined;
   let mainSettled: Promise<void> = Promise.resolve();
 
   const invokeStopTrigger = () => {
@@ -816,9 +818,8 @@ export function createExit(deps?: ExitDeps): ExitController {
     }
   };
 
-  const startWatchdog = () => {
-    if (watchdogStarted) return;
-    watchdogStarted = true;
+  const ensureWatchdog = () => {
+    if (watchdogTimer !== undefined) return;
     const limitMs = stopWatchdogMs(activeOptions);
     const timer = setTimer(() => {
       if (!stderrTracker.isDead()) {
@@ -831,14 +832,26 @@ export function createExit(deps?: ExitDeps): ExitController {
       killUnreaped();
       proc.exit(1);
     }, limitMs);
-    timer.unref?.();
+    watchdogTimer = timer;
+    if (mainDone) {
+      timer.unref?.();
+    }
+  };
+
+  const beginStop = () => {
+    if (stopBegun) return;
+    stopBegun = true;
+    if (!mainDone) {
+      proc.exitCode = 1;
+    }
+    ensureWatchdog();
   };
 
   const onSignal = () => {
     signalReceived = true;
     if (fatalActive) return;
     if (stopTrigger !== undefined) {
-      startWatchdog();
+      beginStop();
       invokeStopTrigger();
     }
   };
@@ -850,7 +863,7 @@ export function createExit(deps?: ExitDeps): ExitController {
     if (fatalActive) return;
     fatalActive = true;
     proc.exitCode = 1;
-    startWatchdog();
+    beginStop();
     stderrTracker.write(formatUnexpectedErrorLine(cause));
     invokeStopTrigger();
     void (async () => {
@@ -880,11 +893,11 @@ export function createExit(deps?: ExitDeps): ExitController {
     markStartCommand: () => {
       isStartCommand = true;
     },
-    beginStop: startWatchdog,
+    beginStop,
     registerStop: (stop) => {
       stopTrigger = stop;
       if (signalReceived || fatalActive) {
-        startWatchdog();
+        beginStop();
         invokeStopTrigger();
       }
     },
@@ -895,7 +908,12 @@ export function createExit(deps?: ExitDeps): ExitController {
         () => undefined,
       );
       const { code, forceExit } = await mainPromise;
-      startWatchdog();
+      mainDone = true;
+      if (watchdogTimer !== undefined) {
+        watchdogTimer.unref?.();
+      } else {
+        ensureWatchdog();
+      }
       if (!fatalActive) {
         proc.exitCode = code;
       }
