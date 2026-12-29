@@ -132,8 +132,7 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
   if (pairByNumber && namedHosts(wallNames).size === 0) {
     throw new Error('Pairing by number needs the name of this server: give it with --allow-host.');
   }
-  const clock = now ?? Date.now;
-  const startedAt = clock();
+  const startedAt = home === undefined ? undefined : (now ?? Date.now)();
   const deck = new Deck({
     dataDir,
     pluginsDir,

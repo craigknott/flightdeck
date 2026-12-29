@@ -1278,6 +1278,11 @@ export function createApi({
   });
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 4096 });
+  if (parsedHosted) {
+    wss.on('headers', (headers: string[]) => {
+      headers.push(`Strict-Transport-Security: ${hostedHsts}`);
+    });
+  }
   const clients = new Map<WebSocket, { readonly caller: Caller; alive: boolean }>();
 
   const sendJson = (ws: WebSocket, message: unknown) => {

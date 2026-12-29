@@ -158,11 +158,17 @@ function openWs(
   port: number,
   headers: Record<string, string>,
 ): Promise<
-  { readonly ok: true; readonly firstMessage: string } | { readonly ok: false; readonly status: number }
+  | { readonly ok: true; readonly firstMessage: string; readonly hsts: string | undefined }
+  | { readonly ok: false; readonly status: number }
 > {
   return new Promise((resolveWs, rejectWs) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/api/live`, { headers });
     let settled = false;
+    let hsts: string | undefined;
+    ws.on('upgrade', (res) => {
+      const value = res.headers['strict-transport-security'];
+      hsts = typeof value === 'string' ? value : undefined;
+    });
     ws.on('unexpected-response', (_req, res) => {
       settled = true;
       res.resume();
@@ -173,7 +179,7 @@ function openWs(
       settled = true;
       const text = Buffer.isBuffer(data) ? data.toString('utf8') : JSON.stringify(data);
       ws.close();
-      resolveWs({ ok: true, firstMessage: text });
+      resolveWs({ ok: true, firstMessage: text, hsts });
     });
     ws.on('error', (cause) => {
       if (!settled) rejectWs(cause);
@@ -1550,6 +1556,14 @@ describe('hosted origin, Host header, plugin reach, shipped plugins, and mDNS is
     expect(badHostRes.status).toBe(403);
     expect(badHostRes.headers['strict-transport-security']).toBe(expectedHsts);
 
+    const hostedWs = await openWs(server.apiPort, {
+      Host: homeHost,
+      Origin: homeOrigin,
+      Cookie: `__Host-fd-session=${await signInWithTicket(server)}`,
+    });
+    if (!hostedWs.ok) throw new Error('Expected the hosted live socket to open');
+    expect(hostedWs.hsts).toBe(expectedHsts);
+
     await server.close();
     running = undefined;
 
@@ -1568,5 +1582,15 @@ describe('hosted origin, Host header, plugin reach, shipped plugins, and mDNS is
       const localRes = await sendHttp(running.apiPort, 'GET', path, { Host: '127.0.0.1' });
       expect(localRes.headers['strict-transport-security']).toBeUndefined();
     }
+
+    const localHost = `127.0.0.1:${running.apiPort}`;
+    const localWs = await openWs(running.apiPort, {
+      Host: localHost,
+      Origin: `http://${localHost}`,
+      Cookie: `fd_session=${running.deck.access.createSession('Test browser')}`,
+    });
+    if (!localWs.ok) throw new Error('Expected the local live socket to open');
+    expect(localWs.firstMessage.length).toBeGreaterThan(0);
+    expect(localWs.hsts).toBeUndefined();
   });
 });
