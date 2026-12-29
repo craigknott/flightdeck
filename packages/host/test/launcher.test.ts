@@ -293,6 +293,33 @@ describe('homeCommand and nodeLauncher', () => {
     await expect(multiRun.exited).resolves.toBeUndefined();
   });
 
+  it('hands on a line without an end in pieces of 16384 signs, and takes none of them for the ready line', async () => {
+    const script = join(tempDir, 'endless-line.mjs');
+    writeFileSync(
+      script,
+      [
+        "process.stdout.write('a'.repeat(40_000));",
+        "process.stdout.write('Flightdeck is running.');",
+        'setTimeout(() => process.exit(0), 20);',
+      ].join('\n'),
+    );
+    const lengths: number[] = [];
+    const launch = nodeLauncher({
+      cli: script,
+      command: (_launch, cli) => ({ file: process.execPath, args: [cli] }),
+      log: (_home, line) => lengths.push(line.length),
+    });
+    const run = launch({ ...sampleLaunch, dataDir: join(tempDir, 'home-endless') });
+    onTestFinished(() => run.stop());
+    let isReady = false;
+    void run.ready.then(() => {
+      isReady = true;
+    });
+    await run.exited;
+    expect(lengths).toEqual([16_384, 16_384, 40_000 - 2 * 16_384 + 'Flightdeck is running.'.length]);
+    expect(isReady).toBe(false);
+  });
+
   it('keeps ready unresolved when the child exits or stops first without leaving rejections or timers', async () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => {

@@ -5,6 +5,7 @@ import type { Launch, Launched, Launcher } from './types.ts';
 const allowedEnvKeys = ['PATH', 'TZ', 'LANG', 'LC_ALL'] as const;
 const defaultGraceMs = 10_000;
 const readyLine = 'Flightdeck is running.';
+const longestLine = 16_384;
 
 export interface NodeLauncherOptions {
   readonly cli: string;
@@ -71,6 +72,10 @@ function pipeLines(
       emit(rest.slice(0, newline), true);
       rest = rest.slice(newline + 1);
       newline = rest.indexOf('\n');
+    }
+    while (rest.length > longestLine) {
+      emit(rest.slice(0, longestLine), false);
+      rest = rest.slice(longestLine);
     }
   });
   stream.on('end', () => {
