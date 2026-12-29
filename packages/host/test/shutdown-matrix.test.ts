@@ -952,6 +952,132 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
     },
   },
   {
+    id: 'r5-finding-6-number-message',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: true,
+    waitEvent: 'running-and-home',
+    signal: null,
+    expectedStatus: 1,
+    expectedStderr: 'Flightdeck host stopped after an unexpected error: unknown error\n',
+    minElapsedMs: 0,
+    maxElapsedMs: 12_000,
+    setup: (ctx) => ({
+      preloadLines: [
+        "process.on('SIGUSR2', () => {",
+        '  setImmediate(() => {',
+        "    const err = new Error('ignored');",
+        "    Object.defineProperty(err, 'message', { value: 42 });",
+        '    throw err;',
+        '  });',
+        '});',
+      ],
+      beforeWait: async () => {
+        const hostPid = Number(readFileSync(join(ctx.root, 'host.pid'), 'utf8'));
+        process.kill(hostPid, 'SIGUSR2');
+      },
+    }),
+  },
+  {
+    id: 'r5-finding-6-throwing-message-accessor',
+    seedHome: false,
+    expectHomeHealthyBeforeTrigger: false,
+    waitEvent: 'running-and-home',
+    signal: null,
+    expectedStatus: 1,
+    expectedStderr: 'Flightdeck host stopped after an unexpected error: unknown error\n',
+    minElapsedMs: 0,
+    maxElapsedMs: 10_000,
+    setup: (ctx) => ({
+      preloadLines: [
+        "process.on('SIGUSR2', () => {",
+        '  setImmediate(() => {',
+        "    const err = new Error('ignored');",
+        "    Object.defineProperty(err, 'message', { get() { throw new Error('getter-boom'); } });",
+        '    throw err;',
+        '  });',
+        '});',
+      ],
+      beforeWait: async () => {
+        const hostPid = Number(readFileSync(join(ctx.root, 'host.pid'), 'utf8'));
+        process.kill(hostPid, 'SIGUSR2');
+      },
+    }),
+  },
+  {
+    id: 'r5-finding-6-multiline-name-empty-message',
+    seedHome: false,
+    expectHomeHealthyBeforeTrigger: false,
+    waitEvent: 'running-and-home',
+    signal: null,
+    expectedStatus: 1,
+    expectedStderr: 'Flightdeck host stopped after an unexpected error: Custom Multiline Name\n',
+    minElapsedMs: 0,
+    maxElapsedMs: 10_000,
+    setup: (ctx) => ({
+      preloadLines: [
+        "process.on('SIGUSR2', () => {",
+        '  setImmediate(() => {',
+        "    const err = new Error('');",
+        "    err.name = 'Custom\\nMultiline\\r\\nName';",
+        '    throw err;',
+        '  });',
+        '});',
+      ],
+      beforeWait: async () => {
+        const hostPid = Number(readFileSync(join(ctx.root, 'host.pid'), 'utf8'));
+        process.kill(hostPid, 'SIGUSR2');
+      },
+    }),
+  },
+  {
+    id: 'r5-finding-6-thrown-null',
+    seedHome: false,
+    expectHomeHealthyBeforeTrigger: false,
+    waitEvent: 'running-and-home',
+    signal: null,
+    expectedStatus: 1,
+    expectedStderr: 'Flightdeck host stopped after an unexpected error: non-error value\n',
+    minElapsedMs: 0,
+    maxElapsedMs: 10_000,
+    setup: (ctx) => ({
+      preloadLines: [
+        "process.on('SIGUSR2', () => {",
+        '  setImmediate(() => {',
+        '    throw null;',
+        '  });',
+        '});',
+      ],
+      beforeWait: async () => {
+        const hostPid = Number(readFileSync(join(ctx.root, 'host.pid'), 'utf8'));
+        process.kill(hostPid, 'SIGUSR2');
+      },
+    }),
+  },
+  {
+    id: 'r5-finding-6-long-message',
+    seedHome: false,
+    expectHomeHealthyBeforeTrigger: false,
+    waitEvent: 'running-and-home',
+    signal: null,
+    expectedStatus: 1,
+    expectedStderr: `Flightdeck host stopped after an unexpected error: ${'x'.repeat(500)}\n`,
+    minElapsedMs: 0,
+    maxElapsedMs: 10_000,
+    setup: (ctx) => ({
+      preloadLines: [
+        "process.on('SIGUSR2', () => {",
+        '  setImmediate(() => {',
+        "    throw new Error('x'.repeat(2_000));",
+        '  });',
+        '});',
+      ],
+      beforeWait: async () => {
+        const hostPid = Number(readFileSync(join(ctx.root, 'host.pid'), 'utf8'));
+        process.kill(hostPid, 'SIGUSR2');
+      },
+    }),
+  },
+  {
     id: 'c2-watchdog-leaked-handle',
     seedHome: true,
     expectHomeHealthyBeforeTrigger: true,

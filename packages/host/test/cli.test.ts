@@ -1647,4 +1647,116 @@ describe('the host command line', () => {
     expect(hTimeout.exitedCodes).toEqual([0]);
     expect(hTimeout.getKills()).toBe(0);
   });
+
+  it('rule E6 stand-in: handles first fatal event only, never throws from malformed Error message/name accessors, normalizes line breaks, and truncates at 500 chars', async () => {
+    class FakeExitStream extends EventEmitter implements ExitStreamLike {
+      writableLength = 0;
+      readonly written: string[] = [];
+      write(chunk: string, cb?: (error?: Error | null) => void): boolean {
+        this.written.push(chunk);
+        cb?.(null);
+        return true;
+      }
+    }
+
+    const runFatalStandIn = async (
+      cause: unknown,
+    ): Promise<{
+      readonly lines: readonly string[];
+      readonly exitedCodes: readonly number[];
+      readonly exitCode: number | string | null | undefined;
+    }> => {
+      const procEmitter = new EventEmitter();
+      const exitedCodes: number[] = [];
+      const fakeProc: ExitProcessLike = {
+        exitCode: undefined,
+        on: (ev, listener) => procEmitter.on(ev, listener),
+        exit: (code) => {
+          exitedCodes.push(code);
+        },
+      };
+      const stdout = new FakeExitStream();
+      const stderr = new FakeExitStream();
+      const exit = createExit({
+        proc: fakeProc,
+        stdout,
+        stderr,
+        flushTimeoutMs: 2_000,
+        killUnreaped: () => undefined,
+      });
+      exit.markStartCommand();
+
+      let resolveMain!: (value: { readonly code: number; readonly forceExit: boolean }) => void;
+      const runPromise = exit.run(
+        () =>
+          new Promise((resolve) => {
+            resolveMain = resolve;
+          }),
+      );
+      exit.registerStop(() => {
+        resolveMain({ code: 1, forceExit: true });
+      });
+
+      procEmitter.emit('uncaughtException', cause);
+      procEmitter.emit('unhandledRejection', new Error('second-fatal-ignored'));
+      await runPromise;
+      await Promise.resolve();
+      await Promise.resolve();
+
+      return {
+        lines: stderr.written,
+        exitedCodes,
+        exitCode: fakeProc.exitCode,
+      };
+    };
+
+    const numMsgErr = new Error('ignored');
+    Object.defineProperty(numMsgErr, 'message', { value: 42 });
+    expect(await runFatalStandIn(numMsgErr)).toEqual({
+      lines: ['Flightdeck host stopped after an unexpected error: unknown error\n'],
+      exitedCodes: [1],
+      exitCode: 1,
+    });
+
+    const throwMsgErr = new Error('ignored');
+    Object.defineProperty(throwMsgErr, 'message', {
+      get() {
+        throw new Error('accessor-boom');
+      },
+    });
+    expect(await runFatalStandIn(throwMsgErr)).toEqual({
+      lines: ['Flightdeck host stopped after an unexpected error: unknown error\n'],
+      exitedCodes: [1],
+      exitCode: 1,
+    });
+
+    const multiNameErr = new Error('');
+    multiNameErr.name = 'Bad\r\nMultiline\nName';
+    expect(await runFatalStandIn(multiNameErr)).toEqual({
+      lines: ['Flightdeck host stopped after an unexpected error: Bad Multiline Name\n'],
+      exitedCodes: [1],
+      exitCode: 1,
+    });
+
+    const objNameErr = new Error('   ');
+    Object.defineProperty(objNameErr, 'name', { value: { bad: true } });
+    expect(await runFatalStandIn(objNameErr)).toEqual({
+      lines: ['Flightdeck host stopped after an unexpected error: unknown error\n'],
+      exitedCodes: [1],
+      exitCode: 1,
+    });
+
+    expect(await runFatalStandIn(null)).toEqual({
+      lines: ['Flightdeck host stopped after an unexpected error: non-error value\n'],
+      exitedCodes: [1],
+      exitCode: 1,
+    });
+
+    const longMsgErr = new Error(`${'z'.repeat(1_200)}\n${'y'.repeat(800)}`);
+    expect(await runFatalStandIn(longMsgErr)).toEqual({
+      lines: [`Flightdeck host stopped after an unexpected error: ${'z'.repeat(500)}\n`],
+      exitedCodes: [1],
+      exitCode: 1,
+    });
+  });
 });

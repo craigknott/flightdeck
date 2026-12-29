@@ -772,13 +772,51 @@ async function flushTrackedStreams(
   return !timedOut;
 }
 
+const maxFatalTextLength = 500;
+
+function normalizeFatalText(raw: string): string {
+  const collapsed = raw.replace(/[\r\n]+/g, ' ').trim();
+  return collapsed.length > maxFatalTextLength ? collapsed.slice(0, maxFatalTextLength) : collapsed;
+}
+
 function formatUnexpectedErrorLine(cause: unknown): string {
-  if (cause instanceof Error) {
-    const cleanMessage = cause.message.replace(/[\r\n]+/g, ' ').trim();
-    const message = cleanMessage.length > 0 ? cleanMessage : cause.name || 'unknown error';
-    return `Flightdeck host stopped after an unexpected error: ${message}\n`;
+  try {
+    if (cause instanceof Error) {
+      let rawMessage: unknown;
+      let messageRead = false;
+      try {
+        rawMessage = cause.message;
+        messageRead = true;
+      } catch {
+        messageRead = false;
+      }
+      if (!messageRead || typeof rawMessage !== 'string') {
+        return 'Flightdeck host stopped after an unexpected error: unknown error\n';
+      }
+      const cleanMessage = normalizeFatalText(rawMessage);
+      if (cleanMessage.length > 0) {
+        return `Flightdeck host stopped after an unexpected error: ${cleanMessage}\n`;
+      }
+      let rawName: unknown;
+      let nameRead = false;
+      try {
+        rawName = cause.name;
+        nameRead = true;
+      } catch {
+        nameRead = false;
+      }
+      if (nameRead && typeof rawName === 'string') {
+        const cleanName = normalizeFatalText(rawName);
+        if (cleanName.length > 0) {
+          return `Flightdeck host stopped after an unexpected error: ${cleanName}\n`;
+        }
+      }
+      return 'Flightdeck host stopped after an unexpected error: unknown error\n';
+    }
+    return 'Flightdeck host stopped after an unexpected error: non-error value\n';
+  } catch {
+    return 'Flightdeck host stopped after an unexpected error: unknown error\n';
   }
-  return 'Flightdeck host stopped after an unexpected error: non-error value\n';
 }
 
 export function createExit(deps?: ExitDeps): ExitController {
