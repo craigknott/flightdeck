@@ -1346,7 +1346,7 @@ describe('live WebSocket', () => {
 
     try {
       await vi.waitFor(() => {
-        expect(initialStart).toBe(running.deck.start);
+        expect(initialStart).toBe(running.deck.startNumber);
         expect(initialStart).toBeGreaterThan(0);
         expect(running.deck.hub.list()).toHaveLength(2);
       });

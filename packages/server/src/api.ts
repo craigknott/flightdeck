@@ -423,7 +423,7 @@ function writeUpgradeError(socket: Duplex, status: number, text: string): void {
 
 export function createApi({ deck, allowedHosts, dashboardDir }: ApiOptions): ApiHandle {
   const app = new Hono<{ Bindings: HttpBindings }>();
-  const start = deck.start;
+  const start = deck.startNumber;
   let wallsSeq = 0;
   const nextWallsOrder = () => {
     wallsSeq += 1;

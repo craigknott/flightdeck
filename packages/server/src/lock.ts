@@ -8,12 +8,16 @@ export class AlreadyRunningError extends Error {
   }
 }
 
-function failClaim(database: DatabaseSync, folder: string, cause: unknown): never {
+function closeQuietly(database: DatabaseSync): void {
   try {
     database.close();
   } catch {
-    void 0;
+    return;
   }
+}
+
+function failClaim(database: DatabaseSync, folder: string, cause: unknown): never {
+  closeQuietly(database);
   const busy = cause instanceof Error && /locked|busy/i.test(cause.message);
   throw busy ? new AlreadyRunningError(folder) : cause;
 }

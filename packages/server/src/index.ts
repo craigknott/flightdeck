@@ -137,7 +137,7 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
     }
   };
   try {
-    await deck.boot();
+    await deck.start();
     const boundWallPort = await listen(wallServer, wallPort, wallHost);
     const boundApiPort = await listen(api.server, apiPort, apiHost);
     if (discovery) {

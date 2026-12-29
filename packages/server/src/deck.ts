@@ -275,7 +275,7 @@ export function clockStyleOf({ hour12, locale }: Pick<Settings['place'], 'hour12
 
 export class Deck extends EventEmitter<DeckEvents> {
   readonly folder: DataFolder;
-  readonly start: number;
+  readonly startNumber: number;
   readonly vault: Vault;
   readonly access: Access;
   readonly firmware: FirmwareStore;
@@ -300,7 +300,7 @@ export class Deck extends EventEmitter<DeckEvents> {
     this.now = now;
     this.folder = openDataFolder(dataDir);
     const claim = claimFolder(this.folder.path, this.folder.lock, now);
-    this.start = claim.start;
+    this.startNumber = claim.start;
     this.unlockFolder = claim.release;
     try {
       this.isFresh = realDisk.read(this.folder.settings) === undefined;
@@ -350,7 +350,7 @@ export class Deck extends EventEmitter<DeckEvents> {
     }
   }
 
-  async boot(): Promise<void> {
+  async start(): Promise<void> {
     this.host.on('audience', (audience) => this.relay.takeAudience(audience));
     this.host.on('card', (card) => this.relay.takeCard(card));
     this.host.on('film', (film) => this.relay.takeFilm(film));

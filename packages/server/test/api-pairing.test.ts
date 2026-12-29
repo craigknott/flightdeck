@@ -845,7 +845,7 @@ describe('dashboard payloads and live socket in pair mode', () => {
         wsMessages.find((msg) => msg['type'] === 'state') ?? {},
       );
       const firstStart = initialWs.wallsOrder.start;
-      expect(firstStart).toBe(server.deck.start);
+      expect(firstStart).toBe(server.deck.startNumber);
       const firstStartsSeen: number[] = [firstStart];
 
       const firstWaiting = await connectWaitingWall(server.wallPort, id);
@@ -1106,7 +1106,7 @@ describe('dashboard payloads and live socket in pair mode', () => {
           secondWsMsgs.find((msg) => msg['type'] === 'state'),
         );
         const secondStart = secondInitWs.wallsOrder.start;
-        expect(secondStart).toBe(restarted.deck.start);
+        expect(secondStart).toBe(restarted.deck.startNumber);
         for (const prevStart of firstStartsSeen) {
           expect(secondStart).toBeGreaterThan(prevStart);
         }
