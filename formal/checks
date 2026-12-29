@@ -5,13 +5,16 @@ tla formal/tla/Pairing.tla violation formal/tla/PairingNeverKeyToWall.cfg
 tla formal/tla/Pairing.tla violation formal/tla/PairingNeverKeyToIntruder.cfg
 tla formal/tla/Pairing.tla violation formal/tla/PairingNeverTwoKeys.cfg
 tla formal/tla/Pairing.tla violation formal/tla/PairingNeverNumberAgain.cfg
+tla formal/tla/Pairing.tla violation formal/tla/PairingNeverFourConnections.cfg
 tla formal/tla/Pairing.tla violation formal/tla/PairingNeverIneligible.cfg
 tla formal/tla/Pairing.tla violation formal/tla/PairingNeverSignedWaits.cfg
 tla formal/tla/Pairing.tla violation formal/tla/PairingNeverRevokedOffer.cfg
 tla formal/tla/Pairing.tla violation formal/tla/PairingNeverPaired.cfg
+tla formal/tla/Pairing.tla violation formal/tla/PairingNeverFirstPairing.cfg
 tla formal/tla/Pairing.tla violation formal/tla/PairingNeverReplaced.cfg
 tla formal/tla/Pairing.tla violation formal/tla/PairingNeverRecoveredLost.cfg
 tla formal/tla/Pairing.tla violation formal/tla/PairingNeverOrphan.cfg
 tla formal/tla/Pairing.tla violation formal/tla/PairingNeverUndone.cfg
+tla formal/tla/Pairing.tla violation formal/tla/PairingNeverUndoFailed.cfg
 tla formal/tla/Pairing.tla violation formal/tla/PairingNeverStarved.cfg
 tla formal/tla/Pairing.tla violation formal/tla/PairingNeverIntruderSigned.cfg

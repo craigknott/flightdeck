@@ -1,61 +1,74 @@
 ---- MODULE Pairing ----
-EXTENDS Naturals, FiniteSets, TLC
+EXTENDS Naturals, FiniteSets, Sequences, TLC
 
-CONSTANTS Ids, Seed, Nums, NoNum, MaxOpens, MaxWaiting, Ration, MaxKeys, MaxSubmits, MaxCrashes, MaxFails,
-          MaxOffers
+CONSTANTS Ids, Seed, Nums, NoNum, MaxWaiting, Ration, MaxKeys, MaxSubmits, MaxCrashes, MaxFails, MaxOffers
 
-VARIABLES vault, rec, wkey, ikeys, st, wid, own, elig, num, retired, issued, sess, stream, pc, cur, typed,
-          nextInst, nextKey, submits, crashes, fails, offers, hot, reused, kSent, wrongK, badK, signed, lostInit,
-          hadRec, recWrites, leak
+ASSUME MaxKeys >= MaxSubmits + 1
 
-vars == <<vault, rec, wkey, ikeys, st, wid, own, elig, num, retired, issued, sess, stream, pc, cur, typed,
-          nextInst, nextKey, submits, crashes, fails, offers, hot, reused, kSent, wrongK, badK, signed, lostInit,
-          hadRec, recWrites, leak>>
+VARIABLES vault, rec, wkey, ikeys, room, retired, issued, sess, stream, pc, cur, typed, nextKey, submits,
+          crashes, fails, offers, hot, reused, spent, wrongK, sent, kTo, badK, signed, lost, hadRec, hadKey,
+          recWrites, leak, excuse
+
+vars == <<vault, rec, wkey, ikeys, room, retired, issued, sess, stream, pc, cur, typed, nextKey, submits,
+          crashes, fails, offers, hot, reused, spent, wrongK, sent, kTo, badK, signed, lost, hadRec, hadKey,
+          recWrites, leak, excuse>>
 
 files == <<vault, rec>>
 device == <<wkey, ikeys>>
-rooms == <<st, wid, own, elig, num, nextInst>>
+numbers == <<retired, issued, hot, reused, spent>>
+links == <<sess, stream>>
+step == <<pc, cur, typed>>
 counts == <<submits, crashes, fails, offers>>
-ghosts == <<reused, kSent, wrongK, badK, signed, lostInit, hadRec, recWrites, leak>>
+start == <<hadRec, hadKey>>
+sending == <<wrongK, sent, kTo, badK>>
 
-Insts == 1..MaxOpens
+Owners == {"wall", "intruder"}
 Keys == 1..MaxKeys
 NoKey == 0
 NoVault == [s |-> "none", k |-> NoKey]
 NoSess == [k |-> NoKey, o |-> FALSE]
+Place == [id : Ids, own : Owners, elig : BOOLEAN, num : Nums \cup {NoNum}]
 
-Waiting == {i \in Insts : st[i] = "waiting"}
-Queued == {i \in Waiting : elig[i] /\ num[i] = NoNum}
-Shown == {num[i] : i \in Waiting} \ {NoNum}
-Oldest(S) == CHOOSE i \in S : \A j \in S : i <= j
-Target == cur
-TargetId == wid[cur]
-Blank(f, i, v) == [f EXCEPT ![i] = v]
-Perms == Permutations(Nums)
+Places == DOMAIN room
+Queued == {i \in Places : room[i].elig /\ room[i].num = NoNum}
+Shown == {room[i].num : i \in Places} \ {NoNum}
+First(S) == CHOOSE i \in S : \A j \in S : i <= j
+Without(i) == SubSeq(room, 1, i - 1) \o SubSeq(room, i + 1, Len(room))
+TargetId == room[cur].id
 TrustsUnsigned(i) == FALSE
+Perms == Permutations(Nums)
+SafetyView == <<vault, rec, wkey, ikeys, room, retired, issued, sess, stream, pc, cur, typed, nextKey, submits,
+                crashes, fails, offers, hot, reused, spent, wrongK, badK, signed, lost, hadRec, hadKey, recWrites,
+                leak>>
 
 TypeOK ==
   /\ vault \in [Ids -> [s : {"none", "waiting", "inuse"}, k : Keys \cup {NoKey}]]
   /\ rec \in [Ids -> BOOLEAN]
   /\ wkey \in [Ids -> Keys \cup {NoKey}]
   /\ ikeys \subseteq Keys
-  /\ st \in [Insts -> {"unused", "waiting", "closed"}]
-  /\ wid \in [Insts -> Ids]
-  /\ own \in [Insts -> {"wall", "intruder"}]
-  /\ elig \in [Insts -> BOOLEAN]
-  /\ num \in [Insts -> Nums \cup {NoNum}]
+  /\ room \in Seq(Place)
+  /\ Len(room) <= MaxWaiting
   /\ retired \subseteq Nums
   /\ issued \in 0..Ration
   /\ sess \in [Ids -> [k : Keys \cup {NoKey}, o : BOOLEAN]]
   /\ stream \in [Ids -> {"none", "wall", "intruder"}]
   /\ pc \in {"idle", "revoke", "saveKey", "saveRec", "undoKey", "sendK"}
-  /\ cur \in Insts
+  /\ cur \in 0..MaxWaiting
+  /\ (pc = "idle") = (cur = 0)
+  /\ cur # 0 => cur \in Places
   /\ typed \in Nums \cup {NoNum}
-  /\ nextInst \in 1..(MaxOpens + 1)
   /\ nextKey \in 2..(MaxKeys + 1)
+  /\ submits \in 0..MaxSubmits
+  /\ crashes \in 0..MaxCrashes
+  /\ fails \in 0..MaxFails
+  /\ offers \in 0..MaxOffers
   /\ hot \subseteq Nums
-  /\ kSent \subseteq (Insts \X Keys \X {"wall", "intruder"})
-  /\ signed \in [Ids -> BOOLEAN]
+  /\ spent \subseteq Nums
+  /\ sent \in 0..MaxSubmits
+  /\ kTo \subseteq Owners
+  /\ {reused, wrongK, badK, leak} \subseteq BOOLEAN
+  /\ {signed, lost, hadRec, hadKey, excuse} \subseteq [Ids -> BOOLEAN]
+  /\ recWrites \in [Ids -> 0..MaxSubmits]
 
 Init ==
   \E mode \in {"new", "paired", "lost"} :
@@ -63,22 +76,18 @@ Init ==
     /\ rec = [i \in Ids |-> i = Seed /\ mode # "new"]
     /\ wkey = [i \in Ids |-> IF i = Seed /\ mode = "paired" THEN 1 ELSE NoKey]
     /\ signed = [i \in Ids |-> i = Seed /\ mode = "paired"]
-    /\ lostInit = [i \in Ids |-> i = Seed /\ mode = "lost"]
+    /\ lost = [i \in Ids |-> i = Seed /\ mode = "lost"]
     /\ hadRec = [i \in Ids |-> i = Seed /\ mode # "new"]
+    /\ hadKey = [i \in Ids |-> i = Seed /\ mode = "paired"]
     /\ ikeys = {}
-    /\ st = [i \in Insts |-> "unused"]
-    /\ wid = [i \in Insts |-> Seed]
-    /\ own = [i \in Insts |-> "wall"]
-    /\ elig = [i \in Insts |-> FALSE]
-    /\ num = [i \in Insts |-> NoNum]
+    /\ room = <<>>
     /\ retired = {}
     /\ issued = 0
     /\ sess = [i \in Ids |-> NoSess]
     /\ stream = [i \in Ids |-> "none"]
     /\ pc = "idle"
-    /\ cur = 1
+    /\ cur = 0
     /\ typed = NoNum
-    /\ nextInst = 1
     /\ nextKey = 2
     /\ submits = 0
     /\ crashes = 0
@@ -86,68 +95,67 @@ Init ==
     /\ offers = 0
     /\ hot = {}
     /\ reused = FALSE
-    /\ kSent = {}
+    /\ spent = {}
     /\ wrongK = FALSE
-    /\ recWrites = [i \in Ids |-> 0]
+    /\ sent = 0
+    /\ kTo = {}
     /\ badK = FALSE
+    /\ recWrites = [i \in Ids |-> 0]
     /\ leak = FALSE
+    /\ excuse = [i \in Ids |-> FALSE]
 
 OpenUnsigned(o, id, e) ==
   /\ pc = "idle"
-  /\ nextInst <= MaxOpens
-  /\ Cardinality(Waiting) < MaxWaiting
-  /\ o = "wall" => /\ e
-                   /\ wkey[id] = NoKey
-                   /\ \A i \in Waiting : ~(own[i] = "wall" /\ wid[i] = id)
-  /\ st' = [st EXCEPT ![nextInst] = "waiting"]
-  /\ wid' = [wid EXCEPT ![nextInst] = id]
-  /\ own' = [own EXCEPT ![nextInst] = o]
-  /\ elig' = [elig EXCEPT ![nextInst] = e]
-  /\ nextInst' = nextInst + 1
-  /\ UNCHANGED <<files, device, num, retired, issued, sess, stream, pc, cur, typed, nextKey, counts, hot,
-                 ghosts>>
+  /\ Len(room) < MaxWaiting
+  /\ e \/ (o = "intruder" /\ id = Seed)
+  /\ o = "wall" => /\ wkey[id] = NoKey
+                   /\ \A i \in Places : ~(room[i].own = "wall" /\ room[i].id = id)
+  /\ room' = Append(room, [id |-> id, own |-> o, elig |-> e, num |-> NoNum])
+  /\ UNCHANGED <<files, device, numbers, links, step, nextKey, counts, sending, signed, lost, start, recWrites,
+                 leak, excuse>>
 
 Allocate ==
   /\ pc = "idle"
   /\ Queued # {}
   /\ issued < Ration
   /\ \E n \in Nums \ (retired \cup Shown) :
-       /\ num' = [num EXCEPT ![Oldest(Queued)] = n]
+       /\ room' = [room EXCEPT ![First(Queued)].num = n]
        /\ reused' = (reused \/ n \in hot)
        /\ hot' = hot \cup {n}
+       /\ spent' = spent \ {n}
   /\ issued' = issued + 1
-  /\ UNCHANGED <<files, device, st, wid, own, elig, nextInst, retired, sess, stream, pc, cur, typed, nextKey,
-                 counts, kSent, wrongK, badK, signed, lostInit, hadRec, recWrites, leak>>
+  /\ UNCHANGED <<files, device, retired, links, step, nextKey, counts, sending, signed, lost, start, recWrites,
+                 leak, excuse>>
 
 Close(i) ==
   /\ pc = "idle"
-  /\ st[i] = "waiting"
-  /\ st' = [st EXCEPT ![i] = "closed"]
-  /\ wid' = Blank(wid, i, Seed)
-  /\ own' = Blank(own, i, "wall")
-  /\ elig' = Blank(elig, i, FALSE)
-  /\ num' = Blank(num, i, NoNum)
-  /\ retired' = IF num[i] = NoNum THEN retired ELSE retired \cup {num[i]}
-  /\ UNCHANGED <<files, device, nextInst, issued, sess, stream, pc, cur, typed, nextKey, counts, hot, ghosts>>
+  /\ i \in Places
+  /\ room' = Without(i)
+  /\ retired' = IF room[i].num = NoNum THEN retired ELSE retired \cup {room[i].num}
+  /\ UNCHANGED <<files, device, issued, hot, reused, spent, links, step, nextKey, counts, sending, signed, lost,
+                 start, recWrites, leak, excuse>>
 
 ServeUnsigned(i) ==
   /\ pc = "idle"
-  /\ st[i] = "waiting"
+  /\ i \in Places
   /\ leak' = (leak \/ TrustsUnsigned(i))
-  /\ UNCHANGED <<files, device, rooms, retired, issued, sess, stream, pc, cur, typed, nextKey, counts, hot,
-                 reused, kSent, wrongK, badK, signed, lostInit, hadRec, recWrites>>
+  /\ UNCHANGED <<files, device, room, numbers, links, step, nextKey, counts, sending, signed, lost, start,
+                 recWrites, excuse>>
 
 Refill ==
   /\ issued > 0
   /\ issued' = 0
-  /\ UNCHANGED <<files, device, rooms, retired, sess, stream, pc, cur, typed, nextKey, counts, hot, ghosts>>
+  /\ UNCHANGED <<files, device, room, retired, hot, reused, spent, links, step, nextKey, counts, sending, signed,
+                 lost, start, recWrites, leak, excuse>>
 
 Expire(n) ==
   /\ n \in hot
   /\ n \notin Shown
   /\ retired' = retired \ {n}
   /\ hot' = hot \ {n}
-  /\ UNCHANGED <<files, device, rooms, issued, sess, stream, pc, cur, typed, nextKey, counts, ghosts>>
+  /\ spent' = spent \ {n}
+  /\ UNCHANGED <<files, device, room, issued, reused, links, step, nextKey, counts, sending, signed, lost,
+                 start, recWrites, leak, excuse>>
 
 Accepts(id, k) ==
   /\ k # NoKey
@@ -162,8 +170,8 @@ SignedOk(id, o, k) ==
   /\ sess' = [sess EXCEPT ![id] = [k |-> k, o |-> FALSE]]
   /\ stream' = [stream EXCEPT ![id] = o]
   /\ signed' = [signed EXCEPT ![id] = TRUE]
-  /\ UNCHANGED <<rec, device, rooms, retired, issued, pc, cur, typed, nextKey, counts, hot, reused, kSent,
-                 wrongK, badK, lostInit, hadRec, recWrites, leak>>
+  /\ UNCHANGED <<rec, device, room, numbers, step, nextKey, counts, sending, lost, start, recWrites, leak,
+                 excuse>>
 
 SignedRefused(id, k) ==
   /\ pc = "idle"
@@ -171,8 +179,8 @@ SignedRefused(id, k) ==
   /\ vault[id].s = "waiting"
   /\ fails < MaxFails
   /\ fails' = fails + 1
-  /\ UNCHANGED <<files, device, rooms, retired, issued, sess, stream, pc, cur, typed, nextKey, submits, crashes,
-                 offers, hot, ghosts>>
+  /\ UNCHANGED <<files, device, room, numbers, links, step, nextKey, submits, crashes, offers, sending, signed,
+                 lost, start, recWrites, leak, excuse>>
 
 WallSigns(id) == SignedOk(id, "wall", wkey[id])
 
@@ -184,7 +192,8 @@ CloseSigned(id) ==
   /\ pc = "idle"
   /\ stream[id] # "none"
   /\ stream' = [stream EXCEPT ![id] = "none"]
-  /\ UNCHANGED <<files, device, rooms, retired, issued, sess, pc, cur, typed, nextKey, counts, hot, ghosts>>
+  /\ UNCHANGED <<files, device, room, numbers, sess, step, nextKey, counts, sending, signed, lost, start,
+                 recWrites, leak, excuse>>
 
 MakeOffer(id) ==
   /\ pc = "idle"
@@ -194,62 +203,70 @@ MakeOffer(id) ==
   /\ offers < MaxOffers
   /\ sess' = [sess EXCEPT ![id].o = TRUE]
   /\ offers' = offers + 1
-  /\ UNCHANGED <<files, device, rooms, retired, issued, stream, pc, cur, typed, nextKey, submits, crashes, fails,
-                 hot, ghosts>>
+  /\ UNCHANGED <<files, device, room, numbers, stream, step, nextKey, submits, crashes, fails, sending, signed,
+                 lost, start, recWrites, leak, excuse>>
 
 ForgetKey(id) ==
   /\ wkey[id] # NoKey
   /\ wkey' = [wkey EXCEPT ![id] = NoKey]
-  /\ UNCHANGED <<files, ikeys, rooms, retired, issued, sess, stream, pc, cur, typed, nextKey, counts, hot,
-                 ghosts>>
+  /\ excuse' = [excuse EXCEPT ![id] = TRUE]
+  /\ UNCHANGED <<files, ikeys, room, numbers, links, step, nextKey, counts, sending, signed, lost, start,
+                 recWrites, leak>>
 
 Submit(n, again) ==
   /\ pc = "idle"
   /\ submits < MaxSubmits
-  /\ LET hit == {i \in Waiting : num[i] = n}
-     IN IF hit = {} \/ (\E i \in hit : rec[wid[i]] /\ ~again)
-        THEN UNCHANGED <<pc, cur, typed, submits>>
-        ELSE /\ cur' = Oldest(hit)
+  /\ LET hit == {i \in Places : room[i].num = n}
+     IN IF hit = {} \/ (\E i \in hit : rec[room[i].id] /\ ~again)
+        THEN UNCHANGED <<step, submits, excuse>>
+        ELSE /\ cur' = First(hit)
              /\ typed' = n
              /\ submits' = submits + 1
-             /\ pc' = IF rec[wid[Oldest(hit)]] THEN "revoke" ELSE "saveKey"
-  /\ UNCHANGED <<files, device, rooms, retired, issued, sess, stream, nextKey, crashes, fails, offers, hot,
-                 ghosts>>
+             /\ pc' = IF rec[room[First(hit)].id] THEN "revoke" ELSE "saveKey"
+             /\ excuse' = [excuse EXCEPT ![room[First(hit)].id] = (room[First(hit)].own # "wall")]
+  /\ UNCHANGED <<files, device, room, numbers, links, nextKey, crashes, fails, offers, sending, signed, lost,
+                 start, recWrites, leak>>
 
 Revoke ==
   /\ pc = "revoke"
   /\ sess' = [sess EXCEPT ![TargetId] = NoSess]
   /\ stream' = [stream EXCEPT ![TargetId] = "none"]
   /\ pc' = "saveKey"
-  /\ UNCHANGED <<files, device, rooms, retired, issued, cur, typed, nextKey, counts, hot, ghosts>>
+  /\ UNCHANGED <<files, device, room, numbers, cur, typed, nextKey, counts, sending, signed, lost, start,
+                 recWrites, leak, excuse>>
 
 SaveKeyOk ==
   /\ pc = "saveKey"
   /\ nextKey <= MaxKeys
   /\ vault' = [vault EXCEPT ![TargetId] = [s |-> "waiting", k |-> nextKey]]
   /\ signed' = [signed EXCEPT ![TargetId] = FALSE]
+  /\ lost' = [lost EXCEPT ![TargetId] = FALSE]
   /\ nextKey' = nextKey + 1
   /\ pc' = IF rec[TargetId] THEN "sendK" ELSE "saveRec"
-  /\ UNCHANGED <<rec, device, rooms, retired, issued, sess, stream, cur, typed, counts, hot, reused, kSent,
-                 wrongK, badK, lostInit, hadRec, recWrites, leak>>
+  /\ UNCHANGED <<rec, device, room, numbers, links, cur, typed, counts, sending, start, recWrites, leak,
+                 excuse>>
+
+Stop ==
+  /\ pc' = "idle"
+  /\ cur' = 0
+  /\ typed' = NoNum
 
 SaveKeyFail ==
   /\ pc = "saveKey"
   /\ fails < MaxFails
   /\ fails' = fails + 1
-  /\ pc' = "idle"
-  /\ cur' = 1
-  /\ typed' = NoNum
-  /\ UNCHANGED <<files, device, rooms, retired, issued, sess, stream, nextKey, submits, crashes,
-                 offers, hot, ghosts>>
+  /\ excuse' = [excuse EXCEPT ![TargetId] = TRUE]
+  /\ Stop
+  /\ UNCHANGED <<files, device, room, numbers, links, nextKey, submits, crashes, offers, sending, signed, lost,
+                 start, recWrites, leak>>
 
 SaveRecOk ==
   /\ pc = "saveRec"
   /\ rec' = [rec EXCEPT ![TargetId] = TRUE]
   /\ recWrites' = [recWrites EXCEPT ![TargetId] = @ + 1]
   /\ pc' = "sendK"
-  /\ UNCHANGED <<vault, device, rooms, retired, issued, sess, stream, cur, typed, nextKey, counts, hot, reused,
-                 kSent, wrongK, badK, signed, lostInit, hadRec, leak>>
+  /\ UNCHANGED <<vault, device, room, numbers, links, cur, typed, nextKey, counts, sending, signed, lost, start,
+                 leak, excuse>>
 
 SaveRecLanded ==
   /\ pc = "saveRec"
@@ -258,71 +275,65 @@ SaveRecLanded ==
   /\ rec' = [rec EXCEPT ![TargetId] = TRUE]
   /\ recWrites' = [recWrites EXCEPT ![TargetId] = @ + 1]
   /\ pc' = "sendK"
-  /\ UNCHANGED <<vault, device, rooms, retired, issued, sess, stream, cur, typed, nextKey, submits, crashes,
-                 offers, hot, reused, kSent, wrongK, badK, signed, lostInit, hadRec, leak>>
+  /\ UNCHANGED <<vault, device, room, numbers, links, cur, typed, nextKey, submits, crashes, offers, sending,
+                 signed, lost, start, leak, excuse>>
 
 SaveRecFail ==
   /\ pc = "saveRec"
   /\ fails < MaxFails
   /\ fails' = fails + 1
+  /\ excuse' = [excuse EXCEPT ![TargetId] = TRUE]
   /\ pc' = "undoKey"
-  /\ UNCHANGED <<files, device, rooms, retired, issued, sess, stream, cur, typed, nextKey, submits, crashes,
-                 offers, hot, ghosts>>
+  /\ UNCHANGED <<files, device, room, numbers, links, cur, typed, nextKey, submits, crashes, offers, sending,
+                 signed, lost, start, recWrites, leak>>
 
 UndoKeyOk ==
   /\ pc = "undoKey"
   /\ vault' = [vault EXCEPT ![TargetId] = NoVault]
-  /\ pc' = "idle"
-  /\ cur' = 1
-  /\ typed' = NoNum
-  /\ UNCHANGED <<rec, device, rooms, retired, issued, sess, stream, nextKey, counts, hot, ghosts>>
+  /\ Stop
+  /\ UNCHANGED <<rec, device, room, numbers, links, nextKey, counts, sending, signed, lost, start, recWrites,
+                 leak, excuse>>
 
 UndoKeyFail ==
   /\ pc = "undoKey"
-  /\ pc' = "idle"
-  /\ cur' = 1
-  /\ typed' = NoNum
-  /\ UNCHANGED <<files, device, rooms, retired, issued, sess, stream, nextKey, counts, hot, ghosts>>
+  /\ fails < MaxFails
+  /\ fails' = fails + 1
+  /\ Stop
+  /\ UNCHANGED <<files, device, room, numbers, links, nextKey, submits, crashes, offers, sending, signed, lost,
+                 start, recWrites, leak, excuse>>
 
 SendK(keeps) ==
   /\ pc = "sendK"
-  /\ kSent' = kSent \cup {<<Target, vault[TargetId].k, own[Target]>>}
-  /\ wrongK' = (wrongK \/ st[Target] # "waiting" \/ num[Target] # typed \/ \E t \in kSent : t[1] = Target)
+  /\ wrongK' = (wrongK \/ room[cur].num # typed \/ typed \in spent)
+  /\ spent' = spent \cup {typed}
+  /\ sent' = sent + 1
+  /\ kTo' = kTo \cup {room[cur].own}
   /\ badK' = (badK \/ sess[TargetId].o)
-  /\ st' = [st EXCEPT ![Target] = "closed"]
-  /\ wid' = Blank(wid, Target, Seed)
-  /\ own' = Blank(own, Target, "wall")
-  /\ elig' = Blank(elig, Target, FALSE)
-  /\ num' = Blank(num, Target, NoNum)
-  /\ retired' = retired \cup {num[Target]}
-  /\ IF own[Target] = "wall"
+  /\ room' = Without(cur)
+  /\ retired' = retired \cup {room[cur].num}
+  /\ IF room[cur].own = "wall"
      THEN /\ wkey' = IF keeps THEN [wkey EXCEPT ![TargetId] = vault[TargetId].k] ELSE wkey
           /\ UNCHANGED ikeys
      ELSE /\ ikeys' = IF keeps THEN ikeys \cup {vault[TargetId].k} ELSE ikeys
           /\ UNCHANGED wkey
-  /\ pc' = "idle"
-  /\ cur' = 1
-  /\ typed' = NoNum
-  /\ UNCHANGED <<files, nextInst, issued, sess, stream, nextKey, counts, hot, reused, signed, lostInit, hadRec,
-                 recWrites, leak>>
+  /\ excuse' = IF keeps THEN excuse ELSE [excuse EXCEPT ![TargetId] = TRUE]
+  /\ Stop
+  /\ UNCHANGED <<files, issued, hot, reused, links, nextKey, counts, signed, lost, start, recWrites, leak>>
 
 Crash ==
   /\ crashes < MaxCrashes
   /\ crashes' = crashes + 1
-  /\ st' = [i \in Insts |-> IF st[i] = "waiting" THEN "closed" ELSE st[i]]
-  /\ wid' = [i \in Insts |-> Seed]
-  /\ own' = [i \in Insts |-> "wall"]
-  /\ elig' = [i \in Insts |-> FALSE]
-  /\ num' = [i \in Insts |-> NoNum]
+  /\ room' = <<>>
   /\ retired' = {}
   /\ hot' = {}
+  /\ spent' = {}
   /\ issued' = 0
   /\ sess' = [i \in Ids |-> NoSess]
   /\ stream' = [i \in Ids |-> "none"]
-  /\ pc' = "idle"
-  /\ cur' = 1
-  /\ typed' = NoNum
-  /\ UNCHANGED <<files, device, nextInst, nextKey, submits, fails, offers, ghosts>>
+  /\ excuse' = IF pc = "idle" THEN excuse ELSE [excuse EXCEPT ![TargetId] = TRUE]
+  /\ Stop
+  /\ UNCHANGED <<files, device, reused, nextKey, submits, fails, offers, sending, signed, lost, start, recWrites,
+                 leak>>
 
 PairStep ==
   \/ Revoke
@@ -334,9 +345,9 @@ PairStep ==
 PairFault == SaveKeyFail \/ SaveRecLanded \/ SaveRecFail \/ UndoKeyFail
 
 Next ==
-  \/ \E o \in {"wall", "intruder"}, id \in Ids, e \in BOOLEAN : OpenUnsigned(o, id, e)
+  \/ \E o \in Owners, id \in Ids, e \in BOOLEAN : OpenUnsigned(o, id, e)
   \/ Allocate
-  \/ \E i \in Insts : Close(i) \/ ServeUnsigned(i)
+  \/ \E i \in 1..MaxWaiting : Close(i) \/ ServeUnsigned(i)
   \/ Refill
   \/ \E n \in Nums : Expire(n) \/ \E again \in BOOLEAN : Submit(n, again)
   \/ \E id \in Ids :
@@ -354,13 +365,11 @@ Fairness ==
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
-KeyOnlyToTyped ==
-  /\ ~wrongK
-  /\ \A t, u \in kSent : (t[1] = u[1] \/ t[2] = u[2]) => t = u
+KeyOnlyToTyped == ~wrongK
 
 NumberNamesOne ==
   /\ ~reused
-  /\ \A i, j \in Waiting : (i # j /\ num[i] # NoNum) => num[i] # num[j]
+  /\ \A i, j \in Places : (i # j /\ room[i].num # NoNum) => room[i].num # room[j].num
 
 NoShowUnsigned ==
   /\ ~leak
@@ -374,31 +383,45 @@ PairedOnlyAfterSigned == \A id \in Ids : vault[id].s = "inuse" => signed[id]
 OldKeyDead == \A id \in Ids : sess[id].k # NoKey => (rec[id] /\ sess[id].k = vault[id].k)
 
 NoHalfChange ==
-  /\ \A id \in Ids : (rec[id] /\ vault[id].s = "none") => lostInit[id]
+  /\ \A id \in Ids : (vault[id].s = "none") = (vault[id].k = NoKey)
+  /\ \A id \in Ids : rec[id] => (vault[id].k # NoKey \/ lost[id])
   /\ \A id \in Ids : recWrites[id] <= (IF hadRec[id] THEN 0 ELSE 1)
 
-GetsNumber == \A i \in Insts : (i \in Queued) ~> (i \notin Queued)
+WallQueued(id) == \E i \in Queued : room[i].own = "wall" /\ room[i].id = id
+
+GetsNumber == \A id \in Ids : WallQueued(id) ~> ~WallQueued(id)
 
 OldestFirst ==
-  [][\A i \in Insts : (num[i] = NoNum /\ num'[i] # NoNum) => \A j \in Queued : i <= j]_vars
+  [][\A i \in Places :
+       (Len(room') = Len(room) /\ room[i].num = NoNum /\ room'[i].num # NoNum)
+         => \A j \in 1..(i - 1) : j \notin Queued]_vars
 
-GetsPaired ==
+Typed(id) == pc # "idle" /\ room[cur].id = id /\ room[cur].own = "wall"
+
+Paired(id) == wkey[id] # NoKey /\ vault[id].s = "inuse" /\ vault[id].k = wkey[id]
+
+GetsPaired == \A id \in Ids : Typed(id) ~> (Paired(id) \/ excuse[id])
+
+KeptKeyPairs ==
   \A id \in Ids :
     (rec[id] /\ vault[id].s = "waiting" /\ wkey[id] = vault[id].k)
       ~> (vault[id].s = "inuse" \/ wkey[id] # vault[id].k)
 
-NeverKeyToWall == \A t \in kSent : t[3] # "wall"
-NeverKeyToIntruder == \A t \in kSent : t[3] # "intruder"
-NeverTwoKeys == Cardinality(kSent) < 2
-NeverNumberAgain == ~((\E t \in kSent : t[1] = 1) /\ num[2] # NoNum)
-NeverIneligible == \A i \in Waiting : elig[i]
-NeverSignedWaits == \A i \in Waiting : stream[wid[i]] = "none" \/ num[i] = NoNum
+NeverKeyToWall == "wall" \notin kTo
+NeverKeyToIntruder == "intruder" \notin kTo
+NeverTwoKeys == sent < 2
+NeverNumberAgain == ~(sent > 0 /\ Shown # {})
+NeverFourConnections == ~(sent = 2 /\ Len(room) = MaxWaiting)
+NeverIneligible == \A i \in Places : room[i].elig
+NeverSignedWaits == \A i \in Places : stream[room[i].id] = "none" \/ room[i].num = NoNum
 NeverRevokedOffer == ~(pc = "revoke" /\ sess[TargetId].o)
 NeverPaired == \A id \in Ids : ~(vault[id].s = "inuse" /\ vault[id].k # 1)
-NeverReplaced == ~(vault[Seed].s = "inuse" /\ vault[Seed].k > 1 /\ hadRec[Seed] /\ ~lostInit[Seed])
-NeverRecoveredLost == ~(lostInit[Seed] /\ vault[Seed].s = "inuse")
+NeverFirstPairing == \A id \in Ids : ~(~hadRec[id] /\ Paired(id) /\ fails = 0 /\ crashes = 0 /\ submits = 1)
+NeverReplaced == ~(hadKey[Seed] /\ vault[Seed].s = "inuse" /\ vault[Seed].k > 1)
+NeverRecoveredLost == ~(hadRec[Seed] /\ ~hadKey[Seed] /\ vault[Seed].s = "inuse")
 NeverOrphan == \A id \in Ids : ~(vault[id].s = "waiting" /\ ~rec[id] /\ pc = "idle")
 NeverUndone == ~(fails > 0 /\ pc = "idle" /\ nextKey > 2 /\ \A id \in Ids : vault[id].k < 2)
+NeverUndoFailed == ~(fails = 2 /\ crashes = 0 /\ pc = "idle" /\ \E id \in Ids : vault[id].s = "waiting" /\ ~rec[id])
 NeverStarved == ~(Cardinality(Queued) = 2 /\ issued = Ration)
 NeverIntruderSigned == \A id \in Ids : stream[id] # "intruder"
 ====

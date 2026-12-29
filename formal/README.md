@@ -35,11 +35,22 @@ Confirmed by the owner on 2026-12-28. Change one only when the owner agrees.
 | S6 | never | After pairing again, a signature with the old key is accepted | `OldKeyDead` |
 | S7 | never | A stop of the server leaves a wall's record without its key because a change was half done | `NoHalfChange` |
 | L1 | in the end | A wall that waits, can take a key, and stays connected gets a number | `GetsNumber` |
-| L2 | in the end | When you type the number of a wall that stays, no write fails, and the wall keeps the key, the wall is paired | `GetsPaired` |
+| L2 | in the end | When you type the number of a wall that stays, no write fails, and the wall keeps the key, the wall is paired | `GetsPaired`, `KeptKeyPairs` |
 
-Two checks support these and are not properties of their own: `TypeOK` (every variable keeps its shape) and
-`OldestFirst` (a number never goes to a connection while an older one still waits for a number). `OldestFirst` is
-there because L1 cannot tell "oldest first" from "newest first" when the model allows only three connections.
+How the model states some of them:
+
+- **S7** has three parts: an entry in the key file has a key exactly when it is marked _waiting_ or _in use_; a wall
+  with a record has a key, unless its record had none at the start and no pairing has saved one since; and the record
+  of a wall is written once when the wall is new and never when it is paired again.
+- **L2** starts when a wall's number is accepted, before any write. From there the wall must become paired (it holds
+  the key in the file, and that key is _in use_), unless one of these happened to that pairing: a write of the key or
+  the record failed, the server stopped in the middle, the wall did not keep the key, the wall lost the key later, or
+  the owner typed the number of an intruder's connection under the same id afterwards. `KeptKeyPairs` is the second
+  half alone: a wall that holds the waiting key of its record becomes paired.
+
+Two checks support these and are not properties of their own: `TypeOK` (every variable keeps its shape, at most two
+connections wait, and no counter passes its bound) and `OldestFirst` (a number never goes to a connection while an
+older one still waits for a number).
 
 ### What the model assumes
 
@@ -50,31 +61,48 @@ there because L1 cannot tell "oldest first" from "newest first" when the model a
 - A file write is all or nothing, and can fail. The write of a wall's record can also fail after it reached the disk.
 - A wall can fail to keep its key.
 - Time is abstract: the ten-minute rule and the ration are steps that happen at some point, not measured minutes.
+- At the start there is nothing, or one paired wall, or one wall whose record has lost its key.
 
 ### Bounds
 
-The owner confirmed: 2 wall ids, 3 connections without a signature, 2 waiting places, 3 numbers, 2 typed numbers,
-1 offer, 1 failed write, 1 stop of the server. `Pairing.cfg` uses exactly these, with 3 keys and a ration of 1 number
-between two refills. Results hold only inside the bounds.
+The owner confirmed: 2 wall ids, 3 live connections, 2 waiting places, 3 numbers, 2 typed numbers, 1 offer, 1 failed
+write, 1 stop of the server. Results hold only inside the bounds of the config that gave them.
 
-The model keeps the bounds small in these ways. Each is a choice of the model, not a rule of the server:
+`Pairing.cfg` (S1 to S7) uses these bounds, and more connections than confirmed:
 
-- **A typed number counts against the bound only when it names a waiting connection.** A wrong or old number changes
-  nothing, so any number of them may come between two other steps.
-- **A wall on trial firmware is not a case of its own.** For the server it is a connection that cannot take a key, and
-  the intruder opens those too.
-- **The three numbers are alike** (`SYMMETRY` in `Pairing.cfg` and the witness configs). The checker then visits one
-  of each group of states that differ only in which number is which. The two configs for L1 and L2 do not use it,
-  because the checker gives wrong answers for "in the end" properties with it.
-- **L1 and L2 run within smaller bounds**, because such a check costs much more. `PairingNumber.cfg` (L1 and
-  `OldestFirst`): 3 connections, 2 numbers, no typed number. `PairingPaired.cfg` (L2): 2 connections, 2 numbers, 2 typed
-  numbers, no offer. Both keep the stop of the server and the failed write. One wider run of both properties together
-  (3 connections, 2 numbers, 2 typed numbers, 3 keys, 1 stop, 1 failed write, no offer) found no violation in 3,748,609
-  states; it took eight minutes and is not part of `formal/checks`.
+- **Connections:** 2 wait at a time, and a place is used again as often as connections come and go, also after a
+  stop of the server. Besides them, each of the 2 wall ids has at most one signed connection. So up to 4 connections
+  live at once, and there is no bound on how many come and go.
+- **Numbers:** 3, with a ration of 1 number between two refills.
+- **Typed numbers:** 2 that name a waiting connection. A wrong or old number changes nothing, so any number of them
+  may come between two other steps.
+- **Keys:** 3 (the one of the wall that is paired at the start, and one for each typed number).
+- **Failed writes:** 1, of any kind: the key, the record, taking the key out again, or marking a key _in use_. Taking
+  the key out again fails only as a second failure, so that case is outside this bound. One run of `Pairing.cfg` with 2
+  failed writes found no violation in 16,922,460 states (2 minutes); it is not part of `formal/checks`. The witness
+  `PairingNeverUndoFailed.cfg` runs with 2.
+- **Offers:** 1. **Stops of the server:** 1.
+
+The model keeps the work small in these ways. Each is a choice of the model, not a rule of the server:
+
+- **A connection that cannot take a key has no id that matters.** It never gets a number, so the model gives all of
+  them the same id, and only the intruder opens them. A wall on trial firmware is such a connection.
+- **The three numbers are alike** (`SYMMETRY` in `Pairing.cfg` only). The checker then visits one of each group of
+  states that differ only in which number is which.
+- **Three variables that only record history are left out when `Pairing.cfg` compares states** (`VIEW SafetyView`):
+  `sent`, `kTo`, and `excuse`. No step reads them, and no property of that config names them, so two states that
+  differ only there behave the same. The witness and "in the end" configs do not use the view.
+- **L1 and L2 run within smaller bounds**, because such a check costs much more, and without the two reductions above,
+  because the checker gives wrong answers for "in the end" properties with them. `PairingNumber.cfg` (L1 and
+  `OldestFirst`): 2 wall ids, 2 numbers, 1 typed number, no offer. `PairingPaired.cfg` (L2): 1 wall id, 2 numbers,
+  2 typed numbers, no offer. Both keep the 2 waiting places, the stop of the server, and the failed write. One more
+  run of L2 with 2 wall ids and 1 typed number found no violation in 399,712 states; it is not part of
+  `formal/checks`.
 
 ### From the model to the rules and the code
 
-One step of the model is one thing that the server does without a pause, or one thing that happens to it.
+One step of the model is one thing that the server does without a pause, or one thing that happens to it. `room` is
+the list of waiting connections, oldest first.
 
 | In the model | Rule | What it stands for | Code that carries it today |
 |---|---|---|---|
@@ -97,10 +125,15 @@ One step of the model is one thing that the server does without a pause, or one 
 | `ForgetKey` | | The wall loses its key (its flash was erased, or the owner made it forget) | firmware |
 | `Crash` | 6, 7 | The server stops at any point; files stay, everything else is gone | the process |
 
+The variables that only record history, for the properties: `hot` and `reused` (S2), `spent` and `wrongK` (S1), `badK`
+(S4), `signed` (S5), `lost`, `hadRec`, `hadKey`, and `recWrites` (S7), `leak` (S3), `excuse` (L2), `sent` and `kTo`
+(witnesses).
+
 **What the model asks of the code.** These hold in the model, and the code must keep them for the result to carry over:
 
 - The steps for one typed number (`Revoke`, the writes, `SendK`) run without a pause in which the server handles
-  anything else. Only a stop of the process comes between them. The file writes are synchronous today.
+  anything else. Only a stop of the process comes between them. The file writes are synchronous today. `K` and the
+  close of its connection are decided in that same run, also when the bytes leave the socket later.
 - A signature is checked against the key that is in the file at that moment.
 - The key and its state (_waiting_ or _in use_) are one entry, written in one step.
 - A record write that fails is looked at again before the key is taken out: when the record is on the disk, the pairing
@@ -112,32 +145,36 @@ Run on 2026-12-28 with TLC 2.19 (tla2tools 1.7.4) on Java 21, twelve cores.
 
 | Check | Result | States | Time |
 |---|---|---|---|
-| `Pairing.cfg`: `TypeOK` and S1 to S7 | no violation | 7,010,715 | 42 s |
-| `PairingNumber.cfg`: L1 and `OldestFirst` | no violation | 20,866 | 1 s |
-| `PairingPaired.cfg`: L2 | no violation | 317,368 | 10 s |
+| `Pairing.cfg`: `TypeOK` and S1 to S7 | no violation | 11,035,710 | 85 s |
+| `PairingNumber.cfg`: `TypeOK`, L1, and `OldestFirst` | no violation | 399,712 | 18 s |
+| `PairingPaired.cfg`: `TypeOK` and L2 | no violation | 264,028 | 9 s |
 
 The checker stores a fingerprint of each state, not the state. Its own estimate of the chance that it missed a state
-because two fingerprints were equal is 1.6 in 100,000 for the largest run.
+because two fingerprints were equal is below 1 in 1,000 for every run named here.
 
 ### Witnesses
 
 A property that holds says little when the model cannot reach the states that it is about. Each witness is a config
-whose only invariant says that a goal is never reached; the checker must find a violation. All fourteen do.
+whose only invariant says that a goal is never reached; the checker must find a violation. All seventeen do. They use
+the bounds of `Pairing.cfg`, except where the table says otherwise.
 
 | Config | The model reaches a state where | For |
 |---|---|---|
 | `PairingNeverKeyToWall.cfg` | a wall got a key | S1, L2 |
 | `PairingNeverKeyToIntruder.cfg` | the owner typed an intruder's number, and the intruder got a key | S1, S3 |
 | `PairingNeverTwoKeys.cfg` | two keys went out | S1 |
-| `PairingNeverNumberAgain.cfg` | with one number only: it was used, and a later connection shows it again | S2 |
+| `PairingNeverNumberAgain.cfg` | with one number and no stop of the server: it was used, and a later connection shows it again | S2 |
+| `PairingNeverFourConnections.cfg` | two connections got a key and went, and two more wait | the bounds |
 | `PairingNeverSignedWaits.cfg` | a connection waits with a number while another is signed in under the same id | S3 |
 | `PairingNeverIneligible.cfg` | a connection that cannot take a key waits | S3, L1 |
 | `PairingNeverRevokedOffer.cfg` | a wall is paired again while an offer to it is out | S4 |
-| `PairingNeverPaired.cfg` | a new key is _in use_ | S5, L2 |
+| `PairingNeverPaired.cfg` | a new key is _in use_ | S5 |
+| `PairingNeverFirstPairing.cfg` | a wall that had no record is paired after one typed number, with no failed write and no stop | L2 |
 | `PairingNeverReplaced.cfg` | the key of a paired wall was replaced, and the new one is _in use_ | S6 |
 | `PairingNeverIntruderSigned.cfg` | an intruder holds a signed connection | S6 |
 | `PairingNeverOrphan.cfg` | a waiting key has no record | S7 |
 | `PairingNeverUndone.cfg` | a write failed and the waiting key was taken out again | S7 |
+| `PairingNeverUndoFailed.cfg` | with two failed writes: the record was not written, and the key could not be taken out again | S7 |
 | `PairingNeverRecoveredLost.cfg` | a wall whose record had lost its key is paired again | S7 |
 | `PairingNeverStarved.cfg` | two connections wait for a number and the ration is used up | L1 |
 
@@ -159,10 +196,12 @@ and run against one property. The copies are not kept.
 | The record of a new wall is written before its key | S7 | violated |
 | The waiting key is taken out although the record reached the disk | S7 | violated |
 | Pairing again writes the record | S7 | violated |
+| Pairing again clears the old key but leaves its entry marked _in use_ | S7 | violated |
 | The ration is never filled again | L1 | violated |
-| The newest waiting connection gets the next number | `OldestFirst` | violated (L1 held) |
-| A signed connection does not mark the key _in use_ | L2 | violated |
-| A wall with the key may stay away for ever | L2 | violated |
+| The newest waiting connection gets the next number | L1, and `OldestFirst` | both violated |
+| A signed connection does not mark the key _in use_ | L2 (`GetsPaired`, and `KeptKeyPairs`) | both violated |
+| A wall with the key may stay away for ever | L2 (`KeptKeyPairs`) | violated |
+| After the record of a new wall is written, no `K` is sent | L2 (`GetsPaired`) | violated; `KeptKeyPairs` holds, and the witness `PairingNeverFirstPairing.cfg` no longer reaches its goal |
 
 ### What stays unverified
 
@@ -173,7 +212,8 @@ and run against one property. The copies are not kept.
   and shows that trust by record breaks it. That every path of the server keeps the rule (the stream, `/alive`,
   `/firmware.bin`, `/film`, reports, the button) is a matter for the tests.
 - **Measured time.** Ten minutes, fifteen minutes, and the ration of 600 are steps without a length here.
-- **More than the bounds:** more than three connections, two typed numbers, one stop, or one failed write in one run.
+- **More than the bounds:** more than two waiting connections, two typed numbers, one stop, or one failed write in one
+  run, and L1 and L2 beyond their smaller bounds.
 - **Outside the model:** the cryptography, the dashboard and what it shows (also "did not finish" after two minutes),
   the brake on wrong numbers (rule 5), the `Host` name (rule 11), the wall's firmware beyond "takes the key and may
   fail to keep it", a server without the switch, and sign-in.

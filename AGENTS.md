@@ -53,7 +53,7 @@ pnpm verify
 5. `pnpm build:dashboard` — Vite production bundle to `packages/dashboard/dist`.
 6. `pnpm test` — Vitest suite (canvas, sdk, engine, server, all 29 plugins + contract tests, docs test, C++ firmware parser tests).
 7. `pnpm test:e2e` — Playwright E2E suite across desktop (`1280×800`) and mobile (`390×844`) viewports.
-8. `pnpm verify:formal` — `sh formal/verify.sh`: every line of `formal/checks`, about a minute on a laptop with twelve cores. It needs Java 17 or newer on the `PATH` (on macOS with Homebrew: `PATH="$(brew --prefix openjdk)/bin:$PATH"`) and fetches the TLA+ tools once, by checksum, into `~/.cache/formal-verification`.
+8. `pnpm verify:formal` — `sh formal/verify.sh`: every line of `formal/checks`, about two minutes on a laptop with twelve cores. It needs Java 17 or newer on the `PATH` (on macOS with Homebrew: `PATH="$(brew --prefix openjdk)/bin:$PATH"`) and fetches the TLA+ tools once, by checksum, into `~/.cache/formal-verification`.
 
 Additional targeted checks:
 
