@@ -164,11 +164,13 @@ coordinates**. Neither `flightdeck.db` nor `settings.json` ever stores submitted
 
 ### One home behind a TLS front end
 
-Run Flightdeck in a container with `--pair-by-number` and `--allow-host k7m2q9xw4d.example.com` (or
-`FLIGHTDECK_PAIR_BY_NUMBER=1` and `FLIGHTDECK_ALLOW_HOSTS=k7m2q9xw4d.example.com`). Put a TLS pass-through front end in
-front of wall port `8770`: it must end TLS for `k7m2q9xw4d.example.com`, pass every byte of each wall connection
-unchanged without buffering, chunking, or changing `Host`, pass the `101` reply of `Upgrade: flightdeck-wall`, add no
-proxy or CORS headers (the wall server refuses them), and reach the server from a private address.
+Run Flightdeck in a container with `FLIGHTDECK_PAIR_BY_NUMBER=1` and `FLIGHTDECK_ALLOW_HOSTS=k7m2q9xw4d.example.com` (or
+`--pair-by-number` and `--allow-host k7m2q9xw4d.example.com` outside Docker). Put a front end that ends TLS and passes
+the bytes on unchanged (TCP, not an HTTP proxy) in front of wall port `8770`: it must end TLS for
+`k7m2q9xw4d.example.com`, pass every byte of each wall connection without buffering, chunking, or changing `Host`, pass
+the `101` reply of `Upgrade: flightdeck-wall`, add no proxy or CORS headers (the wall server refuses them), and reach
+the server from a private address. In this mode the wall server answers only to the names you configured; an address is
+not a name.
 
 To pair, enter `https://k7m2q9xw4d.example.com` under **More** on the wall's setup page. If the wall was paired before,
 also tick **Pair with the server again** under **More**. The panel shows a 6-digit number for that connection; type the

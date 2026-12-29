@@ -211,7 +211,7 @@ Presence webhooks away from home without exposing ports on your router:
 
 A wall with firmware 0.5.0 or newer can use a server that is not on its network, at an address like
 `https://k7m2q9xw4d.example.com`. You need a name with a certificate from Let's Encrypt or Google Trust Services, and a
-front end that ends TLS and passes the bytes on to the wall port unchanged, such as the `tls` handler of Fly.io,
+front end that ends TLS and passes the bytes on unchanged (TCP, not an HTTP proxy), such as the `tls` handler of Fly.io,
 `stunnel`, or an nginx `stream` block. Without a port in the address, the wall uses `443`. Its setup page closes before
 the wall tries an `https://` address and opens again if the server does not answer.
 
@@ -227,7 +227,7 @@ Docker, pass `--pair-by-number` and `--allow-host k7m2q9xw4d.example.com`). The 
 environment variables so `/healthz` carries the configured `Host` name. With `--pair-by-number`, Flightdeck refuses to
 start unless `--allow-host` or `FLIGHTDECK_ALLOW_HOSTS` names the server.
 
-What the front end must do for wall requests to port `8770`:
+Put a front end that ends TLS and passes the bytes on unchanged (TCP, not an HTTP proxy) in front of wall port `8770`:
 
 - End TLS for `k7m2q9xw4d.example.com` with a certificate from Let's Encrypt or Google Trust Services.
 - Pass the bytes of each wall connection unchanged in both directions, without buffering, chunked encoding, or changing
@@ -237,7 +237,7 @@ What the front end must do for wall requests to port `8770`:
 - Add no proxy header (such as `Forwarded`, `X-Forwarded-For`, or `Via`) and no CORS or `Sec-Fetch-Site` header to wall
   requests. The wall server refuses requests with any of those headers (`403`), so an HTTP reverse proxy does not work.
 - Reach the wall server from a private network address. The wall server refuses non-private source addresses (`403`),
-  and in this mode it accepts only the configured name in `Host`, not an IP address or local name.
+  and in this mode the wall server answers only to the names you configured; an address is not a name.
 
 How pairing works:
 
