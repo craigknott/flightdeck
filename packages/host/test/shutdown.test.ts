@@ -20,10 +20,12 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type * as DirectoryModule from '../src/directory.ts';
 import type * as FrontDoorModule from '../src/front-door.ts';
+import type * as OidcModule from '../src/oidc.ts';
 import type * as SupervisorModule from '../src/supervisor.ts';
 import { hasHostCleanupFailed } from '../src/host.ts';
 import {
   closeRouter,
+  createFrontDoor,
   createRouter,
   createSupervisor,
   nodeLauncher,
@@ -48,6 +50,9 @@ interface ShutdownSeamHooks {
   onSupervisor?: (
     sup: ReturnType<typeof SupervisorModule.createSupervisor>,
   ) => ReturnType<typeof SupervisorModule.createSupervisor>;
+  onOidcClient?: (
+    client: ReturnType<typeof OidcModule.createOidcClient>,
+  ) => ReturnType<typeof OidcModule.createOidcClient>;
 }
 
 const seamHooks: ShutdownSeamHooks = {};
@@ -92,11 +97,23 @@ vi.mock('../src/supervisor.ts', async (importOriginal) => {
 const hostIndexUrl = pathToFileURL(resolve(import.meta.dirname, '..', 'src', 'index.ts')).href;
 const hostCliPath = resolve(import.meta.dirname, '..', 'src', 'cli.ts');
 
+vi.mock('../src/oidc.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof OidcModule>();
+  return {
+    ...actual,
+    createOidcClient: (...args: Parameters<typeof actual.createOidcClient>) => {
+      const client = actual.createOidcClient(...args);
+      return seamHooks.onOidcClient ? seamHooks.onOidcClient(client) : client;
+    },
+  };
+});
+
 afterEach(() => {
   delete seamHooks.onDirectory;
   delete seamHooks.onFrontDoor;
   delete seamHooks.onFrontDoorServer;
   delete seamHooks.onSupervisor;
+  delete seamHooks.onOidcClient;
 });
 
 function makeTempDir(): string {
@@ -5286,6 +5303,230 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       await expectPortRefused(frontDoorPort);
       await expectPortRefused(portFirst);
       await expectPortRefused(portFirst + 1);
+    }
+  });
+
+  it('bounds frontDoor.stop({ timeoutMs }) directly when an active handler is held and sets process.exitCode before the C3 flush wait completes', async () => {
+    const root = makeTempDir();
+    const dir = openDirectory(join(root, 'direct-front-door.sqlite'));
+    onTestFinished(() => {
+      try {
+        dir.close();
+      } catch {
+        void 0;
+      }
+    });
+
+    let releaseHeldAuth!: () => void;
+    const heldAuthPromise = new Promise<string>((resolveHeld) => {
+      releaseHeldAuth = () => resolveHeld('https://accounts.example.test/authorize?state=1');
+    });
+    let enteredAuth = false;
+    seamHooks.onOidcClient = (client) => ({
+      ...client,
+      authorizationUrl: async () => {
+        enteredAuth = true;
+        return await heldAuthPromise;
+      },
+    });
+    onTestFinished(() => {
+      releaseHeldAuth();
+      delete seamHooks.onOidcClient;
+    });
+
+    const door = createFrontDoor({
+      origin: 'https://app.example.test',
+      domain: 'example.test',
+      issuer: 'https://accounts.example.test',
+      clientId: 'client-1',
+      clientSecret: 'secret-1',
+      directory: dir,
+      seal: () => 'sealed-ticket',
+    });
+
+    const inFlightResponse = door.handle(new Request('https://app.example.test/sign-in'));
+    await vi.waitFor(() => expect(enteredAuth).toBe(true), { timeout: 5_000 });
+
+    let stopCaught: unknown;
+    const stopOutcome = await Promise.race([
+      door.stop({ timeoutMs: 40 }).then(
+        () => 'resolved' as const,
+        (cause: unknown) => {
+          stopCaught = cause;
+          return 'rejected' as const;
+        },
+      ),
+      new Promise<'hung'>((resolveHung) => {
+        const timer = setTimeout(() => resolveHung('hung'), 4_000);
+        timer.unref?.();
+      }),
+    ]);
+
+    expect(stopOutcome).toBe('rejected');
+    expect(stopCaught).toBeInstanceOf(Error);
+    expect((stopCaught as Error).message).toBe('Front door stop timed out after 40ms.');
+
+    releaseHeldAuth();
+    const settledResponse = await inFlightResponse;
+    expect(settledResponse.status).toBe(503);
+    await expect(door.stop({ timeoutMs: 40 })).resolves.toBeUndefined();
+    delete seamHooks.onOidcClient;
+    dir.close();
+
+    const secretFile = join(root, 'secret.txt');
+    writeFileSync(secretFile, 'exit-code-check-secret\n', { mode: 0o600 });
+    chmodSync(secretFile, 0o600);
+
+    for (const mode of ['failed-stop', 'fatal-error'] as const) {
+      const range = await reserveFreePortRange(3);
+      const listenPort = range.first;
+      const queuedFile = join(root, `queued-${mode}.flag`);
+      const observedCodeFile = join(root, `exit-code-${mode}.txt`);
+      const preloadPath = join(root, `probe-exit-code-${mode}.mjs`);
+
+      writeFileSync(
+        preloadPath,
+        [
+          "import { writeFileSync } from 'node:fs';",
+          "import { Server as NetServer } from 'node:net';",
+          'const routerPort = Number(process.env.ROUTER_LISTEN_PORT);',
+          'const mode = process.env.EXIT_PROBE_MODE;',
+          'const queuedFile = process.env.QUEUED_FLAG_FILE;',
+          'const observedCodeFile = process.env.OBSERVED_CODE_FILE;',
+          'const origWrite = process.stderr.write.bind(process.stderr);',
+          'let corked = false;',
+          'process.stderr.write = function (chunk, ...rest) {',
+          '  const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");',
+          '  if (!corked && (text.startsWith("Failed to stop Flightdeck host") || text.startsWith("Flightdeck host stopped after an unexpected error:"))) {',
+          '    corked = true;',
+          '    process.stderr.cork();',
+          '    const ok = origWrite(chunk, ...rest);',
+          '    setImmediate(() => {',
+          "      writeFileSync(queuedFile, '1');",
+          '    });',
+          '    return ok;',
+          '  }',
+          '  return origWrite(chunk, ...rest);',
+          '};',
+          "process.on('SIGUSR1', () => {",
+          '  writeFileSync(observedCodeFile, String(process.exitCode));',
+          '  if (corked) {',
+          '    process.stderr.uncork();',
+          '  }',
+          '});',
+          'const origListen = NetServer.prototype.listen;',
+          'const origClose = NetServer.prototype.close;',
+          'let routerServer;',
+          'NetServer.prototype.listen = function (...args) {',
+          '  if (args[0] === routerPort) {',
+          '    routerServer = this;',
+          '  }',
+          '  return origListen.apply(this, args);',
+          '};',
+          'NetServer.prototype.close = function (cb) {',
+          '  if (this === routerServer) {',
+          "    if (mode === 'failed-stop') {",
+          '      return origClose.call(this, (err) => {',
+          "        cb?.(err ?? new Error('router close failed after handle closed'));",
+          '      });',
+          '    }',
+          '    setImmediate(() => {',
+          "      throw new Error('fatal during close probe');",
+          '    });',
+          '  }',
+          '  return origClose.call(this, cb);',
+          '};',
+        ].join('\n'),
+      );
+
+      const child = spawn(
+        process.execPath,
+        [
+          '--import',
+          pathToFileURL(preloadPath).href,
+          hostCliPath,
+          'start',
+          '--data',
+          join(root, `cli-${mode}`),
+          '--domain',
+          'example.test',
+          '--listen',
+          String(listenPort),
+          '--port-first',
+          String(range.first + 1),
+          '--port-count',
+          '2',
+          '--oidc-issuer',
+          'https://accounts.example.test',
+          '--oidc-client-id',
+          'client-1',
+          '--oidc-client-secret-file',
+          secretFile,
+        ],
+        {
+          env: {
+            PATH: process.env['PATH'] ?? '',
+            HOME: root,
+            ROUTER_LISTEN_PORT: String(listenPort),
+            EXIT_PROBE_MODE: mode,
+            QUEUED_FLAG_FILE: queuedFile,
+            OBSERVED_CODE_FILE: observedCodeFile,
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+      onTestFinished(async () => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+          await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+        }
+      });
+
+      let stdout = '';
+      let stderr = '';
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+      await new Promise<void>((resolveRunning, rejectRunning) => {
+        const timer = setTimeout(
+          () => rejectRunning(new Error(`Exit-code probe CLI (${mode}) did not start`)),
+          15_000,
+        );
+        child.stdout.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString('utf8');
+          if (stdout.includes('Flightdeck host is running.\n')) {
+            clearTimeout(timer);
+            resolveRunning();
+          }
+        });
+      });
+
+      const exitPromise = new Promise<{
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+      }>((resolveClose, rejectClose) => {
+        const timer = setTimeout(
+          () => rejectClose(new Error(`Exit-code probe CLI (${mode}) stayed alive`)),
+          15_000,
+        );
+        child.once('close', (code, signal) => {
+          clearTimeout(timer);
+          resolveClose({ code, signal });
+        });
+      });
+
+      child.kill('SIGTERM');
+      await vi.waitFor(() => expect(existsSync(queuedFile)).toBe(true), { timeout: 10_000 });
+      child.kill('SIGUSR1');
+      const exitOutcome = await exitPromise;
+
+      expect(readFileSync(observedCodeFile, 'utf8')).toBe('1');
+      expect(exitOutcome).toEqual({ code: 1, signal: null });
+      expect(stderr).toBe(
+        mode === 'failed-stop'
+          ? 'Failed to stop Flightdeck host cleanly.\n'
+          : 'Flightdeck host stopped after an unexpected error: fatal during close probe\n',
+      );
     }
   });
 });
