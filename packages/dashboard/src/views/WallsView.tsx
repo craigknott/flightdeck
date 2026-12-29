@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
 import {
   ApiError,
   approveWall,
@@ -165,20 +165,37 @@ export function WallsView({
     readonly start: number | null;
   } | null>(null);
   const pairBusy = busy.pair;
-  const currentWallsStart = wallsStart !== undefined ? wallsStart : (wallsMark().order?.start ?? null);
+  const currentMark = wallsMark();
+  const currentUnsureMark = currentMark.mark;
+  const currentWallsStart = wallsStart !== undefined ? wallsStart : (currentMark.order?.start ?? null);
+  const lastUnsureMarkRef = useRef(currentUnsureMark);
+  const lastWallsStartRef = useRef<number | null>(currentWallsStart);
   const sharedCoordinates = coordinatesOf(sharedPlace);
 
   useEffect(() => {
-    if (unsure) {
+    const markChanged = lastUnsureMarkRef.current !== currentUnsureMark;
+    lastUnsureMarkRef.current = currentUnsureMark;
+    const startChanged =
+      lastWallsStartRef.current !== null &&
+      currentWallsStart !== null &&
+      lastWallsStartRef.current !== currentWallsStart;
+    if (currentWallsStart !== null) {
+      lastWallsStartRef.current = currentWallsStart;
+    }
+    if (unsure || markChanged) {
       setConfirmPair(null);
       setPairError(null);
+      setPairNumber('');
+      setPairName('');
       setLocationId(null);
       setNameDrafts({});
-      return;
+      if (unsure) return;
     }
-    if (!pairByNumber) {
+    if (!pairByNumber || startChanged) {
       setConfirmPair(null);
       setPairError(null);
+      setPairNumber('');
+      setPairName('');
     }
     setPairError((prev) => (prev !== null && prev.start !== currentWallsStart ? null : prev));
     setLocationId((prev) =>
@@ -197,7 +214,7 @@ export function WallsView({
       }
       return changed ? next : prev;
     });
-  }, [unsure, pairByNumber, currentWallsStart, walls]);
+  }, [unsure, currentUnsureMark, pairByNumber, currentWallsStart, walls]);
 
   useEffect(() => {
     if (confirmPair === null) return;
@@ -260,7 +277,10 @@ export function WallsView({
     }
     setConfirmPair(null);
     setPairError(null);
+    setPairNumber('');
+    setPairName('');
     setLocationId(null);
+    setNameDrafts({});
     onOutcomeUnknown();
     return false;
   };

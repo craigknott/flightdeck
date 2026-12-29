@@ -5930,6 +5930,8 @@ describe('App session isolation and full-load failure guards', () => {
     expect(page.textContent).toContain('Pair a wall');
     expect(findAlerts(page)).toHaveLength(0);
     expect(page.textContent).not.toContain('No waiting wall shows that number.');
+    expect(pairInputs()[0]?.value).toBe('');
+    expect(pairInputs()[1]?.value).toBe('');
 
     state.pairWall.mockImplementationOnce(() =>
       Promise.reject(
@@ -5965,6 +5967,23 @@ describe('App session isolation and full-load failure guards', () => {
 
     expect(findAlerts(page)).toHaveLength(0);
     expect(page.textContent).not.toContain('No waiting wall shows that number.');
+    expect(pairInputs()[0]?.value).toBe('');
+    expect(pairInputs()[1]?.value).toBe('');
+
+    setInput(pairInputs()[0]!, '999999');
+    setInput(pairInputs()[1]!, 'Draft Before Unsure');
+    await flushAll();
+    state.getWalls.mockImplementationOnce(async () => ({
+      walls: [{ ...paired, name: 'Study Wall' }],
+      firmware,
+      pairByNumber: true,
+      waiting: oneWaiting,
+      wallsOrder: { start: 5400, n: 2 },
+    }));
+    state.wallsProps?.onOutcomeUnknown();
+    await flushAll();
+    expect(pairInputs()[0]?.value).toBe('');
+    expect(pairInputs()[1]?.value).toBe('');
 
     let rejectSameModeNewStart404!: (err: unknown) => void;
     state.pairWall.mockImplementationOnce(
@@ -5997,7 +6016,7 @@ describe('App session isolation and full-load failure guards', () => {
           walls: [{ ...paired, name: 'Study Wall' }],
           pairByNumber: true,
           waiting: oneWaiting,
-          wallsOrder: { start: 5400, n: 2 },
+          wallsOrder: { start: 5400, n: 3 },
         },
       ),
     );
