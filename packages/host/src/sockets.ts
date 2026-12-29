@@ -198,9 +198,13 @@ function startOrReuseServerClose(server: NetServer): ServerCloseState {
   try {
     server.close((err) => {
       state.done = true;
-      if (err !== undefined && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING') {
+      const isBenignNotRunning =
+        err !== undefined &&
+        (err as NodeJS.ErrnoException).code === 'ERR_SERVER_NOT_RUNNING' &&
+        !server.listening;
+      if (err !== undefined && !isBenignNotRunning) {
         state.error = toCloseError(err);
-      } else if (state.error === undefined) {
+      } else if (state.error === undefined && !server.listening) {
         serverCloseStates.delete(server);
       }
       resolveClose();

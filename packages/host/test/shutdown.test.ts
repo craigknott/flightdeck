@@ -5529,4 +5529,57 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       );
     }
   });
+
+  it('rejects concurrent and repeated closeRouter calls when close reports ERR_SERVER_NOT_RUNNING while the listener is still open', async () => {
+    const router = createRouter({
+      domain: 'example.test',
+      frontDoor: { name: 'app.example.test', port: 1 },
+      lookup: () => ({ state: 'unknown' }),
+    });
+    await new Promise<void>((resolveListen) => router.listen(0, '127.0.0.1', resolveListen));
+    const port = (router.address() as AddressInfo).port;
+    const realClose = router.close.bind(router);
+    onTestFinished(async () => {
+      if (router.listening) {
+        await new Promise<void>((resolveRealClose) => realClose(() => resolveRealClose()));
+      }
+    });
+
+    let closeCalls = 0;
+    router.close = (cb?: (err?: Error) => void) => {
+      closeCalls += 1;
+      const err: NodeJS.ErrnoException = new Error('Server is not running.');
+      err.code = 'ERR_SERVER_NOT_RUNNING';
+      queueMicrotask(() => cb?.(err));
+      return router;
+    };
+
+    const [firstResult, secondResult] = await Promise.allSettled([
+      closeRouter(router, { timeoutMs: 500 }),
+      closeRouter(router, { timeoutMs: 500 }),
+    ]);
+
+    expect(closeCalls).toBe(1);
+    expect(router.listening).toBe(true);
+    const probe = tcpConnect({ port, host: '127.0.0.1' });
+    probe.on('error', () => undefined);
+    await new Promise<void>((resolveConn, rejectConn) => {
+      probe.once('connect', () => resolveConn());
+      probe.once('error', rejectConn);
+    });
+    probe.destroy();
+
+    expect(firstResult.status).toBe('rejected');
+    expect(secondResult.status).toBe('rejected');
+    if (firstResult.status === 'rejected') {
+      expect((firstResult.reason as NodeJS.ErrnoException).code).toBe('ERR_SERVER_NOT_RUNNING');
+    }
+    if (secondResult.status === 'rejected') {
+      expect((secondResult.reason as NodeJS.ErrnoException).code).toBe('ERR_SERVER_NOT_RUNNING');
+    }
+    await expect(closeRouter(router, { timeoutMs: 500 })).rejects.toThrow('Server is not running.');
+
+    await new Promise<void>((resolveRealClose) => realClose(() => resolveRealClose()));
+    await expectPortRefused(port);
+  });
 });
