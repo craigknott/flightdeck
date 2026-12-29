@@ -3368,4 +3368,267 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       stderr: 'Failed to stop Flightdeck host cleanly.\n',
     });
   });
+
+  it('normalizes a destroy() that throws undefined without waiting out the deadline and preserves an empty AggregateError in host.close() and the CLI', async () => {
+    const upstreamSockets = new Set<Socket>();
+    const upstreamServer = createServer({ allowHalfOpen: true }, (sock) => {
+      upstreamSockets.add(sock);
+      sock.on('close', () => upstreamSockets.delete(sock));
+      sock.on('error', () => undefined);
+      let head = '';
+      let answered = false;
+      sock.on('data', (chunk: Buffer) => {
+        if (answered) return;
+        head += chunk.toString('latin1');
+        if (!head.includes('\r\n\r\n')) return;
+        answered = true;
+        sock.write('HTTP/1.0 200 OK\r\n\r\nready-undef\n');
+      });
+    });
+    await new Promise<void>((resolveListen) => upstreamServer.listen(0, '127.0.0.1', resolveListen));
+    onTestFinished(async () => {
+      for (const sock of upstreamSockets) {
+        sock.destroy();
+      }
+      if (upstreamServer.listening) {
+        await new Promise<void>((resolveClose) => upstreamServer.close(() => resolveClose()));
+      }
+    });
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+
+    const origConnect = Reflect.get(Socket.prototype, 'connect') as (
+      this: Socket,
+      ...args: unknown[]
+    ) => Socket;
+    const capturedOutbounds: Socket[] = [];
+    const seen = new WeakSet<Socket>();
+    const connectSpy = vi.spyOn(Socket.prototype, 'connect').mockImplementation(function (
+      this: Socket,
+      ...args: unknown[]
+    ) {
+      const first = args[0] as { readonly port?: unknown } | number | readonly unknown[] | undefined;
+      const port =
+        typeof first === 'number'
+          ? first
+          : Array.isArray(first)
+            ? typeof first[0] === 'number'
+              ? first[0]
+              : (first[0] as { readonly port?: number } | undefined)?.port
+            : (first as { readonly port?: number } | undefined)?.port;
+      if (port === upstreamPort && !seen.has(this)) {
+        seen.add(this);
+        capturedOutbounds.push(this);
+      }
+      return origConnect.apply(this, args);
+    });
+    onTestFinished(() => {
+      connectSpy.mockRestore();
+    });
+
+    const router = createRouter({
+      domain: 'example.test',
+      frontDoor: { name: 'app.example.test', port: upstreamPort },
+      lookup: () => ({ state: 'unknown' }),
+    });
+    await new Promise<void>((resolveListen) => router.listen(0, '127.0.0.1', resolveListen));
+
+    const client = tcpConnect({ port: (router.address() as AddressInfo).port, host: '127.0.0.1' });
+    client.on('error', () => undefined);
+    onTestFinished(() => {
+      client.destroy();
+    });
+    await new Promise<void>((resolveConn, rejectConn) => {
+      client.once('connect', () => resolveConn());
+      client.once('error', rejectConn);
+    });
+    client.write('GET /wall HTTP/1.0\r\nHost: app.example.test\r\n\r\n');
+    await new Promise<void>((resolveReady, rejectReady) => {
+      let seenText = '';
+      const timer = setTimeout(() => rejectReady(new Error('Timed out waiting for ready-undef')), 10_000);
+      const onData = (chunk: Buffer) => {
+        seenText += chunk.toString('latin1');
+        if (seenText.includes('ready-undef\n')) {
+          clearTimeout(timer);
+          client.off('data', onData);
+          resolveReady();
+        }
+      };
+      client.on('data', onData);
+    });
+    connectSpy.mockRestore();
+
+    expect(capturedOutbounds).toHaveLength(1);
+    const outbound = capturedOutbounds[0]!;
+    const realOutboundDestroy = outbound.destroy.bind(outbound);
+    onTestFinished(() => {
+      realOutboundDestroy();
+    });
+    const throwRaw = (val: unknown): never => {
+      throw val as Error;
+    };
+    outbound.destroy = () => throwRaw(undefined);
+
+    const startedAt = Date.now();
+    let undefCaught: unknown;
+    try {
+      await closeRouter(router, { timeoutMs: 2_000 });
+    } catch (cause) {
+      undefCaught = cause;
+    }
+    const elapsedMs = Date.now() - startedAt;
+    realOutboundDestroy();
+
+    expect(elapsedMs).toBeLessThan(1_200);
+    expect(undefCaught).toBeInstanceOf(Error);
+    expect((undefCaught as Error).message).not.toMatch(/timed out/i);
+    expect('cause' in (undefCaught as Error)).toBe(true);
+    expect((undefCaught as Error).cause).toBeUndefined();
+
+    const root = makeTempDir();
+    const unitRange = await reserveFreePortRange(4);
+    let realFrontDoorClose: (() => Promise<void>) | undefined;
+    seamHooks.onFrontDoorServer = (srv) => {
+      realFrontDoorClose = () => srv.close();
+      return {
+        ...srv,
+        close: async () => {
+          throw new AggregateError([], 'empty-aggregate-front-door');
+        },
+      };
+    };
+    onTestFinished(async () => {
+      delete seamHooks.onFrontDoorServer;
+      await realFrontDoorClose?.();
+    });
+
+    const host = await startHost({
+      dataDir: join(root, 'unit-empty-agg'),
+      domain: 'example.test',
+      ports: unitRange,
+      oidc: {
+        issuer: 'https://accounts.example.test',
+        clientId: 'client-1',
+        clientSecret: 'secret-1',
+      },
+    });
+    let hostCloseCaught: unknown;
+    try {
+      await host.close();
+    } catch (cause) {
+      hostCloseCaught = cause;
+    } finally {
+      delete seamHooks.onFrontDoorServer;
+      await realFrontDoorClose?.();
+    }
+
+    expect(hostCloseCaught).toBeInstanceOf(AggregateError);
+    const innerErrors = (hostCloseCaught as AggregateError).errors as unknown[];
+    expect(innerErrors).toHaveLength(1);
+    expect(innerErrors[0]).toBeInstanceOf(AggregateError);
+    expect((innerErrors[0] as Error).message).toBe('empty-aggregate-front-door');
+
+    const secretFile = join(root, 'secret.txt');
+    writeFileSync(secretFile, 'empty-agg-secret\n', { mode: 0o600 });
+    chmodSync(secretFile, 0o600);
+    const cliRange = await reserveFreePortRange(3);
+    const preloadPath = join(root, 'empty-agg-router.mjs');
+    writeFileSync(
+      preloadPath,
+      [
+        "import { Server as NetServer } from 'node:net';",
+        'const routerPort = Number(process.env.ROUTER_LISTEN_PORT);',
+        'const origListen = NetServer.prototype.listen;',
+        'const origClose = NetServer.prototype.close;',
+        'let routerServer;',
+        'let failedOnce = false;',
+        'NetServer.prototype.listen = function (...args) {',
+        '  if (args[0] === routerPort) {',
+        '    routerServer = this;',
+        '  }',
+        '  return origListen.apply(this, args);',
+        '};',
+        'NetServer.prototype.close = function (...args) {',
+        '  if (this === routerServer && !failedOnce) {',
+        '    failedOnce = true;',
+        "    throw new AggregateError([], 'router failure');",
+        '  }',
+        '  return origClose.apply(this, args);',
+        '};',
+      ].join('\n'),
+    );
+
+    const cliChild = spawn(
+      process.execPath,
+      [
+        '--import',
+        pathToFileURL(preloadPath).href,
+        hostCliPath,
+        'start',
+        '--data',
+        join(root, 'cli-empty-agg'),
+        '--domain',
+        'example.test',
+        '--listen',
+        String(cliRange.first),
+        '--port-first',
+        String(cliRange.first + 1),
+        '--port-count',
+        '2',
+        '--oidc-issuer',
+        'https://accounts.example.test',
+        '--oidc-client-id',
+        'client-1',
+        '--oidc-client-secret-file',
+        secretFile,
+      ],
+      {
+        env: {
+          PATH: process.env['PATH'] ?? '',
+          HOME: root,
+          ROUTER_LISTEN_PORT: String(cliRange.first),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    onTestFinished(async () => {
+      if (cliChild.exitCode === null && cliChild.signalCode === null) {
+        cliChild.kill('SIGKILL');
+        await new Promise<void>((resolveExit) => cliChild.once('exit', () => resolveExit()));
+      }
+    });
+
+    let cliOut = '';
+    let cliErr = '';
+    cliChild.stderr.on('data', (chunk: Buffer) => {
+      cliErr += chunk.toString('utf8');
+    });
+    await new Promise<void>((resolveReady, rejectReady) => {
+      const timer = setTimeout(
+        () => rejectReady(new Error('Empty-AggregateError CLI did not start')),
+        15_000,
+      );
+      cliChild.stdout.on('data', (chunk: Buffer) => {
+        cliOut += chunk.toString('utf8');
+        if (cliOut.includes('Flightdeck host is running.\n')) {
+          clearTimeout(timer);
+          resolveReady();
+        }
+      });
+    });
+
+    const cliExit = await new Promise<{
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
+    }>((resolveClose, rejectClose) => {
+      const timer = setTimeout(() => rejectClose(new Error('Empty-AggregateError CLI stayed alive')), 5_000);
+      cliChild.once('close', (code, signal) => {
+        clearTimeout(timer);
+        resolveClose({ code, signal });
+      });
+      cliChild.kill('SIGTERM');
+    });
+
+    expect(cliExit).toEqual({ code: 1, signal: null });
+    expect(cliErr).toBe('Failed to stop Flightdeck host cleanly.\n');
+  });
 });

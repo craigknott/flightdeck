@@ -13,7 +13,12 @@ import {
 } from './front-door.ts';
 import { defaultGraceMs, defaultPostKillTimeoutMs, nodeLauncher } from './launcher.ts';
 import { closeRouter, createRouter, defaultRouterCloseTimeoutMs, isTrackedRouter } from './router.ts';
-import { destroySocket, hasSocketDestroyFailed, socketDestroyFailure } from './sockets.ts';
+import {
+  destroySocket,
+  flattenCloseErrors,
+  hasSocketDestroyFailed,
+  socketDestroyFailure,
+} from './sockets.ts';
 import { createSupervisor, type HomeSupervisor, NoFreePortsError } from './supervisor.ts';
 import type { Directory, Sealer } from './types.ts';
 
@@ -288,15 +293,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
     if (closePromise !== undefined) return closePromise;
     closing = true;
     closePromise = (async () => {
-      const failures: unknown[] = [];
+      const failures: Error[] = [];
       const pushFailure = (cause: unknown): void => {
-        if (cause instanceof AggregateError) {
-          for (const item of cause.errors as unknown[]) {
-            failures.push(item);
-          }
-        } else {
-          failures.push(cause);
-        }
+        flattenCloseErrors(cause, failures);
       };
       for (const item of startupCleanupFailures) {
         pushFailure(item);
@@ -410,7 +409,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
         try {
           directory.close();
         } catch (cause) {
-          failures.push(cause);
+          pushFailure(cause);
         }
       }
 
@@ -594,8 +593,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
         throw closeCause;
       }
       const startMessage = cause instanceof Error ? cause.message : String(cause);
-      const rawCleanupErrors =
-        closeCause instanceof AggregateError ? (closeCause.errors as unknown[]) : [closeCause];
+      const rawCleanupErrors: Error[] = [];
+      flattenCloseErrors(closeCause, rawCleanupErrors);
       const cleanupErrors = rawCleanupErrors.filter((item) => item !== cause);
       if (cleanupErrors.length === 0) {
         if (cause !== null && typeof cause === 'object') {
