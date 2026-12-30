@@ -146,6 +146,18 @@ describe('the lint rule for host process control', () => {
       'loop reassigning process after call',
       'let p: { exit(code?: number): void } = process; void p; p = { exit() {} }; for (let i = 0; i < 2; i += 1) { p.exit(1); p = process; }',
     ],
+    [
+      'chained comma process assignment',
+      'let p: { exit(code?: number): void } = process; let q: typeof p; void q; (p = q = process, p.exit(1));',
+    ],
+    [
+      'chained loop process assignment',
+      'let p: { exit(code?: number): void } = { exit() {} }; let q: typeof p; void p; void q; for (let i = 0; i < 2; i += 1) { p = q = process; p.exit(1); }',
+    ],
+    [
+      'fake overwrite followed by nullish process assignment',
+      'let p: { exit(code?: number): void } = process; void p; p = { exit() {} }; p ??= process; p.exit(1);',
+    ],
     ['aliased process exit', 'const p = process; p.exit(1);'],
   ])('refuses %s outside cli.ts', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/src/host.ts')).toContain('local/no-host-process-control');
@@ -173,6 +185,8 @@ describe('the lint rule for host process control', () => {
       'export function reassigned() { let p: { exit(): void } = process; void p; p = { exit() {} }; p.exit(); }',
       'export function loopOverwrite() { let p: { exit(): void } = process; void p; for (let i = 0; i < 2; i += 1) { p = { exit() {} }; p.exit(); } }',
       'export function commaOverwrite() { let p: { exit(): void } = process; void p; return (p = { exit() {} }, p.exit()); }',
+      'export function fakeThenNullishAssign() { let p: { exit(): void } = process; void p; p = { exit() {} }; p ??= { exit() {} }; p.exit(); }',
+      'export function chainedFakeOverwrite() { let p: { exit(): void } = process; let q: typeof p = process; void p; void q; q = p = { exit() {} }; void q; p.exit(); }',
       'export function run(process: { exit(): void }) { process.exit(); }',
       '',
     ].join('\n');
@@ -299,6 +313,26 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'circular nullish const timeout',
       'const a: number = b ?? 5_000; const b: number = a ?? 5_000; await vi.waitFor(() => true, { timeout: a });',
     ],
+    [
+      'chained comma waitFor assignment',
+      'let w: (cb: () => boolean) => Promise<boolean> = vi.waitFor as unknown as (cb: () => boolean) => Promise<boolean>; let u: typeof w; void u; (w = u = vi.waitFor as unknown as typeof w, await w(() => true));',
+    ],
+    [
+      'chained loop waitFor assignment',
+      'let w: (cb: () => boolean) => Promise<boolean> = async (cb) => cb(); let u: typeof w; void w; void u; for (let i = 0; i < 2; i += 1) { w = u = vi.waitFor as unknown as typeof w; await w(() => true); }',
+    ],
+    [
+      'nested nullish then logical-or negative timeout',
+      'export function nestedBad(ms?: number) { return vi.waitFor(() => true, { timeout: (ms ?? -1) || 5_000 }); }',
+    ],
+    [
+      'nested logical-or then nullish negative timeout',
+      'export function nestedOrNullishBad(ms?: number) { return vi.waitFor(() => true, { timeout: (ms || -1) ?? 5_000 }); }',
+    ],
+    [
+      'conditional zero left operand in logical-and timeout',
+      'const base = process.env.CI ? 5_000 : 0; await vi.waitFor(() => true, { timeout: base && 5_000 });',
+    ],
   ])('refuses %s in test and spec files', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).toContain(
       'local/require-waitfor-timeout',
@@ -317,6 +351,9 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'await vi.waitFor(() => true, { timeout, interval: 25 });',
       'let mutableTimeout = 0; if (Object.keys(opts).length === 0) mutableTimeout = 5_000; await vi.waitFor(() => true, { timeout: mutableTimeout });',
       'const ciTimeout = process.env.CI ? 10_000 : 5_000; await vi.waitFor(() => true, { timeout: ciTimeout });',
+      'const guaranteed = process.env.CI ? 5_000 : 10_000; await vi.waitFor(() => true, { timeout: guaranteed && 5_000 });',
+      'export function nestedGood(ms?: number) { return vi.waitFor(() => true, { timeout: (ms ?? 0) || 5_000 }); }',
+      'export function fakeWaitForThenNullish() { let w: (cb: () => void) => void = vi.waitFor as unknown as (cb: () => void) => void; void w; w = (cb) => cb(); w ??= (cb) => cb(); w(() => undefined); }',
       'export function waitWithFallback(ms?: number) { return vi.waitFor(() => true, { timeout: ms ?? 5_000 }); }',
       'export function reassignedWaitFor() { let w: (cb: () => void) => void = vi.waitFor as unknown as (cb: () => void) => void; void w; w = (cb) => cb(); w(() => undefined); }',
       'export function loopOverwriteWaitFor() { let w: (cb: () => void) => void = vi.waitFor as unknown as (cb: () => void) => void; void w; for (let i = 0; i < 2; i += 1) { w = (cb) => cb(); w(() => undefined); } }',

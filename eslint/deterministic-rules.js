@@ -162,6 +162,19 @@ function statementIndexIn(container, node) {
   return body.indexOf(current);
 }
 
+function isUnconditionalAssignChain(anchor, topExpr) {
+  let current = anchor;
+  while (current && current !== topExpr) {
+    const parent = current.parent;
+    if (parent?.type === 'AssignmentExpression' && parent.operator === '=' && parent.right === current) {
+      current = parent;
+      continue;
+    }
+    return false;
+  }
+  return current === topExpr;
+}
+
 function findSequenceChain(node) {
   const chain = [];
   let current = node;
@@ -260,8 +273,8 @@ function resolveClassifiedVariable(variable, readNode, classifyWrite, classifyIm
         write.source !== null &&
         write.source.isPlainAssignment &&
         !(write.selfRef && write.kind === null) &&
-        write.source.anchor === unwrapExpr(sequence.expressions[eIdx]);
-      mapped.push({ eIdx, isDirectUnconditional, kind: write.kind });
+        isUnconditionalAssignChain(write.source.anchor, unwrapExpr(sequence.expressions[eIdx]));
+      mapped.push({ eIdx, isDirectUnconditional, kind: write.kind, selfRef: write.selfRef });
     }
 
     let lastUncond = null;
@@ -274,8 +287,11 @@ function resolveClassifiedVariable(variable, readNode, classifyWrite, classifyIm
     }
     if (!lastUncond) continue;
 
-    const hasInterveningWrite = mapped.some((entry) => entry.eIdx > lastUncond.eIdx && entry.eIdx <= readIdx);
-    if (!hasInterveningWrite) {
+    const hasDangerousInterveningWrite = mapped.some(
+      (entry) =>
+        entry.eIdx > lastUncond.eIdx && entry.eIdx <= readIdx && (entry.kind !== null || entry.selfRef),
+    );
+    if (!hasDangerousInterveningWrite) {
       return lastUncond.kind;
     }
   }
@@ -295,8 +311,9 @@ function resolveClassifiedVariable(variable, readNode, classifyWrite, classifyIm
         write.source.isPlainAssignment &&
         !(write.selfRef && write.kind === null) &&
         (write.source.anchor === stmtNode ||
-          (write.source.isUnconditionalInBlock && write.source.anchor?.parent === stmtNode));
-      mapped.push({ wStmtIdx, isDirectUnconditional, kind: write.kind });
+          (stmtNode?.type === 'ExpressionStatement' &&
+            isUnconditionalAssignChain(write.source.anchor, unwrapExpr(stmtNode.expression))));
+      mapped.push({ wStmtIdx, isDirectUnconditional, kind: write.kind, selfRef: write.selfRef });
     }
 
     let lastUncond = null;
@@ -309,10 +326,13 @@ function resolveClassifiedVariable(variable, readNode, classifyWrite, classifyIm
     }
     if (!lastUncond) continue;
 
-    const hasInterveningWrite = mapped.some(
-      (entry) => entry.wStmtIdx > lastUncond.wStmtIdx && entry.wStmtIdx <= readStmtIdx,
+    const hasDangerousInterveningWrite = mapped.some(
+      (entry) =>
+        entry.wStmtIdx > lastUncond.wStmtIdx &&
+        entry.wStmtIdx <= readStmtIdx &&
+        (entry.kind !== null || entry.selfRef),
     );
-    if (!hasInterveningWrite) {
+    if (!hasDangerousInterveningWrite) {
       return lastUncond.kind;
     }
   }
@@ -414,6 +434,15 @@ const noHostProcessControl = {
         );
       }
       if (target.type === 'LogicalExpression') {
+        return (
+          classifyProcessExpr(target.left, readNode, visited, cycleVars) ??
+          classifyProcessExpr(target.right, readNode, visited, cycleVars)
+        );
+      }
+      if (target.type === 'AssignmentExpression') {
+        if (target.operator === '=') {
+          return classifyProcessExpr(target.right, readNode, visited, cycleVars);
+        }
         return (
           classifyProcessExpr(target.left, readNode, visited, cycleVars) ??
           classifyProcessExpr(target.right, readNode, visited, cycleVars)
@@ -644,6 +673,15 @@ const requireWaitforTimeout = {
           classifyVitestExpr(target.right, readNode, visited, cycleVars)
         );
       }
+      if (target.type === 'AssignmentExpression') {
+        if (target.operator === '=') {
+          return classifyVitestExpr(target.right, readNode, visited, cycleVars);
+        }
+        return (
+          classifyVitestExpr(target.left, readNode, visited, cycleVars) ??
+          classifyVitestExpr(target.right, readNode, visited, cycleVars)
+        );
+      }
       if (target.type === 'SequenceExpression') {
         return classifyVitestExpr(target.expressions.at(-1), readNode, visited, cycleVars);
       }
@@ -813,105 +851,164 @@ const requireWaitforTimeout = {
       return { known: false };
     }
 
-    function isValidNullishLeft(expr, visited = new Set()) {
-      const target = unwrapExpr(expr);
-      if (!target) return false;
-      const evaluated = evaluateStaticValue(target, visited);
-      if (evaluated.cyclic) return false;
-      if (evaluated.known) {
-        if (evaluated.invalid) return false;
-        if (evaluated.value === null || evaluated.value === undefined) return true;
-        return isPositiveFiniteNumber(evaluated.value);
-      }
-      const constBinding = resolveConstInit(target);
-      if (constBinding) {
-        if (visited.has(constBinding.variable)) return false;
-        const nextVisited = new Set(visited);
-        nextVisited.add(constBinding.variable);
-        return isValidNullishLeft(constBinding.init, nextVisited);
-      }
-      if (target.type === 'ConditionalExpression') {
-        return (
-          isValidNullishLeft(target.consequent, visited) && isValidNullishLeft(target.alternate, visited)
-        );
-      }
-      return true;
+    function unionDomain(a, b) {
+      return {
+        valid: a.valid || b.valid,
+        nullish: a.nullish || b.nullish,
+        falsyOther: a.falsyOther || b.falsyOther,
+        truthyInvalid: a.truthyInvalid || b.truthyInvalid,
+        unknown: a.unknown || b.unknown,
+        cyclic: a.cyclic || b.cyclic,
+      };
     }
 
-    function isValidFalsyLeft(expr, visited = new Set()) {
-      const target = unwrapExpr(expr);
-      if (!target) return false;
-      const evaluated = evaluateStaticValue(target, visited);
-      if (evaluated.cyclic) return false;
-      if (evaluated.known) {
-        if (evaluated.invalid) return false;
-        if (!evaluated.value) return true;
-        return isPositiveFiniteNumber(evaluated.value);
-      }
-      const constBinding = resolveConstInit(target);
-      if (constBinding) {
-        if (visited.has(constBinding.variable)) return false;
-        const nextVisited = new Set(visited);
-        nextVisited.add(constBinding.variable);
-        return isValidFalsyLeft(constBinding.init, nextVisited);
-      }
-      if (target.type === 'ConditionalExpression') {
-        return isValidFalsyLeft(target.consequent, visited) && isValidFalsyLeft(target.alternate, visited);
-      }
-      return true;
+    const cyclicDomain = {
+      valid: false,
+      nullish: false,
+      falsyOther: false,
+      truthyInvalid: false,
+      unknown: false,
+      cyclic: true,
+    };
+
+    const nullishDomain = {
+      valid: false,
+      nullish: true,
+      falsyOther: false,
+      truthyInvalid: false,
+      unknown: false,
+      cyclic: false,
+    };
+
+    const truthyInvalidDomain = {
+      valid: false,
+      nullish: false,
+      falsyOther: false,
+      truthyInvalid: true,
+      unknown: false,
+      cyclic: false,
+    };
+
+    const validDomain = {
+      valid: true,
+      nullish: false,
+      falsyOther: false,
+      truthyInvalid: false,
+      unknown: false,
+      cyclic: false,
+    };
+
+    const falsyOtherDomain = {
+      valid: false,
+      nullish: false,
+      falsyOther: true,
+      truthyInvalid: false,
+      unknown: false,
+      cyclic: false,
+    };
+
+    const unknownDomain = {
+      valid: true,
+      nullish: false,
+      falsyOther: false,
+      truthyInvalid: false,
+      unknown: true,
+      cyclic: false,
+    };
+
+    function domainFromStatic(evaluated) {
+      if (evaluated.cyclic) return cyclicDomain;
+      if (evaluated.invalid) return truthyInvalidDomain;
+      if (evaluated.value === null || evaluated.value === undefined) return nullishDomain;
+      if (isPositiveFiniteNumber(evaluated.value)) return validDomain;
+      if (!evaluated.value) return falsyOtherDomain;
+      return truthyInvalidDomain;
     }
 
-    function isValidTimeoutValue(expr, visited = new Set()) {
+    function analyzeTimeoutDomain(expr, visited = new Set()) {
       const target = unwrapExpr(expr);
-      if (!target) return false;
+      if (!target) return nullishDomain;
       const evaluated = evaluateStaticValue(target, visited);
-      if (evaluated.cyclic) return false;
-      if (evaluated.known) return !evaluated.invalid && isPositiveFiniteNumber(evaluated.value);
+      if (evaluated.cyclic || evaluated.known) return domainFromStatic(evaluated);
       const constBinding = resolveConstInit(target);
       if (constBinding) {
-        if (visited.has(constBinding.variable)) return false;
+        if (visited.has(constBinding.variable)) return cyclicDomain;
         const nextVisited = new Set(visited);
         nextVisited.add(constBinding.variable);
-        return isValidTimeoutValue(constBinding.init, nextVisited);
+        return analyzeTimeoutDomain(constBinding.init, nextVisited);
       }
       if (target.type === 'ConditionalExpression') {
-        return (
-          isValidTimeoutValue(target.consequent, visited) && isValidTimeoutValue(target.alternate, visited)
+        const testEval = evaluateStaticValue(target.test, visited);
+        if (testEval.cyclic) return cyclicDomain;
+        if (testEval.known && !testEval.invalid) {
+          return testEval.value
+            ? analyzeTimeoutDomain(target.consequent, visited)
+            : analyzeTimeoutDomain(target.alternate, visited);
+        }
+        return unionDomain(
+          analyzeTimeoutDomain(target.consequent, visited),
+          analyzeTimeoutDomain(target.alternate, visited),
         );
       }
       if (target.type === 'LogicalExpression') {
-        const leftEval = evaluateStaticValue(target.left, visited);
-        if (leftEval.cyclic || leftEval.invalid) return false;
+        const left = analyzeTimeoutDomain(target.left, visited);
+        if (left.cyclic) return cyclicDomain;
         if (target.operator === '??') {
-          if (leftEval.known) {
-            return leftEval.value !== null && leftEval.value !== undefined
-              ? isPositiveFiniteNumber(leftEval.value)
-              : isValidTimeoutValue(target.right, visited);
+          const kept = {
+            valid: left.valid,
+            nullish: false,
+            falsyOther: left.falsyOther,
+            truthyInvalid: left.truthyInvalid,
+            unknown: false,
+            cyclic: false,
+          };
+          if (left.nullish || left.unknown) {
+            return unionDomain(kept, analyzeTimeoutDomain(target.right, visited));
           }
-          return isValidNullishLeft(target.left, visited) && isValidTimeoutValue(target.right, visited);
+          return kept;
         }
         if (target.operator === '||') {
-          if (leftEval.known) {
-            return leftEval.value
-              ? isPositiveFiniteNumber(leftEval.value)
-              : isValidTimeoutValue(target.right, visited);
+          const kept = {
+            valid: left.valid,
+            nullish: false,
+            falsyOther: false,
+            truthyInvalid: left.truthyInvalid,
+            unknown: false,
+            cyclic: false,
+          };
+          if (left.nullish || left.falsyOther || left.unknown) {
+            return unionDomain(kept, analyzeTimeoutDomain(target.right, visited));
           }
-          return isValidFalsyLeft(target.left, visited) && isValidTimeoutValue(target.right, visited);
+          return kept;
         }
         if (target.operator === '&&') {
-          if (leftEval.known && Boolean(leftEval.value)) {
-            return isValidTimeoutValue(target.right, visited);
+          const shortCircuit = {
+            valid: false,
+            nullish: left.nullish,
+            falsyOther: left.falsyOther || left.unknown,
+            truthyInvalid: false,
+            unknown: false,
+            cyclic: false,
+          };
+          if (left.valid || left.truthyInvalid || left.unknown) {
+            return unionDomain(shortCircuit, analyzeTimeoutDomain(target.right, visited));
           }
-          return false;
+          return shortCircuit;
         }
       }
       if (target.type === 'UnaryExpression') {
-        return target.operator === '+' ? isValidTimeoutValue(target.argument, visited) : false;
+        if (target.operator === '+') return analyzeTimeoutDomain(target.argument, visited);
+        return truthyInvalidDomain;
       }
       if (target.type === 'SequenceExpression') {
-        return isValidTimeoutValue(target.expressions.at(-1), visited);
+        return analyzeTimeoutDomain(target.expressions.at(-1), visited);
       }
-      return true;
+      return unknownDomain;
+    }
+
+    function isValidTimeoutValue(expr) {
+      const domain = analyzeTimeoutDomain(expr);
+      return domain.valid && !domain.nullish && !domain.falsyOther && !domain.truthyInvalid && !domain.cyclic;
     }
 
     function hasExplicitTimeoutArg(arg) {
