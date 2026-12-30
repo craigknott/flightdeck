@@ -3,7 +3,7 @@ import { Access } from '../src/access.ts';
 import { type Pairing, WallHub, type WallHello, waitingPicture } from '../src/hub.ts';
 import { NumberBook } from '../src/numbers.ts';
 import { ConflictError, Vault } from '../src/vault.ts';
-import { signTarget } from '../src/wall-auth.ts';
+import { seal, signTarget } from '../src/wall-auth.ts';
 import { cardMessage, type ClockStyle, type FirmwareOffer } from '../src/wire.ts';
 import { Crash, CrashDisk, type Loss } from './support/crash-disk.ts';
 import { clockCard, FakeWall, plainPicture } from './support/wall.ts';
@@ -1104,6 +1104,35 @@ describe('a long run of pairings and removals on a disk that fails now and then'
   });
 });
 
+function faultSecretsSyncAndRead(disk: CrashDisk): () => void {
+  const rename = disk.rename.bind(disk);
+  const syncFolder = disk.syncFolder.bind(disk);
+  const read = disk.read.bind(disk);
+  let armed = false;
+  let blind = false;
+  disk.rename = (from, to) => {
+    rename(from, to);
+    if (to === files.secrets) armed = true;
+  };
+  disk.syncFolder = (path) => {
+    syncFolder(path);
+    if (armed) {
+      armed = false;
+      blind = true;
+      throw new Error('The folder could not be synced.');
+    }
+  };
+  disk.read = (path) => {
+    if (blind && path === files.secrets) throw new Error('The file could not be read.');
+    return read(path);
+  };
+  return () => {
+    disk.rename = rename;
+    disk.syncFolder = syncFolder;
+    disk.read = read;
+  };
+}
+
 describe('a hub that pairs by number', () => {
   it('needs a place for waiting keys', () => {
     const access = new Access({ file: files.access, codeFile: files.code, disk: new CrashDisk() });
@@ -1115,6 +1144,97 @@ describe('a hub that pairs by number', () => {
         keys: { get: () => undefined, set: () => undefined },
       });
     expect(make).toThrow(/waiting keys/);
+  });
+
+  it('removes a waiting wall under secrets folder-sync and read-back faults without breaking later writes or re-pairing', () => {
+    const { disk, vault, access, hub, join, numberOn } = setUp();
+    const first = join();
+    vi.advanceTimersByTime(100);
+    expect(hub.pair(numberOn(first.wall) ?? '', 'Hall', false)).toEqual({ state: 'sent', id });
+    expect(vault.waitingWallKey(id)).toBeDefined();
+
+    const restore = faultSecretsSyncAndRead(disk);
+    access.removeWall(id);
+    restore();
+
+    expect(access.wall(id)).toBeUndefined();
+    expect(vault.wallKey(id)).toBeUndefined();
+    expect(vault.waitingWallKey(id)).toBeUndefined();
+    expect(hub.list()).toEqual([]);
+
+    expect(() =>
+      vault.save((settings) => ({ ...settings, display: { ...settings.display, brightness: 42 } })),
+    ).not.toThrow();
+
+    const again = join();
+    vi.advanceTimersByTime(100);
+    expect(hub.pair(numberOn(again.wall) ?? '', 'Hall', false)).toEqual({ state: 'sent', id });
+    const sent = keyOn(again.wall);
+    expect(sent?.length).toBe(32);
+
+    const after = setUp({ disk: disk.restart('nothing') });
+    expect(after.access.wall(id)).toMatchObject({ name: 'Hall', secured: true });
+    expect(after.vault.wallKey(id)).toBeUndefined();
+    expect(after.vault.waitingWallKey(id)).toBe(sent?.toString('hex'));
+  });
+
+  it('removes a paired wall under secrets folder-sync and read-back faults, sends forget-key, and allows later writes and re-pairing', () => {
+    const { disk, vault, access, hub, join, numberOn, signed } = paired();
+    const restore = faultSecretsSyncAndRead(disk);
+    access.removeWall(id);
+    restore();
+
+    expect(access.wall(id)).toBeUndefined();
+    expect(vault.wallKey(id)).toBeUndefined();
+    expect(vault.waitingWallKey(id)).toBeUndefined();
+    expect(signed.wall.of('S')).toContainEqual(seal(signed.keys.session, 'K', new Uint8Array()));
+
+    expect(() =>
+      vault.save((settings) => ({ ...settings, display: { ...settings.display, brightness: 37 } })),
+    ).not.toThrow();
+
+    const again = join();
+    vi.advanceTimersByTime(100);
+    expect(hub.pair(numberOn(again.wall) ?? '', 'Hall', false)).toEqual({ state: 'sent', id });
+    const sent = keyOn(again.wall);
+    expect(sent?.length).toBe(32);
+
+    const after = setUp({ disk: disk.restart('nothing') });
+    expect(after.access.wall(id)).toMatchObject({ name: 'Hall', secured: true });
+    expect(after.vault.wallKey(id)).toBeUndefined();
+    expect(after.vault.waitingWallKey(id)).toBe(sent?.toString('hex'));
+  });
+
+  it('settles a first signed connection under secrets folder-sync and read-back faults without breaking later writes or pairing another wall', () => {
+    const { disk, vault, hub, join, numberOn, sign } = setUp();
+    const first = join();
+    vi.advanceTimersByTime(100);
+    expect(hub.pair(numberOn(first.wall) ?? '', 'Hall', false)).toEqual({ state: 'sent', id });
+    const key = keyOn(first.wall) ?? Buffer.alloc(0);
+    expect(key.length).toBe(32);
+
+    const restore = faultSecretsSyncAndRead(disk);
+    const signed = sign(id, key);
+    restore();
+
+    expect(signed).toBeDefined();
+    expect(vault.wallKey(id)).toBe(key.toString('hex'));
+    expect(vault.waitingWallKey(id)).toBeUndefined();
+    expect(hub.list()).toMatchObject([{ id, secured: true, pairing: null, connected: true }]);
+
+    expect(() =>
+      vault.save((settings) => ({ ...settings, display: { ...settings.display, brightness: 29 } })),
+    ).not.toThrow();
+
+    const second = join({ id: other });
+    vi.advanceTimersByTime(100);
+    expect(hub.pair(numberOn(second.wall) ?? '', 'Study', false)).toEqual({ state: 'sent', id: other });
+    const secondKey = keyOn(second.wall);
+    expect(secondKey?.length).toBe(32);
+
+    const after = setUp({ disk: disk.restart('nothing') });
+    expect(after.vault.wallKey(id)).toBe(key.toString('hex'));
+    expect(after.vault.waitingWallKey(other)).toBe(secondKey?.toString('hex'));
   });
 });
 
