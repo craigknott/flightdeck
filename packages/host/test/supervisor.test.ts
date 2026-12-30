@@ -2258,6 +2258,93 @@ describe('createSupervisor', () => {
     await runSubcase('cooldown-rollback-immediate', 38_320, 500);
     await runSubcase('cooldown-rollback-forward', 38_330, 10_600);
   });
+
+  it('completes exit cleanup and restarts cleanly when an injected clock throws during exit', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const clock = new FakeClock();
+    const fake = createFakeLauncher({ autoReady: false, autoExitOnStop: true });
+    let throwOnExit = false;
+    const supervisor = createSupervisor({
+      root: join(rootDir, 'exit-clock-throw'),
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: fake.launcher,
+      ports: { first: 38_340, count: 4 },
+      probe: async () => true,
+      timers: clock.timers,
+      now: () => {
+        if (throwOnExit) {
+          throwOnExit = false;
+          throw new Error('exit-clock-boom');
+        }
+        return clock.now();
+      },
+    });
+    onTestFinished(() => supervisor.close());
+
+    supervisor.start('alpha');
+    expect(fake.processes).toHaveLength(1);
+
+    throwOnExit = true;
+    fake.processes[0]!.exit();
+    await flushMicrotasks();
+
+    expect(unhandled).toEqual([]);
+    await clock.advance(1_000);
+    expect(fake.processes).toHaveLength(2);
+    fake.processes[1]!.markReady();
+    await flushMicrotasks();
+    await clock.advance(200);
+    expect(supervisor.route('alpha').state).toBe('running');
+  });
+
+  it('preserves cooldown order and avoids premature expiry when initial clock samples are non-finite before recovering to zero', async () => {
+    const clock = new FakeClock();
+    const fake = createFakeLauncher({ autoExitOnStop: true });
+    let sample = Number.NaN;
+    const supervisor = createSupervisor({
+      root: join(rootDir, 'nan-clock-recovery'),
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: fake.launcher,
+      ports: { first: 38_350, count: 4 },
+      probe: async () => true,
+      timers: clock.timers,
+      now: () => sample,
+    });
+    onTestFinished(() => supervisor.close());
+
+    supervisor.start('alpha');
+    supervisor.start('beta');
+    await clock.advance(200);
+
+    await supervisor.stop('beta');
+    await supervisor.stop('alpha');
+
+    sample = 0;
+    supervisor.start('gamma');
+    await clock.advance(200);
+    expect(supervisor.route('gamma')).toEqual({
+      state: 'running',
+      ports: { wall: 38_352, dashboard: 38_353 },
+    });
+
+    await supervisor.stop('gamma');
+    sample = 10_000;
+    supervisor.start('delta');
+    await clock.advance(200);
+    expect(supervisor.route('delta').state).toBe('running');
+  });
 });
 
 async function viWaitUntil(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {

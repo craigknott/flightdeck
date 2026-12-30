@@ -272,10 +272,18 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
   const timers = options.timers ?? defaultTimers;
   const now = options.now ?? (() => Date.now());
   const rawCooldownNow = options.now ?? (() => performance.now());
-  let lastCooldownTime = Number.NEGATIVE_INFINITY;
-  function cooldownNow(): number {
-    const sample = rawCooldownNow();
-    if (Number.isFinite(sample) && sample > lastCooldownTime) {
+  let lastCooldownTime: number | undefined;
+  function readCooldownTime(fallbackOnThrow = false): number | undefined {
+    let sample: number;
+    try {
+      sample = rawCooldownNow();
+    } catch (cause) {
+      if (fallbackOnThrow) {
+        return lastCooldownTime;
+      }
+      throw cause;
+    }
+    if (Number.isFinite(sample) && (lastCooldownTime === undefined || sample > lastCooldownTime)) {
       lastCooldownTime = sample;
     }
     return lastCooldownTime;
@@ -284,7 +292,7 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
   const usedPorts = new Set<number>();
   const releasedPorts = new Map<
     number,
-    { readonly home: string; readonly at: number; readonly seq: number }
+    { readonly home: string; readonly at: number | undefined; readonly seq: number }
   >();
   let releaseSeq = 0;
   const homes = new Map<string, HomeRecord>();
@@ -344,7 +352,7 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
   }
 
   function takePort(homeName: string): number {
-    const currentTime = cooldownNow();
+    const currentTime = readCooldownTime(false);
     let oldestCooling:
       { readonly offset: number; readonly candidate: number; readonly seq: number } | undefined;
     for (let checked = 0; checked < count; checked += 1) {
@@ -352,11 +360,18 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       const candidate = first + offset;
       if (usedPorts.has(candidate)) continue;
       const prev = releasedPorts.get(candidate);
+      let releasedAt = prev?.at;
+      if (prev !== undefined && releasedAt === undefined && currentTime !== undefined) {
+        releasedAt = currentTime;
+        releasedPorts.set(candidate, { home: prev.home, at: releasedAt, seq: prev.seq });
+      }
       if (
         prev === undefined ||
         prev.home === homeName ||
         portReuseCooldownMs === 0 ||
-        currentTime - prev.at >= portReuseCooldownMs
+        (currentTime !== undefined &&
+          releasedAt !== undefined &&
+          currentTime - releasedAt >= portReuseCooldownMs)
       ) {
         usedPorts.add(candidate);
         cursor = (offset + 1) % count;
@@ -391,7 +406,7 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     usedPorts.delete(ports.wall);
     usedPorts.delete(ports.dashboard);
     if (homeName !== undefined) {
-      const at = cooldownNow();
+      const at = readCooldownTime(true);
       releaseSeq += 1;
       const entry = { home: homeName, at, seq: releaseSeq };
       releasedPorts.set(ports.wall, entry);
