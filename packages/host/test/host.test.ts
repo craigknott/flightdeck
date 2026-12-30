@@ -33,7 +33,14 @@ import {
   startHost,
   validateHostDomain,
 } from '../src/index.ts';
-import { assertPortFree, reserveFreePortRange } from './support/harness.ts';
+import {
+  assertPortFree,
+  findHomePids,
+  isConfirmedFixturePid,
+  isPidAlive,
+  killConfirmedHomePids,
+  reserveFreePortRange,
+} from './support/harness.ts';
 import { type StandInIdp, startStandInIdp } from './support/idp.ts';
 
 interface HostTestSeamHooks {
@@ -313,29 +320,6 @@ function inviteEmail(dataDir: string, email: string): void {
   }
 }
 
-function findHomePids(homeDataDir: string): number[] {
-  try {
-    const raw = execFileSync('pgrep', ['-f', '--', `--data=${homeDataDir}`], { encoding: 'utf8' });
-    return raw
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => /^\d+$/.test(line))
-      .map((line) => Number(line))
-      .filter((pid) => pid !== process.pid);
-  } catch {
-    return [];
-  }
-}
-
-function isPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function readProcessCommandAndEnv(pid: number): string {
   if (process.platform === 'linux' && existsSync(`/proc/${pid}/cmdline`)) {
     const cmdline = readFileSync(`/proc/${pid}/cmdline`).toString('utf8').replaceAll('\0', ' ');
@@ -541,7 +525,7 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
   let dataDir = '';
   let idp: StandInIdp;
   const spawnedChildren = new Set<ChildProcess>();
-  const trackedPids = new Set<number>();
+  const trackedPids = new Map<number, string>();
 
   beforeEach(async () => {
     rootDir = mkdtempSync(join(tmpdir(), 'flightdeck-host-live-'));
@@ -574,17 +558,17 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     if (existsSync(homesRoot)) {
       for (const entry of readdirSync(homesRoot, { withFileTypes: true })) {
         if (entry.isDirectory()) {
-          for (const pid of findHomePids(join(homesRoot, entry.name))) {
-            trackedPids.add(pid);
-          }
+          killConfirmedHomePids([], join(homesRoot, entry.name));
         }
       }
     }
-    for (const pid of trackedPids) {
-      try {
-        process.kill(pid, 'SIGKILL');
-      } catch {
-        void 0;
+    for (const [pid, marker] of trackedPids) {
+      if (isConfirmedFixturePid(pid, marker)) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          void 0;
+        }
       }
     }
     trackedPids.clear();
@@ -1284,13 +1268,7 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
       releaseRouterListen?.();
       const maybeHost = await startPromise.catch(() => undefined);
       await maybeHost?.close();
-      for (const pid of findHomePids(homeDataDir)) {
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {
-          void 0;
-        }
-      }
+      killConfirmedHomePids([], homeDataDir);
     });
 
     await waitForRouterListen;
@@ -1651,9 +1629,6 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
         },
       );
       spawnedChildren.add(child);
-      if (child.pid !== undefined) {
-        trackedPids.add(child.pid);
-      }
 
       let stdout = '';
       let stderr = '';
@@ -1698,7 +1673,7 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     const firstPids = findHomePids(homeDataDir);
     expect(firstPids).toHaveLength(1);
     const firstHomePid = firstPids[0]!;
-    trackedPids.add(firstHomePid);
+    trackedPids.set(firstHomePid, `--data=${homeDataDir}`);
 
     const firstHealth = await routerHttp(firstHost.routerPort, {
       host: homeHost,
@@ -1723,7 +1698,7 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     const secondPids = findHomePids(homeDataDir);
     expect(secondPids).toHaveLength(1);
     const secondHomePid = secondPids[0]!;
-    trackedPids.add(secondHomePid);
+    trackedPids.set(secondHomePid, `--data=${homeDataDir}`);
     expect(secondHomePid).not.toBe(firstHomePid);
 
     const secondHealth = await routerHttp(secondHost.routerPort, {
@@ -3429,13 +3404,7 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
       }).catch(() => undefined);
 
       await leaveEntered;
-      for (const pid of findHomePids(homeFolder)) {
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {
-          void 0;
-        }
-      }
+      killConfirmedHomePids([], homeFolder);
       await vi.waitFor(() => expect(findHomePids(homeFolder)).toEqual([]));
 
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });

@@ -34,7 +34,14 @@ import { openDirectory } from '../src/directory.ts';
 import { acquireHostLock, leaveTimeoutMs } from '../src/host.ts';
 import { defaultGraceMs, defaultPostKillTimeoutMs } from '../src/launcher.ts';
 import { defaultRouterCloseTimeoutMs } from '../src/router.ts';
-import { assertPortFree, rawHttp10Get, reserveFreePortRange } from './support/harness.ts';
+import {
+  assertPortFree,
+  findHomePids,
+  isPidAlive,
+  killConfirmedHomePids,
+  rawHttp10Get,
+  reserveFreePortRange,
+} from './support/harness.ts';
 
 const cliPath = resolve(import.meta.dirname, '..', 'src', 'cli.ts');
 
@@ -693,28 +700,6 @@ describe('the host command line', () => {
     );
 
     const homeDataDir = join(dataDir, 'homes', seededHome);
-    const findChildHomePids = (): number[] => {
-      try {
-        const raw = execFileSync('pgrep', ['-f', '--', `--data=${homeDataDir}`], { encoding: 'utf8' });
-        return raw
-          .split(/\r?\n/)
-          .map((line) => line.trim())
-          .filter((line) => /^\d+$/.test(line))
-          .map((line) => Number(line))
-          .filter((pid) => pid !== process.pid);
-      } catch {
-        return [];
-      }
-    };
-
-    const isAlive = (pid: number): boolean => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    };
 
     let observedPids: number[] = [];
     const child = spawn(
@@ -757,13 +742,8 @@ describe('the host command line', () => {
         child.kill('SIGKILL');
         await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
       }
-      for (const pid of [...observedPids, ...findChildHomePids()]) {
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {
-          void 0;
-        }
-      }
+      killConfirmedHomePids(observedPids, homeDataDir);
+      observedPids = [];
     });
 
     let stdout = '';
@@ -776,7 +756,7 @@ describe('the host command line', () => {
     });
 
     await routerHeld;
-    observedPids = findChildHomePids();
+    observedPids = findHomePids(homeDataDir);
     expect(observedPids).toHaveLength(1);
     expect(stdout).not.toContain('Flightdeck host is running.');
 
@@ -796,9 +776,10 @@ describe('the host command line', () => {
 
     expect(exitResult).toEqual({ code: 0, signal: null });
     for (const pid of observedPids) {
-      expect(isAlive(pid)).toBe(false);
+      expect(isPidAlive(pid)).toBe(false);
     }
-    expect(findChildHomePids()).toEqual([]);
+    observedPids = [];
+    expect(findHomePids(homeDataDir)).toEqual([]);
     expect(stdout).not.toContain('Flightdeck host is running.');
     expect(stdout).toBe('');
     expect(stderr).toBe('');

@@ -1,5 +1,173 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, connect as tcpConnect, type Server } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { Launch, Launched, Launcher } from '../../src/types.ts';
+
+const portLeaseDir = join(tmpdir(), 'flightdeck-test-ports.lock');
+const portLeaseFile = join(tmpdir(), 'flightdeck-test-ports.json');
+const portLeaseTtlMs = 120_000;
+const portLockStaleMs = 10_000;
+const portWaitBuffer = new Int32Array(new SharedArrayBuffer(4));
+let atomicWriteCounter = 0;
+
+interface PortLease {
+  readonly first: number;
+  readonly count: number;
+  readonly pid: number;
+  readonly at: number;
+}
+
+export function writeFileAtomic(
+  filePath: string,
+  content: string,
+  options?: { readonly mode?: number },
+): void {
+  atomicWriteCounter += 1;
+  const tempPath = `${filePath}.tmp.${process.pid}.${atomicWriteCounter}`;
+  if (options?.mode !== undefined) {
+    writeFileSync(tempPath, content, { mode: options.mode });
+  } else {
+    writeFileSync(tempPath, content);
+  }
+  renameSync(tempPath, filePath);
+}
+
+export function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function findHomePids(homeDataDir: string): number[] {
+  try {
+    const raw = execFileSync('pgrep', ['-f', '--', `--data=${homeDataDir}`], { encoding: 'utf8' });
+    return raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => /^\d+$/.test(line))
+      .map((line) => Number(line))
+      .filter((pid) => pid > 0 && pid !== process.pid);
+  } catch {
+    return [];
+  }
+}
+
+export function isConfirmedFixturePid(pid: number, expectedMarker: string): boolean {
+  if (!isPidAlive(pid)) return false;
+  if (existsSync(`/proc/${pid}/cmdline`)) {
+    try {
+      const cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
+      if (cmdline.length > 0) {
+        return cmdline.includes(expectedMarker);
+      }
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const out = execFileSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8' }).trim();
+    return out.length > 0 && out.includes(expectedMarker);
+  } catch {
+    return false;
+  }
+}
+
+export function killConfirmedHomePids(
+  trackedHomePids: Iterable<number>,
+  homeDataDir: string,
+  options?: { readonly resumeFirst?: boolean },
+): void {
+  const marker = `--data=${homeDataDir}`;
+  const seen = new Set<number>();
+  for (const pid of [...trackedHomePids, ...findHomePids(homeDataDir)]) {
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    if (!isConfirmedFixturePid(pid, marker)) continue;
+    if (options?.resumeFirst) {
+      try {
+        process.kill(pid, 'SIGCONT');
+      } catch {
+        void 0;
+      }
+    }
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      void 0;
+    }
+  }
+}
+
+function acquirePortLeaseLock(): () => void {
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    try {
+      mkdirSync(portLeaseDir);
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        try {
+          rmdirSync(portLeaseDir);
+        } catch {
+          void 0;
+        }
+      };
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== 'EEXIST') {
+        throw cause;
+      }
+      try {
+        const info = statSync(portLeaseDir);
+        if (Date.now() - info.mtimeMs > portLockStaleMs) {
+          rmdirSync(portLeaseDir);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      Atomics.wait(portWaitBuffer, 0, 0, 5 + Math.floor(Math.random() * 15));
+    }
+  }
+  throw new Error('Timed out acquiring port lease lock.');
+}
+
+function readActivePortLeases(nowMs: number): PortLease[] {
+  if (!existsSync(portLeaseFile)) return [];
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(portLeaseFile, 'utf8'));
+    if (!Array.isArray(parsed)) return [];
+    const active: PortLease[] = [];
+    for (const item of parsed) {
+      if (typeof item !== 'object' || item === null) continue;
+      const entry = item as Partial<PortLease>;
+      if (
+        typeof entry.first !== 'number' ||
+        typeof entry.count !== 'number' ||
+        typeof entry.pid !== 'number' ||
+        typeof entry.at !== 'number'
+      ) {
+        continue;
+      }
+      if (nowMs - entry.at <= portLeaseTtlMs && isPidAlive(entry.pid)) {
+        active.push({ first: entry.first, count: entry.count, pid: entry.pid, at: entry.at });
+      }
+    }
+    return active;
+  } catch {
+    return [];
+  }
+}
+
+function overlapsLease(first: number, count: number, leases: readonly PortLease[]): boolean {
+  const end = first + count;
+  return leases.some((lease) => first < lease.first + lease.count && lease.first < end);
+}
 
 export interface ScheduledTimer {
   readonly id: number;
@@ -184,26 +352,38 @@ function closeNetServer(server: Server): Promise<void> {
 
 export async function reserveFreePortRange(count: number): Promise<{ first: number; count: number }> {
   const minPort = 20_000;
-  const span = 10_000;
-  const startSeed = minPort + Math.floor(Math.random() * span);
-  for (let attempt = 0; attempt < 200; attempt += 1) {
-    const first = minPort + ((startSeed - minPort + attempt * count) % span);
-    const bound: Server[] = [];
-    let allFree = true;
-    for (let offset = 0; offset < count; offset += 1) {
-      const server = await tryBindPort(first + offset);
-      if (!server) {
-        allFree = false;
-        break;
+  const span = 12_000;
+  const releaseLock = acquirePortLeaseLock();
+  try {
+    const nowMs = Date.now();
+    const leases = readActivePortLeases(nowMs);
+    const startSeed = minPort + Math.floor(Math.random() * span);
+    for (let attempt = 0; attempt < 400; attempt += 1) {
+      const offsetSeed = (startSeed - minPort + attempt * count) % span;
+      if (offsetSeed + count > span) continue;
+      const first = minPort + offsetSeed;
+      if (overlapsLease(first, count, leases)) continue;
+      const bound: Server[] = [];
+      let allFree = true;
+      for (let offset = 0; offset < count; offset += 1) {
+        const server = await tryBindPort(first + offset);
+        if (!server) {
+          allFree = false;
+          break;
+        }
+        bound.push(server);
       }
-      bound.push(server);
+      await Promise.all(bound.map(closeNetServer));
+      if (allFree) {
+        leases.push({ first, count, pid: process.pid, at: nowMs });
+        writeFileAtomic(portLeaseFile, JSON.stringify(leases));
+        return { first, count };
+      }
     }
-    await Promise.all(bound.map(closeNetServer));
-    if (allFree) {
-      return { first, count };
-    }
+    throw new Error('Could not find a free local port range for test.');
+  } finally {
+    releaseLock();
   }
-  throw new Error('Could not find a free local port range for test.');
 }
 
 export async function assertPortFree(port: number): Promise<void> {
