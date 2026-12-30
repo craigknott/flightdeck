@@ -9,6 +9,12 @@ function isChildProcessExited(child: ChildProcess): boolean {
   return child.exitCode !== null || child.signalCode !== null;
 }
 
+function yieldPastChildExitBatch(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
+}
+
 export function hasUnconfirmedChildren(): boolean {
   for (const child of [...unconfirmedChildren]) {
     if (isChildProcessExited(child)) {
@@ -18,7 +24,18 @@ export function hasUnconfirmedChildren(): boolean {
   return unconfirmedChildren.size > 0;
 }
 
-export function killUnreapedChildren(): void {
+export function hasUnconfirmedChildrenAfterBatch(): boolean | Promise<boolean> {
+  if (!hasUnconfirmedChildren()) {
+    return false;
+  }
+  return yieldPastChildExitBatch().then(() => hasUnconfirmedChildren());
+}
+
+export async function killUnreapedChildren(): Promise<void> {
+  if (!hasUnconfirmedChildren()) {
+    return;
+  }
+  await yieldPastChildExitBatch();
   for (const child of [...unconfirmedChildren]) {
     if (isChildProcessExited(child)) {
       unconfirmedChildren.delete(child);
@@ -203,6 +220,7 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
       return false;
     };
     let stopping = false;
+    let pendingSignalImmediate: ReturnType<typeof setImmediate> | undefined;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     let postKillTimer: ReturnType<typeof setTimeout> | undefined;
     let killError: Error | undefined;
@@ -244,6 +262,10 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
       if (ended) return;
       ended = true;
       resolveReady = undefined;
+      if (pendingSignalImmediate !== undefined) {
+        clearImmediate(pendingSignalImmediate);
+        pendingSignalImmediate = undefined;
+      }
       if (killTimer !== undefined) {
         clearTimeout(killTimer);
         killTimer = undefined;
@@ -350,17 +372,25 @@ export function nodeLauncher(options: NodeLauncherOptions): Launcher {
         };
 
         if (childPid !== undefined) {
-          sendSignal('SIGTERM');
-          killTimer = setTimeout(() => {
-            killTimer = undefined;
+          pendingSignalImmediate = setImmediate(() => {
+            pendingSignalImmediate = undefined;
             if (ended) return;
             if (closeObserved && isExitConfirmed()) {
               finish();
               return;
             }
-            sendSignal('SIGKILL');
-            startPostKillTimer();
-          }, graceMs);
+            sendSignal('SIGTERM');
+            killTimer = setTimeout(() => {
+              killTimer = undefined;
+              if (ended) return;
+              if (closeObserved && isExitConfirmed()) {
+                finish();
+                return;
+              }
+              sendSignal('SIGKILL');
+              startPostKillTimer();
+            }, graceMs);
+          });
         } else {
           startPostKillTimer();
         }

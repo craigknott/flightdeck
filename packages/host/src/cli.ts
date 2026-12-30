@@ -28,7 +28,7 @@ import {
 import {
   defaultGraceMs,
   defaultPostKillTimeoutMs,
-  hasUnconfirmedChildren,
+  hasUnconfirmedChildrenAfterBatch,
   killUnreapedChildren,
 } from './launcher.ts';
 import { isAllowedOidcUrl } from './oidc.ts';
@@ -692,8 +692,8 @@ export interface ExitDeps {
   readonly clearTimer?: (handle: ExitTimerHandle) => void;
   readonly now?: () => number;
   readonly flushTimeoutMs?: number;
-  readonly killUnreaped?: () => void;
-  readonly hasUnconfirmed?: () => boolean;
+  readonly killUnreaped?: () => void | Promise<void>;
+  readonly hasUnconfirmed?: () => boolean | Promise<boolean>;
 }
 
 export interface ExitController {
@@ -862,7 +862,7 @@ export function createExit(deps?: ExitDeps): ExitController {
   const now = deps?.now ?? Date.now;
   const flushTimeoutMs = deps?.flushTimeoutMs ?? defaultFlushTimeoutMs;
   const killUnreaped = deps?.killUnreaped ?? killUnreapedChildren;
-  const hasUnconfirmed = deps?.hasUnconfirmed ?? hasUnconfirmedChildren;
+  const hasUnconfirmed = deps?.hasUnconfirmed ?? hasUnconfirmedChildrenAfterBatch;
 
   const stdoutTracker = trackOutputStream(stdout);
   const stderrTracker = trackOutputStream(stderr);
@@ -880,8 +880,35 @@ export function createExit(deps?: ExitDeps): ExitController {
   let stopTrigger: (() => void) | undefined;
   let stopInvoked = false;
   let watchdogTimer: ExitTimerHandle | undefined;
+  let watchdogExitPromise: Promise<void> | undefined;
   let remainingFlushMs = flushTimeoutMs;
   let activeDrain: Promise<boolean> | undefined;
+
+  const runKillUnreaped = (): Promise<void> | undefined => {
+    try {
+      const result = killUnreaped();
+      if (result !== undefined && typeof result.then === 'function') {
+        return Promise.resolve(result).catch(() => undefined);
+      }
+    } catch {
+      void 0;
+    }
+    return undefined;
+  };
+
+  const resolveUnconfirmed = (): boolean | Promise<boolean> => {
+    try {
+      const result = hasUnconfirmed();
+      if (typeof result === 'boolean') {
+        return result;
+      }
+      return Promise.resolve(result)
+        .then((value) => Boolean(value))
+        .catch(() => false);
+    } catch {
+      return false;
+    }
+  };
 
   const allStreamsFlushed = (): boolean => stdoutTracker.isFlushed() && stderrTracker.isFlushed();
 
@@ -961,17 +988,24 @@ export function createExit(deps?: ExitDeps): ExitController {
       if (watchdogActive || processExited) return;
       watchdogActive = true;
       proc.exitCode = 1;
-      killUnreaped();
+      const initialSweep = runKillUnreaped();
       if (claimDiagnostic()) {
         stderrTracker.write(`Flightdeck host did not stop within ${limitMs} ms.\n`);
       }
-      if (allStreamsFlushed() && activeDrain === undefined) {
+      if (initialSweep === undefined && allStreamsFlushed() && activeDrain === undefined) {
         exitProcess(1);
         return;
       }
-      void (async () => {
-        await drainStreams();
-        killUnreaped();
+      watchdogExitPromise = (async () => {
+        const drainPromise = drainStreams();
+        if (initialSweep !== undefined) {
+          await initialSweep;
+        }
+        await drainPromise;
+        const finalSweep = runKillUnreaped();
+        if (finalSweep !== undefined) {
+          await finalSweep;
+        }
         exitProcess(1);
       })();
     }, limitMs);
@@ -1015,8 +1049,21 @@ export function createExit(deps?: ExitDeps): ExitController {
     if (postExitIdle && !watchdogActive) {
       void (async () => {
         await drainStreams();
+        if (watchdogActive) {
+          if (watchdogExitPromise !== undefined) {
+            await watchdogExitPromise;
+          }
+          return;
+        }
         if (isStartCommand) {
-          killUnreaped();
+          const sweep = runKillUnreaped();
+          if (sweep !== undefined) {
+            await sweep;
+          }
+        }
+        if (watchdogActive && watchdogExitPromise !== undefined) {
+          await watchdogExitPromise;
+          return;
         }
         exitProcess(1);
       })();
@@ -1065,31 +1112,56 @@ export function createExit(deps?: ExitDeps): ExitController {
       } else {
         ensureWatchdog();
       }
-      let unconfirmedFailure = isStartCommand && hasUnconfirmed();
+      let unconfirmedFailure = false;
+      if (isStartCommand) {
+        const check = resolveUnconfirmed();
+        unconfirmedFailure = typeof check === 'boolean' ? check : await check;
+      }
       if (unconfirmedFailure && claimDiagnostic()) {
         stderrTracker.write(cleanStopFailureLine);
       }
       proc.exitCode = fatalActive || watchdogActive || unconfirmedFailure ? 1 : code;
       let flushed = await drainStreams();
-      if (!unconfirmedFailure && isStartCommand && hasUnconfirmed()) {
-        unconfirmedFailure = true;
-        if (claimDiagnostic()) {
-          stderrTracker.write(cleanStopFailureLine);
-          if (flushed) {
-            flushed = await drainStreams();
+      if (!unconfirmedFailure && isStartCommand) {
+        const recheck = resolveUnconfirmed();
+        const stillUnconfirmed = typeof recheck === 'boolean' ? recheck : await recheck;
+        if (stillUnconfirmed) {
+          unconfirmedFailure = true;
+          if (claimDiagnostic()) {
+            stderrTracker.write(cleanStopFailureLine);
+            if (flushed) {
+              flushed = await drainStreams();
+            }
           }
         }
       }
       const finalStatus = fatalActive || watchdogActive || unconfirmedFailure ? 1 : code;
       proc.exitCode = finalStatus;
       if (watchdogActive) {
-        killUnreaped();
+        if (watchdogExitPromise !== undefined) {
+          await watchdogExitPromise;
+          return;
+        }
+        if (!allStreamsFlushed()) {
+          await drainStreams();
+        }
+        const finalSweep = runKillUnreaped();
+        if (finalSweep !== undefined) {
+          await finalSweep;
+        }
         exitProcess(1);
         return;
       }
       if (forceExit || unconfirmedFailure || !flushed || fatalActive) {
         if (isStartCommand && finalStatus !== 0) {
-          killUnreaped();
+          const sweep = runKillUnreaped();
+          if (sweep !== undefined) {
+            await sweep;
+          }
+        }
+        if (watchdogActive && watchdogExitPromise !== undefined) {
+          await watchdogExitPromise;
+          return;
         }
         exitProcess(finalStatus);
         return;

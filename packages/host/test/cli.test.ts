@@ -2343,4 +2343,154 @@ describe('the host command line', () => {
     expect(code).toBe(1);
     expect(errText).toBe('Failed to stop Flightdeck host cleanly.\n');
   });
+
+  it('awaits async killUnreaped and async hasUnconfirmed before exiting across watchdog, postExitIdle fatal, forced exit, and clean stop', async () => {
+    class FakeAsyncStream extends EventEmitter implements ExitStreamLike {
+      writableLength = 0;
+      readonly written: string[] = [];
+      write(chunk: string, cb?: (error?: Error | null) => void): boolean {
+        this.written.push(chunk);
+        cb?.(null);
+        return true;
+      }
+    }
+
+    const makeAsyncHarness = () => {
+      const procEmitter = new EventEmitter();
+      const exitedCodes: number[] = [];
+      const events: string[] = [];
+      const fakeProc: ExitProcessLike = {
+        exitCode: undefined,
+        on: (ev, listener) => procEmitter.on(ev, listener),
+        exit: (code) => {
+          events.push(`exit:${code}`);
+          exitedCodes.push(code);
+        },
+      };
+      const stdout = new FakeAsyncStream();
+      const stderr = new FakeAsyncStream();
+      const timers: Array<{ readonly ms: number; readonly run: () => void; cleared: boolean }> = [];
+      let resolveKill!: () => void;
+      let resolveCheck!: (value: boolean) => void;
+      const exit = createExit({
+        proc: fakeProc,
+        stdout,
+        stderr,
+        setTimer: (runTimer, ms) => {
+          const entry = { ms, run: runTimer, cleared: false };
+          timers.push(entry);
+          return entry as unknown as ExitTimerHandle;
+        },
+        clearTimer: (handle) => {
+          const entry = handle as unknown as { cleared: boolean };
+          entry.cleared = true;
+        },
+        flushTimeoutMs: 2_000,
+        killUnreaped: () => {
+          events.push('kill-start');
+          return new Promise<void>((resolve) => {
+            resolveKill = () => {
+              events.push('kill-done');
+              resolve();
+            };
+          });
+        },
+        hasUnconfirmed: () => {
+          events.push('check-start');
+          return new Promise<boolean>((resolve) => {
+            resolveCheck = (value) => {
+              events.push(`check-done:${String(value)}`);
+              resolve(value);
+            };
+          });
+        },
+      });
+      exit.markStartCommand();
+      return {
+        procEmitter,
+        fakeProc,
+        stdout,
+        stderr,
+        timers,
+        events,
+        exitedCodes,
+        exit,
+        finishKill: () => resolveKill(),
+        finishCheck: (value: boolean) => resolveCheck(value),
+      };
+    };
+
+    const hWatchdog = makeAsyncHarness();
+    void hWatchdog.exit.run(() => new Promise(() => undefined));
+    hWatchdog.exit.registerStop(() => undefined);
+    hWatchdog.procEmitter.emit('SIGTERM');
+    const wdTimer = hWatchdog.timers.find((t) => t.ms === stopWatchdogMs());
+    expect(wdTimer).toBeDefined();
+    wdTimer!.run();
+    await new Promise<void>((resolveImmediate) => setImmediate(resolveImmediate));
+    expect(hWatchdog.exitedCodes).toEqual([]);
+    expect(hWatchdog.events).toEqual(['kill-start']);
+    hWatchdog.finishKill();
+    await vi.waitFor(() => expect(hWatchdog.events).toEqual(['kill-start', 'kill-done', 'kill-start']), {
+      timeout: 5_000,
+    });
+    expect(hWatchdog.exitedCodes).toEqual([]);
+    hWatchdog.finishKill();
+    await vi.waitFor(() => expect(hWatchdog.exitedCodes).toEqual([1]), { timeout: 5_000 });
+    expect(hWatchdog.stderr.written).toEqual([
+      `Flightdeck host did not stop within ${stopWatchdogMs()} ms.\n`,
+    ]);
+
+    const hPostIdle = makeAsyncHarness();
+    const idleRun = hPostIdle.exit.run(async () => ({ code: 0, forceExit: false }));
+    await vi.waitFor(() => expect(hPostIdle.events).toEqual(['check-start']), { timeout: 5_000 });
+    hPostIdle.finishCheck(false);
+    await vi.waitFor(
+      () => expect(hPostIdle.events).toEqual(['check-start', 'check-done:false', 'check-start']),
+      {
+        timeout: 5_000,
+      },
+    );
+    hPostIdle.finishCheck(false);
+    await idleRun;
+    expect(hPostIdle.exitedCodes).toEqual([]);
+    hPostIdle.procEmitter.emit('uncaughtException', new Error('idle-fatal'));
+    await vi.waitFor(() => expect(hPostIdle.events).toContain('kill-start'), { timeout: 5_000 });
+    expect(hPostIdle.exitedCodes).toEqual([]);
+    hPostIdle.finishKill();
+    await vi.waitFor(() => expect(hPostIdle.exitedCodes).toEqual([1]), { timeout: 5_000 });
+
+    const hForced = makeAsyncHarness();
+    const forcedRun = hForced.exit.run(async () => ({ code: 1, forceExit: true }));
+    await vi.waitFor(() => expect(hForced.events).toEqual(['check-start']), { timeout: 5_000 });
+    hForced.finishCheck(false);
+    await vi.waitFor(
+      () => expect(hForced.events).toEqual(['check-start', 'check-done:false', 'check-start']),
+      {
+        timeout: 5_000,
+      },
+    );
+    hForced.finishCheck(false);
+    await vi.waitFor(() => expect(hForced.events).toContain('kill-start'), { timeout: 5_000 });
+    expect(hForced.exitedCodes).toEqual([]);
+    hForced.finishKill();
+    await forcedRun;
+    expect(hForced.exitedCodes).toEqual([1]);
+
+    const hClean = makeAsyncHarness();
+    const cleanRun = hClean.exit.run(async () => ({ code: 0, forceExit: false }));
+    await vi.waitFor(() => expect(hClean.events).toEqual(['check-start']), { timeout: 5_000 });
+    hClean.finishCheck(false);
+    await vi.waitFor(
+      () => expect(hClean.events).toEqual(['check-start', 'check-done:false', 'check-start']),
+      {
+        timeout: 5_000,
+      },
+    );
+    hClean.finishCheck(false);
+    await cleanRun;
+    expect(hClean.fakeProc.exitCode).toBe(0);
+    expect(hClean.exitedCodes).toEqual([]);
+    expect(hClean.stderr.written).toEqual([]);
+  });
 });

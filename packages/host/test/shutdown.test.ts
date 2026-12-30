@@ -6439,7 +6439,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       await vi.waitFor(() => expect(caughtUncaught.length).toBe(1), { timeout: 5_000 });
       await vi.waitFor(() => expect(spawnedChildren[0]!.exitCode).toBe(0), { timeout: 5_000 });
       expect(hasUnconfirmedChildren(), faultMode).toBe(false);
-      killUnreapedChildren();
+      await killUnreapedChildren();
 
       process.off('uncaughtException', onUncaught);
       Reflect.set(ChildProcess.prototype, 'spawn', origChildSpawn);
@@ -6953,4 +6953,390 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     }
   });
 
+  it('defers launcher stop signals and killUnreapedChildren past a simultaneous multi-child exit batch', async () => {
+    const root = makeTempDir();
+    for (const exitMode of ['normal', 'signal'] as const) {
+      const childScript = join(root, `batch-child-${exitMode}.mjs`);
+      const flagFile = join(root, `batch-exit-${exitMode}.flag`);
+      writeFileSync(
+        childScript,
+        exitMode === 'normal'
+          ? [
+              "import { existsSync } from 'node:fs';",
+              "process.stdout.write('Flightdeck is running.\\n');",
+              `const timer = setInterval(() => { if (existsSync(${JSON.stringify(flagFile)})) { clearInterval(timer); process.exit(0); } }, 5);`,
+            ].join('\n')
+          : ["process.stdout.write('Flightdeck is running.\\n');", 'setInterval(() => {}, 1000);'].join('\n'),
+      );
+
+      const origChildSpawn = Reflect.get(ChildProcess.prototype, 'spawn') as (
+        this: ChildProcess,
+        ...args: unknown[]
+      ) => unknown;
+      const origChildKill: (this: ChildProcess, signal?: NodeJS.Signals | number) => boolean = Reflect.get(
+        ChildProcess.prototype,
+        'kill',
+      );
+      const origProcessKill = process.kill.bind(process);
+
+      const spawnedChildren: ChildProcess[] = [];
+      const launchedHandles: Array<{ readonly stop: () => Promise<void>; readonly exited: Promise<void> }> =
+        [];
+      const staleSignals: Array<{
+        readonly api: string;
+        readonly pid: number;
+        readonly signal: NodeJS.Signals | number | undefined;
+        readonly exitCode: number | null;
+        readonly signalCode: NodeJS.Signals | null;
+      }> = [];
+      const deferredTasks: Array<Promise<void>> = [];
+      let triggered = false;
+      let stallResolve!: () => void;
+      const firstExitObserved = new Promise<void>((resolve) => {
+        stallResolve = resolve;
+      });
+
+      const checkAndRecord = (
+        api: string,
+        target: ChildProcess | undefined,
+        pid: number | undefined,
+        signal: NodeJS.Signals | number | undefined,
+      ): boolean => {
+        if (pid === undefined || signal === 0) return false;
+        const tracked = spawnedChildren.find((c) => c.pid === pid);
+        if (tracked === undefined) return false;
+        let alive = true;
+        try {
+          origProcessKill(pid, 0);
+        } catch (cause) {
+          if ((cause as NodeJS.ErrnoException).code === 'ESRCH') {
+            alive = false;
+          }
+        }
+        if (!alive) {
+          staleSignals.push({
+            api,
+            pid,
+            signal,
+            exitCode: target?.exitCode ?? tracked.exitCode,
+            signalCode: target?.signalCode ?? tracked.signalCode,
+          });
+          return true;
+        }
+        return false;
+      };
+
+      const wrappedSpawn = function (this: ChildProcess, ...args: unknown[]) {
+        const res = origChildSpawn.apply(this, args);
+        const cmdArgs = (args[0] as { args?: string[] } | undefined)?.args ?? [];
+        if (cmdArgs.includes(childScript)) {
+          spawnedChildren.push(this);
+          this.prependOnceListener('exit', () => {
+            if (triggered) return;
+            triggered = true;
+            deferredTasks.push(killUnreapedChildren());
+            for (const handle of launchedHandles) {
+              deferredTasks.push(handle.stop());
+            }
+            void Promise.resolve().then(() => {
+              deferredTasks.push(killUnreapedChildren());
+              stallResolve();
+            });
+          });
+        }
+        return res;
+      };
+      Reflect.set(ChildProcess.prototype, 'spawn', wrappedSpawn);
+
+      const childKillSpy = vi.spyOn(ChildProcess.prototype, 'kill').mockImplementation(function (
+        this: ChildProcess,
+        signal?: NodeJS.Signals | number,
+      ) {
+        if (checkAndRecord('child.kill', this, this.pid, signal)) {
+          return true;
+        }
+        return origChildKill.call(this, signal);
+      });
+      const processKillSpy = vi.spyOn(process, 'kill').mockImplementation(((
+        pid: number,
+        signal?: NodeJS.Signals | number,
+      ) => {
+        const target = spawnedChildren.find((c) => c.pid === pid);
+        if (checkAndRecord('process.kill', target, pid, signal)) {
+          return true;
+        }
+        return origProcessKill(pid, signal);
+      }) as typeof process.kill);
+
+      onTestFinished(() => {
+        Reflect.set(ChildProcess.prototype, 'spawn', origChildSpawn);
+        childKillSpy.mockRestore();
+        processKillSpy.mockRestore();
+        for (const child of spawnedChildren) {
+          if (child.pid !== undefined && isConfirmedFixturePid(child.pid, childScript)) {
+            try {
+              origProcessKill(child.pid, 'SIGKILL');
+            } catch {
+              void 0;
+            }
+          }
+        }
+      });
+
+      const directLauncher = nodeLauncher({
+        cli: childScript,
+        command: (_launch, cli) => ({ file: process.execPath, args: [cli] }),
+        graceMs: 0,
+        postKillTimeoutMs: 100,
+      });
+
+      for (let index = 0; index < 3; index += 1) {
+        const handle = directLauncher({
+          name: `batch-${exitMode}-${index}`,
+          dataDir: join(root, `batch-dir-${exitMode}-${index}`),
+          origin: `https://batch-${index}.example.test`,
+          frontDoor: 'https://app.example.test',
+          ticketKey: 'ed25519-public-key',
+          ports: { wall: 29_450 + index * 2, dashboard: 29_451 + index * 2 },
+        });
+        launchedHandles.push(handle);
+        await handle.ready;
+      }
+
+      if (exitMode === 'normal') {
+        writeFileSync(flagFile, '1');
+      } else {
+        for (const child of spawnedChildren) {
+          origProcessKill(child.pid!, 'SIGTERM');
+        }
+      }
+
+      const stallUntil = Date.now() + 300;
+      while (Date.now() < stallUntil) {
+        void 0;
+      }
+
+      await firstExitObserved;
+      await Promise.allSettled(deferredTasks);
+      await Promise.all(launchedHandles.map((h) => h.exited));
+      expect(hasUnconfirmedChildren(), exitMode).toBe(false);
+      expect(staleSignals, exitMode).toEqual([]);
+
+      Reflect.set(ChildProcess.prototype, 'spawn', origChildSpawn);
+      childKillSpy.mockRestore();
+      processKillSpy.mockRestore();
+    }
+  });
+
+  it('sends no stale signals when two homes are reaped together during a JS stall and triggers unhandled rejection or SIGTERM in the first exit callback', async () => {
+    const root = makeTempDir();
+    for (const scenario of ['unhandled-rejection', 'sigterm'] as const) {
+      const range = await reserveFreePortRange(5);
+      const listenPort = range.first;
+      const dataDir = join(root, `reap-cli-${scenario}`);
+      mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+      const secretFile = join(root, `reap-secret-${scenario}.txt`);
+      writeFileSync(secretFile, 'reap-secret\n', { mode: 0o600 });
+      chmodSync(secretFile, 0o600);
+
+      const drawnNames = ['k7m2q9xw4a', 'k7m2q9xw4b'];
+      let drawIndex = 0;
+      const seedDir = openDirectory(join(dataDir, 'directory.sqlite'), {
+        draw: () => drawnNames[drawIndex++]!,
+      });
+      try {
+        seedDir.invite('alpha@example.test', 1_000);
+        seedDir.admit(
+          {
+            issuer: 'https://accounts.example.test',
+            subject: 'sub-alpha',
+            email: 'alpha@example.test',
+          },
+          1_000,
+        );
+        seedDir.invite('beta@example.test', 1_000);
+        seedDir.admit(
+          {
+            issuer: 'https://accounts.example.test',
+            subject: 'sub-beta',
+            email: 'beta@example.test',
+          },
+          1_000,
+        );
+      } finally {
+        seedDir.close();
+      }
+
+      const staleLogPath = join(root, `reap-stale-${scenario}.jsonl`);
+      const childPidsPath = join(root, `reap-pids-${scenario}.jsonl`);
+      const triggerPath = join(root, `reap-trigger-${scenario}.flag`);
+      const preloadPath = join(root, `reap-preload-${scenario}.mjs`);
+      writeFileSync(
+        preloadPath,
+        [
+          "import { ChildProcess } from 'node:child_process';",
+          "import { appendFileSync, existsSync } from 'node:fs';",
+          `const staleLog = ${JSON.stringify(staleLogPath)};`,
+          `const pidsLog = ${JSON.stringify(childPidsPath)};`,
+          `const triggerPath = ${JSON.stringify(triggerPath)};`,
+          `const scenario = ${JSON.stringify(scenario)};`,
+          'const origSpawn = ChildProcess.prototype.spawn;',
+          'const origChildKill = ChildProcess.prototype.kill;',
+          'const origProcessKill = process.kill.bind(process);',
+          'const tracked = new Set();',
+          'let fired = false;',
+          'function recordIfDead(api, target, pid, signal) {',
+          '  if (pid === undefined || signal === 0 || !tracked.has(pid)) return false;',
+          '  let alive = true;',
+          '  try { origProcessKill(pid, 0); } catch (cause) { if (cause?.code === "ESRCH") alive = false; }',
+          '  if (!alive) {',
+          '    appendFileSync(staleLog, JSON.stringify({ api, pid, signal, exitCode: target?.exitCode ?? null, signalCode: target?.signalCode ?? null }) + "\\n");',
+          '    return true;',
+          '  }',
+          '  return false;',
+          '}',
+          'ChildProcess.prototype.spawn = function (...args) {',
+          '  const res = origSpawn.apply(this, args);',
+          '  const pid = this.pid;',
+          '  if (pid !== undefined) {',
+          '    tracked.add(pid);',
+          '    appendFileSync(pidsLog, String(pid) + "\\n");',
+          "    this.prependOnceListener('exit', () => {",
+          '      if (fired) return;',
+          '      fired = true;',
+          "      if (scenario === 'unhandled-rejection') {",
+          "        void Promise.reject(new Error('batch-reap-rejection'));",
+          '      } else {',
+          "        process.emit('SIGTERM', 'SIGTERM');",
+          '      }',
+          '    });',
+          '  }',
+          '  return res;',
+          '};',
+          'ChildProcess.prototype.kill = function (signal) {',
+          '  if (recordIfDead("child.kill", this, this.pid, signal)) return true;',
+          '  return origChildKill.call(this, signal);',
+          '};',
+          'process.kill = function (pid, signal) {',
+          '  if (recordIfDead("process.kill", undefined, pid, signal)) return true;',
+          '  return origProcessKill(pid, signal);',
+          '};',
+          'const stallTimer = setInterval(() => {',
+          '  if (!existsSync(triggerPath)) return;',
+          '  clearInterval(stallTimer);',
+          '  const until = Date.now() + 400;',
+          '  while (Date.now() < until) {}',
+          '}, 5);',
+          'stallTimer.unref();',
+        ].join('\n'),
+      );
+
+      const homeDirs = drawnNames.map((name) => join(dataDir, 'homes', name));
+      const child = spawn(
+        process.execPath,
+        [
+          '--import',
+          pathToFileURL(preloadPath).href,
+          hostCliPath,
+          'start',
+          '--data',
+          dataDir,
+          '--domain',
+          'example.test',
+          '--listen',
+          String(listenPort),
+          '--port-first',
+          String(range.first + 1),
+          '--port-count',
+          '4',
+          '--oidc-issuer',
+          'https://accounts.example.test',
+          '--oidc-client-id',
+          'client-1',
+          '--oidc-client-secret-file',
+          secretFile,
+        ],
+        {
+          env: { PATH: process.env['PATH'] ?? '', HOME: root },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+      onTestFinished(async () => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+          await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+        }
+        for (const homeDir of homeDirs) {
+          const remaining = new Set(findHomePids(homeDir));
+          killConfirmedHomePids(remaining, homeDir);
+        }
+      });
+
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+
+      await vi.waitFor(() => expect(stdout).toContain('Flightdeck host is running.\n'), { timeout: 15_000 });
+      await vi.waitFor(
+        async () => {
+          for (const name of drawnNames) {
+            const reply = await rawHttp10Get(listenPort, '/healthz', `${name}.example.test`);
+            expect(reply.statusLine).toContain('200');
+          }
+          expect(existsSync(childPidsPath)).toBe(true);
+          const pids = readFileSync(childPidsPath, 'utf8')
+            .split('\n')
+            .filter((line) => line.length > 0)
+            .map((line) => Number(line));
+          expect(pids.length).toBeGreaterThanOrEqual(2);
+        },
+        { timeout: 25_000 },
+      );
+
+      const homePids = homeDirs.flatMap((dir) => findHomePids(dir));
+      expect(homePids).toHaveLength(2);
+      writeFileSync(triggerPath, '1');
+      for (const pid of homePids) {
+        process.kill(pid, 'SIGKILL');
+      }
+
+      const exitOutcome = await new Promise<{
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+      }>((resolveClose, rejectClose) => {
+        const timer = setTimeout(
+          () => rejectClose(new Error(`simultaneous reap CLI ${scenario} hung`)),
+          15_000,
+        );
+        child.once('close', (code, signal) => {
+          clearTimeout(timer);
+          resolveClose({ code, signal });
+        });
+      });
+
+      const staleLines = existsSync(staleLogPath)
+        ? readFileSync(staleLogPath, 'utf8')
+            .split('\n')
+            .filter((line) => line.length > 0)
+        : [];
+      expect(staleLines, scenario).toEqual([]);
+      if (scenario === 'unhandled-rejection') {
+        expect(exitOutcome, scenario).toEqual({ code: 1, signal: null });
+        expect(stderr, scenario).toBe(
+          'Flightdeck host stopped after an unexpected error: batch-reap-rejection\n',
+        );
+      } else {
+        expect(exitOutcome, scenario).toEqual({ code: 0, signal: null });
+        expect(stderr, scenario).toBe('');
+      }
+      for (let offset = 0; offset < 5; offset += 1) {
+        await expectPortRefused(range.first + offset);
+      }
+    }
+  });
 });
