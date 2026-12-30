@@ -1415,6 +1415,185 @@ describe('createSupervisor', () => {
     await expect(legacySupervisor.remove('alpha')).resolves.toBeUndefined();
     await expect(legacySupervisor.close()).resolves.toBeUndefined();
   });
+
+  it('tracks pending custom launcher stop settlements across concurrent and follow-up close calls after exited resolves', async () => {
+    const makeControlledSupervisor = (label: string, firstPort: number) => {
+      let resolveExited!: () => void;
+      let resolveStop!: () => void;
+      let rejectStop!: (cause: Error) => void;
+      let stopSettled = false;
+      const stopPromise = new Promise<void>((resolve, reject) => {
+        resolveStop = () => {
+          if (stopSettled) return;
+          stopSettled = true;
+          resolve();
+        };
+        rejectStop = (cause: Error) => {
+          if (stopSettled) return;
+          stopSettled = true;
+          reject(cause);
+        };
+      });
+      onTestFinished(() => {
+        resolveStop();
+      });
+      const sup = createSupervisor({
+        root: join(rootDir, label),
+        domain: 'example.test',
+        frontDoor: 'https://app.example.test',
+        ticketKey: 'ed25519-public-key',
+        ports: { first: firstPort, count: 2 },
+        probe: async () => true,
+        launcher: () => ({
+          ready: Promise.resolve(),
+          exited: new Promise<void>((resolve) => {
+            resolveExited = resolve;
+          }),
+          stop: () => {
+            resolveExited();
+            return stopPromise;
+          },
+        }),
+      });
+      sup.start('alpha');
+      return { sup, resolveStop, rejectStop };
+    };
+
+    const caseA = makeControlledSupervisor('concurrent-close-timeout', 37_000);
+    const firstA = caseA.sup.close({ timeoutMs: 120 });
+    await flushMicrotasks();
+    const secondA = caseA.sup.close({ timeoutMs: 25 });
+    await Promise.all([
+      expect(secondA).rejects.toThrow(/Child stop for home "alpha" timed out after 25ms\./),
+      expect(firstA).rejects.toThrow(/Child stop for home "alpha" timed out after 120ms\./),
+    ]);
+    await expect(caseA.sup.close({ timeoutMs: 25 })).rejects.toThrow(
+      /Child stop for home "alpha" timed out after 25ms\./,
+    );
+    caseA.resolveStop();
+    await expect(caseA.sup.close({ timeoutMs: 25 })).resolves.toBeUndefined();
+
+    const caseB = makeControlledSupervisor('concurrent-close-no-poison', 37_010);
+    const firstB = caseB.sup.close({ timeoutMs: 20 });
+    await flushMicrotasks();
+    const secondB = caseB.sup.close({ timeoutMs: 2_000 });
+    let secondBSettled = false;
+    void secondB.then(
+      () => {
+        secondBSettled = true;
+      },
+      () => {
+        secondBSettled = true;
+      },
+    );
+    await expect(firstB).rejects.toThrow(/Child stop for home "alpha" timed out after 20ms\./);
+    expect(secondBSettled).toBe(false);
+    caseB.resolveStop();
+    await expect(secondB).resolves.toBeUndefined();
+
+    const caseC = makeControlledSupervisor('concurrent-close-reject', 37_020);
+    const firstC = caseC.sup.close({ timeoutMs: 2_000 });
+    await flushMicrotasks();
+    const secondC = caseC.sup.close({ timeoutMs: 2_000 });
+    let firstCSettled = false;
+    let secondCSettled = false;
+    void firstC.then(
+      () => {
+        firstCSettled = true;
+      },
+      () => {
+        firstCSettled = true;
+      },
+    );
+    void secondC.then(
+      () => {
+        secondCSettled = true;
+      },
+      () => {
+        secondCSettled = true;
+      },
+    );
+    await flushMicrotasks();
+    expect(firstCSettled).toBe(false);
+    expect(secondCSettled).toBe(false);
+    caseC.rejectStop(new Error('custom-stop-boom'));
+    await Promise.all([
+      expect(firstC).rejects.toThrow('custom-stop-boom'),
+      expect(secondC).rejects.toThrow('custom-stop-boom'),
+    ]);
+    await expect(caseC.sup.close({ timeoutMs: 2_000 })).resolves.toBeUndefined();
+  });
+
+  it('keeps awaiting a pending stop settlement across concurrent remove, stop, and close calls after a removed home exits', async () => {
+    let resolveExited!: () => void;
+    let resolveStop!: () => void;
+    let stopSettled = false;
+    const stopPromise = new Promise<void>((resolve) => {
+      resolveStop = () => {
+        if (stopSettled) return;
+        stopSettled = true;
+        resolve();
+      };
+    });
+    onTestFinished(() => {
+      resolveStop();
+    });
+
+    const sup = createSupervisor({
+      root: join(rootDir, 'removed-home-pending-stop'),
+      domain: 'example.test',
+      frontDoor: 'https://app.example.test',
+      ticketKey: 'ed25519-public-key',
+      ports: { first: 37_030, count: 2 },
+      probe: async () => true,
+      launcher: () => ({
+        ready: Promise.resolve(),
+        exited: new Promise<void>((resolve) => {
+          resolveExited = resolve;
+        }),
+        stop: () => {
+          resolveExited();
+          return stopPromise;
+        },
+      }),
+    });
+
+    sup.start('alpha');
+    const removing = sup.remove('alpha');
+    await flushMicrotasks();
+    expect(sup.route('alpha')).toEqual({ state: 'unknown' });
+
+    const secondRemove = sup.remove('alpha');
+    const stopping = sup.stop('alpha');
+    const closing = sup.close({ timeoutMs: 2_000 });
+
+    const flags = { removing: false, secondRemove: false, stopping: false, closing: false };
+    const track = (promise: Promise<void>, key: keyof typeof flags) => {
+      void promise.then(
+        () => {
+          flags[key] = true;
+        },
+        () => {
+          flags[key] = true;
+        },
+      );
+    };
+    track(removing, 'removing');
+    track(secondRemove, 'secondRemove');
+    track(stopping, 'stopping');
+    track(closing, 'closing');
+
+    await flushMicrotasks();
+    expect(flags).toEqual({ removing: false, secondRemove: false, stopping: false, closing: false });
+
+    resolveStop();
+    await Promise.all([
+      expect(removing).resolves.toBeUndefined(),
+      expect(secondRemove).resolves.toBeUndefined(),
+      expect(stopping).resolves.toBeUndefined(),
+      expect(closing).resolves.toBeUndefined(),
+    ]);
+  });
 });
 
 async function viWaitUntil(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
