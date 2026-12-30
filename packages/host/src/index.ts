@@ -1,8 +1,11 @@
 export { type CliIo, defaultFlushTimeoutMs, run, stopWatchdogMs, type StopWatchdogOptions } from './cli.ts';
 export {
+  acquireHostLock,
+  deleteHomeFolder,
   type Host,
   type HostOidcOptions,
   type HostOptions,
+  type LeaveRequestInput,
   ListenerPortRangeError,
   startHost,
   validateHostDomain,
@@ -40,6 +43,7 @@ export {
   type FrontDoorServer,
   type RunningFrontDoor,
   serveFrontDoor,
+  type StopFrontDoorOptions,
 } from './front-door.ts';
 export {
   type AuthorizationUrlInput,

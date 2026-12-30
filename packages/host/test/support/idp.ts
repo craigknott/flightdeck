@@ -69,6 +69,7 @@ export interface RecordedAuthorizeRequest {
   readonly nonce: string | undefined;
   readonly codeChallenge: string | undefined;
   readonly codeChallengeMethod: string | undefined;
+  readonly prompt?: string | undefined;
 }
 
 export interface HeldDiscoveryResponse {
@@ -115,6 +116,8 @@ export interface StandInIdpOptions {
   readonly clientSecret?: string;
   readonly now?: () => number;
   readonly initialAlg?: 'ES256' | 'RS256';
+  readonly issuerPath?: string;
+  readonly issuerTargetLength?: number;
 }
 
 export interface StandInIdp {
@@ -249,6 +252,7 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
   const clientSecret = options.clientSecret ?? 'front-door-secret-value';
   const now = options.now ?? Date.now;
   const initialAlg = options.initialAlg ?? 'ES256';
+  let issuerPath = (options.issuerPath ?? '').replace(/\/$/, '');
 
   let keySequence = 1;
   const firstKey = await makeSigningKey(initialAlg, `key-${keySequence}`);
@@ -405,8 +409,14 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
     void (async () => {
       const url = new URL(req.url ?? '/', issuer || 'http://127.0.0.1');
       pathCounts.set(url.pathname, (pathCounts.get(url.pathname) ?? 0) + 1);
+      const subPath =
+        issuerPath.length === 0
+          ? url.pathname
+          : url.pathname.startsWith(`${issuerPath}/`)
+            ? url.pathname.slice(issuerPath.length)
+            : '';
 
-      if (req.method === 'GET' && url.pathname === '/.well-known/openid-configuration') {
+      if (req.method === 'GET' && subPath === '/.well-known/openid-configuration') {
         counts.discovery += 1;
         const holdDiscoveryWaiter = discoveryHoldWaiters.shift();
         if (holdDiscoveryWaiter !== undefined) {
@@ -461,7 +471,7 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
         return;
       }
 
-      if (req.method === 'GET' && url.pathname === '/jwks') {
+      if (req.method === 'GET' && subPath === '/jwks') {
         counts.jwks += 1;
         const requestUrl = `${url.pathname}${url.search}`;
         jwksRequests.push(requestUrl);
@@ -535,7 +545,7 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
         return;
       }
 
-      if (req.method === 'GET' && url.pathname === '/authorize') {
+      if (req.method === 'GET' && subPath === '/authorize') {
         counts.authorize += 1;
         const responseType = url.searchParams.get('response_type') ?? undefined;
         const reqClientId = url.searchParams.get('client_id') ?? undefined;
@@ -545,6 +555,7 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
         const nonce = url.searchParams.get('nonce') ?? undefined;
         const codeChallenge = url.searchParams.get('code_challenge') ?? undefined;
         const codeChallengeMethod = url.searchParams.get('code_challenge_method') ?? undefined;
+        const prompt = url.searchParams.get('prompt') ?? undefined;
 
         authorizeRequests.push({
           responseType,
@@ -555,6 +566,7 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
           nonce,
           codeChallenge,
           codeChallengeMethod,
+          prompt,
         });
 
         if (
@@ -596,7 +608,7 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
         return;
       }
 
-      if (req.method === 'POST' && url.pathname === '/token') {
+      if (req.method === 'POST' && subPath === '/token') {
         counts.token += 1;
         const form = await readFormBody(req);
         const recorded: RecordedTokenRequest = {
@@ -722,7 +734,13 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
   });
 
   const address = server.address() as AddressInfo;
-  issuer = `http://127.0.0.1:${address.port}`;
+  const baseOrigin = `http://127.0.0.1:${address.port}`;
+  if (options.issuerTargetLength !== undefined) {
+    const prefixHead = '/realms/';
+    const padLength = Math.max(1, options.issuerTargetLength - baseOrigin.length - prefixHead.length);
+    issuerPath = `${prefixHead}${'r'.repeat(padLength)}`;
+  }
+  issuer = `${baseOrigin}${issuerPath}`;
 
   return {
     issuer,

@@ -235,6 +235,7 @@ interface TlsRouterDoor {
   readonly port: number;
   readonly address: string;
   readonly statuses: number[];
+  readonly exchanges: Array<{ readonly target: string; readonly status: number }>;
   readonly latestStreamBytes: () => Buffer;
 }
 
@@ -281,14 +282,28 @@ describe('the wall firmware on the bench through the host router', { timeout: 90
 
   async function openTlsDoorToRouter(routerPort: number, hostName: string): Promise<TlsRouterDoor> {
     const statuses: number[] = [];
+    const exchanges: Array<{ readonly target: string; readonly status: number }> = [];
     let currentStream: Buffer = Buffer.alloc(0);
 
     const bridge = createPlainServer((client) => {
       const upstream = tcpConnect({ port: routerPort, host: '127.0.0.1', allowHalfOpen: true });
       upstream.setNoDelay(true);
+      let rawRequest: Buffer = Buffer.alloc(0);
+      let requestTarget = '';
       let rawResponse: Buffer = Buffer.alloc(0);
       let headParsed = false;
       let isUpgradedStream = false;
+
+      client.on('data', (chunk: Buffer) => {
+        if (requestTarget.length === 0) {
+          rawRequest = Buffer.concat([rawRequest, Buffer.from(chunk)]);
+          const lineEnd = rawRequest.indexOf('\r\n');
+          if (lineEnd >= 0) {
+            const firstLine = rawRequest.subarray(0, lineEnd).toString('latin1');
+            requestTarget = firstLine.split(' ')[1] ?? '';
+          }
+        }
+      });
 
       client.pipe(upstream);
       upstream.on('data', (chunk: Buffer) => {
@@ -300,7 +315,10 @@ describe('the wall firmware on the bench through the host router', { timeout: 90
             headParsed = true;
             const statusLine = rawResponse.subarray(0, split).toString('latin1').split('\r\n')[0] ?? '';
             const code = Number(statusLine.split(' ')[1] ?? 0);
-            if (code > 0) statuses.push(code);
+            if (code > 0) {
+              statuses.push(code);
+              exchanges.push({ target: requestTarget, status: code });
+            }
             if (code === 101) {
               isUpgradedStream = true;
               currentStream = rawResponse.subarray(split + 4);
@@ -342,6 +360,7 @@ describe('the wall firmware on the bench through the host router', { timeout: 90
       port,
       address: `https://${hostName}:${port}`,
       statuses,
+      exchanges,
       latestStreamBytes: () => currentStream,
     };
   }
@@ -636,5 +655,213 @@ describe('the wall firmware on the bench through the host router', { timeout: 90
       'for wall aimed at an unknown home to get 404',
     );
     expect(doorMissing.statuses).toContain(404);
+  });
+
+  it("a deleted home leaves one connected wall without a key and one switched-off wall that says 'Not paired' when it returns", async () => {
+    const dataDir = join(folder, 'host-data');
+    const range = await reserveFreePortRange(4);
+    const host = await startHost({
+      dataDir,
+      domain,
+      ports: range,
+      oidc: {
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+      },
+      allowLoopbackHttp: true,
+    });
+    closers.push(() => host.close());
+
+    const owner = await signInOwner(host.port, idp, dataDir, {
+      sub: 'sub-bench-leave',
+      email: 'leave@example.test',
+    });
+
+    const displayRes = await routerHttp(host.port, {
+      host: owner.homeHost,
+      method: 'POST',
+      path: '/api/display',
+      jar: owner.jar,
+      headers: {
+        Origin: `https://${owner.homeHost}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ clock: false, theme: 'none' }),
+    });
+    expect(displayRes.status).toBe(200);
+
+    const preview = await routerHttp(host.port, {
+      host: owner.homeHost,
+      path: '/api/preview/screen/guest-wifi/code?sample=0&format=rgb565',
+      jar: owner.jar,
+    });
+    expect(preview.status).toBe(200);
+    const pageHash = sum(preview.body);
+
+    const showRes = await routerHttp(host.port, {
+      host: owner.homeHost,
+      method: 'POST',
+      path: '/api/show',
+      jar: owner.jar,
+      headers: {
+        Origin: `https://${owner.homeHost}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ screen: 'guest-wifi/code', sample: 0, seconds: 600 }),
+    });
+    expect(showRes.status).toBe(200);
+
+    const doorConnected = await openTlsDoorToRouter(host.port, owner.homeHost);
+    const doorOff = await openTlsDoorToRouter(host.port, owner.homeHost);
+
+    const stateConnected = join(folder, 'flash-connected');
+    const idConnected = 'a1b2c3';
+    keep(wallBinary, stateConnected, { ssid: 'home', tower: doorConnected.address });
+    const wallConnected = await bootWall(stateConnected, idConnected);
+
+    let numberConnected: string | undefined;
+    await driveWallUntil(
+      wallConnected,
+      () => {
+        numberConnected = decodeWaitingNumber(doorConnected, wallConnected);
+        return numberConnected !== undefined;
+      },
+      'for the connected wall to show its pairing number',
+    );
+    const pairConnected = await routerHttp(host.port, {
+      host: owner.homeHost,
+      method: 'POST',
+      path: '/api/walls/pair',
+      jar: owner.jar,
+      headers: {
+        Origin: `https://${owner.homeHost}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ number: numberConnected, name: 'Connected Wall' }),
+    });
+    expect(pairConnected.status).toBe(200);
+    await driveWallUntil(
+      wallConnected,
+      () => wallConnected.state.panel === pageHash,
+      'for the connected wall to sign and display the home page',
+    );
+    expect(flashOf(wallBinary, stateConnected).kept).toHaveProperty('key');
+
+    const stateOff = join(folder, 'flash-off');
+    const idOff = 'd4e5f6';
+    keep(wallBinary, stateOff, { ssid: 'home', tower: doorOff.address });
+    const wallOff = await bootWall(stateOff, idOff);
+
+    let numberOff: string | undefined;
+    await driveWallUntil(
+      wallOff,
+      () => {
+        numberOff = decodeWaitingNumber(doorOff, wallOff);
+        return numberOff !== undefined;
+      },
+      'for the second wall to show its pairing number',
+    );
+    const pairOff = await routerHttp(host.port, {
+      host: owner.homeHost,
+      method: 'POST',
+      path: '/api/walls/pair',
+      jar: owner.jar,
+      headers: {
+        Origin: `https://${owner.homeHost}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ number: numberOff, name: 'Switched-off Wall' }),
+    });
+    expect(pairOff.status).toBe(200);
+    await driveWallUntil(
+      wallOff,
+      () => wallOff.state.panel === pageHash,
+      'for the second wall to sign and display the home page',
+    );
+    const savedOffKey = flashOf(wallBinary, stateOff).kept.key;
+    expect(savedOffKey).toBeDefined();
+
+    await wallOff.off();
+
+    const deleteJar = new CookieJar();
+    const deletePage = await routerHttp(host.port, {
+      host: frontDoorHost,
+      path: '/delete',
+      jar: deleteJar,
+    });
+    expect(deletePage.status).toBe(200);
+
+    const deleteStart = await routerHttp(host.port, {
+      host: frontDoorHost,
+      path: '/delete/sign-in',
+      jar: deleteJar,
+    });
+    expect(deleteStart.status).toBe(302);
+    const authRes = await fetch(String(deleteStart.headers['location'] ?? ''), { redirect: 'manual' });
+    expect(authRes.status).toBe(302);
+    const cbUrl = new URL(authRes.headers.get('location') ?? '');
+    const deleteCb = await routerHttp(host.port, {
+      host: frontDoorHost,
+      path: `${cbUrl.pathname}${cbUrl.search}`,
+      jar: deleteJar,
+    });
+    expect(deleteCb.status).toBe(303);
+
+    const confirmForm = await routerHttp(host.port, {
+      host: frontDoorHost,
+      path: '/delete/confirm',
+      jar: deleteJar,
+    });
+    expect(confirmForm.status).toBe(200);
+    const csrfMatch = /<input\b[^>]*\bname="csrf"[^>]*\bvalue="([^"]*)"/i.exec(
+      confirmForm.body.toString('utf8'),
+    );
+    const csrf = csrfMatch?.[1] ?? '';
+    expect(csrf.length).toBeGreaterThan(20);
+
+    const confirmPost = await routerHttp(host.port, {
+      host: frontDoorHost,
+      method: 'POST',
+      path: '/delete/confirm',
+      jar: deleteJar,
+      headers: {
+        Origin: `https://${frontDoorHost}`,
+        'Sec-Fetch-Site': 'same-origin',
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({ name: owner.home, csrf }).toString(),
+    });
+    expect(confirmPost.status).toBe(200);
+    expect(confirmPost.body.toString('utf8')).toContain('Your home is deleted');
+
+    await driveWallUntil(
+      wallConnected,
+      () => !('key' in flashOf(wallBinary, stateConnected).kept),
+      'for the connected wall to forget its key',
+    );
+    expect(flashOf(wallBinary, stateConnected).kept).not.toHaveProperty('key');
+
+    doorOff.statuses.length = 0;
+    doorOff.exchanges.length = 0;
+    const returnedWallOff = await bootWall(stateOff, idOff);
+    const expectedNotPaired = awayScreen(wallBinary, 'Not paired', 'Hold the button 3 s', 'to pair it again');
+    await driveWallUntil(
+      returnedWallOff,
+      () => {
+        if (doorOff.statuses.some((code) => code !== 404)) {
+          throw new Error(`Expected 404 for deleted home, got ${doorOff.statuses.join(', ')}`);
+        }
+        return returnedWallOff.state.panel === expectedNotPaired;
+      },
+      'for the returning switched-off wall to get 404 for its challenge and show Not paired',
+    );
+    expect(doorOff.exchanges).toContainEqual({
+      target: `/challenge?id=${idOff}`,
+      status: 404,
+    });
+    expect(doorOff.statuses.every((code) => code === 404)).toBe(true);
+    expect(flashOf(wallBinary, stateOff).kept.key).toEqual(savedOffKey);
+    expect(returnedWallOff.state.panel).toBe(expectedNotPaired);
   });
 });

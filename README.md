@@ -12,6 +12,7 @@ the firmware from this repository draws the digital clock and the weather now it
 ![Animated showcase of Flightdeck plugins on a 128x64 LED matrix](docs/assets/demo.gif)
 
 - **Install & deploy (source, Docker, systemd, launchd, Tailscale):** [docs/install.md](docs/install.md)
+- **Run a hosted Flightdeck (accounts, invitations, router):** [docs/host.md](docs/host.md)
 - **Architecture & protocol:** [docs/design.md](docs/design.md)
 - **Write a plugin:** [docs/plugins.md](docs/plugins.md)
 - **Firmware backup, flash, OTA & restore:** [firmware/README.md](firmware/README.md)
@@ -160,7 +161,7 @@ coordinates**. Neither `flightdeck.db` nor `settings.json` ever stores submitted
 | **Local computer at home (recommended)** | Yes | Fastest, lowest latency, keeps presence/calendars/LAN traffic inside your house, reaches Sonos and local devices directly. |
 | **Local + Tailscale** | Yes | Adds encrypted remote dashboard access and iOS Shortcuts webhooks away from home with zero open router ports (`*.ts.net` is allowed by default). |
 | **One home behind a TLS front end** | Yes (`--pair-by-number`) | Runs in a container behind TLS for a name such as `k7m2q9xw4d.example.com`; home-LAN devices (such as Sonos) are out of reach, and calendars and presence live on that server. |
-| **Multi-tenant hosted service** | No | Out of scope; plugins share one Node process and are trusted local code. |
+| **Multi-tenant hosted service** | One customer only ([docs/host.md](docs/host.md)) | `flightdeck-host` runs one home process per invited account behind a router and an OpenID Connect front door. Isolation between customers and a cloud set-up are not built. |
 
 ### One home behind a TLS front end
 

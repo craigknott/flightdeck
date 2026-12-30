@@ -46,10 +46,10 @@ export type {
 export { AlreadyRunningError, claimFolder, LockFileError, lockFolder } from './lock.ts';
 export { flightdeckServiceType, MdnsAdvertiser } from './mdns.ts';
 export type { MdnsAdvertiserOptions, MdnsInterface, MdnsService } from './mdns.ts';
-export { bindOf, sealTicket, TicketGate, ticketKeyFrom, ticketKeyText } from './ticket.ts';
-export type { TicketClaims, TicketGateOptions } from './ticket.ts';
+export { bindOf, sealLeave, sealTicket, TicketGate, ticketKeyFrom, ticketKeyText } from './ticket.ts';
+export type { LeaveClaims, TicketClaims, TicketGateOptions } from './ticket.ts';
 export { ConflictError, SecretUseError, Vault, VaultError } from './vault.ts';
-export { createWallServer } from './wall-server.ts';
+export { createWallServer, lastWordMs } from './wall-server.ts';
 export type { WallServerOptions } from './wall-server.ts';
 
 export interface StartServerOptions {

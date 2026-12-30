@@ -241,6 +241,15 @@ export class Access extends EventEmitter<{ revoked: [Revocation]; changed: [] }>
     this.write(this.file);
   }
 
+  signOutAll(): void {
+    const leaving = this.file.sessions;
+    if (leaving.length === 0) return;
+    this.file = { ...this.file, sessions: [] };
+    for (const { id } of leaving) this.emit('revoked', { kind: 'session', id });
+    this.emit('changed');
+    this.write(this.file);
+  }
+
   createToken(wish: Pick<Token, 'name' | 'scope' | 'input' | 'inUrl' | 'expires'>): {
     secret: string;
     token: Token;

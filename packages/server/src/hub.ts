@@ -183,6 +183,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
   private readonly guests: Guest[] = [];
   private readonly book: NumberBook;
   private readonly keySent = new Map<string, number>();
+  private readonly flushing = new Set<Promise<void>>();
   private readonly challenges: Challenges;
   private picture: Uint8Array | undefined;
   private turn: number | undefined;
@@ -211,8 +212,11 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
       if (revoked.kind !== 'wall') return;
       const { id } = revoked;
       const link = this.known.get(id)?.link;
-      if (revoked.saved && this.forget(id)) link?.finish();
-      else link?.close();
+      if (revoked.saved && this.forget(id) && link) {
+        const done = link.finish();
+        this.flushing.add(done);
+        void done.finally(() => this.flushing.delete(done));
+      } else link?.close();
       this.sessions.delete(id);
       this.known.delete(id);
       this.keySent.delete(id);
@@ -234,6 +238,12 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     for (const { link } of [...this.guests]) {
       link.close();
       this.leave(link);
+    }
+  }
+
+  async flush(): Promise<void> {
+    while (this.flushing.size > 0) {
+      await Promise.allSettled([...this.flushing]);
     }
   }
 
@@ -376,7 +386,7 @@ export class WallHub extends EventEmitter<{ changed: []; button: [id: string, pr
     this.book.retire(number);
     this.keySent.set(id, this.now());
     guest.link.tell('key', keyMessage(Buffer.from(key, 'hex')));
-    guest.link.finish();
+    void guest.link.finish();
     note?.(`The wall "${wall?.name ?? name}" got its key. It is paired when it connects with it.`);
     this.changed();
     return { state: 'sent', id };

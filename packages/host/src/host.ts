@@ -1,9 +1,31 @@
-import { generateKeyPairSync } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { generateKeyPairSync, randomBytes, randomInt } from 'node:crypto';
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  existsSync,
+  fchmodSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  type Stats,
+} from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { isIP, type Server as NetServer, type Socket } from 'node:net';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseHttpsOrigin, sealTicket, ticketKeyText } from '@flightdeck/server';
+import {
+  AlreadyRunningError,
+  LockFileError,
+  lockFolder,
+  parseHttpsOrigin,
+  sealLeave,
+  sealTicket,
+  ticketKeyText,
+} from '@flightdeck/server';
 import { openDirectory } from './directory.ts';
 import {
   createFrontDoor,
@@ -12,21 +34,30 @@ import {
   serveFrontDoor,
 } from './front-door.ts';
 import { defaultGraceMs, defaultPostKillTimeoutMs, nodeLauncher } from './launcher.ts';
+import { isName } from './names.ts';
 import { closeRouter, createRouter, defaultRouterCloseTimeoutMs, isTrackedRouter } from './router.ts';
 import {
   bindAbortableServer,
   destroySocket,
+  endSocket,
   flattenCloseErrors,
   hasSocketDestroyFailed,
   socketDestroyFailure,
 } from './sockets.ts';
 import { createSupervisor, type HomeSupervisor, NoFreePortsError } from './supervisor.ts';
-import type { Directory, Sealer } from './types.ts';
+import type { Account, Directory, Sealer } from './types.ts';
 
 export interface HostOidcOptions {
   readonly issuer: string;
   readonly clientId: string;
   readonly clientSecret: string;
+}
+
+export interface LeaveRequestInput {
+  readonly port: number;
+  readonly host: string;
+  readonly word: string;
+  readonly timeoutMs: number;
 }
 
 const signalCleanupListeners = new WeakMap<AbortSignal, () => void>();
@@ -61,21 +92,497 @@ export interface HostOptions {
   readonly allowLoopbackHttp?: boolean;
   readonly signal?: AbortSignal;
   readonly log?: (home: string, line: string) => void;
+  readonly now?: () => number;
+  readonly sendLeave?: (input: LeaveRequestInput) => Promise<void>;
 }
 
 export interface Host {
   readonly port: number;
   readonly frontDoorPort?: number;
   stopHome(name: string): Promise<void>;
+  removeHome(name: string): Promise<boolean>;
   close(): Promise<void>;
 }
 
 const defaultListenHost = '127.0.0.1';
 const defaultReadyTimeoutMs = 20_000;
+export const leaveTimeoutMs = 10_000;
 const longestTimerMs = 2_147_483_647;
 const maxPortAttempts = 8;
 const maxDomainLength = 242;
 const domainPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+const lockFileName = 'host.lock';
+const lockWaitBuffer = new Int32Array(new SharedArrayBuffer(4));
+
+function lockWithBusyRetry(folder: string, lockPath: string): () => void {
+  let lastBusy: AlreadyRunningError | undefined;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    if (attempt > 0) {
+      Atomics.wait(lockWaitBuffer, 0, 0, randomInt(1, 8));
+    }
+    try {
+      return lockFolder(folder, lockPath);
+    } catch (cause) {
+      if (cause instanceof AlreadyRunningError) {
+        lastBusy = cause;
+        continue;
+      }
+      throw cause;
+    }
+  }
+  throw lastBusy ?? new AlreadyRunningError(folder);
+}
+
+function writeHostLog(
+  log: ((home: string, line: string) => void) | undefined,
+  home: string,
+  line: string,
+): void {
+  if (!log) return;
+  try {
+    const out: unknown = log(home, line);
+    if (out !== null && (typeof out === 'object' || typeof out === 'function') && 'then' in out) {
+      const then = (out as { then?: unknown }).then;
+      if (typeof then === 'function') {
+        void Promise.resolve(out).catch(() => undefined);
+      }
+    }
+  } catch {
+    void 0;
+  }
+}
+
+export function acquireHostLock(resolvedDataDir: string): () => void {
+  const lockPath = join(resolvedDataDir, lockFileName);
+  const user = process.getuid?.();
+  let existing: Stats | undefined;
+  try {
+    existing = lstatSync(lockPath);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw cause;
+    }
+  }
+  if (existing === undefined) {
+    const noFollow = 'O_NOFOLLOW' in constants ? constants.O_NOFOLLOW : 0;
+    try {
+      const fd = openSync(
+        lockPath,
+        constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | noFollow,
+        0o600,
+      );
+      try {
+        fchmodSync(fd, 0o600);
+      } finally {
+        closeSync(fd);
+      }
+    } catch (cause) {
+      const code = (cause as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST') {
+        existing = lstatSync(lockPath);
+      } else if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') {
+        const lockErr = new LockFileError(lockPath, cause);
+        throw new Error(`Cannot take the host lock ${lockPath}: ${lockErr.message}`, { cause });
+      } else {
+        throw cause;
+      }
+    }
+  }
+  if (existing !== undefined) {
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new Error(`Host lock ${lockPath} must be a plain file.`);
+    }
+    if (user !== undefined && existing.uid !== user) {
+      throw new Error(`Host lock ${lockPath} must belong to this user.`);
+    }
+    const targetMode = existing.mode & 0o600;
+    if ((existing.mode & 0o7777) !== targetMode) {
+      chmodSync(lockPath, targetMode);
+    }
+  }
+
+  let unlock: () => void;
+  try {
+    unlock = lockWithBusyRetry(resolvedDataDir, lockPath);
+  } catch (cause) {
+    if (cause instanceof AlreadyRunningError) {
+      throw new Error(`Flightdeck host is already running on ${resolvedDataDir}. Stop the host first.`, {
+        cause,
+      });
+    }
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    if (/not a database/i.test(detail)) {
+      throw new Error(
+        `Cannot take the host lock ${lockPath} (${detail}). Stop the host if it is running, then delete ${lockPath}.`,
+        { cause },
+      );
+    }
+    throw new Error(`Cannot take the host lock ${lockPath}: ${detail}`, { cause });
+  }
+
+  const journalPath = `${lockPath}-journal`;
+  try {
+    const journalStat = lstatSync(journalPath);
+    if (journalStat.isSymbolicLink() || !journalStat.isFile()) {
+      throw new Error(`Host lock journal ${journalPath} must be a plain file.`);
+    }
+    if (user !== undefined && journalStat.uid !== user) {
+      throw new Error(`Host lock journal ${journalPath} must belong to this user.`);
+    }
+    if ((journalStat.mode & 0o7777) !== 0o600) {
+      chmodSync(journalPath, 0o600);
+    }
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') {
+      unlock();
+      throw cause;
+    }
+  }
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    unlock();
+  };
+}
+
+export function assertPlainHomesFolder(resolvedDataDir: string): boolean {
+  const homesDir = join(resolvedDataDir, 'homes');
+  let homesStat: Stats;
+  try {
+    homesStat = lstatSync(homesDir);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+      return false;
+    }
+    throw cause;
+  }
+  if (homesStat.isSymbolicLink() || !homesStat.isDirectory()) {
+    throw new Error(`Homes folder ${homesDir} must be a plain folder.`);
+  }
+  return true;
+}
+
+type VerifiedHomeFolder =
+  | { readonly status: 'absent' }
+  | { readonly status: 'refused'; readonly reason: string; readonly cliError: string }
+  | { readonly status: 'ok'; readonly path: string };
+
+function inspectHomeFolder(resolvedDataDir: string, name: string): VerifiedHomeFolder {
+  const homesDir = join(resolvedDataDir, 'homes');
+  let homesStat: Stats;
+  try {
+    homesStat = lstatSync(homesDir);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { status: 'absent' };
+    }
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    return {
+      status: 'refused',
+      reason: `failed to inspect homes folder: ${detail}`,
+      cliError: `Cannot inspect homes folder ${homesDir}: ${detail}`,
+    };
+  }
+  if (homesStat.isSymbolicLink() || !homesStat.isDirectory()) {
+    return {
+      status: 'refused',
+      reason: 'refused to delete home folder: homes path is not a plain folder',
+      cliError: `Homes folder ${homesDir} must be a plain folder.`,
+    };
+  }
+
+  let homesReal: string;
+  try {
+    homesReal = realpathSync(homesDir);
+  } catch (cause) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    return {
+      status: 'refused',
+      reason: `failed to resolve homes folder: ${detail}`,
+      cliError: `Cannot resolve homes folder ${homesDir}: ${detail}`,
+    };
+  }
+
+  const candidate = join(homesDir, name);
+  let candidateStat: Stats;
+  try {
+    candidateStat = lstatSync(candidate);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { status: 'absent' };
+    }
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    return {
+      status: 'refused',
+      reason: `failed to inspect home folder: ${detail}`,
+      cliError: `Cannot inspect home folder ${candidate}: ${detail}`,
+    };
+  }
+  if (candidateStat.isSymbolicLink()) {
+    return {
+      status: 'refused',
+      reason: 'refused to delete home folder: target is a link or not a folder',
+      cliError: `Home folder ${candidate} is a symbolic link. Remove the link by hand and run remove-home again.`,
+    };
+  }
+  if (!candidateStat.isDirectory()) {
+    return {
+      status: 'refused',
+      reason: 'refused to delete home folder: target is a link or not a folder',
+      cliError: `Home folder ${candidate} is not a folder. Remove it by hand and run remove-home again.`,
+    };
+  }
+
+  let candidateReal: string;
+  try {
+    candidateReal = realpathSync(candidate);
+  } catch (cause) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    return {
+      status: 'refused',
+      reason: `failed to resolve home folder: ${detail}`,
+      cliError: `Cannot resolve home folder ${candidate}: ${detail}`,
+    };
+  }
+
+  if (
+    candidateReal === homesReal ||
+    dirname(candidateReal) !== homesReal ||
+    basename(candidateReal) !== name
+  ) {
+    return {
+      status: 'refused',
+      reason: 'refused to delete home folder: resolved path is outside homes',
+      cliError: `Home folder ${candidate} resolves outside ${homesReal}. Remove the link by hand and run remove-home again.`,
+    };
+  }
+
+  try {
+    const realStat = lstatSync(candidateReal);
+    if (realStat.isSymbolicLink() || !realStat.isDirectory()) {
+      return {
+        status: 'refused',
+        reason: 'refused to delete home folder: resolved target is not a folder',
+        cliError: `Home folder ${candidateReal} must be a plain folder. Remove the link by hand and run remove-home again.`,
+      };
+    }
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { status: 'absent' };
+    }
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    return {
+      status: 'refused',
+      reason: `failed to inspect home folder: ${detail}`,
+      cliError: `Cannot inspect home folder ${candidateReal}: ${detail}`,
+    };
+  }
+
+  return { status: 'ok', path: candidateReal };
+}
+
+export function acquireHomeFolderLock(resolvedDataDir: string, name: string): () => void {
+  const inspected = inspectHomeFolder(resolvedDataDir, name);
+  if (inspected.status === 'absent') {
+    return () => undefined;
+  }
+  if (inspected.status === 'refused') {
+    throw new Error(inspected.cliError);
+  }
+  const lockPath = join(inspected.path, 'lock.db');
+  let lockStat: Stats | undefined;
+  try {
+    lockStat = lstatSync(lockPath);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+      return () => undefined;
+    }
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    throw new Error(`Cannot inspect home lock ${lockPath}: ${detail}`, { cause });
+  }
+  if (lockStat.isSymbolicLink() || !lockStat.isFile()) {
+    throw new Error(`Home lock ${lockPath} must be a plain file.`);
+  }
+  let unlock: () => void;
+  try {
+    unlock = lockWithBusyRetry(inspected.path, lockPath);
+  } catch (cause) {
+    if (cause instanceof AlreadyRunningError) {
+      throw new Error(`Home "${name}" still runs. Try again when it has stopped.`, { cause });
+    }
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    const where = detail.includes(lockPath) ? '' : ` (${lockPath})`;
+    throw new Error(`Cannot take the lock of home "${name}"${where}: ${detail}`, { cause });
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    unlock();
+  };
+}
+
+export function deleteHomeFolder(
+  resolvedDataDir: string,
+  name: string,
+  log?: (home: string, line: string) => void,
+): boolean {
+  const inspected = inspectHomeFolder(resolvedDataDir, name);
+  if (inspected.status === 'absent') {
+    return true;
+  }
+  if (inspected.status === 'refused') {
+    writeHostLog(log, name, inspected.reason);
+    return false;
+  }
+
+  const lockPath = join(inspected.path, 'lock.db');
+  let lockStat: Stats | undefined;
+  try {
+    lockStat = lstatSync(lockPath);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') {
+      writeHostLog(
+        log,
+        name,
+        `failed to inspect home lock: ${cause instanceof Error ? cause.message : String(cause)}`,
+      );
+      return false;
+    }
+  }
+  if (lockStat !== undefined) {
+    if (lockStat.isSymbolicLink() || !lockStat.isFile()) {
+      writeHostLog(log, name, 'refused to delete home folder: home lock is not a plain file');
+      return false;
+    }
+    let unlockHome: () => void;
+    try {
+      unlockHome = lockWithBusyRetry(inspected.path, lockPath);
+    } catch (cause) {
+      if (cause instanceof AlreadyRunningError) {
+        writeHostLog(log, name, 'home still runs');
+        return false;
+      }
+      writeHostLog(
+        log,
+        name,
+        `failed to lock home folder: ${cause instanceof Error ? cause.message : String(cause)}`,
+      );
+      return false;
+    }
+    unlockHome();
+  }
+
+  try {
+    const realStat = lstatSync(inspected.path);
+    if (realStat.isSymbolicLink() || !realStat.isDirectory()) {
+      writeHostLog(log, name, 'refused to delete home folder: resolved target is not a folder');
+      return false;
+    }
+    rmSync(inspected.path, { recursive: true, force: false });
+    return true;
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+      return true;
+    }
+    writeHostLog(
+      log,
+      name,
+      `failed to delete home folder: ${cause instanceof Error ? cause.message : String(cause)}`,
+    );
+    return false;
+  }
+}
+
+class LeaveHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number) {
+    super(`Home answered ${status} to leave request.`);
+    this.status = status;
+  }
+}
+
+const leaveErrorCodePattern = /^[A-Z][A-Z0-9_]{1,31}$/;
+
+function formatLeaveFailureLog(cause: unknown): string {
+  if (typeof cause === 'object' && cause !== null) {
+    const record = cause as {
+      readonly status?: unknown;
+      readonly statusCode?: unknown;
+      readonly code?: unknown;
+    };
+    const rawStatus = record.status ?? record.statusCode;
+    if (
+      typeof rawStatus === 'number' &&
+      Number.isInteger(rawStatus) &&
+      rawStatus >= 100 &&
+      rawStatus <= 599
+    ) {
+      return `leave request failed (status ${rawStatus})`;
+    }
+    if (typeof record.code === 'string' && leaveErrorCodePattern.test(record.code)) {
+      return `leave request failed (${record.code})`;
+    }
+  }
+  return 'leave request failed';
+}
+
+function defaultSendLeave({ port, host, word, timeoutMs }: LeaveRequestInput): Promise<void> {
+  const body = Buffer.from(word, 'utf8');
+  return new Promise<void>((resolveLeave, rejectLeave) => {
+    let settled = false;
+    const req = httpRequest(
+      {
+        hostname: '127.0.0.1',
+        port,
+        method: 'POST',
+        path: '/auth/leave',
+        headers: {
+          Host: host,
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Content-Length': String(body.byteLength),
+          Connection: 'close',
+        },
+        agent: false,
+      },
+      (res) => {
+        res.resume();
+        res.on('end', () => {
+          if (res.statusCode === 200) {
+            finish();
+          } else {
+            finish(new LeaveHttpError(res.statusCode ?? 0));
+          }
+        });
+        res.on('error', (cause) => finish(cause));
+      },
+    );
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) {
+        destroySocket(req);
+        rejectLeave(error);
+      } else {
+        resolveLeave();
+      }
+    };
+    const timer = setTimeout(() => {
+      const timeoutError: NodeJS.ErrnoException = new Error('Timed out waiting for home to leave.');
+      timeoutError.code = 'ETIMEDOUT';
+      finish(timeoutError);
+    }, timeoutMs);
+    req.on('error', (cause) => finish(cause));
+    const endFailure = endSocket(req, body);
+    if (endFailure !== undefined) {
+      finish(endFailure);
+    }
+  });
+}
 const errorsWithCleanupFailure = new WeakSet<object>();
 const abortedStartupCleanupFailures = new WeakSet<object>();
 
@@ -251,12 +758,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
     throw new Error('Invalid host childPostKillTimeoutMs.');
   }
 
-  const resolvedDataDir = resolve(options.dataDir);
-  if (!existsSync(resolvedDataDir)) {
-    mkdirSync(resolvedDataDir, { recursive: true, mode: 0o700 });
-  }
-
   const { domain } = options;
+  const now = options.now ?? Date.now;
+  const sendLeave = options.sendLeave ?? defaultSendLeave;
   const frontDoorHost = `app.${domain}`;
   const frontDoorOrigin = `https://${frontDoorHost}`;
 
@@ -266,8 +770,16 @@ export async function startHost(options: HostOptions): Promise<Host> {
 
   const serverCliPath = resolveServerCliPath();
 
+  throwIfAborted();
+  const resolvedDataDir = resolve(options.dataDir);
+  if (!existsSync(resolvedDataDir)) {
+    mkdirSync(resolvedDataDir, { recursive: true, mode: 0o700 });
+  }
+  const releaseLock = acquireHostLock(resolvedDataDir);
+
   let directory: Directory | undefined;
   let directoryClosed = false;
+  let lockReleased = false;
   let supervisor: HomeSupervisor | undefined;
   let frontDoor: RunningFrontDoor | undefined;
   let frontDoorServer: FrontDoorServer | undefined;
@@ -276,6 +788,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
   let frontDoorStoppedCleanly = false;
   let frontDoorServerClosedCleanly = false;
   const routerSockets = new Set<Socket>();
+  const deletingHomes = new Set<string>();
+  const activeRemovals = new Set<Promise<boolean>>();
   const startupCleanupFailures: unknown[] = [];
   let canReportStartupCleanupFailures = true;
   const recordLateBindCleanupFailure = (lateCause: unknown): void => {
@@ -308,143 +822,195 @@ export async function startHost(options: HostOptions): Promise<Host> {
           }
         }
       };
+      const pushStickyFailure = (cause: unknown): void => {
+        const flat: Error[] = [];
+        flattenCloseErrors(cause, flat);
+        for (const item of flat) {
+          stickyCloseFailures.push(item);
+          pushFailure(item);
+        }
+      };
       for (const item of startupCleanupFailures) {
         pushFailure(item);
       }
       for (const item of stickyCloseFailures) {
         pushFailure(item);
       }
+      const removalsAtClose = [...activeRemovals];
+      let removalsEnded = removalsAtClose.length === 0;
+      const removalOutcomes = Promise.allSettled(removalsAtClose).then((outcomes) => {
+        removalsEnded = true;
+        return outcomes;
+      });
 
-      const closeDeadlineAt = Date.now() + closeTimeoutMs;
-      const remainingCloseMs = (): number => Math.max(0, closeDeadlineAt - Date.now());
+      try {
+        let closeDeadlineAt = Date.now() + closeTimeoutMs;
+        const remainingCloseMs = (): number => Math.max(0, closeDeadlineAt - Date.now());
 
-      if (router !== undefined && !routerClosedCleanly) {
-        try {
-          await closeRouter(router, { timeoutMs: remainingCloseMs() });
-          routerClosedCleanly = true;
-        } catch (cause) {
-          pushFailure(cause);
-        }
-      }
-
-      if (routerSockets.size > 0) {
-        const socketWaits: Promise<void>[] = [];
-        for (const socket of [...routerSockets]) {
-          if (socket.closed) continue;
-          if (hasSocketDestroyFailed(socket)) {
-            const prev = socketDestroyFailure(socket);
-            if (prev !== undefined) {
-              pushFailure(prev);
-            }
-            continue;
+        if (router !== undefined && !routerClosedCleanly) {
+          try {
+            await closeRouter(router, { timeoutMs: remainingCloseMs() });
+            routerClosedCleanly = true;
+          } catch (cause) {
+            pushFailure(cause);
           }
-          const closed = new Promise<void>((resolveSocket) => {
-            socket.once('close', () => resolveSocket());
-          });
-          if (!socket.destroyed) {
-            const err = destroySocket(socket);
-            if (err !== undefined) {
-              pushFailure(err);
+        }
+
+        if (routerSockets.size > 0) {
+          const socketWaits: Promise<void>[] = [];
+          for (const socket of [...routerSockets]) {
+            if (socket.closed) continue;
+            if (hasSocketDestroyFailed(socket)) {
+              const prev = socketDestroyFailure(socket);
+              if (prev !== undefined) {
+                pushFailure(prev);
+              }
               continue;
             }
+            const closed = new Promise<void>((resolveSocket) => {
+              socket.once('close', () => resolveSocket());
+            });
+            if (!socket.destroyed) {
+              const err = destroySocket(socket);
+              if (err !== undefined) {
+                pushFailure(err);
+                continue;
+              }
+            }
+            socketWaits.push(closed);
           }
-          socketWaits.push(closed);
-        }
-        if (socketWaits.length > 0) {
-          let fallbackTimedOut = false;
-          let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
-          const fallbackDeadline = new Promise<void>((resolveFallback) => {
-            fallbackTimer = setTimeout(() => {
-              fallbackTimer = undefined;
-              fallbackTimedOut = true;
-              resolveFallback();
-            }, remainingCloseMs());
-          });
-          try {
-            await Promise.race([Promise.allSettled(socketWaits), fallbackDeadline]);
-          } finally {
-            if (fallbackTimer !== undefined) {
-              clearTimeout(fallbackTimer);
+          if (socketWaits.length > 0) {
+            let fallbackTimedOut = false;
+            let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+            const fallbackDeadline = new Promise<void>((resolveFallback) => {
+              fallbackTimer = setTimeout(() => {
+                fallbackTimer = undefined;
+                fallbackTimedOut = true;
+                resolveFallback();
+              }, remainingCloseMs());
+            });
+            try {
+              await Promise.race([Promise.allSettled(socketWaits), fallbackDeadline]);
+            } finally {
+              if (fallbackTimer !== undefined) {
+                clearTimeout(fallbackTimer);
+              }
+            }
+            if (fallbackTimedOut && routerSockets.size > 0) {
+              const unclosed = routerSockets.size;
+              pushFailure(
+                new Error(
+                  `Host router socket close timed out with ${unclosed} unclosed connection${unclosed === 1 ? '' : 's'}.`,
+                ),
+              );
             }
           }
-          if (fallbackTimedOut && routerSockets.size > 0) {
-            const unclosed = routerSockets.size;
-            pushFailure(
-              new Error(
-                `Host router socket close timed out with ${unclosed} unclosed connection${unclosed === 1 ? '' : 's'}.`,
-              ),
-            );
-          }
         }
-      }
 
-      const runStep = async (step: () => Promise<void> | undefined): Promise<void> => {
-        await step();
-      };
+        const runStep = async (step: () => Promise<void> | undefined): Promise<void> => {
+          await step();
+        };
 
-      const runFrontDoorStop = async (): Promise<void> => {
-        if (frontDoor === undefined || frontDoorStoppedCleanly) return;
-        const budget = remainingCloseMs();
-        const pending = Promise.resolve().then(() => frontDoor!.stop({ timeoutMs: budget }));
-        let timedOut = false;
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const deadline = new Promise<void>((resolveDeadline) => {
-          timer = setTimeout(() => {
-            timer = undefined;
-            timedOut = true;
-            resolveDeadline();
-          }, budget);
+        const waitedForRemovals = !removalsEnded;
+        const removalsDone = removalOutcomes.then((outcomes) => {
+          for (const outcome of outcomes) {
+            if (outcome.status === 'rejected') {
+              pushFailure(outcome.reason);
+            }
+          }
+          if (waitedForRemovals) {
+            closeDeadlineAt = Date.now() + closeTimeoutMs;
+          }
         });
-        try {
-          await Promise.race([pending, deadline]);
-        } finally {
-          if (timer !== undefined) {
-            clearTimeout(timer);
+
+        const runFrontDoorStop = async (): Promise<void> => {
+          if (frontDoor === undefined || frontDoorStoppedCleanly) return;
+          const door = frontDoor;
+          const stopAttempt = new AbortController();
+          const pending = Promise.resolve().then(() => door.stop({ signal: stopAttempt.signal }));
+          let settled = false;
+          let timedOut = false;
+          let budget = 0;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const deadline = removalsDone.then(
+            () =>
+              new Promise<void>((resolveDeadline) => {
+                if (settled) {
+                  resolveDeadline();
+                  return;
+                }
+                budget = remainingCloseMs();
+                timer = setTimeout(() => {
+                  timer = undefined;
+                  timedOut = true;
+                  resolveDeadline();
+                }, budget);
+              }),
+          );
+          try {
+            await Promise.race([pending, deadline]);
+          } finally {
+            settled = true;
+            if (timer !== undefined) {
+              clearTimeout(timer);
+            }
+            if (timedOut) {
+              pending.catch(() => undefined);
+            }
+            stopAttempt.abort();
+          }
+          if (timedOut) {
+            throw new Error(`Front door stop timed out after ${budget}ms.`);
+          }
+          frontDoorStoppedCleanly = true;
+        };
+
+        const runFrontDoorServerClose = async (): Promise<void> => {
+          if (frontDoorServer === undefined || frontDoorServerClosedCleanly) return;
+          await frontDoorServer.close({ timeoutMs: remainingCloseMs() });
+          frontDoorServerClosedCleanly = true;
+        };
+
+        const doorStopPromise = runFrontDoorStop();
+        const doorServerClosePromise = runFrontDoorServerClose();
+        void doorStopPromise.catch(() => undefined);
+        void doorServerClosePromise.catch(() => undefined);
+        await removalsDone;
+        const results = await Promise.allSettled([
+          runStep(() => {
+            const probeBudget = remainingCloseMs();
+            return supervisor?.close({
+              timeoutMs: probeBudget,
+              childStopTimeoutMs: Math.min(
+                longestTimerMs,
+                childStopGraceMs + childPostKillTimeoutMs + probeBudget,
+              ),
+            });
+          }),
+          doorStopPromise,
+          doorServerClosePromise,
+        ]);
+        for (const result of results) {
+          if (result.status === 'rejected') {
+            pushFailure(result.reason);
           }
         }
-        if (timedOut) {
-          pending.catch(() => undefined);
-          throw new Error(`Front door stop timed out after ${budget}ms.`);
+
+        if (!directoryClosed && directory !== undefined) {
+          directoryClosed = true;
+          try {
+            directory.close();
+          } catch (cause) {
+            pushStickyFailure(cause);
+          }
         }
-        frontDoorStoppedCleanly = true;
-      };
-
-      const runFrontDoorServerClose = async (): Promise<void> => {
-        if (frontDoorServer === undefined || frontDoorServerClosedCleanly) return;
-        await frontDoorServer.close({ timeoutMs: remainingCloseMs() });
-        frontDoorServerClosedCleanly = true;
-      };
-
-      const results = await Promise.allSettled([
-        runStep(() => {
-          const probeBudget = remainingCloseMs();
-          return supervisor?.close({
-            timeoutMs: probeBudget,
-            childStopTimeoutMs: Math.min(
-              longestTimerMs,
-              childStopGraceMs + childPostKillTimeoutMs + probeBudget,
-            ),
-          });
-        }),
-        runFrontDoorStop(),
-        runFrontDoorServerClose(),
-      ]);
-      for (const result of results) {
-        if (result.status === 'rejected') {
-          pushFailure(result.reason);
-        }
-      }
-
-      if (!directoryClosed && directory !== undefined) {
-        directoryClosed = true;
-        try {
-          directory.close();
-        } catch (cause) {
-          const dirErrors: Error[] = [];
-          flattenCloseErrors(cause, dirErrors);
-          for (const err of dirErrors) {
-            stickyCloseFailures.push(err);
-            pushFailure(err);
+      } finally {
+        if (!lockReleased) {
+          lockReleased = true;
+          try {
+            releaseLock();
+          } catch (cause) {
+            pushStickyFailure(cause);
           }
         }
       }
@@ -478,6 +1044,17 @@ export async function startHost(options: HostOptions): Promise<Host> {
     directory = openDirectory(join(resolvedDataDir, 'directory.sqlite'));
     const activeDirectory = directory;
 
+    throwIfAborted();
+    const homesDir = join(resolvedDataDir, 'homes');
+    const startupEntries = assertPlainHomesFolder(resolvedDataDir) ? readdirSync(homesDir).sort() : [];
+    for (const entry of startupEntries) {
+      throwIfAborted();
+      if (activeDirectory.retired(entry)) {
+        deleteHomeFolder(resolvedDataDir, entry, options.log);
+      }
+    }
+    throwIfAborted();
+
     const launcher = nodeLauncher({
       cli: serverCliPath,
       graceMs: childStopGraceMs,
@@ -498,6 +1075,108 @@ export async function startHost(options: HostOptions): Promise<Host> {
     });
     const activeSupervisor = supervisor;
 
+    const executeRemove = async (name: string, account?: Account): Promise<boolean> => {
+      if (!isName(name) || closing || deletingHomes.has(name)) {
+        return false;
+      }
+      if (activeDirectory.home(name) === undefined) {
+        return false;
+      }
+      if (account !== undefined) {
+        const isMember = activeDirectory
+          .membersOf(name)
+          .some(
+            (member) =>
+              member.id === account.id &&
+              member.issuer === account.issuer &&
+              member.subject === account.subject,
+          );
+        if (!isMember) {
+          return false;
+        }
+      }
+
+      deletingHomes.add(name);
+      const task = (async (): Promise<boolean> => {
+        try {
+          const currentRoute = activeSupervisor.route(name);
+          if (currentRoute.state === 'running') {
+            const homeHost = `${name}.${domain}`;
+            const leaveWord = sealLeave(
+              {
+                v: 1,
+                kind: 'leave',
+                home: homeHost,
+                id: randomBytes(16).toString('base64url'),
+                at: now(),
+              },
+              privateKey,
+            );
+            let raceTimer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              const leavePromise = Promise.resolve().then(() =>
+                sendLeave({
+                  port: currentRoute.ports.dashboard,
+                  host: homeHost,
+                  word: leaveWord,
+                  timeoutMs: leaveTimeoutMs,
+                }),
+              );
+              void leavePromise.catch(() => undefined);
+              const deadlinePromise = new Promise<never>((_resolveDeadline, rejectDeadline) => {
+                raceTimer = setTimeout(() => {
+                  const timeoutError: NodeJS.ErrnoException = new Error(
+                    'Timed out waiting for home to leave.',
+                  );
+                  timeoutError.code = 'ETIMEDOUT';
+                  rejectDeadline(timeoutError);
+                }, leaveTimeoutMs);
+              });
+              await Promise.race([leavePromise, deadlinePromise]);
+            } catch (cause) {
+              writeHostLog(options.log, name, formatLeaveFailureLog(cause));
+            } finally {
+              if (raceTimer !== undefined) {
+                clearTimeout(raceTimer);
+              }
+            }
+          } else {
+            writeHostLog(options.log, name, `skipping leave request: home is ${currentRoute.state}`);
+          }
+
+          await activeSupervisor.remove(name);
+
+          let removedFromDirectory = false;
+          try {
+            removedFromDirectory = activeDirectory.removeHome(name, now());
+          } catch (cause) {
+            const reason = cause instanceof Error ? cause.message : 'directory failure';
+            writeHostLog(options.log, name, `failed to remove home from directory: ${reason}`);
+            return false;
+          }
+          if (!removedFromDirectory) {
+            return false;
+          }
+
+          const folderRemoved = deleteHomeFolder(resolvedDataDir, name, options.log);
+          writeHostLog(
+            options.log,
+            name,
+            `deleted home ${name} (folder ${folderRemoved ? 'removed' : 'not removed'})`,
+          );
+          return true;
+        } finally {
+          deletingHomes.delete(name);
+        }
+      })();
+      activeRemovals.add(task);
+      try {
+        return await task;
+      } finally {
+        activeRemovals.delete(task);
+      }
+    };
+
     frontDoor = createFrontDoor({
       origin: frontDoorOrigin,
       domain,
@@ -509,11 +1188,17 @@ export async function startHost(options: HostOptions): Promise<Host> {
       maxHomes: Math.floor(count / 2),
       readyTimeoutMs,
       allowLoopbackHttp: options.allowLoopbackHttp,
+      now,
+      remove: (homeName, account) => executeRemove(homeName, account),
       ready: async (homeName) => {
-        if (closing || activeDirectory.home(homeName) === undefined) {
+        if (closing || deletingHomes.has(homeName) || activeDirectory.home(homeName) === undefined) {
           return false;
         }
-        return await activeSupervisor.waitReady(homeName, readyTimeoutMs);
+        const ok = await activeSupervisor.waitReady(homeName, readyTimeoutMs);
+        if (closing || deletingHomes.has(homeName) || activeDirectory.home(homeName) === undefined) {
+          return false;
+        }
+        return ok;
       },
     });
 
@@ -663,6 +1348,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
       port: boundPort,
       frontDoorPort: frontDoorServer.port,
       stopHome: (name) => activeSupervisor.stop(name),
+      removeHome: (name) => executeRemove(name),
       close,
     };
   } catch (cause) {

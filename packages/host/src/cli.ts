@@ -17,10 +17,15 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { openDirectory } from './directory.ts';
 import {
+  acquireHomeFolderLock,
+  acquireHostLock,
+  assertPlainHomesFolder,
+  deleteHomeFolder,
   hasAbortedHostCleanupFailed,
   hasHostCleanupFailed,
   type Host,
   type HostOptions,
+  leaveTimeoutMs,
   registerSignalCleanupStart,
   startHost,
   validateHostDomain,
@@ -31,6 +36,7 @@ import {
   hasUnconfirmedChildrenAfterBatch,
   killUnreapedChildren,
 } from './launcher.ts';
+import { isName } from './names.ts';
 import { isAllowedOidcUrl } from './oidc.ts';
 import { defaultRouterCloseTimeoutMs } from './router.ts';
 
@@ -48,6 +54,7 @@ Commands:
   uninvite <e-mail>  Remove an unused invitation
   invitations        List pending invitations
   homes              List homes, their dates, and their members
+  remove-home <name> Remove a home, its accounts, and its folder (while stopped)
 
 Options:
   --data <dir>                      Data folder (default: ~/.flightdeck-host, env: FLIGHTDECK_HOST_DATA)
@@ -365,7 +372,13 @@ function prepareOrRunSync(
     }
   }
 
-  if (command !== 'invite' && command !== 'uninvite' && command !== 'invitations' && command !== 'homes') {
+  if (
+    command !== 'invite' &&
+    command !== 'uninvite' &&
+    command !== 'invitations' &&
+    command !== 'homes' &&
+    command !== 'remove-home'
+  ) {
     writeErr(formatSingleLineDiagnostic(`Unknown command "${command}". Run with --help for usage.`));
     return { kind: 'done', code: 1 };
   }
@@ -380,6 +393,11 @@ function prepareOrRunSync(
       writeErr(`Usage: flightdeck-host ${command} <e-mail>\n`);
       return { kind: 'done', code: 1 };
     }
+  } else if (command === 'remove-home') {
+    if (positionals.length !== 2) {
+      writeErr('Usage: flightdeck-host remove-home <name>\n');
+      return { kind: 'done', code: 1 };
+    }
   } else if (positionals.length !== 1) {
     writeErr(`Usage: flightdeck-host ${command}\n`);
     return { kind: 'done', code: 1 };
@@ -392,6 +410,59 @@ function prepareOrRunSync(
   } catch (cause) {
     writeErr(formatCommandErrorLine(cause));
     return { kind: 'done', code: 1 };
+  }
+
+  if (command === 'remove-home') {
+    let unlock: () => void;
+    try {
+      unlock = acquireHostLock(dataDir);
+    } catch (cause) {
+      writeErr(formatCommandErrorLine(cause));
+      return { kind: 'done', code: 1 };
+    }
+    try {
+      assertPlainHomesFolder(dataDir);
+      const rawName = (positionals[1] ?? '').trim();
+      if (!isName(rawName)) {
+        const shown = hasControlChars(rawName) ? '' : rawName;
+        writeErr(`Unknown home "${shown}".\n`);
+        return { kind: 'done', code: 1 };
+      }
+      const directory = openDirectory(join(dataDir, 'directory.sqlite'));
+      let unlockHome: (() => void) | undefined;
+      try {
+        if (directory.home(rawName) === undefined) {
+          writeErr(`Unknown home "${rawName}".\n`);
+          return { kind: 'done', code: 1 };
+        }
+        unlockHome = acquireHomeFolderLock(dataDir, rawName);
+        if (!directory.removeHome(rawName, io.now())) {
+          writeErr(`Unknown home "${rawName}".\n`);
+          return { kind: 'done', code: 1 };
+        }
+      } finally {
+        try {
+          directory.close();
+        } finally {
+          unlockHome?.();
+        }
+      }
+      let folderNote: string | undefined;
+      deleteHomeFolder(dataDir, rawName, (_home, line) => {
+        folderNote = line;
+      });
+      io.out(
+        folderNote === undefined
+          ? `Removed home ${rawName}.\n`
+          : `Removed home ${rawName} (${folderNote}).\n`,
+      );
+      return { kind: 'done', code: 0 };
+    } catch (cause) {
+      writeErr(formatCommandErrorLine(cause));
+      return { kind: 'done', code: 1 };
+    } finally {
+      unlock();
+    }
   }
 
   let directory: ReturnType<typeof openDirectory>;
@@ -482,7 +553,8 @@ export function stopWatchdogMs(options?: StopWatchdogOptions): number {
   const postKillMs = options?.childPostKillTimeoutMs ?? defaultPostKillTimeoutMs;
   const closeMs = options?.closeTimeoutMs ?? defaultRouterCloseTimeoutMs;
   const flushMs = options?.flushTimeoutMs ?? defaultFlushTimeoutMs;
-  return graceMs + postKillMs + 2 * closeMs + flushMs + 1_000;
+  const removalMs = leaveTimeoutMs + graceMs + postKillMs;
+  return removalMs + graceMs + postKillMs + 2 * closeMs + flushMs + 1_000;
 }
 
 interface RunMainOutcome {
