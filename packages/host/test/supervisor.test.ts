@@ -1,8 +1,10 @@
+import { spawn } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { lockFolder, ticketKeyText } from '@flightdeck/server';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import { createSupervisor, nodeLauncher, type Supervisor } from '../src/index.ts';
@@ -1414,6 +1416,591 @@ describe('createSupervisor', () => {
     await expect(legacySupervisor.stop('alpha')).resolves.toBeUndefined();
     await expect(legacySupervisor.remove('alpha')).resolves.toBeUndefined();
     await expect(legacySupervisor.close()).resolves.toBeUndefined();
+  });
+
+  it('tracks pending custom launcher stop settlements across concurrent and follow-up close calls after exited resolves', async () => {
+    const makeControlledSupervisor = (label: string, firstPort: number) => {
+      let resolveExited!: () => void;
+      let resolveStop!: () => void;
+      let rejectStop!: (cause: Error) => void;
+      let stopSettled = false;
+      const stopPromise = new Promise<void>((resolve, reject) => {
+        resolveStop = () => {
+          if (stopSettled) return;
+          stopSettled = true;
+          resolve();
+        };
+        rejectStop = (cause: Error) => {
+          if (stopSettled) return;
+          stopSettled = true;
+          reject(cause);
+        };
+      });
+      onTestFinished(() => {
+        resolveStop();
+      });
+      const sup = createSupervisor({
+        root: join(rootDir, label),
+        domain: 'example.test',
+        frontDoor: 'https://app.example.test',
+        ticketKey: 'ed25519-public-key',
+        ports: { first: firstPort, count: 2 },
+        probe: async () => true,
+        launcher: () => ({
+          ready: Promise.resolve(),
+          exited: new Promise<void>((resolve) => {
+            resolveExited = resolve;
+          }),
+          stop: () => {
+            resolveExited();
+            return stopPromise;
+          },
+        }),
+      });
+      sup.start('alpha');
+      return { sup, resolveStop, rejectStop };
+    };
+
+    const caseA = makeControlledSupervisor('concurrent-close-timeout', 37_000);
+    const firstA = caseA.sup.close({ timeoutMs: 120 });
+    await flushMicrotasks();
+    const secondA = caseA.sup.close({ timeoutMs: 25 });
+    await Promise.all([
+      expect(secondA).rejects.toThrow(/Child stop for home "alpha" timed out after 25ms\./),
+      expect(firstA).rejects.toThrow(/Child stop for home "alpha" timed out after 120ms\./),
+    ]);
+    await expect(caseA.sup.close({ timeoutMs: 25 })).rejects.toThrow(
+      /Child stop for home "alpha" timed out after 25ms\./,
+    );
+    caseA.resolveStop();
+    await expect(caseA.sup.close({ timeoutMs: 25 })).resolves.toBeUndefined();
+
+    const caseB = makeControlledSupervisor('concurrent-close-no-poison', 37_010);
+    const firstB = caseB.sup.close({ timeoutMs: 20 });
+    await flushMicrotasks();
+    const secondB = caseB.sup.close({ timeoutMs: 2_000 });
+    let secondBSettled = false;
+    void secondB.then(
+      () => {
+        secondBSettled = true;
+      },
+      () => {
+        secondBSettled = true;
+      },
+    );
+    await expect(firstB).rejects.toThrow(/Child stop for home "alpha" timed out after 20ms\./);
+    expect(secondBSettled).toBe(false);
+    caseB.resolveStop();
+    await expect(secondB).resolves.toBeUndefined();
+
+    const caseC = makeControlledSupervisor('concurrent-close-reject', 37_020);
+    const firstC = caseC.sup.close({ timeoutMs: 2_000 });
+    await flushMicrotasks();
+    const secondC = caseC.sup.close({ timeoutMs: 2_000 });
+    let firstCSettled = false;
+    let secondCSettled = false;
+    void firstC.then(
+      () => {
+        firstCSettled = true;
+      },
+      () => {
+        firstCSettled = true;
+      },
+    );
+    void secondC.then(
+      () => {
+        secondCSettled = true;
+      },
+      () => {
+        secondCSettled = true;
+      },
+    );
+    await flushMicrotasks();
+    expect(firstCSettled).toBe(false);
+    expect(secondCSettled).toBe(false);
+    caseC.rejectStop(new Error('custom-stop-boom'));
+    await Promise.all([
+      expect(firstC).rejects.toThrow('custom-stop-boom'),
+      expect(secondC).rejects.toThrow('custom-stop-boom'),
+    ]);
+    await expect(caseC.sup.close({ timeoutMs: 2_000 })).resolves.toBeUndefined();
+  });
+
+  it('keeps awaiting a pending stop settlement across concurrent remove, stop, and close calls after a removed home exits', async () => {
+    let resolveExited!: () => void;
+    let resolveStop!: () => void;
+    let stopSettled = false;
+    const stopPromise = new Promise<void>((resolve) => {
+      resolveStop = () => {
+        if (stopSettled) return;
+        stopSettled = true;
+        resolve();
+      };
+    });
+    onTestFinished(() => {
+      resolveStop();
+    });
+
+    const sup = createSupervisor({
+      root: join(rootDir, 'removed-home-pending-stop'),
+      domain: 'example.test',
+      frontDoor: 'https://app.example.test',
+      ticketKey: 'ed25519-public-key',
+      ports: { first: 37_030, count: 2 },
+      probe: async () => true,
+      launcher: () => ({
+        ready: Promise.resolve(),
+        exited: new Promise<void>((resolve) => {
+          resolveExited = resolve;
+        }),
+        stop: () => {
+          resolveExited();
+          return stopPromise;
+        },
+      }),
+    });
+
+    sup.start('alpha');
+    const removing = sup.remove('alpha');
+    await flushMicrotasks();
+    expect(sup.route('alpha')).toEqual({ state: 'unknown' });
+
+    const secondRemove = sup.remove('alpha');
+    const stopping = sup.stop('alpha');
+    const closing = sup.close({ timeoutMs: 2_000 });
+
+    const flags = { removing: false, secondRemove: false, stopping: false, closing: false };
+    const track = (promise: Promise<void>, key: keyof typeof flags) => {
+      void promise.then(
+        () => {
+          flags[key] = true;
+        },
+        () => {
+          flags[key] = true;
+        },
+      );
+    };
+    track(removing, 'removing');
+    track(secondRemove, 'secondRemove');
+    track(stopping, 'stopping');
+    track(closing, 'closing');
+
+    await flushMicrotasks();
+    expect(flags).toEqual({ removing: false, secondRemove: false, stopping: false, closing: false });
+
+    resolveStop();
+    await Promise.all([
+      expect(removing).resolves.toBeUndefined(),
+      expect(secondRemove).resolves.toBeUndefined(),
+      expect(stopping).resolves.toBeUndefined(),
+      expect(closing).resolves.toBeUndefined(),
+    ]);
+  });
+
+  it('awaits pending stop settlement for reentrant close, stop, and remove calls invoked synchronously inside launcher stop', async () => {
+    const runSubcase = async (label: string, firstPort: number, shouldReject: boolean) => {
+      let resolveExited!: () => void;
+      let resolveStop!: () => void;
+      let rejectStop!: (cause: Error) => void;
+      let stopSettled = false;
+      const stopPromise = new Promise<void>((resolve, reject) => {
+        resolveStop = () => {
+          if (stopSettled) return;
+          stopSettled = true;
+          resolve();
+        };
+        rejectStop = (cause: Error) => {
+          if (stopSettled) return;
+          stopSettled = true;
+          reject(cause);
+        };
+      });
+      onTestFinished(() => {
+        resolveStop();
+      });
+
+      let reentrantClose: Promise<void> | undefined;
+      let reentrantStop: Promise<void> | undefined;
+      let reentrantRemove: Promise<void> | undefined;
+      let stopCalls = 0;
+
+      const sup = createSupervisor({
+        root: join(rootDir, label),
+        domain: 'example.test',
+        frontDoor: 'https://app.example.test',
+        ticketKey: 'ed25519-public-key',
+        ports: { first: firstPort, count: 2 },
+        probe: async () => true,
+        launcher: () => ({
+          ready: Promise.resolve(),
+          exited: new Promise<void>((resolve) => {
+            resolveExited = resolve;
+          }),
+          stop: () => {
+            stopCalls += 1;
+            resolveExited();
+            if (stopCalls === 1) {
+              reentrantClose = sup.close({ timeoutMs: 2_000 });
+              if (shouldReject) {
+                reentrantStop = sup.stop('alpha');
+                reentrantRemove = sup.remove('alpha');
+              }
+            }
+            return stopPromise;
+          },
+        }),
+      });
+
+      sup.start('alpha');
+      const outerClose = sup.close({ timeoutMs: 2_000 });
+      expect(reentrantClose).toBeDefined();
+
+      const flags = {
+        outerClose: false,
+        reentrantClose: false,
+        reentrantStop: false,
+        reentrantRemove: false,
+      };
+      const track = (promise: Promise<void>, key: keyof typeof flags) => {
+        void promise.then(
+          () => {
+            flags[key] = true;
+          },
+          () => {
+            flags[key] = true;
+          },
+        );
+      };
+      track(outerClose, 'outerClose');
+      track(reentrantClose!, 'reentrantClose');
+      if (shouldReject) {
+        expect(reentrantStop).toBeDefined();
+        expect(reentrantRemove).toBeDefined();
+        track(reentrantStop!, 'reentrantStop');
+        track(reentrantRemove!, 'reentrantRemove');
+      }
+
+      await flushMicrotasks();
+      expect(flags).toEqual({
+        outerClose: false,
+        reentrantClose: false,
+        reentrantStop: false,
+        reentrantRemove: false,
+      });
+
+      if (shouldReject) {
+        rejectStop(new Error('reentrant-stop-boom'));
+        await Promise.all([
+          expect(outerClose).rejects.toThrow('reentrant-stop-boom'),
+          expect(reentrantClose!).rejects.toThrow('reentrant-stop-boom'),
+          expect(reentrantStop!).rejects.toThrow('reentrant-stop-boom'),
+          expect(reentrantRemove!).rejects.toThrow('reentrant-stop-boom'),
+        ]);
+        await expect(sup.close({ timeoutMs: 2_000 })).resolves.toBeUndefined();
+      } else {
+        resolveStop();
+        await Promise.all([
+          expect(outerClose).resolves.toBeUndefined(),
+          expect(reentrantClose!).resolves.toBeUndefined(),
+        ]);
+      }
+      expect(stopCalls).toBe(1);
+    };
+
+    await runSubcase('reentrant-stop-reject', 37_040, true);
+    await runSubcase('reentrant-stop-resolve', 37_050, false);
+  });
+
+  it('stops remaining homes and clears settlingRuns for malformed thenables, fulfilled native Promises with throwing then, and throwing constructor getters', async () => {
+    const scenarios = [
+      { label: 'thenable-throwing-then', expectedError: 'then-getter-boom' },
+      { label: 'fulfilled-promise-throwing-then', expectedError: undefined },
+      { label: 'fulfilled-promise-throwing-ctor', expectedError: 'ctor-getter-boom' },
+    ] as const;
+
+    for (let index = 0; index < scenarios.length; index += 1) {
+      const scenario = scenarios[index]!;
+      let betaStopCalls = 0;
+      const sup = createSupervisor({
+        root: join(rootDir, `malformed-${scenario.label}`),
+        domain: 'example.test',
+        frontDoor: 'https://app.example.test',
+        ticketKey: 'ed25519-public-key',
+        ports: { first: 37_060 + index * 4, count: 4 },
+        probe: async () => true,
+        launcher: (launch) => {
+          let resolveExited!: () => void;
+          return {
+            ready: Promise.resolve(),
+            exited: new Promise<void>((resolve) => {
+              resolveExited = resolve;
+            }),
+            stop: () => {
+              resolveExited();
+              if (launch.name === 'alpha') {
+                if (scenario.label === 'thenable-throwing-then') {
+                  return {
+                    get then() {
+                      throw new Error('then-getter-boom');
+                    },
+                  } as unknown as Promise<void>;
+                }
+                if (scenario.label === 'fulfilled-promise-throwing-then') {
+                  const fulfilled = Promise.resolve();
+                  return Object.defineProperty(fulfilled, 'then', {
+                    get() {
+                      throw new Error('then-getter-boom');
+                    },
+                  });
+                }
+                const fulfilled = Promise.resolve();
+                return Object.defineProperty(fulfilled, 'constructor', {
+                  get() {
+                    throw new Error('ctor-getter-boom');
+                  },
+                });
+              }
+              betaStopCalls += 1;
+              return Promise.resolve();
+            },
+          };
+        },
+      });
+
+      sup.start('alpha');
+      sup.start('beta');
+
+      if (scenario.expectedError !== undefined) {
+        await expect(sup.close({ timeoutMs: 2_000 }), scenario.label).rejects.toThrow(scenario.expectedError);
+      } else {
+        await expect(sup.close({ timeoutMs: 2_000 }), scenario.label).resolves.toBeUndefined();
+      }
+      expect(betaStopCalls, scenario.label).toBe(1);
+      await flushMicrotasks();
+      await expect(sup.close({ timeoutMs: 2_000 }), scenario.label).resolves.toBeUndefined();
+    }
+  });
+
+  it('releases timed-out close waiters without retaining handlers across repeated retries on a pending stop', async () => {
+    const supervisorUrl = pathToFileURL(resolve(import.meta.dirname, '..', 'src', 'supervisor.ts')).href;
+    const childRoot = join(rootDir, 'gc-retention');
+    const script = [
+      'const [supervisorUrl, root] = process.argv.slice(1);',
+      'const { createSupervisor } = await import(supervisorUrl);',
+      'let resolveStop;',
+      'const sup = createSupervisor({',
+      '  root,',
+      "  domain: 'example.test',",
+      "  frontDoor: 'https://app.example.test',",
+      "  ticketKey: 'ed25519-public-key',",
+      '  ports: { first: 37_070, count: 2 },',
+      '  probe: async () => true,',
+      '  launcher: () => {',
+      '    let resolveExited;',
+      '    return {',
+      '      ready: Promise.resolve(),',
+      '      exited: new Promise((r) => { resolveExited = r; }),',
+      '      stop: () => {',
+      '        resolveExited();',
+      '        return new Promise((r) => { resolveStop = r; });',
+      '      },',
+      '    };',
+      '  },',
+      '});',
+      "sup.start('alpha');",
+      'await sup.close({ timeoutMs: 1 }).catch(() => undefined);',
+      'const origThen = Promise.prototype.then;',
+      'const refs = [];',
+      'let tracking = false;',
+      'Promise.prototype.then = function (onFulfilled, onRejected) {',
+      '  if (tracking) {',
+      "    if (typeof onFulfilled === 'function') refs.push(new WeakRef(onFulfilled));",
+      "    if (typeof onRejected === 'function') refs.push(new WeakRef(onRejected));",
+      '  }',
+      '  return origThen.call(this, onFulfilled, onRejected);',
+      '};',
+      'tracking = true;',
+      'for (let i = 0; i < 50; i += 1) {',
+      '  await sup.close({ timeoutMs: 1 }).catch(() => undefined);',
+      '}',
+      'tracking = false;',
+      'Promise.prototype.then = origThen;',
+      'for (let i = 0; i < 5; i += 1) {',
+      '  globalThis.gc();',
+      '  await new Promise((r) => setImmediate(r));',
+      '}',
+      'const aliveBeforeSettle = refs.filter((r) => r.deref() !== undefined).length;',
+      'resolveStop();',
+      'await sup.close({ timeoutMs: 50 });',
+      'for (let i = 0; i < 5; i += 1) {',
+      '  globalThis.gc();',
+      '  await new Promise((r) => setImmediate(r));',
+      '}',
+      'const aliveAfterSettle = refs.filter((r) => r.deref() !== undefined).length;',
+      'process.stdout.write(JSON.stringify({ totalTracked: refs.length, aliveBeforeSettle, aliveAfterSettle }));',
+    ].join('\n');
+
+    const child = spawn(
+      process.execPath,
+      ['--expose-gc', '--input-type=module', '-e', script, supervisorUrl, childRoot],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    onTestFinished(async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+        await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+      }
+    });
+
+    const outcome = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
+      (resolveOutcome, rejectOutcome) => {
+        let stdout = '';
+        let stderr = '';
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          rejectOutcome(new Error(`GC retention child timed out:\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+        }, 10_000);
+        child.stdout.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString('utf8');
+        });
+        child.stderr.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString('utf8');
+        });
+        child.once('error', (cause) => {
+          clearTimeout(timer);
+          rejectOutcome(cause);
+        });
+        child.once('close', (code) => {
+          clearTimeout(timer);
+          resolveOutcome({ code, stdout, stderr });
+        });
+      },
+    );
+
+    expect(outcome.stderr).toBe('');
+    expect(outcome.code).toBe(0);
+    const parsed = JSON.parse(outcome.stdout) as {
+      totalTracked: number;
+      aliveBeforeSettle: number;
+      aliveAfterSettle: number;
+    };
+    expect(parsed.totalTracked).toBeGreaterThan(0);
+    expect(parsed.aliveBeforeSettle).toBe(0);
+    expect(parsed.aliveAfterSettle).toBe(0);
+  });
+
+  it('observes underlying rejections when launcher stop returns a rejected Promise with a throwing or non-callable then', async () => {
+    const supervisorUrl = pathToFileURL(resolve(import.meta.dirname, '..', 'src', 'supervisor.ts')).href;
+    const childRoot = join(rootDir, 'rejected-throwing-then');
+    const script = [
+      "import assert from 'node:assert/strict';",
+      "import { join } from 'node:path';",
+      "import vm from 'node:vm';",
+      'const [supervisorUrl, root] = process.argv.slice(1);',
+      'const { createSupervisor } = await import(supervisorUrl);',
+      "const cases = ['same-realm-rejected-getter', 'late-rejected-getter', 'non-function-then', 'cross-realm-rejected-getter', 'cross-realm-non-function-then', 'subclass-non-function-then'];",
+      'class SubPromise extends Promise {}',
+      'for (let index = 0; index < cases.length; index += 1) {',
+      '  const label = cases[index];',
+      '  let betaStopCalls = 0;',
+      '  let rejectLate;',
+      '  const sup = createSupervisor({',
+      '    root: join(root, label),',
+      "    domain: 'example.test',",
+      "    frontDoor: 'https://app.example.test',",
+      "    ticketKey: 'ed25519-public-key',",
+      '    ports: { first: 37_080 + index * 4, count: 4 },',
+      '    probe: async () => true,',
+      '    launcher: (launch) => {',
+      '      let resolveExited;',
+      '      return {',
+      '        ready: Promise.resolve(),',
+      '        exited: new Promise((r) => { resolveExited = r; }),',
+      '        stop: () => {',
+      '          resolveExited();',
+      "          if (launch.name === 'alpha') {",
+      "            if (label === 'same-realm-rejected-getter') {",
+      "              const p = Promise.reject(new Error('inner-same-realm'));",
+      "              return Object.defineProperty(p, 'then', { get() { throw new Error('then-getter-boom'); } });",
+      '            }',
+      "            if (label === 'late-rejected-getter') {",
+      '              const p = new Promise((_r, rej) => { rejectLate = rej; });',
+      "              return Object.defineProperty(p, 'then', { get() { throw new Error('late-then-getter-boom'); } });",
+      '            }',
+      "            if (label === 'non-function-then') {",
+      "              const p = Promise.reject(new Error('inner-non-fn'));",
+      "              return Object.defineProperty(p, 'then', { value: 123 });",
+      '            }',
+      "            if (label === 'cross-realm-rejected-getter') {",
+      "              return vm.runInNewContext(\"const p = Promise.reject(new Error('inner-xrealm-getter')); Object.defineProperty(p, 'then', { get() { throw new Error('xrealm-then-getter-boom'); } }); p;\");",
+      '            }',
+      "            if (label === 'cross-realm-non-function-then') {",
+      "              return vm.runInNewContext(\"const p = Promise.reject(new Error('inner-xrealm-non-fn')); Object.defineProperty(p, 'then', { value: 123 }); p;\");",
+      '            }',
+      "            const p = SubPromise.reject(new Error('inner-subclass-non-fn'));",
+      "            return Object.defineProperty(p, 'then', { value: 123 });",
+      '          }',
+      '          betaStopCalls += 1;',
+      '          return Promise.resolve();',
+      '        },',
+      '      };',
+      '    },',
+      '  });',
+      "  sup.start('alpha');",
+      "  sup.start('beta');",
+      "  const expected = { 'same-realm-rejected-getter': /inner-same-realm/, 'late-rejected-getter': /inner-late/, 'non-function-then': /inner-non-fn/, 'cross-realm-rejected-getter': /inner-xrealm-getter/, 'cross-realm-non-function-then': /inner-xrealm-non-fn/, 'subclass-non-function-then': /inner-subclass-non-fn/ }[label];",
+      '  const closing = sup.close({ timeoutMs: 2_000 });',
+      "  if (label === 'late-rejected-getter') {",
+      "    setTimeout(() => rejectLate(new Error('inner-late')), 10);",
+      '  }',
+      "  await assert.rejects(() => closing, (err) => err instanceof Error && (expected.test(err.message) || expected.test(String(err.cause?.message ?? ''))));",
+      '  assert.equal(betaStopCalls, 1, label);',
+      '  await sup.close({ timeoutMs: 2_000 });',
+      '}',
+      'await new Promise((r) => setTimeout(r, 30));',
+    ].join('\n');
+
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, supervisorUrl, childRoot], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    onTestFinished(async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+        await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+      }
+    });
+
+    const outcome = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
+      (resolveOutcome, rejectOutcome) => {
+        let stdout = '';
+        let stderr = '';
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          rejectOutcome(
+            new Error(`Rejected throwing-then child timed out:\nstdout:\n${stdout}\nstderr:\n${stderr}`),
+          );
+        }, 10_000);
+        child.stdout.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString('utf8');
+        });
+        child.stderr.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString('utf8');
+        });
+        child.once('error', (cause) => {
+          clearTimeout(timer);
+          rejectOutcome(cause);
+        });
+        child.once('close', (code) => {
+          clearTimeout(timer);
+          resolveOutcome({ code, stdout, stderr });
+        });
+      },
+    );
+
+    expect(outcome.stderr).toBe('');
+    expect(outcome.code).toBe(0);
   });
 });
 

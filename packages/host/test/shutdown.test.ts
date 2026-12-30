@@ -6242,7 +6242,8 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     );
     expect(rwcMessages).toContain('late-router-close-boom-while-reporting');
 
-    let resolveCustomExited!: () => void;
+    let resolveCustomExited: (() => void) | undefined;
+    let resolveCustomStop: (() => void) | undefined;
     const customSup = createSupervisor({
       root: join(root, 'custom-hung-sup'),
       domain: 'example.test',
@@ -6255,8 +6256,15 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         exited: new Promise<void>((resolve) => {
           resolveCustomExited = resolve;
         }),
-        stop: () => new Promise<void>(() => undefined),
+        stop: () =>
+          new Promise<void>((resolve) => {
+            resolveCustomStop = resolve;
+          }),
       }),
+    });
+    onTestFinished(() => {
+      resolveCustomExited?.();
+      resolveCustomStop?.();
     });
     customSup.start('alpha');
     const firstCustomStart = Date.now();
@@ -6265,7 +6273,12 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     const secondCustomStart = Date.now();
     await expect(customSup.close({ timeoutMs: 40 })).rejects.toThrow(/timed out/i);
     expect(Date.now() - secondCustomStart).toBeLessThan(1_000);
-    resolveCustomExited();
+    resolveCustomExited?.();
+    await Promise.resolve();
+    const thirdCustomStart = Date.now();
+    await expect(customSup.close({ timeoutMs: 40 })).rejects.toThrow(/timed out/i);
+    expect(Date.now() - thirdCustomStart).toBeLessThan(1_000);
+    resolveCustomStop?.();
     await Promise.resolve();
     await expect(customSup.close({ timeoutMs: 40 })).resolves.toBeUndefined();
 

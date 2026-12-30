@@ -1,6 +1,7 @@
 import { chmodSync, mkdirSync } from 'node:fs';
 import { connect as tcpConnect } from 'node:net';
 import { join } from 'node:path';
+import { types } from 'node:util';
 import { destroySocket, flattenCloseErrors, hasSocketDestroyFailed, toCloseError } from './sockets.ts';
 import type { HomePorts, Launched, Launcher, Lookup, Route } from './types.ts';
 
@@ -71,10 +72,15 @@ interface TimerSlot {
   id: unknown;
 }
 
+interface StopWaiter {
+  readonly resolve: () => void;
+  readonly reject: (cause: Error) => void;
+}
+
 interface ActiveRun {
+  readonly name: string;
   readonly ports: HomePorts;
   readonly launched: Launched;
-  readonly done: Promise<void>;
   readonly startupDeadlineTimer: TimerSlot;
   readonly probeTimer: TimerSlot;
   readonly probeDeadlineTimer: TimerSlot;
@@ -85,8 +91,8 @@ interface ActiveRun {
   ended: boolean;
   runningAt: number | undefined;
   stopError: Error | undefined;
-  stopSettlement: Promise<void> | undefined;
-  stopFailed: Promise<never> | undefined;
+  stopSettled: boolean;
+  readonly stopWaiters: Set<StopWaiter>;
   readonly activeProbes: Set<RunningProbe>;
   readonly probeFailures: Set<Error>;
 }
@@ -256,6 +262,7 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
   const maxPairs = Math.floor(count / 2);
   const usedPorts = new Set<number>();
   const homes = new Map<string, HomeRecord>();
+  const settlingRuns = new Set<ActiveRun>();
   const readyWaiters = new Set<ReadyWaiter>();
   const allActiveProbes = new Set<RunningProbe>();
   const supervisorProbeFailures = new Set<Error>();
@@ -397,6 +404,26 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     }
   }
 
+  function notifyStopWaiters(run: ActiveRun): void {
+    if (run.stopWaiters.size === 0) return;
+    if (run.stopError !== undefined) {
+      const err = run.stopError;
+      const waiters = [...run.stopWaiters];
+      run.stopWaiters.clear();
+      for (const waiter of waiters) {
+        waiter.reject(err);
+      }
+      return;
+    }
+    if (run.ended && run.stopSettled) {
+      const waiters = [...run.stopWaiters];
+      run.stopWaiters.clear();
+      for (const waiter of waiters) {
+        waiter.resolve();
+      }
+    }
+  }
+
   function stopRun(run: ActiveRun, byOwner: boolean): void {
     cancelProbes(run);
     if (byOwner) {
@@ -404,25 +431,45 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     }
     if (run.stopRequested || run.ended) return;
     run.stopRequested = true;
-    let rejectStopFailed!: (cause: Error) => void;
-    run.stopFailed = new Promise<never>((_resolve, reject) => {
-      rejectStopFailed = reject;
-    });
-    run.stopFailed.catch(() => undefined);
+    run.stopSettled = false;
+    settlingRuns.add(run);
+    let settled = false;
+    const finishSettlement = (cause?: unknown, failed = false) => {
+      if (settled) return;
+      settled = true;
+      run.stopSettled = true;
+      settlingRuns.delete(run);
+      if (failed) {
+        run.stopError = toCloseError(cause);
+      }
+      notifyStopWaiters(run);
+    };
+    let stopResult: unknown;
     try {
-      run.stopSettlement = Promise.resolve(run.launched.stop()).then(
-        () => undefined,
-        (cause: unknown) => {
-          const err = toCloseError(cause);
-          run.stopError = err;
-          rejectStopFailed(err);
-        },
+      stopResult = run.launched.stop();
+    } catch (cause) {
+      finishSettlement(cause, true);
+      return;
+    }
+    if (types.isPromise(stopResult)) {
+      try {
+        void Promise.prototype.then.call(
+          stopResult,
+          () => finishSettlement(),
+          (cause: unknown) => finishSettlement(cause, true),
+        );
+      } catch (cause) {
+        finishSettlement(cause, true);
+      }
+      return;
+    }
+    try {
+      Promise.resolve(stopResult).then(
+        () => finishSettlement(),
+        (cause: unknown) => finishSettlement(cause, true),
       );
     } catch (cause) {
-      const err = toCloseError(cause);
-      run.stopError = err;
-      rejectStopFailed(err);
-      run.stopSettlement = Promise.resolve();
+      finishSettlement(cause, true);
     }
   }
 
@@ -433,52 +480,43 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     homeName = 'unknown',
   ): Promise<void> {
     const probeDrainErrors: Error[] = [];
-    const readStopError = (): Error | undefined => run.stopError;
-    const rawChildWait = (async () => {
-      const initialErr = readStopError();
-      if (initialErr !== undefined) {
-        throw initialErr;
+    const childWait = (() => {
+      if (run.stopError !== undefined) {
+        return Promise.reject(run.stopError);
       }
-      if (run.ended && run.stopSettlement === undefined) return;
-      if (run.stopFailed !== undefined) {
-        await Promise.race([Promise.all([run.done, run.stopSettlement]), run.stopFailed]);
-        const settledErr = readStopError();
-        if (settledErr !== undefined) {
-          throw settledErr;
+      if (run.ended && run.stopSettled) {
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolveWait, rejectWait) => {
+        let done = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const finish = (err?: Error) => {
+          if (done) return;
+          done = true;
+          run.stopWaiters.delete(waiter);
+          if (timer !== undefined) {
+            clearTimeout(timer);
+            timer = undefined;
+          }
+          if (err !== undefined) {
+            rejectWait(err);
+          } else {
+            resolveWait();
+          }
+        };
+        const waiter: StopWaiter = {
+          resolve: () => finish(),
+          reject: (err: Error) => finish(err),
+        };
+        run.stopWaiters.add(waiter);
+        if (childStopBudgetMs !== undefined) {
+          timer = setTimeout(() => {
+            timer = undefined;
+            finish(new Error(`Child stop for home "${homeName}" timed out after ${childStopBudgetMs}ms.`));
+          }, childStopBudgetMs);
         }
-        return;
-      }
-      await Promise.all([run.done, run.stopSettlement]);
-      const finalErr = readStopError();
-      if (finalErr !== undefined) {
-        throw finalErr;
-      }
+      });
     })();
-
-    const childWait =
-      childStopBudgetMs === undefined
-        ? rawChildWait
-        : (async () => {
-            let timer: ReturnType<typeof setTimeout> | undefined;
-            const deadline = new Promise<never>((_resolveDeadline, rejectDeadline) => {
-              timer = setTimeout(() => {
-                timer = undefined;
-                const timeoutErr = new Error(
-                  `Child stop for home "${homeName}" timed out after ${childStopBudgetMs}ms.`,
-                );
-                run.stopError ??= timeoutErr;
-                rejectDeadline(run.stopError);
-              }, childStopBudgetMs);
-            });
-            try {
-              rawChildWait.catch(() => undefined);
-              await Promise.race([rawChildWait, deadline]);
-            } finally {
-              if (timer !== undefined) {
-                clearTimeout(timer);
-              }
-            }
-          })();
 
     const [childOutcome] = await Promise.allSettled([
       childWait,
@@ -641,15 +679,10 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       throw cause;
     }
 
-    let resolveDone!: () => void;
-    const done = new Promise<void>((resolve) => {
-      resolveDone = resolve;
-    });
-
     const run: ActiveRun = {
+      name: home.name,
       ports,
       launched,
-      done,
       startupDeadlineTimer: { active: false, id: undefined },
       probeTimer: { active: false, id: undefined },
       probeDeadlineTimer: { active: false, id: undefined },
@@ -660,8 +693,8 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       ended: false,
       runningAt: undefined,
       stopError: undefined,
-      stopSettlement: undefined,
-      stopFailed: undefined,
+      stopSettled: true,
+      stopWaiters: new Set(),
       activeProbes: new Set(),
       probeFailures: new Set(),
     };
@@ -685,23 +718,23 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
         } else {
           home.desired = 'stopped';
         }
-        resolveDone();
+        notifyStopWaiters(run);
         return;
       }
 
       if (home.desired === 'removed') {
         homes.delete(home.name);
-        resolveDone();
+        notifyStopWaiters(run);
         return;
       }
 
       if (home.desired === 'stopped') {
-        resolveDone();
+        notifyStopWaiters(run);
         return;
       }
 
       if (run.ownerStopped) {
-        resolveDone();
+        notifyStopWaiters(run);
         try {
           launchNow(home);
         } catch (cause) {
@@ -713,7 +746,7 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       }
 
       scheduleRestart(home, run.runningAt);
-      resolveDone();
+      notifyStopWaiters(run);
     };
 
     const failStartup = () => {
@@ -805,37 +838,89 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     });
   }
 
+  function collectRunsForHome(name: string, home: HomeRecord | undefined): ActiveRun[] {
+    const runs = new Set<ActiveRun>();
+    if (home?.active !== undefined) {
+      runs.add(home.active);
+    }
+    for (const run of settlingRuns) {
+      if (run.name === name) {
+        runs.add(run);
+      }
+    }
+    return [...runs];
+  }
+
+  async function waitRunsStopped(runs: readonly ActiveRun[]): Promise<void> {
+    if (runs.length === 0) return;
+    if (runs.length === 1) {
+      const only = runs[0]!;
+      await waitRunStopped(only, defaultCloseTimeoutMs, undefined, only.name);
+      return;
+    }
+    const results = await Promise.allSettled(
+      runs.map((run) => waitRunStopped(run, defaultCloseTimeoutMs, undefined, run.name)),
+    );
+    const failures: Error[] = [];
+    const seen = new Set<Error>();
+    for (const result of results) {
+      if (result.status !== 'rejected') continue;
+      const flat: Error[] = [];
+      flattenCloseErrors(result.reason, flat);
+      for (const item of flat) {
+        if (!seen.has(item)) {
+          seen.add(item);
+          failures.push(item);
+        }
+      }
+    }
+    if (failures.length === 1) {
+      throw failures[0]!;
+    }
+    if (failures.length > 1) {
+      throw new AggregateError(failures, 'Failed to stop supervised home cleanly.', {
+        cause: failures[0],
+      });
+    }
+  }
+
   function stop(name: string): Promise<void> {
     settleWaiters(name, false);
     const home = homes.get(name);
-    if (!home) return Promise.resolve();
-    if (home.desired !== 'removed') {
-      home.desired = 'stopped';
+    if (home) {
+      if (home.desired !== 'removed') {
+        home.desired = 'stopped';
+      }
+      home.ready = false;
+      home.nextWaitMs = initialBackoffMs;
+      clearTimer(home.restartTimer);
     }
-    home.ready = false;
-    home.nextWaitMs = initialBackoffMs;
-    clearTimer(home.restartTimer);
-    if (!home.active) return Promise.resolve();
-    const active = home.active;
-    stopRun(active, true);
-    return waitRunStopped(active);
+    const runs = collectRunsForHome(name, home);
+    if (runs.length === 0) return Promise.resolve();
+    for (const run of runs) {
+      stopRun(run, true);
+    }
+    return waitRunsStopped(runs);
   }
 
   function remove(name: string): Promise<void> {
     settleWaiters(name, false);
     const home = homes.get(name);
-    if (!home) return Promise.resolve();
-    home.desired = 'removed';
-    home.ready = false;
-    home.nextWaitMs = initialBackoffMs;
-    clearTimer(home.restartTimer);
-    if (!home.active) {
-      homes.delete(name);
-      return Promise.resolve();
+    if (home) {
+      home.desired = 'removed';
+      home.ready = false;
+      home.nextWaitMs = initialBackoffMs;
+      clearTimer(home.restartTimer);
+      if (!home.active) {
+        homes.delete(name);
+      }
     }
-    const active = home.active;
-    stopRun(active, true);
-    return waitRunStopped(active);
+    const runs = collectRunsForHome(name, home);
+    if (runs.length === 0) return Promise.resolve();
+    for (const run of runs) {
+      stopRun(run, true);
+    }
+    return waitRunsStopped(runs);
   }
 
   function waitReady(name: string, timeoutMs = startupTimeoutMs): Promise<boolean> {
@@ -899,6 +984,7 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       activeProbe.cancel();
     }
     const waits: Promise<void>[] = [];
+    const runsToWait = new Set<ActiveRun>();
     for (const home of homes.values()) {
       if (home.desired !== 'removed') {
         home.desired = 'stopped';
@@ -908,8 +994,14 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       const active = home.active;
       if (active) {
         stopRun(active, true);
-        waits.push(waitRunStopped(active, budgetMs, childStopBudgetMs, home.name));
+        runsToWait.add(active);
       }
+    }
+    for (const run of settlingRuns) {
+      runsToWait.add(run);
+    }
+    for (const run of runsToWait) {
+      waits.push(waitRunStopped(run, budgetMs, childStopBudgetMs, run.name));
     }
     const probeDrainErrors: Error[] = [];
     waits.push(drainProbes(allActiveProbes, budgetMs, probeDrainErrors));
