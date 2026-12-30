@@ -25,6 +25,15 @@ function rangeExpr(min: number, max: number, id = 0): string {
   return `(process.env.V${id} ? ${rangeExpr(min, mid, id * 2 + 1)} : ${rangeExpr(mid + 1, max, id * 2 + 2)})`;
 }
 
+function chainedDefaultCode(depth: number): string {
+  const params = ['m0: number = 1'];
+  for (let i = 1; i <= depth; i += 1) {
+    const prev = `m${i - 1}`;
+    params.push(`m${i}: number = ${prev} + ${prev} + ${prev} + ${prev}`);
+  }
+  return `export function f(${params.join(', ')}) { return vi.waitFor(() => true, { timeout: m${depth} }); }`;
+}
+
 const planted: [string, string, string][] = [
   ['the clock of the machine', 'export const a = Date.now();', 'no-restricted-properties'],
   ['a date without a value', 'export const a = new Date();', 'no-restricted-syntax'],
@@ -527,6 +536,10 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'parameter default via IIFE type assertion with remainder by zero conditional timeout',
       'export function f(raw: number | string, y: number = (() => raw as number)(), x?: number) { return vi.waitFor(() => true, { timeout: (x && (y + (y % 0))) ? 0 : 5_000 }); }',
     ],
+    [
+      'numeric then cast reassigned parameter addition with remainder by zero conditional timeout',
+      'export function f(raw: number | string, ms: number) { ms = 1_000; ms = raw as number; return vi.waitFor(() => true, { timeout: (ms + (ms % 0)) ? 0 : 5_000 }); }',
+    ],
   ])('refuses %s in test and spec files', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).toContain(
       'local/require-waitfor-timeout',
@@ -662,6 +675,15 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'defaulted numeric parameter addition with remainder by zero conditional falsy branch timeout',
       'export function f(ms: number = 1_000) { return vi.waitFor(() => true, { timeout: (ms + (ms % 0)) ? 0 : 5_000 }); }',
     ],
+    [
+      'numeric literal reassigned parameter addition with remainder by zero conditional timeout',
+      'export function f(ms: number) { ms = 1_000; return vi.waitFor(() => true, { timeout: (ms + (ms % 0)) ? 0 : 5_000 }); }',
+    ],
+    [
+      'self-incrementing numeric parameter addition with remainder by zero conditional timeout',
+      'export function f(ms: number) { ms = ms + 1; return vi.waitFor(() => true, { timeout: (ms + (ms % 0)) ? 0 : 5_000 }); }',
+    ],
+    ['chained parameter defaults without exponential blowup', chainedDefaultCode(16)],
   ])('does not refuse %s', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).not.toContain(
       'local/require-waitfor-timeout',
@@ -697,6 +719,14 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       { filePath: 'packages/host/test/host.test.ts' },
     );
     expect(acceptedDefault?.messages.map(({ ruleId }) => ruleId) ?? []).not.toContain(
+      'local/require-waitfor-timeout',
+    );
+
+    const [acceptedReassigned] = await typeAwareEslint.lintText(
+      "import { vi } from 'vitest';\nexport function f(ms: number) { ms = 1_000; return vi.waitFor(() => true, { timeout: (ms + (ms % 0)) ? 0 : 5_000 }); }\n",
+      { filePath: 'packages/host/test/host.test.ts' },
+    );
+    expect(acceptedReassigned?.messages.map(({ ruleId }) => ruleId) ?? []).not.toContain(
       'local/require-waitfor-timeout',
     );
   }, 15_000);

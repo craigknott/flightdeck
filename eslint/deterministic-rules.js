@@ -8,6 +8,7 @@ const unwrapTypes = new Set([
 
 const functionTypes = new Set(['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression']);
 const containerTypes = new Set(['BlockStatement', 'Program', 'SwitchCase']);
+const numericOnlyAssignOps = new Set(['-=', '*=', '/=', '%=', '**=', '|=', '&=', '^=', '<<=', '>>=', '>>>=']);
 
 function unwrapExpr(node) {
   let current = node;
@@ -772,9 +773,22 @@ const requireWaitforTimeout = {
       return shared;
     }
 
+    const staticCache = new Map();
+    const domainCache = new Map();
+    const numericVarCache = new Map();
+    const checkingNumericVars = new Set();
+    let numericCycleHit = false;
+
     function evaluateStaticValue(expr, visited = new Set(), env = null) {
       const target = unwrapExpr(expr);
       if (!target) return { known: false };
+      if (env === null && staticCache.has(target)) return staticCache.get(target);
+      const result = computeStaticValue(target, visited, env);
+      if (env === null && !result.cyclic) staticCache.set(target, result);
+      return result;
+    }
+
+    function computeStaticValue(target, visited, env) {
       if (target.type === 'Literal') {
         if (target.bigint !== undefined || typeof target.value === 'bigint') {
           return invalidStaticValue;
@@ -1195,25 +1209,63 @@ const requireWaitforTimeout = {
     function isGuaranteedNumericExpr(target, visited, env) {
       if (target.type !== 'Identifier') return false;
       const variable = resolveVariable(context, target);
-      if (!variable || variable.defs.length !== 1 || visited.has(variable)) return false;
+      if (!variable || variable.defs.length !== 1) return false;
+      if (env === null && numericVarCache.has(variable)) return numericVarCache.get(variable);
+      if (checkingNumericVars.has(variable)) {
+        numericCycleHit = true;
+        return true;
+      }
       const def = variable.defs[0];
       if (
         def?.type !== 'Parameter' ||
         def.name?.type !== 'Identifier' ||
         !isNumericTypeNode(def.name.typeAnnotation?.typeAnnotation)
       ) {
+        if (env === null) numericVarCache.set(variable, false);
         return false;
       }
-      for (const ref of variable.references) {
-        if (ref.isWrite() && ref.identifier !== def.name) return false;
+      checkingNumericVars.add(variable);
+      const prevCycleHit = numericCycleHit;
+      numericCycleHit = false;
+      let result = true;
+      try {
+        if (def.name.parent?.type === 'AssignmentPattern' && def.name.parent.left === def.name) {
+          const defaultDomain = analyzeTimeoutDomain(def.name.parent.right, visited, env);
+          if (defaultDomain.cyclic || !defaultDomain.numeric) result = false;
+        }
+        if (result) {
+          for (const ref of variable.references) {
+            if (!ref.isWrite() || ref.identifier === def.name) continue;
+            const parent = ref.identifier.parent;
+            if (parent?.type === 'UpdateExpression' && parent.argument === ref.identifier) continue;
+            const source = extractWriteSource(ref.identifier);
+            if (!source || source.path.length > 0) {
+              result = false;
+              break;
+            }
+            if (
+              parent?.type === 'AssignmentExpression' &&
+              parent.left === ref.identifier &&
+              numericOnlyAssignOps.has(parent.operator)
+            ) {
+              continue;
+            }
+            const writeDomain = analyzeTimeoutDomain(source.rootExpr, visited, env);
+            if (writeDomain.cyclic || !writeDomain.numeric) {
+              result = false;
+              break;
+            }
+          }
+        }
+      } finally {
+        checkingNumericVars.delete(variable);
       }
-      if (def.name.parent?.type === 'AssignmentPattern' && def.name.parent.left === def.name) {
-        const nextVisited = new Set(visited);
-        nextVisited.add(variable);
-        const defaultDomain = analyzeTimeoutDomain(def.name.parent.right, nextVisited, env);
-        if (defaultDomain.cyclic || !defaultDomain.numeric) return false;
+      const sawCycle = numericCycleHit;
+      numericCycleHit = prevCycleHit || sawCycle;
+      if (env === null && (!result || !sawCycle || checkingNumericVars.size === 0)) {
+        numericVarCache.set(variable, result);
       }
-      return true;
+      return result;
     }
 
     function domainFromStatic(evaluated) {
@@ -1561,6 +1613,15 @@ const requireWaitforTimeout = {
     function analyzeTimeoutDomain(expr, visited = new Set(), env = null) {
       const target = unwrapExpr(expr);
       if (!target) return nullishDomain;
+      if (env === null && domainCache.has(target)) return domainCache.get(target);
+      const result = computeTimeoutDomain(target, visited, env);
+      if (env === null && !result.cyclic && checkingNumericVars.size === 0) {
+        domainCache.set(target, result);
+      }
+      return result;
+    }
+
+    function computeTimeoutDomain(target, visited, env) {
       const evaluated = evaluateStaticValue(target, visited, env);
       if (evaluated.cyclic || evaluated.known) return domainFromStatic(evaluated);
       const constBinding = resolveConstInit(target);
