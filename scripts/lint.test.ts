@@ -491,6 +491,18 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'zero bigint logical-and timeout',
       'const x = 0n; await vi.waitFor(() => true, { timeout: x && 5_000 });',
     ],
+    [
+      'string concatenation with remainder by zero fallback coerced with unary plus',
+      'export function f(raw: string, ms: number) { return vi.waitFor(() => true, { timeout: +((raw + (ms % 0)) || 5_000) }); }',
+    ],
+    [
+      'conditional string concatenation with remainder by zero timeout',
+      'export function f(raw: string, ms: number) { return vi.waitFor(() => true, { timeout: (raw + (ms % 0)) ? 0 : 5_000 }); }',
+    ],
+    [
+      'conditional remainder by zero truthy branch zero timeout',
+      'export function f(ms: number) { return vi.waitFor(() => true, { timeout: (ms % 0) ? 5_000 : 0 }); }',
+    ],
   ])('refuses %s in test and spec files', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).toContain(
       'local/require-waitfor-timeout',
@@ -605,6 +617,14 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
     [
       'dynamic addition with remainder by zero fallback timeout',
       'export function f(ms: number) { return vi.waitFor(() => true, { timeout: (ms + (ms % 0)) || 5_000 }); }',
+    ],
+    [
+      'conditional remainder by zero falsy branch valid timeout',
+      'export function f(ms: number) { return vi.waitFor(() => true, { timeout: (ms % 0) ? 0 : 5_000 }); }',
+    ],
+    [
+      'conditional numeric addition with remainder by zero falsy branch valid timeout',
+      'export function f(ms: number) { return vi.waitFor(() => true, { timeout: (ms + (ms % 0)) ? 0 : 5_000 }); }',
     ],
   ])('does not refuse %s', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).not.toContain(

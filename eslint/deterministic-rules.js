@@ -1,3 +1,5 @@
+import ts from 'typescript';
+
 const unwrapTypes = new Set([
   'ChainExpression',
   'TSAsExpression',
@@ -987,6 +989,7 @@ const requireWaitforTimeout = {
         dynamic: false,
         maybeNonFinite,
         maybeNaN,
+        numeric: valueList.length > 0 && valueList.every((value) => typeof value === 'number'),
         values: valueList.length <= maxDomainValues ? valueList : null,
         range: computeNumericRange(valueList),
       };
@@ -1019,6 +1022,7 @@ const requireWaitforTimeout = {
         dynamic: a.dynamic || b.dynamic,
         maybeNonFinite: a.maybeNonFinite || b.maybeNonFinite,
         maybeNaN: a.maybeNaN || b.maybeNaN,
+        numeric: a.numeric && b.numeric,
         values,
         range,
       };
@@ -1035,6 +1039,7 @@ const requireWaitforTimeout = {
       dynamic: false,
       maybeNonFinite: false,
       maybeNaN: false,
+      numeric: false,
       values: null,
       range: null,
     };
@@ -1050,6 +1055,7 @@ const requireWaitforTimeout = {
       dynamic: false,
       maybeNonFinite: false,
       maybeNaN: false,
+      numeric: false,
       values: null,
       range: null,
     };
@@ -1065,6 +1071,7 @@ const requireWaitforTimeout = {
       dynamic: false,
       maybeNonFinite: false,
       maybeNaN: false,
+      numeric: false,
       values: null,
       range: null,
     };
@@ -1080,8 +1087,14 @@ const requireWaitforTimeout = {
       dynamic: true,
       maybeNonFinite: false,
       maybeNaN: false,
+      numeric: false,
       values: null,
       range: null,
+    };
+
+    const unknownNumericDomain = {
+      ...unknownDomain,
+      numeric: true,
     };
 
     const unprovenStaticDomain = {
@@ -1095,6 +1108,7 @@ const requireWaitforTimeout = {
       dynamic: false,
       maybeNonFinite: true,
       maybeNaN: true,
+      numeric: false,
       values: null,
       range: null,
     };
@@ -1110,6 +1124,7 @@ const requireWaitforTimeout = {
       dynamic: false,
       maybeNonFinite: true,
       maybeNaN: true,
+      numeric: true,
       values: null,
       range: null,
     };
@@ -1125,6 +1140,7 @@ const requireWaitforTimeout = {
       dynamic: false,
       maybeNonFinite: false,
       maybeNaN: false,
+      numeric: false,
       values: null,
       range: null,
     };
@@ -1140,9 +1156,83 @@ const requireWaitforTimeout = {
       dynamic: false,
       maybeNonFinite: false,
       maybeNaN: false,
+      numeric: true,
       values: null,
       range: null,
     };
+
+    const tsNumericFlags = ts.TypeFlags.Number | ts.TypeFlags.NumberLiteral | ts.TypeFlags.Undefined;
+
+    function isNumericTypeNode(typeNode) {
+      if (!typeNode) return false;
+      if (typeNode.type === 'TSNumberKeyword' || typeNode.type === 'TSUndefinedKeyword') {
+        return true;
+      }
+      if (typeNode.type === 'TSParenthesizedType') {
+        return isNumericTypeNode(typeNode.typeAnnotation);
+      }
+      if (typeNode.type === 'TSLiteralType') {
+        const lit = typeNode.literal;
+        if (lit?.type === 'Literal' && typeof lit.value === 'number') return true;
+        if (
+          lit?.type === 'UnaryExpression' &&
+          (lit.operator === '+' || lit.operator === '-') &&
+          lit.argument?.type === 'Literal' &&
+          typeof lit.argument.value === 'number'
+        ) {
+          return true;
+        }
+        return false;
+      }
+      if (typeNode.type === 'TSUnionType') {
+        return typeNode.types.length > 0 && typeNode.types.every((member) => isNumericTypeNode(member));
+      }
+      return false;
+    }
+
+    function isTSNumericType(type) {
+      if (!type) return false;
+      if (typeof type.isUnion === 'function' && type.isUnion()) {
+        return type.types.length > 0 && type.types.every((member) => isTSNumericType(member));
+      }
+      return (type.flags & tsNumericFlags) !== 0;
+    }
+
+    function isGuaranteedNumericExpr(rawExpr, target) {
+      let current = rawExpr;
+      while (current && unwrapTypes.has(current.type)) {
+        if (
+          (current.type === 'TSAsExpression' ||
+            current.type === 'TSTypeAssertion' ||
+            current.type === 'TSSatisfiesExpression') &&
+          isNumericTypeNode(current.typeAnnotation)
+        ) {
+          return true;
+        }
+        current = current.expression;
+      }
+      if (target.type === 'Identifier') {
+        const variable = resolveVariable(context, target);
+        if (variable && variable.defs.length === 1) {
+          const def = variable.defs[0];
+          if (
+            (def?.type === 'Parameter' || def?.type === 'Variable') &&
+            def.name?.type === 'Identifier' &&
+            isNumericTypeNode(def.name.typeAnnotation?.typeAnnotation)
+          ) {
+            return true;
+          }
+        }
+      }
+      const services = context.sourceCode.parserServices;
+      if (services?.program && services?.esTreeNodeToTSNodeMap) {
+        const tsNode = services.esTreeNodeToTSNodeMap.get(target);
+        if (tsNode) {
+          return isTSNumericType(services.program.getTypeChecker().getTypeAtLocation(tsNode));
+        }
+      }
+      return false;
+    }
 
     function domainFromStatic(evaluated) {
       if (evaluated.cyclic) return cyclicDomain;
@@ -1193,6 +1283,7 @@ const requireWaitforTimeout = {
       let min = Number.POSITIVE_INFINITY;
       let max = Number.NEGATIVE_INFINITY;
       let allFiniteNumbers = true;
+      let allNumbers = true;
       let overflowed = false;
       const mapped = [];
       try {
@@ -1266,7 +1357,9 @@ const requireWaitforTimeout = {
             } else {
               truthyInvalid = true;
             }
-            if (typeof result === 'number' && !Number.isFinite(result)) {
+            if (typeof result !== 'number') {
+              allNumbers = false;
+            } else if (!Number.isFinite(result)) {
               maybeNonFinite = true;
               if (Number.isNaN(result)) maybeNaN = true;
             }
@@ -1299,6 +1392,7 @@ const requireWaitforTimeout = {
         dynamic: false,
         maybeNonFinite,
         maybeNaN,
+        numeric: allNumbers,
         values: overflowed ? null : mapped,
         range: allFiniteNumbers && min <= max ? { min, max } : null,
       };
@@ -1385,6 +1479,7 @@ const requireWaitforTimeout = {
               dynamic: false,
               maybeNonFinite: true,
               maybeNaN: false,
+              numeric: true,
               values: null,
               range: null,
             };
@@ -1400,6 +1495,7 @@ const requireWaitforTimeout = {
             dynamic: false,
             maybeNonFinite: false,
             maybeNaN: false,
+            numeric: true,
             values: null,
             range: { min, max },
           };
@@ -1407,8 +1503,14 @@ const requireWaitforTimeout = {
       }
       if (!left.dynamic && !right.dynamic) return unprovenStaticDomain;
       if (
-        (operator === '+' || operator === '-' || operator === '*' || operator === '/' || operator === '%') &&
+        (operator === '-' || operator === '*' || operator === '/' || operator === '%') &&
         (isGuaranteedNaN(left) || isGuaranteedNaN(right))
+      ) {
+        return domainFromValues([Number.NaN]);
+      }
+      if (
+        operator === '+' &&
+        ((isGuaranteedNaN(left) && right.numeric) || (isGuaranteedNaN(right) && left.numeric))
       ) {
         return domainFromValues([Number.NaN]);
       }
@@ -1420,6 +1522,22 @@ const requireWaitforTimeout = {
       }
       if (operator === '%' && (left.maybeNonFinite || right.maybeNaN)) {
         return unprovenStaticDomain;
+      }
+      if (
+        operator === '-' ||
+        operator === '*' ||
+        operator === '/' ||
+        operator === '%' ||
+        operator === '**' ||
+        operator === '|' ||
+        operator === '&' ||
+        operator === '^' ||
+        operator === '<<' ||
+        operator === '>>' ||
+        operator === '>>>' ||
+        (operator === '+' && left.numeric && right.numeric)
+      ) {
+        return unknownNumericDomain;
       }
       return unknownDomain;
     }
@@ -1477,6 +1595,33 @@ const requireWaitforTimeout = {
           return testEval.value
             ? analyzeTimeoutDomain(target.consequent, visited, env)
             : analyzeTimeoutDomain(target.alternate, visited, env);
+        }
+        const testDomain = analyzeTimeoutDomain(target.test, visited, env);
+        if (testDomain.cyclic) return cyclicDomain;
+        if (!testDomain.dynamic) {
+          if (testDomain.values !== null && testDomain.values.length > 0) {
+            if (testDomain.values.every((value) => value)) {
+              return analyzeTimeoutDomain(target.consequent, visited, env);
+            }
+            if (testDomain.values.every((value) => !value)) {
+              return analyzeTimeoutDomain(target.alternate, visited, env);
+            }
+          } else if (testDomain.range !== null) {
+            if (testDomain.range.min > 0 || testDomain.range.max < 0) {
+              return analyzeTimeoutDomain(target.consequent, visited, env);
+            }
+            if (testDomain.range.min === 0 && testDomain.range.max === 0) {
+              return analyzeTimeoutDomain(target.alternate, visited, env);
+            }
+          } else if (
+            !testDomain.valid &&
+            !testDomain.truthyInvalid &&
+            !testDomain.maybeNullish &&
+            !testDomain.maybeFalsy &&
+            (testDomain.nullish || testDomain.falsyOther)
+          ) {
+            return analyzeTimeoutDomain(target.alternate, visited, env);
+          }
         }
         const sharedVars = findSharedSplitVars(target.test, [target.consequent, target.alternate], env);
         const split = trySplitSharedVars(target, sharedVars, visited, env);
@@ -1536,6 +1681,7 @@ const requireWaitforTimeout = {
             dynamic: left.dynamic,
             maybeNonFinite: left.maybeNonFinite,
             maybeNaN: left.maybeNaN,
+            numeric: left.numeric,
             values: null,
             range: left.range,
           };
@@ -1557,6 +1703,7 @@ const requireWaitforTimeout = {
             dynamic: left.dynamic,
             maybeNonFinite: left.maybeNonFinite && left.truthyInvalid,
             maybeNaN: false,
+            numeric: left.numeric,
             values: null,
             range:
               left.falsyOther || left.nullish || left.maybeNullish || left.maybeFalsy ? null : left.range,
@@ -1579,6 +1726,7 @@ const requireWaitforTimeout = {
             dynamic: false,
             maybeNonFinite: left.maybeNaN,
             maybeNaN: left.maybeNaN,
+            numeric: left.numeric,
             values: null,
             range: null,
           };
@@ -1608,6 +1756,7 @@ const requireWaitforTimeout = {
               dynamic: false,
               maybeNonFinite: false,
               maybeNaN: false,
+              numeric: true,
               values: null,
               range: arg.range,
             };
@@ -1623,6 +1772,7 @@ const requireWaitforTimeout = {
             dynamic: arg.dynamic,
             maybeNonFinite: arg.maybeNonFinite,
             maybeNaN: arg.maybeNaN,
+            numeric: true,
             values: null,
             range: null,
           };
@@ -1642,6 +1792,7 @@ const requireWaitforTimeout = {
               dynamic: false,
               maybeNonFinite: false,
               maybeNaN: false,
+              numeric: true,
               values: null,
               range: { min, max },
             };
@@ -1658,6 +1809,7 @@ const requireWaitforTimeout = {
             dynamic: false,
             maybeNonFinite: arg.maybeNonFinite,
             maybeNaN: arg.maybeNaN,
+            numeric: true,
             values: null,
             range: null,
           };
@@ -1677,6 +1829,7 @@ const requireWaitforTimeout = {
             dynamic: false,
             maybeNonFinite: false,
             maybeNaN: false,
+            numeric: false,
             values: null,
             range: null,
           };
@@ -1702,7 +1855,7 @@ const requireWaitforTimeout = {
       if (target.type === 'SequenceExpression') {
         return analyzeTimeoutDomain(target.expressions.at(-1), visited, env);
       }
-      return unknownDomain;
+      return isGuaranteedNumericExpr(expr, target) ? unknownNumericDomain : unknownDomain;
     }
 
     function isValidTimeoutValue(expr) {
