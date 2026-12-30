@@ -1,17 +1,27 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import type { Socket } from 'node:net';
 import { parseHostHeader } from '@flightdeck/server';
 import { isName } from './names.ts';
 import { createOidcClient, pkceChallenge, safeEqualText } from './oidc.ts';
 import {
   busyPage,
+  homeStartingPage,
   methodNotAllowedPage,
   noInvitationPage,
+  noRoomPage,
   notFoundPage,
   signInPage,
   startAgainPage,
 } from './pages.ts';
+import {
+  bindAbortableServer,
+  closeServerWithDeadline,
+  destroySocket,
+  endSocket,
+  hasSocketDestroyFailed,
+  socketCloseFailure,
+} from './sockets.ts';
 import type { Directory, Sealer } from './types.ts';
 
 export interface FrontDoorOptions {
@@ -22,6 +32,9 @@ export interface FrontDoorOptions {
   readonly clientSecret: string;
   readonly directory: Directory;
   readonly seal: Sealer;
+  readonly ready?: (home: string) => Promise<boolean>;
+  readonly readyTimeoutMs?: number;
+  readonly maxHomes?: number;
   readonly cookieKey?: Uint8Array;
   readonly maxExchanges?: number;
   readonly maxRememberedStates?: number;
@@ -31,14 +44,25 @@ export interface FrontDoorOptions {
   readonly allowLoopbackHttp?: boolean;
 }
 
+export const defaultFrontDoorCloseTimeoutMs = 2_000;
+
+export interface CloseFrontDoorOptions {
+  readonly timeoutMs?: number;
+}
+
 export interface FrontDoor {
   readonly handle: (request: Request) => Promise<Response>;
+  readonly stop?: (options?: CloseFrontDoorOptions) => Promise<void>;
+}
+
+export interface RunningFrontDoor extends FrontDoor {
+  readonly stop: (options?: CloseFrontDoorOptions) => Promise<void>;
 }
 
 export interface FrontDoorServer {
   readonly server: Server;
   readonly port: number;
-  readonly close: () => Promise<void>;
+  readonly close: (options?: CloseFrontDoorOptions) => Promise<void>;
 }
 
 interface SealedDoorCookie {
@@ -65,6 +89,8 @@ const maxSealedCookieLength = 1024;
 const maxCookieHeaderLength = 8192;
 const maxCodeLength = 4096;
 const defaultMaxExchanges = 16;
+const defaultReadyTimeoutMs = 20_000;
+const longestTimerMs = 2_147_483_647;
 const defaultMaxRememberedStates = 10_000;
 const busyRetryAfterSeconds = '5';
 const owsTrimPattern = /^[ \t]+|[ \t]+$/g;
@@ -185,7 +211,7 @@ function parseSignInQuery(
   return { ok: true, home, bind };
 }
 
-export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
+export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
   const allowLoopbackHttp = options.allowLoopbackHttp === true;
   const originUrl = parseOriginSetting(options.origin, allowLoopbackHttp);
   if (!domainPattern.test(options.domain) || options.domain.length > 253) {
@@ -195,6 +221,16 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
   const maxExchanges = options.maxExchanges ?? defaultMaxExchanges;
   if (!Number.isSafeInteger(maxExchanges) || maxExchanges < 1) {
     throw new Error('Invalid front door maxExchanges');
+  }
+
+  const readyTimeoutMs = options.readyTimeoutMs ?? defaultReadyTimeoutMs;
+  if (!Number.isFinite(readyTimeoutMs) || readyTimeoutMs <= 0 || readyTimeoutMs > longestTimerMs) {
+    throw new Error('Invalid front door readyTimeoutMs');
+  }
+
+  const maxHomes = options.maxHomes;
+  if (maxHomes !== undefined && (!Number.isSafeInteger(maxHomes) || maxHomes < 0)) {
+    throw new Error('Invalid front door maxHomes');
   }
 
   const maxRememberedStates = options.maxRememberedStates ?? defaultMaxRememberedStates;
@@ -228,6 +264,12 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
     cookieKey = Buffer.from(randomBuffer(cookieKeyLength));
   }
 
+  const stopController = new AbortController();
+  let stopped = false;
+  let stopPromise: Promise<void> | undefined;
+  const activeHandlers = new Set<Promise<void>>();
+  const readyAbortWaiters = new Set<() => void>();
+
   const oidc = createOidcClient({
     issuer,
     clientId: options.clientId,
@@ -235,6 +277,7 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
     now,
     fetch: options.fetch,
     allowLoopbackHttp,
+    signal: stopController.signal,
   });
 
   let activeExchanges = 0;
@@ -366,6 +409,9 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
     if (!parsedQuery.ok) {
       return htmlResponse(400, startAgainPage());
     }
+    if (stopped) {
+      return busyResponse();
+    }
 
     const state = randomToken(32);
     const nonce = randomToken(32);
@@ -379,9 +425,16 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
         state,
         nonce,
         codeChallenge,
+        signal: stopController.signal,
       });
     } catch {
+      if (stopped) {
+        return busyResponse();
+      }
       return htmlResponse(400, startAgainPage());
+    }
+    if (stopped) {
+      return busyResponse();
     }
 
     const cookieValue = sealDoorCookie({
@@ -402,6 +455,39 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
 
   const failAfterStateMatch = (): Response =>
     htmlResponse(400, startAgainPage(), { 'Set-Cookie': clearDoorCookieHeader });
+
+  const awaitHomeReady = async (homeName: string): Promise<boolean> => {
+    const checkReady = options.ready;
+    if (!checkReady) return !stopped;
+    if (stopped) return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onStop: (() => void) | undefined;
+    const stopWait = new Promise<boolean>((resolve) => {
+      onStop = () => resolve(false);
+      readyAbortWaiters.add(onStop);
+    });
+    const timeoutPromise = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => {
+        resolve(false);
+      }, readyTimeoutMs);
+    });
+    try {
+      const readyPromise = Promise.resolve()
+        .then(() => checkReady(homeName))
+        .then(
+          (ok) => ok === true,
+          () => false,
+        );
+      return await Promise.race([readyPromise, timeoutPromise, stopWait]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      if (onStop !== undefined) {
+        readyAbortWaiters.delete(onStop);
+      }
+    }
+  };
 
   const busyResponse = (): Response =>
     htmlResponse(503, busyPage(), {
@@ -447,7 +533,7 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
       return failAfterStateMatch();
     }
 
-    if (activeExchanges >= maxExchanges) {
+    if (stopped || activeExchanges >= maxExchanges) {
       return busyResponse();
     }
     if (rememberedStates.size + activeExchanges >= maxRememberedStates) {
@@ -469,9 +555,12 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
           redirectUri,
           codeVerifier: entry.verifier,
           expectedNonce: entry.nonce,
+          signal: stopController.signal,
         });
-        verifiedToken = true;
-        admittedAt = now();
+        if (!stopped) {
+          verifiedToken = true;
+          admittedAt = now();
+        }
       } finally {
         if (verifiedToken) {
           rememberState(entry.state, admittedAt);
@@ -480,14 +569,23 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
         activeExchanges -= 1;
       }
 
-      const admission = directory.admit(
-        {
-          issuer: verified.issuer,
-          subject: verified.subject,
-          email: verified.email,
-        },
-        admittedAt,
-      );
+      if (stopped) {
+        return busyResponse();
+      }
+
+      const person = {
+        issuer: verified.issuer,
+        subject: verified.subject,
+        email: verified.email,
+      };
+      const admission =
+        maxHomes === undefined
+          ? directory.admit(person, admittedAt)
+          : directory.admit(person, admittedAt, { maxHomes });
+
+      if (admission === 'full') {
+        return htmlResponse(503, noRoomPage(), { 'Set-Cookie': clearDoorCookieHeader });
+      }
 
       if (!admission) {
         return htmlResponse(403, noInvitationPage(), { 'Set-Cookie': clearDoorCookieHeader });
@@ -498,8 +596,24 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
         return failAfterStateMatch();
       }
 
+      if (options.ready !== undefined) {
+        const isReady = await awaitHomeReady(homeName);
+        if (!isReady || stopped) {
+          return htmlResponse(503, homeStartingPage(), {
+            'Retry-After': busyRetryAfterSeconds,
+            'Set-Cookie': clearDoorCookieHeader,
+          });
+        }
+      } else if (stopped) {
+        return htmlResponse(503, homeStartingPage(), {
+          'Retry-After': busyRetryAfterSeconds,
+          'Set-Cookie': clearDoorCookieHeader,
+        });
+      }
+
       const homeHost = `${homeName}.${domain}`;
       if (entry.home !== undefined && entry.bind !== undefined && entry.home === homeName) {
+        const ticketAt = options.ready !== undefined ? now() : admittedAt;
         const ticket = seal({
           v: 1,
           home: homeHost,
@@ -508,7 +622,7 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
           email: admission.account.email,
           bind: entry.bind,
           id: randomToken(16),
-          at: admittedAt,
+          at: ticketAt,
         });
         return redirectResponse(
           `https://${homeHost}/auth/ticket?t=${encodeURIComponent(ticket)}`,
@@ -518,11 +632,14 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
 
       return redirectResponse(`https://${homeHost}/`, clearDoorCookieHeader);
     } catch {
+      if (stopped) {
+        return busyResponse();
+      }
       return failAfterStateMatch();
     }
   };
 
-  const handle = async (request: Request): Promise<Response> => {
+  const handleInner = async (request: Request): Promise<Response> => {
     let url: URL;
     try {
       url = new URL(request.url);
@@ -563,7 +680,63 @@ export function createFrontDoor(options: FrontDoorOptions): FrontDoor {
     }
   };
 
-  return { handle };
+  const handle = (request: Request): Promise<Response> => {
+    const responsePromise = handleInner(request);
+    const tracked = responsePromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    activeHandlers.add(tracked);
+    void tracked.finally(() => {
+      activeHandlers.delete(tracked);
+    });
+    return responsePromise;
+  };
+
+  const stop = async (stopOptions?: CloseFrontDoorOptions): Promise<void> => {
+    const timeoutMs = stopOptions?.timeoutMs ?? defaultFrontDoorCloseTimeoutMs;
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > longestTimerMs) {
+      throw new Error('Invalid front door close timeout.');
+    }
+    if (stopPromise === undefined) {
+      stopped = true;
+      stopController.abort();
+      for (const wake of [...readyAbortWaiters]) {
+        wake();
+      }
+      stopPromise = (async () => {
+        while (activeHandlers.size > 0) {
+          await Promise.allSettled([...activeHandlers]);
+        }
+        await Promise.resolve();
+      })();
+    }
+    if (activeHandlers.size === 0) {
+      await stopPromise;
+      return;
+    }
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolveDeadline) => {
+      timer = setTimeout(() => {
+        timer = undefined;
+        timedOut = true;
+        resolveDeadline();
+      }, timeoutMs);
+    });
+    try {
+      await Promise.race([stopPromise, deadline]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+    if (timedOut && activeHandlers.size > 0) {
+      throw new Error(`Front door stop timed out after ${timeoutMs}ms.`);
+    }
+  };
+
+  return { handle, stop };
 }
 
 function extractSingleHostHeader(req: IncomingMessage): string | undefined {
@@ -646,7 +819,7 @@ async function writeOutgoingResponse(
   const body = Buffer.from(await response.arrayBuffer());
   res.setHeader('Content-Length', String(body.byteLength));
   res.statusCode = response.status;
-  res.end(body);
+  endSocket(res, body, [req.socket ?? undefined]);
 }
 
 export function createFrontDoorServer(frontDoor: FrontDoor): Server {
@@ -661,37 +834,103 @@ export function createFrontDoorServer(frontDoor: FrontDoor): Server {
           const fallback = htmlResponse(400, startAgainPage());
           await writeOutgoingResponse(req, res, fallback);
         } else {
-          res.destroy();
+          destroySocket(res);
         }
       }
     })();
   });
 }
 
-export function serveFrontDoor(frontDoor: FrontDoor, port = 0): Promise<FrontDoorServer> {
+function makeAbortError(): Error {
+  const error = new Error('Front door startup was aborted.');
+  error.name = 'AbortError';
+  return error;
+}
+
+export interface ServeFrontDoorOptions {
+  readonly signal?: AbortSignal;
+  readonly closeTimeoutMs?: number;
+  readonly onAbortCleanupFailure?: (cause: unknown) => void;
+  readonly onLateBindCleanupFailure?: (cause: unknown) => void;
+}
+
+export async function serveFrontDoor(
+  frontDoor: FrontDoor,
+  port = 0,
+  options?: ServeFrontDoorOptions,
+): Promise<FrontDoorServer> {
+  const defaultCloseMs = options?.closeTimeoutMs ?? defaultFrontDoorCloseTimeoutMs;
+  if (!Number.isFinite(defaultCloseMs) || defaultCloseMs < 0 || defaultCloseMs > longestTimerMs) {
+    throw new Error('Invalid front door close timeout.');
+  }
   const server = createFrontDoorServer(frontDoor);
-  return new Promise((resolve, reject) => {
-    const onError = (cause: Error) => {
-      server.off('listening', onListening);
-      reject(cause);
-    };
-    const onListening = () => {
-      server.off('error', onError);
-      const address = server.address() as AddressInfo | null;
-      const boundPort = address?.port ?? port;
-      const close = (): Promise<void> =>
-        new Promise((resolveClose) => {
-          if (!server.listening) {
-            resolveClose();
-            return;
-          }
-          server.close(() => resolveClose());
-          server.closeAllConnections();
-        });
-      resolve({ server, port: boundPort, close });
-    };
-    server.once('error', onError);
-    server.once('listening', onListening);
-    server.listen(port, '127.0.0.1');
+  const acceptedSockets = new Set<Socket>();
+  const recordedFailures = new Set<Error>();
+  server.on('connection', (socket: Socket) => {
+    acceptedSockets.add(socket);
+    socket.once('close', () => {
+      const err = socketCloseFailure(socket);
+      if (err !== undefined) {
+        recordedFailures.add(err);
+      }
+      acceptedSockets.delete(socket);
+    });
   });
+
+  const close = async (closeOptions?: CloseFrontDoorOptions): Promise<void> => {
+    const timeoutMs = closeOptions?.timeoutMs ?? defaultCloseMs;
+    await closeServerWithDeadline({
+      server,
+      timeoutMs,
+      maxTimeoutMs: longestTimerMs,
+      invalidTimeoutMessage: 'Invalid front door close timeout.',
+      aggregateMessage: 'Failed to close front door listener cleanly.',
+      priorFailures: recordedFailures,
+      drainBeforeServerClose: async (_isTimedOut, deadlinePromise, addFailure) => {
+        const socketWaits: Promise<void>[] = [];
+        for (const socket of [...acceptedSockets]) {
+          const priorErr = socketCloseFailure(socket);
+          if (priorErr !== undefined) {
+            addFailure(priorErr);
+          }
+          if (socket.closed || hasSocketDestroyFailed(socket)) {
+            continue;
+          }
+          const closed = new Promise<void>((resolveSocket) => {
+            socket.once('close', () => resolveSocket());
+          });
+          if (!socket.destroyed) {
+            const err = destroySocket(socket);
+            if (err !== undefined) {
+              addFailure(err);
+              continue;
+            }
+          }
+          socketWaits.push(closed);
+        }
+        if (socketWaits.length > 0) {
+          await Promise.race([Promise.allSettled(socketWaits), deadlinePromise]);
+        }
+      },
+      formatTimeoutError: (serverCloseDone) =>
+        acceptedSockets.size > 0 || !serverCloseDone
+          ? new Error(`Front door listener close timed out after ${timeoutMs}ms.`)
+          : undefined,
+    });
+  };
+
+  const boundPort = await bindAbortableServer({
+    listenerName: 'front door',
+    server,
+    port,
+    host: '127.0.0.1',
+    signal: options?.signal,
+    closeTimeoutMs: defaultCloseMs,
+    makeAbortError,
+    closeBoundServer: (budgetMs) => close({ timeoutMs: budgetMs }),
+    onAbortCleanupFailure: options?.onAbortCleanupFailure,
+    onLateBindCleanupFailure: options?.onLateBindCleanupFailure,
+  });
+
+  return { server, port: boundPort, close };
 }

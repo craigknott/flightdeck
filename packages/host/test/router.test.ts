@@ -10,12 +10,49 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 let captureUpstreamConnects = false;
 const capturedConnectSockets: net.Socket[] = [];
+const refusedUpstreamPorts = new Set<number>();
+
+function extractConnectPort(args: readonly unknown[]): number | undefined {
+  const first = args[0];
+  if (typeof first === 'number') {
+    return first;
+  }
+  if (typeof first === 'object' && first !== null && 'port' in first) {
+    const candidate = (first as { readonly port?: unknown }).port;
+    return typeof candidate === 'number' ? candidate : undefined;
+  }
+  return undefined;
+}
 
 vi.mock('node:net', async (importOriginal) => {
   const actual = await importOriginal<typeof net>();
   return {
     ...actual,
     connect: (...args: Parameters<typeof actual.connect>) => {
+      const targetPort = extractConnectPort(args);
+      if (
+        targetPort !== undefined &&
+        refusedUpstreamPorts.has(targetPort) &&
+        /src[/\\]router\.ts/.test(new Error().stack ?? '')
+      ) {
+        const socket = new actual.Socket();
+        const refused = Object.assign(new Error(`connect ECONNREFUSED 127.0.0.1:${String(targetPort)}`), {
+          code: 'ECONNREFUSED',
+          errno: -61,
+          syscall: 'connect',
+          address: '127.0.0.1',
+          port: targetPort,
+        });
+        process.nextTick(() => {
+          if (!socket.destroyed) {
+            socket.destroy(refused);
+          }
+        });
+        if (captureUpstreamConnects) {
+          capturedConnectSockets.push(socket);
+        }
+        return socket;
+      }
       const socket = actual.connect(...args);
       if (captureUpstreamConnects) {
         capturedConnectSockets.push(socket);
@@ -135,6 +172,7 @@ function waitForImmediateCondition(check: () => Promise<boolean> | boolean, maxT
 afterEach(async () => {
   captureUpstreamConnects = false;
   capturedConnectSockets.length = 0;
+  refusedUpstreamPorts.clear();
   for (const client of activeClients) {
     client.destroy();
   }
@@ -2818,9 +2856,11 @@ describe('host TCP router', () => {
   });
 
   it('returns every share count to zero across all connection ending paths', async () => {
-    const tempServer = net.createServer();
-    const closedPort = await listenServer(tempServer);
-    await closeNetServer(tempServer);
+    const occupiedUpstream = await startStandIn((socket) => {
+      socket.destroy();
+    });
+    const closedPort = occupiedUpstream.port;
+    refusedUpstreamPorts.add(closedPort);
 
     let latestDoorSocket: net.Socket | undefined;
     const frontDoor = await startStandIn((socket) => {

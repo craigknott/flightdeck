@@ -27,6 +27,7 @@ export interface OidcClientOptions {
   readonly timeoutMs?: number;
   readonly maxResponseBytes?: number;
   readonly allowLoopbackHttp?: boolean;
+  readonly signal?: AbortSignal;
 }
 
 export interface AuthorizationUrlInput {
@@ -34,6 +35,7 @@ export interface AuthorizationUrlInput {
   readonly state: string;
   readonly nonce: string;
   readonly codeChallenge: string;
+  readonly signal?: AbortSignal;
 }
 
 export interface ExchangeCodeInput {
@@ -41,13 +43,18 @@ export interface ExchangeCodeInput {
   readonly redirectUri: string;
   readonly codeVerifier: string;
   readonly expectedNonce: string;
+  readonly signal?: AbortSignal;
 }
 
 export interface OidcClient {
-  discover(): Promise<OidcDiscovery>;
+  discover(options?: { readonly signal?: AbortSignal }): Promise<OidcDiscovery>;
   authorizationUrl(input: AuthorizationUrlInput): Promise<string>;
   exchangeCode(input: ExchangeCodeInput): Promise<VerifiedIdToken>;
-  verifyIdToken(idToken: string, expectedNonce: string): Promise<VerifiedIdToken>;
+  verifyIdToken(
+    idToken: string,
+    expectedNonce: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<VerifiedIdToken>;
 }
 
 const discoveryTtlMs = 3_600_000;
@@ -82,18 +89,66 @@ export function pkceChallenge(verifier: string): string {
   return createHash('sha256').update(verifier, 'ascii').digest('base64url');
 }
 
+function hasDisallowedUrlChars(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
 export function isAllowedOidcUrl(
   raw: string,
   allowLoopbackHttp: boolean,
   options: { readonly allowQuery: boolean },
 ): boolean {
+  if (raw.length === 0 || hasDisallowedUrlChars(raw)) {
+    return false;
+  }
+  if (raw.includes('#')) {
+    return false;
+  }
+  if (!options.allowQuery && raw.includes('?')) {
+    return false;
+  }
+  let schemePrefix: 'https://' | 'http://';
+  if (raw.startsWith('https://')) {
+    schemePrefix = 'https://';
+  } else if (allowLoopbackHttp && raw.startsWith('http://')) {
+    schemePrefix = 'http://';
+  } else {
+    return false;
+  }
+
+  const afterScheme = raw.slice(schemePrefix.length);
+  let authorityEnd = afterScheme.length;
+  const slashIndex = afterScheme.indexOf('/');
+  if (slashIndex >= 0 && slashIndex < authorityEnd) {
+    authorityEnd = slashIndex;
+  }
+  const queryIndex = afterScheme.indexOf('?');
+  if (queryIndex >= 0 && queryIndex < authorityEnd) {
+    authorityEnd = queryIndex;
+  }
+  const rawAuthority = afterScheme.slice(0, authorityEnd);
+  if (rawAuthority.length === 0 || rawAuthority.includes('@')) {
+    return false;
+  }
+  const rawOrigin = `${schemePrefix}${rawAuthority}`;
+
   let parsed: URL;
   try {
     parsed = new URL(raw);
   } catch {
     return false;
   }
-  if (parsed.username !== '' || parsed.password !== '' || parsed.hash !== '') {
+  if (
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.hash !== '' ||
+    parsed.hostname.length === 0 ||
+    parsed.origin !== rawOrigin
+  ) {
     return false;
   }
   if (!options.allowQuery && parsed.search !== '') {
@@ -186,9 +241,37 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
   }
 
   const { issuer, clientId, clientSecret } = options;
+  const clientSignal = options.signal;
   const now = options.now ?? Date.now;
   const fetchImpl = options.fetch ?? globalThis.fetch;
   const discoveryEndpoint = `${issuer.replace(/\/$/, '')}/.well-known/openid-configuration`;
+
+  const isAborted = (signal?: AbortSignal): boolean => Boolean(clientSignal?.aborted || signal?.aborted);
+
+  const raceCallSignal = <T>(work: Promise<T>, signal?: AbortSignal): Promise<T> => {
+    if (!signal || signal === clientSignal) {
+      return work;
+    }
+    if (signal.aborted) {
+      return Promise.reject(new OidcError('OIDC request aborted'));
+    }
+    return new Promise<T>((resolveWork, rejectWork) => {
+      const onAbort = () => {
+        rejectWork(new OidcError('OIDC request aborted'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      work.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          resolveWork(value);
+        },
+        (cause: unknown) => {
+          signal.removeEventListener('abort', onAbort);
+          rejectWork(cause instanceof Error ? cause : new OidcError('OIDC request failed'));
+        },
+      );
+    });
+  };
 
   let cachedDiscovery: { readonly value: OidcDiscovery; readonly fetchedAt: number } | undefined;
   let pendingDiscovery: Promise<OidcDiscovery> | undefined;
@@ -207,18 +290,62 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
     }
   };
 
-  const fetchJson = async (url: string, init: RequestInit): Promise<unknown> => {
+  const fetchJson = async (url: string, init: RequestInit, signal?: AbortSignal): Promise<unknown> => {
+    if (isAborted(signal)) {
+      return undefined;
+    }
     const controller = new AbortController();
     let timedOut = false;
+    let aborted = false;
+    let resolveAborted!: (value: undefined) => void;
+    const abortPromise = new Promise<undefined>((resolve) => {
+      resolveAborted = resolve;
+    });
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const clearRequestTimer = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    const onExternalAbort = () => {
+      if (aborted) return;
+      aborted = true;
+      clearRequestTimer();
+      controller.abort();
+      resolveAborted(undefined);
+    };
+    clientSignal?.addEventListener('abort', onExternalAbort, { once: true });
+    if (signal && signal !== clientSignal) {
+      signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
     const timeoutPromise = new Promise<undefined>((resolve) => {
       timer = setTimeout(() => {
+        timer = undefined;
         timedOut = true;
         controller.abort();
         resolve(undefined);
       }, timeoutMs);
       timer.unref?.();
     });
+
+    const cancelStream = async (target: { cancel(): Promise<unknown> } | null | undefined): Promise<void> => {
+      if (!target) return;
+      let cancelPromise: Promise<unknown>;
+      try {
+        cancelPromise = target.cancel();
+      } catch {
+        return;
+      }
+      const safeCancel = Promise.resolve(cancelPromise).then(
+        () => undefined,
+        () => undefined,
+      );
+      if (aborted || timedOut || isAborted(signal)) {
+        return;
+      }
+      await Promise.race([safeCancel, timeoutPromise, abortPromise]);
+    };
 
     try {
       const responsePromise = fetchImpl(url, {
@@ -227,19 +354,22 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
         signal: controller.signal,
       }).catch(() => undefined);
 
-      const response = await Promise.race([responsePromise, timeoutPromise]);
-      if (!response || timedOut) {
+      const response = await Promise.race([responsePromise, timeoutPromise, abortPromise]);
+      if (!response || timedOut || aborted || isAborted(signal)) {
+        if (response?.body) {
+          void cancelStream(response.body);
+        }
         return undefined;
       }
       if (response.status !== 200) {
-        await response.body?.cancel().catch(() => undefined);
+        await cancelStream(response.body);
         return undefined;
       }
       const rawLength = response.headers.get('content-length');
       if (rawLength !== null) {
         const declared = Number(rawLength);
         if (!Number.isFinite(declared) || declared < 0 || declared > maxResponseBytes) {
-          await response.body?.cancel().catch(() => undefined);
+          await cancelStream(response.body);
           return undefined;
         }
       }
@@ -250,9 +380,9 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
       const chunks: Uint8Array[] = [];
       let total = 0;
       while (true) {
-        const next = await Promise.race([reader.read().catch(() => undefined), timeoutPromise]);
-        if (!next || timedOut) {
-          await reader.cancel().catch(() => undefined);
+        const next = await Promise.race([reader.read().catch(() => undefined), timeoutPromise, abortPromise]);
+        if (!next || timedOut || aborted || isAborted(signal)) {
+          await cancelStream(reader);
           return undefined;
         }
         if (next.done) {
@@ -260,7 +390,7 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
         }
         total += next.value.byteLength;
         if (total > maxResponseBytes) {
-          await reader.cancel().catch(() => undefined);
+          await cancelStream(reader);
           return undefined;
         }
         chunks.push(next.value);
@@ -268,17 +398,26 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
       const text = Buffer.concat(chunks).toString('utf8');
       return parseJsonText(text);
     } finally {
-      if (timer !== undefined) {
-        clearTimeout(timer);
+      clearRequestTimer();
+      clientSignal?.removeEventListener('abort', onExternalAbort);
+      if (signal && signal !== clientSignal) {
+        signal.removeEventListener('abort', onExternalAbort);
       }
     }
   };
 
-  const loadDiscovery = async (): Promise<OidcDiscovery> => {
-    const raw = await fetchJson(discoveryEndpoint, {
-      method: 'GET',
-      headers: { accept: 'application/json' },
-    });
+  const loadDiscovery = async (signal?: AbortSignal): Promise<OidcDiscovery> => {
+    const raw = await fetchJson(
+      discoveryEndpoint,
+      {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+      },
+      signal,
+    );
+    if (isAborted(signal)) {
+      throw new OidcError('OIDC request aborted');
+    }
     if (!isRecord(raw) || raw.issuer !== issuer) {
       throw new OidcError('OIDC discovery failed');
     }
@@ -316,25 +455,33 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
     return discovery;
   };
 
-  const discover = async (): Promise<OidcDiscovery> => {
+  const discover = async (discoverOptions?: { readonly signal?: AbortSignal }): Promise<OidcDiscovery> => {
+    const signal = discoverOptions?.signal;
+    if (isAborted(signal)) {
+      throw new OidcError('OIDC request aborted');
+    }
     if (cachedDiscovery && now() - cachedDiscovery.fetchedAt < discoveryTtlMs) {
       return cachedDiscovery.value;
     }
     if (!pendingDiscovery) {
-      const current = loadDiscovery().finally(() => {
+      const current = loadDiscovery(clientSignal).finally(() => {
         if (pendingDiscovery === current) {
           pendingDiscovery = undefined;
         }
       });
+      void current.catch(() => undefined);
       pendingDiscovery = current;
     }
-    return pendingDiscovery;
+    return raceCallSignal(pendingDiscovery, signal);
   };
 
-  const loadJwks = async (jwksUri: string): Promise<LocalJwkSet> => {
+  const loadJwks = async (jwksUri: string, signal?: AbortSignal): Promise<LocalJwkSet> => {
+    if (isAborted(signal)) {
+      throw new OidcError('OIDC request aborted');
+    }
     const existing = pendingJwks.get(jwksUri);
     if (existing) {
-      return existing;
+      return raceCallSignal(existing, signal);
     }
     const checkTime = now();
     const lastFailedAt = failedJwksFetchAt.get(jwksUri);
@@ -343,10 +490,17 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
     }
     const startEpoch = jwksUriEpoch;
     const current = (async () => {
-      const raw = await fetchJson(jwksUri, {
-        method: 'GET',
-        headers: { accept: 'application/json, application/jwk-set+json' },
-      });
+      const raw = await fetchJson(
+        jwksUri,
+        {
+          method: 'GET',
+          headers: { accept: 'application/json, application/jwk-set+json' },
+        },
+        clientSignal,
+      );
+      if (isAborted(clientSignal)) {
+        throw new OidcError('OIDC request aborted');
+      }
       const localSet = buildLocalJwkSet(raw);
       if (!localSet) {
         const failedAt = now();
@@ -364,10 +518,11 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
         pendingJwks.delete(jwksUri);
       }
     });
+    void current.catch(() => undefined);
     if (activeJwksUri === jwksUri) {
       pendingJwks.set(jwksUri, current);
     }
-    return current;
+    return raceCallSignal(current, signal);
   };
 
   const tryVerifyJwt = async (
@@ -397,7 +552,15 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
     }
   };
 
-  const verifyIdToken = async (idToken: string, expectedNonce: string): Promise<VerifiedIdToken> => {
+  const verifyIdToken = async (
+    idToken: string,
+    expectedNonce: string,
+    verifyOptions?: { readonly signal?: AbortSignal },
+  ): Promise<VerifiedIdToken> => {
+    const signal = verifyOptions?.signal;
+    if (isAborted(signal)) {
+      throw new OidcError('OIDC request aborted');
+    }
     if (typeof idToken !== 'string' || idToken.length === 0 || idToken.length > maxResponseBytes) {
       throw new OidcError('Invalid ID token');
     }
@@ -408,13 +571,13 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
     if (!header) {
       throw new OidcError('Unsupported ID token header');
     }
-    const discovery = await discover();
+    const discovery = await discover(verifyOptions);
     const targetJwksUri = discovery.jwksUri;
     let fetchedInThisCall = false;
     let activeSet: LocalJwkSet;
     if (!cachedJwks || cachedJwks.uri !== targetJwksUri || now() - cachedJwks.fetchedAt >= jwksTtlMs) {
       fetchedInThisCall = true;
-      activeSet = await loadJwks(targetJwksUri);
+      activeSet = await loadJwks(targetJwksUri, signal);
     } else {
       activeSet = cachedJwks.set;
     }
@@ -448,7 +611,7 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
           const lastRefreshAt = lastJwksRefreshAt.get(targetJwksUri);
           const lastFailedAt = failedJwksFetchAt.get(targetJwksUri);
           if (pendingForUri) {
-            const refreshedSet = await pendingForUri;
+            const refreshedSet = await raceCallSignal(pendingForUri, signal);
             currentTimeMs = now();
             outcome = await tryVerifyJwt(idToken, refreshedSet, currentTimeMs);
           } else if (
@@ -457,7 +620,7 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
           ) {
             pruneCooldowns(lastJwksRefreshAt, checkTime);
             lastJwksRefreshAt.set(targetJwksUri, checkTime);
-            const refreshedSet = await loadJwks(targetJwksUri);
+            const refreshedSet = await loadJwks(targetJwksUri, signal);
             currentTimeMs = now();
             outcome = await tryVerifyJwt(idToken, refreshedSet, currentTimeMs);
           } else if (
@@ -473,7 +636,7 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
       }
     }
 
-    if (outcome.status !== 'ok' || activeJwksUri !== targetJwksUri) {
+    if (isAborted(signal) || outcome.status !== 'ok' || activeJwksUri !== targetJwksUri) {
       throw new OidcError('ID token verification failed');
     }
 
@@ -537,7 +700,7 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
   };
 
   const authorizationUrl = async (input: AuthorizationUrlInput): Promise<string> => {
-    const discovery = await discover();
+    const discovery = await discover({ signal: input.signal });
     const url = new URL(discovery.authorizationEndpoint);
     url.searchParams.set('response_type', 'code');
     url.searchParams.set('client_id', clientId);
@@ -551,10 +714,13 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
   };
 
   const exchangeCode = async (input: ExchangeCodeInput): Promise<VerifiedIdToken> => {
+    if (isAborted(input.signal)) {
+      throw new OidcError('OIDC request aborted');
+    }
     if (input.code.length === 0 || input.codeVerifier.length === 0) {
       throw new OidcError('Invalid authorization code exchange input');
     }
-    const discovery = await discover();
+    const discovery = await discover({ signal: input.signal });
     const body = new URLSearchParams({
       grant_type: 'authorization_code',
       code: input.code,
@@ -564,19 +730,26 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
       code_verifier: input.codeVerifier,
     }).toString();
 
-    const raw = await fetchJson(discovery.tokenEndpoint, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/x-www-form-urlencoded',
-        accept: 'application/json',
+    const raw = await fetchJson(
+      discovery.tokenEndpoint,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          accept: 'application/json',
+        },
+        body,
       },
-      body,
-    });
+      input.signal,
+    );
 
+    if (isAborted(input.signal)) {
+      throw new OidcError('OIDC request aborted');
+    }
     if (!isRecord(raw) || raw.error !== undefined || typeof raw.id_token !== 'string') {
       throw new OidcError('Token endpoint exchange failed');
     }
-    return verifyIdToken(raw.id_token, input.expectedNonce);
+    return verifyIdToken(raw.id_token, input.expectedNonce, { signal: input.signal });
   };
 
   return {

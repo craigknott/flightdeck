@@ -1,7 +1,9 @@
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { createFrontDoor } from '../src/front-door.ts';
 import { createOidcClient, isAllowedOidcUrl, OidcError, pkceChallenge } from '../src/oidc.ts';
 import { startStandInIdp } from './support/idp.ts';
+import { MemoryDirectory } from './support/memory-directory.ts';
 
 describe('oidc client', () => {
   it('enforces https endpoints by default and permits http://127.0.0.1 only when allowLoopbackHttp is enabled', async () => {
@@ -19,6 +21,57 @@ describe('oidc client', () => {
       expect(isAllowedOidcUrl('http://127.0.0.1:8080/authorize', false, { allowQuery: true })).toBe(false);
       expect(isAllowedOidcUrl('http://127.0.0.1:8080/authorize', true, { allowQuery: true })).toBe(true);
       expect(isAllowedOidcUrl('http://idp.example.com/authorize', true, { allowQuery: true })).toBe(false);
+
+      for (const acceptedIssuer of [
+        'https://accounts.example.test',
+        'https://accounts.example.test/realms/main',
+      ]) {
+        expect(isAllowedOidcUrl(acceptedIssuer, false, { allowQuery: false })).toBe(true);
+      }
+      for (const acceptedLoopbackIssuer of ['http://127.0.0.1:8080', 'http://127.0.0.1:8080/realms/main']) {
+        expect(isAllowedOidcUrl(acceptedLoopbackIssuer, true, { allowQuery: false })).toBe(true);
+      }
+
+      for (const refusedIssuer of [
+        'https:example.test',
+        'https://',
+        'https:///realms/main',
+        'https://example.test?',
+        'https://example.test?x=1',
+        'https://example.test#',
+        'https://example.test#frag',
+        'https://user:pass@example.test',
+        'https://user@example.test',
+        'https://@example.test',
+        'https://:@example.test',
+        'https://EXAMPLE.TEST',
+        'HTTPS://example.test',
+        'https://example.test:443',
+        'https://example.test:',
+        'https://example.test\\idp',
+        'https://ex%61mple.test',
+        ' https://example.test',
+        'https://example.test ',
+      ]) {
+        expect(isAllowedOidcUrl(refusedIssuer, false, { allowQuery: false })).toBe(false);
+        expect(() =>
+          createOidcClient({
+            issuer: refusedIssuer,
+            clientId: 'client-1',
+            clientSecret: 'secret-1',
+          }),
+        ).toThrow(OidcError);
+      }
+
+      for (const refusedLoopback of [
+        'http:127.0.0.1:8080',
+        'http://127.0.0.1:8080?',
+        'http://127.0.0.1:8080#',
+        'http://@127.0.0.1:8080',
+        'http://127.0.0.1:80',
+      ]) {
+        expect(isAllowedOidcUrl(refusedLoopback, true, { allowQuery: false })).toBe(false);
+      }
 
       idp.setMisbehavior({
         discoveryTokenEndpoint: 'http://idp.example.com/token',
@@ -818,6 +871,325 @@ describe('oidc client', () => {
       const recovered = await client.verifyIdToken(await mintForNow('n-recovered'), 'n-recovered');
       expect(recovered.subject).toBe('person-1');
       expect(idp.counts.jwks).toBe(3);
+    } finally {
+      await idp.close();
+    }
+  });
+
+  it('detaches held response stream cancel promises, swallows late cancel rejections, and clears request timers at once when stopped', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const cases = ['reading', 'non-200', 'oversize-header', 'oversize-chunks'] as const;
+
+    for (const kind of cases) {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        let markEntered!: () => void;
+        const entered = new Promise<void>((resolve) => {
+          markEntered = resolve;
+        });
+        let rejectHeldCancel!: (reason: Error) => void;
+        const heldCancel = new Promise<void>((_resolve, reject) => {
+          rejectHeldCancel = reject;
+        });
+        let cancelCalls = 0;
+        let cancelSettled = false;
+        void heldCancel.then(
+          () => {
+            cancelSettled = true;
+          },
+          () => {
+            cancelSettled = true;
+          },
+        );
+
+        const customFetch: typeof fetch = () => {
+          const stream = new ReadableStream<Uint8Array>(
+            {
+              start(controller) {
+                if (kind === 'reading') {
+                  controller.enqueue(new Uint8Array([0x7b]));
+                }
+              },
+              pull(controller) {
+                if (kind === 'oversize-chunks') {
+                  controller.enqueue(new Uint8Array(1_048_577));
+                  return;
+                }
+                if (kind === 'reading') {
+                  markEntered();
+                }
+                return new Promise<void>(() => undefined);
+              },
+              cancel() {
+                cancelCalls += 1;
+                if (kind !== 'reading') {
+                  markEntered();
+                }
+                return heldCancel;
+              },
+            },
+            new CountQueuingStrategy({ highWaterMark: 1 }),
+          );
+
+          if (kind === 'non-200') {
+            return Promise.resolve(new Response(stream, { status: 503 }));
+          }
+          if (kind === 'oversize-header') {
+            return Promise.resolve(
+              new Response(stream, {
+                status: 200,
+                headers: { 'content-length': '2000000' },
+              }),
+            );
+          }
+          return Promise.resolve(new Response(stream, { status: 200 }));
+        };
+
+        const door = createFrontDoor({
+          origin: 'https://app.example.test',
+          domain: 'example.test',
+          issuer: 'https://accounts.example.test',
+          clientId: 'client-1',
+          clientSecret: 'secret-1',
+          directory: new MemoryDirectory(),
+          seal: () => 'ticket',
+          fetch: customFetch,
+        });
+
+        const signInPromise = door.handle(new Request('https://app.example.test/sign-in'));
+        await entered;
+        expect(vi.getTimerCount(), kind).toBe(1);
+
+        let stopSettled = false;
+        const stopPromise = door.stop().then(() => {
+          stopSettled = true;
+        });
+
+        await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+
+        expect(stopSettled, kind).toBe(true);
+        await stopPromise;
+        const response = await signInPromise;
+        expect(response.status, kind).toBe(503);
+        expect(cancelCalls, kind).toBe(1);
+        expect(cancelSettled, kind).toBe(false);
+        expect(vi.getTimerCount(), kind).toBe(0);
+
+        rejectHeldCancel(new Error(`cancel-failed-${kind}`));
+        await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+        expect(cancelSettled, kind).toBe(true);
+        expect(unhandled, kind).toEqual([]);
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  });
+
+  it('races every discovery and JWKS caller against its own call signal while stopping shared work only on the client signal', async () => {
+    const clock = 1_700_000_000_000;
+    const idp = await startStandInIdp({ now: () => clock });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    try {
+      for (const withClientSignal of [true, false] as const) {
+        const clientController = new AbortController();
+        const clientOne = createOidcClient({
+          issuer: idp.issuer,
+          clientId: idp.clientId,
+          clientSecret: idp.clientSecret,
+          now: () => clock,
+          allowLoopbackHttp: true,
+          ...(withClientSignal ? { signal: clientController.signal } : {}),
+        });
+
+        const discoveryBeforeOne = idp.counts.discovery;
+        const heldOnePromise = idp.holdNextDiscovery();
+        const callOneA = new AbortController();
+        const callOneB = new AbortController();
+        const firstDiscover = clientOne.discover({ signal: callOneA.signal });
+        const secondDiscover = clientOne.discover({ signal: callOneB.signal });
+        void secondDiscover.catch(() => undefined);
+        const heldOne = await heldOnePromise;
+        try {
+          callOneA.abort();
+          let firstSettled = false;
+          void firstDiscover.then(
+            () => {
+              firstSettled = true;
+            },
+            () => {
+              firstSettled = true;
+            },
+          );
+          await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+          expect(firstSettled).toBe(true);
+          await expect(firstDiscover).rejects.toThrow(OidcError);
+          expect(heldOne.wasAborted()).toBe(false);
+        } finally {
+          heldOne.release();
+        }
+        const resolvedSecond = await secondDiscover;
+        expect(resolvedSecond.issuer).toBe(idp.issuer);
+        expect(idp.counts.discovery - discoveryBeforeOne).toBe(1);
+
+        const clientTwoController = new AbortController();
+        const clientTwo = createOidcClient({
+          issuer: idp.issuer,
+          clientId: idp.clientId,
+          clientSecret: idp.clientSecret,
+          now: () => clock,
+          allowLoopbackHttp: true,
+          ...(withClientSignal ? { signal: clientTwoController.signal } : {}),
+        });
+
+        const discoveryBeforeTwo = idp.counts.discovery;
+        const heldTwoPromise = idp.holdNextDiscovery();
+        const callTwoA = new AbortController();
+        const callTwoB = new AbortController();
+        const bothA = clientTwo.discover({ signal: callTwoA.signal });
+        const bothB = clientTwo.discover({ signal: callTwoB.signal });
+        void bothB.catch(() => undefined);
+        const heldTwo = await heldTwoPromise;
+
+        try {
+          callTwoA.abort();
+          callTwoB.abort();
+          let bothASettled = false;
+          void bothA.then(
+            () => {
+              bothASettled = true;
+            },
+            () => {
+              bothASettled = true;
+            },
+          );
+          await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+          expect(bothASettled).toBe(true);
+          await expect(bothA).rejects.toThrow(OidcError);
+          await expect(bothB).rejects.toThrow(OidcError);
+          expect(heldTwo.wasAborted()).toBe(false);
+          expect(idp.counts.discovery - discoveryBeforeTwo).toBe(1);
+        } finally {
+          heldTwo.release();
+        }
+        await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+      }
+
+      const stopClientController = new AbortController();
+      const stopClient = createOidcClient({
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        now: () => clock,
+        allowLoopbackHttp: true,
+        signal: stopClientController.signal,
+      });
+      const heldStopPromise = idp.holdNextDiscovery();
+      const stopCallA = new AbortController();
+      const stopCallB = new AbortController();
+      const pendingStopA = stopClient.discover({ signal: stopCallA.signal });
+      const pendingStopB = stopClient.discover({ signal: stopCallB.signal });
+      const heldStop = await heldStopPromise;
+
+      stopClientController.abort();
+      await expect(pendingStopA).rejects.toThrow(OidcError);
+      await expect(pendingStopB).rejects.toThrow(OidcError);
+      await heldStop.aborted;
+      expect(heldStop.wasAborted()).toBe(true);
+      heldStop.release();
+
+      const nowSeconds = Math.floor(clock / 1000);
+      const tokenA = await idp.mintCustomToken({
+        iss: idp.issuer,
+        aud: idp.clientId,
+        sub: 'person-1',
+        email: 'someone@example.com',
+        email_verified: true,
+        nonce: 'n-jwks-a',
+        iat: nowSeconds,
+        exp: nowSeconds + 300,
+      });
+      const tokenB = await idp.mintCustomToken({
+        iss: idp.issuer,
+        aud: idp.clientId,
+        sub: 'person-2',
+        email: 'two@example.com',
+        email_verified: true,
+        nonce: 'n-jwks-b',
+        iat: nowSeconds,
+        exp: nowSeconds + 300,
+      });
+
+      const jwksClientCtrl = new AbortController();
+      const jwksClient = createOidcClient({
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        now: () => clock,
+        allowLoopbackHttp: true,
+        signal: jwksClientCtrl.signal,
+      });
+      await jwksClient.discover();
+
+      const jwksBefore = idp.counts.jwks;
+      const heldJwksPromise = idp.holdNextJwks();
+      const jwksSigA = new AbortController();
+      const jwksSigB = new AbortController();
+      const verifyA = jwksClient.verifyIdToken(tokenA, 'n-jwks-a', { signal: jwksSigA.signal });
+      const verifyB = jwksClient.verifyIdToken(tokenB, 'n-jwks-b', { signal: jwksSigB.signal });
+      const heldJwks = await heldJwksPromise;
+
+      jwksSigA.abort();
+      await expect(verifyA).rejects.toThrow(OidcError);
+      expect(heldJwks.wasAborted()).toBe(false);
+
+      heldJwks.release();
+      expect((await verifyB).subject).toBe('person-2');
+      expect(idp.counts.jwks - jwksBefore).toBe(1);
+
+      const jwksBothCtrl = new AbortController();
+      const jwksBothClient = createOidcClient({
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        now: () => clock,
+        allowLoopbackHttp: true,
+        signal: jwksBothCtrl.signal,
+      });
+      await jwksBothClient.discover();
+
+      const jwksBothBefore = idp.counts.jwks;
+      const heldJwksBothPromise = idp.holdNextJwks();
+      const bothJwksA = new AbortController();
+      const bothJwksB = new AbortController();
+      const verifyBothA = jwksBothClient.verifyIdToken(tokenA, 'n-jwks-a', { signal: bothJwksA.signal });
+      const verifyBothB = jwksBothClient.verifyIdToken(tokenB, 'n-jwks-b', { signal: bothJwksB.signal });
+      const heldJwksBoth = await heldJwksBothPromise;
+
+      bothJwksA.abort();
+      bothJwksB.abort();
+      await expect(verifyBothA).rejects.toThrow(OidcError);
+      await expect(verifyBothB).rejects.toThrow(OidcError);
+      expect(idp.counts.jwks - jwksBothBefore).toBe(1);
+      heldJwksBoth.release();
+      await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+
+      expect(unhandled).toEqual([]);
     } finally {
       await idp.close();
     }

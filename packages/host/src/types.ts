@@ -1,3 +1,5 @@
+import type { TicketClaims } from '@flightdeck/server';
+
 export interface Person {
   readonly issuer: string;
   readonly subject: string;
@@ -21,11 +23,16 @@ export interface Admission {
   readonly created: boolean;
 }
 
+export interface AdmissionLimits {
+  readonly maxHomes?: number;
+}
+
 export interface Directory {
   invite(email: string, now: number): boolean;
   uninvite(email: string): boolean;
   invitations(): readonly string[];
   admit(person: Person, now: number): Admission | undefined;
+  admit(person: Person, now: number, limits?: AdmissionLimits): Admission | 'full' | undefined;
   account(issuer: string, subject: string): Account | undefined;
   homeOf(accountId: number): Home | undefined;
   membersOf(home: string): readonly Account[];
@@ -66,15 +73,6 @@ export interface Launched {
 
 export type Launcher = (launch: Launch) => Launched;
 
-export interface TicketClaims {
-  readonly v: 1;
-  readonly home: string;
-  readonly iss: string;
-  readonly sub: string;
-  readonly email: string;
-  readonly bind: string;
-  readonly id: string;
-  readonly at: number;
-}
+export type { TicketClaims };
 
 export type Sealer = (claims: TicketClaims) => string;

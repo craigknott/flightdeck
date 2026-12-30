@@ -1,5 +1,5 @@
 import { drawName, isName } from '../../src/names.ts';
-import type { Account, Admission, Directory, Home, Person } from '../../src/types.ts';
+import type { Account, Admission, AdmissionLimits, Directory, Home, Person } from '../../src/types.ts';
 
 function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
@@ -74,7 +74,13 @@ export class MemoryDirectory implements Directory {
     return [...this.invitedEmails.keys()];
   }
 
-  admit(person: Person, now: number): Admission | undefined {
+  admit(person: Person, now: number): Admission | undefined;
+  admit(person: Person, now: number, limits?: AdmissionLimits): Admission | 'full' | undefined;
+  admit(person: Person, now: number, limits?: AdmissionLimits): Admission | 'full' | undefined {
+    const maxHomes = limits?.maxHomes;
+    if (maxHomes !== undefined && (!Number.isSafeInteger(maxHomes) || maxHomes < 0)) {
+      throw new Error('Invalid maxHomes limit.');
+    }
     this.admitCalls.push({ person, now });
     const key = this.accountKey(person.issuer, person.subject);
     const existing = this.accountsByKey.get(key);
@@ -100,6 +106,9 @@ export class MemoryDirectory implements Directory {
     const normalizedEmail = normalizeEmail(person.email);
     if (!this.invitedEmails.has(normalizedEmail)) {
       return undefined;
+    }
+    if (maxHomes !== undefined && this.homesByName.size >= maxHomes) {
+      return 'full';
     }
     this.invitedEmails.delete(normalizedEmail);
 

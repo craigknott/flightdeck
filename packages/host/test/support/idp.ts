@@ -71,14 +71,27 @@ export interface RecordedAuthorizeRequest {
   readonly codeChallengeMethod: string | undefined;
 }
 
+export interface HeldDiscoveryResponse {
+  release(): void;
+  readonly aborted: Promise<void>;
+  readonly settled: Promise<void>;
+  wasAborted(): boolean;
+}
+
 export interface HeldJwksResponse {
   readonly requestUrl: string;
   release(): void;
+  readonly aborted: Promise<void>;
+  readonly settled: Promise<void>;
+  wasAborted(): boolean;
 }
 
 export interface HeldTokenResponse {
   readonly code: string | undefined;
   release(): void;
+  readonly aborted: Promise<void>;
+  readonly settled: Promise<void>;
+  wasAborted(): boolean;
 }
 
 interface SigningKeyEntry {
@@ -119,6 +132,7 @@ export interface StandInIdp {
   readonly jwksRequests: string[];
   readonly issuedTokens: string[];
   requestsTo(pathname: string): number;
+  holdNextDiscovery(): Promise<HeldDiscoveryResponse>;
   holdNextJwks(): Promise<HeldJwksResponse>;
   holdNextToken(): Promise<HeldTokenResponse>;
   waitForTokenRequest(expectedCount: number): Promise<void>;
@@ -262,6 +276,8 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
   const jwksRequests: string[] = [];
   const issuedTokens: string[] = [];
   const pathCounts = new Map<string, number>();
+  const discoveryHoldWaiters: Array<(held: HeldDiscoveryResponse) => void> = [];
+  const activeDiscoveryReleases = new Set<() => void>();
   const jwksHoldWaiters: Array<(held: HeldJwksResponse) => void> = [];
   const activeJwksReleases = new Set<() => void>();
   const tokenHoldWaiters: Array<(held: HeldTokenResponse) => void> = [];
@@ -349,6 +365,42 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
       .sign(signingEntry.privateKey);
   };
 
+  const trackRequestGate = (
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): {
+    readonly aborted: Promise<void>;
+    readonly settled: Promise<void>;
+    readonly markSettled: () => void;
+    readonly wasAborted: () => boolean;
+  } => {
+    let clientAborted = Boolean(!req.socket || req.socket.destroyed || res.destroyed);
+    let resolveSettled!: () => void;
+    const settled = new Promise<void>((resolve) => {
+      resolveSettled = resolve;
+    });
+    const aborted = new Promise<void>((resolveAborted) => {
+      if (clientAborted) {
+        resolveAborted();
+        return;
+      }
+      const onClose = () => {
+        if (!res.writableEnded) {
+          clientAborted = true;
+          resolveAborted();
+        }
+        resolveSettled();
+      };
+      res.on('close', onClose);
+    });
+    return {
+      aborted,
+      settled,
+      markSettled: () => resolveSettled(),
+      wasAborted: () => clientAborted,
+    };
+  };
+
   const server = createServer((req, res) => {
     void (async () => {
       const url = new URL(req.url ?? '/', issuer || 'http://127.0.0.1');
@@ -356,6 +408,30 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
 
       if (req.method === 'GET' && url.pathname === '/.well-known/openid-configuration') {
         counts.discovery += 1;
+        const holdDiscoveryWaiter = discoveryHoldWaiters.shift();
+        if (holdDiscoveryWaiter !== undefined) {
+          const gate = trackRequestGate(req, res);
+          await new Promise<void>((resolveRelease) => {
+            let released = false;
+            const release = () => {
+              if (released) return;
+              released = true;
+              activeDiscoveryReleases.delete(release);
+              resolveRelease();
+            };
+            activeDiscoveryReleases.add(release);
+            holdDiscoveryWaiter({
+              release,
+              aborted: gate.aborted,
+              settled: gate.settled,
+              wasAborted: gate.wasAborted,
+            });
+          });
+          if (res.destroyed || gate.wasAborted()) {
+            gate.markSettled();
+            return;
+          }
+        }
         if (misbehavior.discoveryRedirectTo !== undefined) {
           res.writeHead(302, { location: misbehavior.discoveryRedirectTo });
           res.end();
@@ -391,6 +467,7 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
         jwksRequests.push(requestUrl);
         const holdWaiter = jwksHoldWaiters.shift();
         if (holdWaiter !== undefined) {
+          const gate = trackRequestGate(req, res);
           const snapshotRedirect = misbehavior.jwksRedirectTo;
           const snapshotStatus = misbehavior.jwksStatus;
           const snapshotPayload = {
@@ -409,21 +486,30 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
               resolveRelease();
             };
             activeJwksReleases.add(release);
-            holdWaiter({ requestUrl, release });
+            holdWaiter({
+              requestUrl,
+              release,
+              aborted: gate.aborted,
+              settled: gate.settled,
+              wasAborted: gate.wasAborted,
+            });
           });
-          if (res.destroyed) {
+          if (res.destroyed || gate.wasAborted()) {
+            gate.markSettled();
             return;
           }
           if (snapshotRedirect !== undefined) {
             res.writeHead(302, { location: snapshotRedirect });
-            res.end();
+            res.end(() => gate.markSettled());
             return;
           }
           if (snapshotStatus !== undefined && snapshotStatus !== 200) {
             sendJson(res, snapshotStatus, { error: 'jwks_failed' });
+            res.once('finish', gate.markSettled);
             return;
           }
           sendJson(res, 200, snapshotPayload, snapshotOptions);
+          res.once('finish', gate.markSettled);
           return;
         }
         if (misbehavior.jwksRedirectTo !== undefined) {
@@ -534,7 +620,9 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
           return;
         }
         const tokenHoldWaiter = tokenHoldWaiters.shift();
+        let tokenGate: ReturnType<typeof trackRequestGate> | undefined;
         if (tokenHoldWaiter !== undefined) {
+          tokenGate = trackRequestGate(req, res);
           await new Promise<void>((resolveRelease) => {
             let released = false;
             const release = () => {
@@ -544,11 +632,19 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
               resolveRelease();
             };
             activeTokenReleases.add(release);
-            tokenHoldWaiter({ code: recorded.code, release });
+            tokenHoldWaiter({
+              code: recorded.code,
+              release,
+              aborted: tokenGate!.aborted,
+              settled: tokenGate!.settled,
+              wasAborted: tokenGate!.wasAborted,
+            });
           });
-          if (res.destroyed) {
+          if (res.destroyed || tokenGate.wasAborted()) {
+            tokenGate.markSettled();
             return;
           }
+          res.once('finish', tokenGate.markSettled);
         }
         if (misbehavior.tokenRedirectTo !== undefined) {
           res.writeHead(302, { location: misbehavior.tokenRedirectTo });
@@ -640,6 +736,11 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
     requestsTo(pathname) {
       return pathCounts.get(pathname) ?? 0;
     },
+    holdNextDiscovery() {
+      return new Promise((resolve) => {
+        discoveryHoldWaiters.push(resolve);
+      });
+    },
     holdNextJwks() {
       return new Promise((resolve) => {
         jwksHoldWaiters.push(resolve);
@@ -698,6 +799,9 @@ export async function startStandInIdp(options: StandInIdpOptions = {}): Promise<
       return await new SignJWT(claims).setProtectedHeader(header).sign(entry.privateKey);
     },
     async close() {
+      for (const release of [...activeDiscoveryReleases]) {
+        release();
+      }
       for (const release of [...activeJwksReleases]) {
         release();
       }

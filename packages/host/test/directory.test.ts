@@ -712,4 +712,77 @@ describe('the host directory', () => {
 
     expect(() => openDirectory(file)).toThrow(/version 2/i);
   });
+
+  it('refuses new admissions with full at maxHomes while keeping the invitation, admitting existing accounts, and admitting after removeHome', () => {
+    const { directory } = openTemp(sequence(['k7m2q9xw4d', 'm3n4p5q6r7', 'p3n8r5tv6y']));
+    directory.invite('alice@example.com', 1_000);
+    directory.invite('bob@example.com', 1_100);
+
+    const first = directory.admit(
+      { issuer: issuerA, subject: 'sub-alice', email: 'alice@example.com' },
+      2_000,
+      { maxHomes: 1 },
+    );
+    expect(first).not.toBe('full');
+    expect(first).toBeDefined();
+    if (!first || first === 'full') {
+      throw new Error('Expected first admission to succeed.');
+    }
+    expect(first.created).toBe(true);
+    expect(first.home.name).toBe('k7m2q9xw4d');
+
+    const uninvitedAtLimit = directory.admit(
+      { issuer: issuerA, subject: 'sub-stranger', email: 'stranger@example.com' },
+      2_100,
+      { maxHomes: 1 },
+    );
+    expect(uninvitedAtLimit).toBeUndefined();
+
+    const second = directory.admit({ issuer: issuerA, subject: 'sub-bob', email: 'bob@example.com' }, 2_200, {
+      maxHomes: 1,
+    });
+    expect(second).toBe('full');
+    expect(directory.invitations()).toEqual(['bob@example.com']);
+    expect(directory.homes()).toEqual([{ name: 'k7m2q9xw4d', createdAt: 2_000 }]);
+    expect(directory.account(issuerA, 'sub-bob')).toBeUndefined();
+
+    const returningAtLimit = directory.admit(
+      { issuer: issuerA, subject: 'sub-alice', email: 'alice@example.com' },
+      2_300,
+      { maxHomes: 1 },
+    );
+    expect(returningAtLimit).not.toBe('full');
+    expect(returningAtLimit).toBeDefined();
+    if (!returningAtLimit || returningAtLimit === 'full') {
+      throw new Error('Expected returning account admission to succeed.');
+    }
+    expect(returningAtLimit.created).toBe(false);
+    expect(returningAtLimit.home.name).toBe('k7m2q9xw4d');
+    expect(returningAtLimit.account.lastUsedAt).toBe(2_300);
+
+    expect(directory.removeHome('k7m2q9xw4d', 2_400)).toBe(true);
+
+    const bobAfterRemove = directory.admit(
+      { issuer: issuerA, subject: 'sub-bob', email: 'bob@example.com' },
+      2_500,
+      { maxHomes: 1 },
+    );
+    expect(bobAfterRemove).not.toBe('full');
+    expect(bobAfterRemove).toBeDefined();
+    if (!bobAfterRemove || bobAfterRemove === 'full') {
+      throw new Error('Expected second invited person to be admitted after removeHome.');
+    }
+    expect(bobAfterRemove.created).toBe(true);
+    expect(bobAfterRemove.home.name).toBe('m3n4p5q6r7');
+    expect(directory.invitations()).toEqual([]);
+
+    directory.invite('carol@example.com', 2_600);
+    const withoutLimits = directory.admit(
+      { issuer: issuerA, subject: 'sub-carol', email: 'carol@example.com' },
+      2_700,
+    );
+    expect(withoutLimits?.created).toBe(true);
+    expect(withoutLimits?.home.name).toBe('p3n8r5tv6y');
+    expect(directory.homes()).toHaveLength(2);
+  });
 });

@@ -40,6 +40,11 @@ export class FakeClock {
     return this.queue.filter((entry) => !entry.cancelled).length;
   }
 
+  hasTimerWithin(ms: number): boolean {
+    const limit = this.current + ms;
+    return this.queue.some((entry) => !entry.cancelled && entry.at <= limit);
+  }
+
   async advance(ms: number): Promise<void> {
     const target = this.current + ms;
     while (true) {

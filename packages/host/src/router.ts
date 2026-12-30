@@ -1,4 +1,12 @@
 import * as net from 'node:net';
+import {
+  closeServerWithDeadline,
+  destroySocket,
+  endSocket,
+  hasSocketCloseFailed,
+  hasSocketDestroyFailed,
+  socketCloseFailure,
+} from './sockets.ts';
 import type { Lookup } from './types.ts';
 
 export interface RouterOptions {
@@ -27,6 +35,7 @@ const CLIENT_KEEP_ALIVE_MS = 60_000;
 const MAX_LINGER_BYTES = 16_384;
 const LONGEST_TIMER_MS = 2_147_483_647;
 const DEFAULT_UPSTREAM_HOST = '127.0.0.1';
+export const defaultRouterCloseTimeoutMs = 2_000;
 
 interface ShareState {
   undecided: number;
@@ -47,6 +56,18 @@ type TargetShare =
   | { readonly kind: 'frontDoor' }
   | { readonly kind: 'home'; readonly name: string }
   | { readonly kind: 'untargeted' };
+
+interface DestroyAttempt {
+  readonly waits: readonly Promise<void>[];
+  readonly errors: readonly unknown[];
+}
+
+interface TrackedConnection {
+  readonly closeTracked: () => DestroyAttempt;
+}
+
+const activeConnectionsByRouter = new WeakMap<net.Server, Set<TrackedConnection>>();
+const recordedFailuresByRouter = new WeakMap<net.Server, Set<Error>>();
 
 const WALL_PATHS = new Set([
   '/wall',
@@ -224,6 +245,8 @@ function handleConnection(
   lingerMs: number,
   upstreamHost: string,
   shares: ShareState,
+  trackedConnections: Set<TrackedConnection>,
+  recordFailure: (err: Error | undefined) => void,
 ): void {
   shares.undecided += 1;
   let bucket: ShareBucket = { kind: 'undecided' };
@@ -277,7 +300,7 @@ function handleConnection(
     if (phase !== 'head') return;
     phase = 'done';
     chunks.length = 0;
-    client.destroy();
+    recordFailure(destroySocket(client));
   }, headTimeoutMs);
 
   let lingerTimer: ReturnType<typeof setTimeout> | undefined;
@@ -301,22 +324,89 @@ function handleConnection(
     clearLingerTimer();
   };
 
+  let clientClosed = false;
+  let clientFailureReported = false;
+  let resolveClientClosed!: () => void;
+  const clientClosedPromise = new Promise<void>((resolve) => {
+    resolveClientClosed = resolve;
+  });
+  let upstreamClosed = true;
+  let upstreamFailureReported = false;
+  let upstreamClosedPromise: Promise<void> | undefined;
+
+  const trackedEntry: TrackedConnection = {
+    closeTracked: () => {
+      clearTimers();
+      const waits: Promise<void>[] = [];
+      const errors: unknown[] = [];
+      const destroyEndpoint = (
+        socket: net.Socket | undefined,
+        isClosed: boolean,
+        closedPromise: Promise<void> | undefined,
+        alreadyReported: boolean,
+      ): boolean => {
+        if (socket === undefined || isClosed) {
+          return alreadyReported;
+        }
+        const priorCloseErr = socketCloseFailure(socket);
+        if (priorCloseErr !== undefined && !alreadyReported) {
+          errors.push(priorCloseErr);
+          alreadyReported = true;
+        }
+        if (hasSocketDestroyFailed(socket)) {
+          return true;
+        }
+        if (!socket.destroyed) {
+          const err = destroySocket(socket);
+          if (err !== undefined) {
+            recordFailure(err);
+            if (!alreadyReported) {
+              errors.push(err);
+            }
+            return true;
+          }
+        }
+        if (closedPromise !== undefined) {
+          waits.push(closedPromise);
+        }
+        return alreadyReported;
+      };
+      upstreamFailureReported = destroyEndpoint(
+        upstream,
+        upstreamClosed,
+        upstreamClosedPromise,
+        upstreamFailureReported,
+      );
+      clientFailureReported = destroyEndpoint(
+        client,
+        clientClosed,
+        clientClosedPromise,
+        clientFailureReported,
+      );
+      return { waits, errors };
+    },
+  };
+  trackedConnections.add(trackedEntry);
+  const finishTrackedConnection = () => {
+    if (clientClosed && upstreamClosed) {
+      trackedConnections.delete(trackedEntry);
+    }
+  };
+
   const waitThenDrop = (ms: number) => {
     clearLingerTimer();
     lingerTimer = setTimeout(() => {
       lingerTimer = undefined;
-      if (!client.destroyed) {
-        client.destroy();
-      }
+      recordFailure(destroySocket(client));
     }, ms);
   };
 
   const onLingerData = (chunk: Buffer) => {
     lingerBytes += chunk.length;
-    if (lingerBytes <= MAX_LINGER_BYTES || client.destroyed) return;
+    if (lingerBytes <= MAX_LINGER_BYTES || client.destroyed || hasSocketDestroyFailed(client)) return;
     if (client.writableFinished) {
       clearTimers();
-      client.destroy();
+      recordFailure(destroySocket(client));
       return;
     }
     client.off('data', onLingerData);
@@ -326,7 +416,7 @@ function handleConnection(
   const endClient = (payload?: Buffer) => {
     clearHeadTimer();
     chunks.length = 0;
-    if (client.destroyed) {
+    if (client.destroyed || hasSocketCloseFailed(client)) {
       clearLingerTimer();
       return;
     }
@@ -339,10 +429,10 @@ function handleConnection(
       }
       waitThenDrop(flushMs);
       client.once('finish', () => {
-        if (client.destroyed) return;
+        if (client.destroyed || hasSocketDestroyFailed(client)) return;
         if (lingerBytes > MAX_LINGER_BYTES) {
           clearTimers();
-          client.destroy();
+          recordFailure(destroySocket(client));
           return;
         }
         waitThenDrop(lingerMs);
@@ -353,10 +443,10 @@ function handleConnection(
       }
     }
     if (!client.writableEnded) {
-      if (payload !== undefined) {
-        client.end(payload);
-      } else {
-        client.end();
+      const err = endSocket(client, payload, [upstream]);
+      if (err !== undefined) {
+        clearTimers();
+        recordFailure(err);
       }
     }
   };
@@ -364,12 +454,10 @@ function handleConnection(
   client.on('error', () => {
     clientFailed = true;
     clearTimers();
-    if (upstream && !upstream.destroyed) {
-      upstream.destroy();
+    if (upstream) {
+      recordFailure(destroySocket(upstream));
     }
-    if (!client.destroyed) {
-      client.destroy();
-    }
+    recordFailure(destroySocket(client));
   });
 
   client.on('end', () => {
@@ -378,24 +466,40 @@ function handleConnection(
       phase = 'done';
       clearTimers();
       chunks.length = 0;
-      client.destroy();
+      recordFailure(destroySocket(client));
       return;
     }
-    if (phase === 'proxying' && upstream && !upstream.destroyed && !upstream.writableEnded) {
-      upstream.end();
+    if (
+      phase === 'proxying' &&
+      upstream &&
+      !upstream.destroyed &&
+      !hasSocketCloseFailed(upstream) &&
+      !upstream.writableEnded
+    ) {
+      const err = endSocket(upstream, undefined, [client]);
+      if (err !== undefined) {
+        clearTimers();
+        recordFailure(err);
+      }
     }
   });
 
   client.on('close', (hadError) => {
-    clearTimers();
-    chunks.length = 0;
-    if (!upstream || upstream.destroyed) return;
-    if (phase !== 'proxying' || hadError || clientFailed || !clientEnded) {
-      upstream.destroy();
-      return;
-    }
-    if (upstream.writableFinished) {
-      upstream.destroy();
+    try {
+      clearTimers();
+      chunks.length = 0;
+      if (!upstream || upstream.destroyed || hasSocketDestroyFailed(upstream)) return;
+      if (phase !== 'proxying' || hadError || clientFailed || !clientEnded) {
+        recordFailure(destroySocket(upstream));
+        return;
+      }
+      if (upstream.writableFinished) {
+        recordFailure(destroySocket(upstream));
+      }
+    } finally {
+      clientClosed = true;
+      finishTrackedConnection();
+      resolveClientClosed();
     }
   });
 
@@ -425,7 +529,7 @@ function handleConnection(
         phase = 'done';
         clearTimers();
         chunks.length = 0;
-        client.destroy();
+        recordFailure(destroySocket(client));
         return;
       }
       chunks.push(chunk);
@@ -466,7 +570,7 @@ function handleConnection(
       clearTimers();
       chunks.length = 0;
       releaseBucket();
-      client.destroy();
+      recordFailure(destroySocket(client));
       return;
     }
     moveBucket(resolution.share);
@@ -483,28 +587,32 @@ function handleConnection(
       allowHalfOpen: true,
     });
     upstream = target;
+    upstreamClosed = false;
+    upstreamClosedPromise = new Promise<void>((resolveUpstream) => {
+      target.once('close', () => {
+        upstreamClosed = true;
+        finishTrackedConnection();
+        resolveUpstream();
+      });
+    });
 
     target.on('error', () => {
       upstreamFailed = true;
       if (phase === 'connecting') {
         phase = 'done';
-        target.destroy();
+        recordFailure(destroySocket(target));
         endClient(REPLY_503);
         return;
       }
-      if (!target.destroyed) {
-        target.destroy();
-      }
+      recordFailure(destroySocket(target));
       clearTimers();
-      if (!client.destroyed) {
-        client.destroy();
-      }
+      recordFailure(destroySocket(client));
     });
 
     target.on('connect', () => {
-      if (phase !== 'connecting' || client.destroyed) {
+      if (phase !== 'connecting' || client.destroyed || hasSocketCloseFailed(client)) {
         chunks.length = 0;
-        target.destroy();
+        recordFailure(destroySocket(target));
         return;
       }
       phase = 'proxying';
@@ -517,7 +625,7 @@ function handleConnection(
       chunks.length = 0;
 
       target.on('data', (piece: Buffer) => {
-        if (!client.destroyed && !client.writableEnded) {
+        if (!client.destroyed && !hasSocketCloseFailed(client) && !client.writableEnded) {
           if (!client.write(piece)) {
             target.pause();
           }
@@ -525,26 +633,37 @@ function handleConnection(
       });
 
       client.on('drain', () => {
-        if (!target.destroyed) {
+        if (!target.destroyed && !hasSocketCloseFailed(target)) {
           target.resume();
         }
       });
 
       target.on('end', () => {
         upstreamEnded = true;
-        if (!target.destroyed && !target.writableEnded) {
-          target.end();
+        if (!target.destroyed && !hasSocketCloseFailed(target) && !target.writableEnded) {
+          const err = endSocket(target, undefined, [client]);
+          if (err !== undefined) {
+            clearTimers();
+            recordFailure(err);
+            return;
+          }
         }
         endClient();
       });
 
       if (clientEnded) {
-        target.end();
+        if (!hasSocketCloseFailed(target)) {
+          const err = endSocket(target, undefined, [client]);
+          if (err !== undefined) {
+            clearTimers();
+            recordFailure(err);
+          }
+        }
         return;
       }
 
       onClientData = (piece: Buffer) => {
-        if (!lingering && !target.destroyed && !target.writableEnded) {
+        if (!lingering && !target.destroyed && !hasSocketCloseFailed(target) && !target.writableEnded) {
           if (!target.write(piece)) {
             client.pause();
           }
@@ -554,7 +673,7 @@ function handleConnection(
       client.on('data', onClientData);
 
       target.on('drain', () => {
-        if (!lingering && !client.destroyed) {
+        if (!lingering && !client.destroyed && !hasSocketCloseFailed(client)) {
           client.resume();
         }
       });
@@ -570,12 +689,12 @@ function handleConnection(
         endClient(REPLY_503);
         return;
       }
-      if (phase !== 'proxying' || client.destroyed) {
+      if (phase !== 'proxying' || client.destroyed || hasSocketDestroyFailed(client)) {
         return;
       }
       if (hadError || upstreamFailed || !upstreamEnded) {
         clearTimers();
-        client.destroy();
+        recordFailure(destroySocket(client));
       }
     });
   };
@@ -627,11 +746,69 @@ export function createRouter(options: RouterOptions): net.Server {
     maxPerHome,
   };
 
+  const trackedConnections = new Set<TrackedConnection>();
+  const recordedFailures = new Set<Error>();
+  const recordFailure = (err: Error | undefined): void => {
+    if (err !== undefined) {
+      recordedFailures.add(err);
+    }
+  };
   const server = net.createServer({ allowHalfOpen: true }, (client) => {
-    if (client.destroyed) return;
+    if (client.destroyed) {
+      recordFailure(socketCloseFailure(client));
+      if (!client.closed && !hasSocketDestroyFailed(client)) {
+        let resolveDestroyed!: () => void;
+        const closed = new Promise<void>((resolve) => {
+          resolveDestroyed = resolve;
+        });
+        const entry: TrackedConnection = {
+          closeTracked: () => ({ waits: [closed], errors: [] }),
+        };
+        trackedConnections.add(entry);
+        client.once('close', () => {
+          trackedConnections.delete(entry);
+          resolveDestroyed();
+        });
+      }
+      return;
+    }
     if (shares.undecided >= shares.maxUndecided) {
+      let refusedClosed = false;
+      let refusedReported = false;
+      let resolveRefused!: () => void;
+      const closed = new Promise<void>((resolve) => {
+        resolveRefused = resolve;
+      });
+      const entry: TrackedConnection = {
+        closeTracked: () => {
+          if (refusedClosed) {
+            return { waits: [], errors: [] };
+          }
+          if (hasSocketDestroyFailed(client)) {
+            if (!refusedReported) {
+              refusedReported = true;
+              const prev = socketCloseFailure(client);
+              return { waits: [], errors: prev !== undefined ? [prev] : [] };
+            }
+            return { waits: [], errors: [] };
+          }
+          const err = destroySocket(client);
+          if (err !== undefined) {
+            recordFailure(err);
+            refusedReported = true;
+            return { waits: [], errors: [err] };
+          }
+          return { waits: [closed], errors: [] };
+        },
+      };
+      trackedConnections.add(entry);
+      client.once('close', () => {
+        refusedClosed = true;
+        trackedConnections.delete(entry);
+        resolveRefused();
+      });
       client.on('error', () => {});
-      client.destroy();
+      recordFailure(destroySocket(client));
       return;
     }
     handleConnection(
@@ -646,8 +823,71 @@ export function createRouter(options: RouterOptions): net.Server {
       lingerMs,
       upstreamHost,
       shares,
+      trackedConnections,
+      recordFailure,
     );
   });
+  activeConnectionsByRouter.set(server, trackedConnections);
+  recordedFailuresByRouter.set(server, recordedFailures);
   server.maxConnections = maxConnections;
   return server;
+}
+
+export function isTrackedRouter(server: net.Server): boolean {
+  return activeConnectionsByRouter.has(server);
+}
+
+export function routerOpenConnections(server: net.Server): number {
+  return activeConnectionsByRouter.get(server)?.size ?? 0;
+}
+
+export interface CloseRouterOptions {
+  readonly timeoutMs?: number;
+}
+
+export async function closeRouter(server: net.Server, options?: CloseRouterOptions): Promise<void> {
+  const timeoutMs = options?.timeoutMs ?? defaultRouterCloseTimeoutMs;
+  const tracked = activeConnectionsByRouter.get(server);
+  const drainTracked = async (
+    isTimedOut: () => boolean,
+    deadlinePromise: Promise<void>,
+    addFailure: (cause: unknown) => void,
+  ): Promise<void> => {
+    if (!tracked) return;
+    while (!isTimedOut() && tracked.size > 0) {
+      const snapshot = [...tracked];
+      const waits: Promise<void>[] = [];
+      for (const entry of snapshot) {
+        const attempt = entry.closeTracked();
+        for (const err of attempt.errors) {
+          addFailure(err);
+        }
+        for (const wait of attempt.waits) {
+          waits.push(wait);
+        }
+      }
+      if (waits.length === 0) {
+        break;
+      }
+      await Promise.race([Promise.allSettled(waits), deadlinePromise]);
+    }
+  };
+
+  await closeServerWithDeadline({
+    server,
+    timeoutMs,
+    maxTimeoutMs: LONGEST_TIMER_MS,
+    invalidTimeoutMessage: 'Invalid router close timeout.',
+    aggregateMessage: 'Failed to close router cleanly.',
+    priorFailures: recordedFailuresByRouter.get(server),
+    drainBeforeServerClose: drainTracked,
+    drainAfterServerClose: drainTracked,
+    formatTimeoutError: (serverCloseDone) => {
+      const unclosed = tracked?.size ?? 0;
+      const listenerNote = serverCloseDone ? '' : '; listener close did not finish';
+      return new Error(
+        `Router close timed out after ${timeoutMs}ms with ${unclosed} unclosed connection${unclosed === 1 ? '' : 's'}${listenerNote}.`,
+      );
+    },
+  });
 }

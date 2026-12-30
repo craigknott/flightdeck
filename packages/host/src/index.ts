@@ -1,15 +1,44 @@
-export { run, type CliIo } from './cli.ts';
+export { type CliIo, defaultFlushTimeoutMs, run, stopWatchdogMs, type StopWatchdogOptions } from './cli.ts';
+export {
+  type Host,
+  type HostOidcOptions,
+  type HostOptions,
+  ListenerPortRangeError,
+  startHost,
+  validateHostDomain,
+} from './host.ts';
 export { openDirectory, type DirectoryOptions } from './directory.ts';
 export { drawName, isName } from './names.ts';
-export { homeCommand, type NodeLauncherOptions, nodeLauncher } from './launcher.ts';
-export { createSupervisor, type Supervisor, type SupervisorOptions } from './supervisor.ts';
-export { createRouter, type RouterOptions } from './router.ts';
 export {
+  defaultGraceMs,
+  defaultPostKillTimeoutMs,
+  homeCommand,
+  type NodeLauncherOptions,
+  nodeLauncher,
+} from './launcher.ts';
+export {
+  createSupervisor,
+  type HomeSupervisor,
+  NoFreePortsError,
+  type Supervisor,
+  type SupervisorOptions,
+} from './supervisor.ts';
+export {
+  closeRouter,
+  type CloseRouterOptions,
+  createRouter,
+  routerOpenConnections,
+  type RouterOptions,
+} from './router.ts';
+export {
+  type CloseFrontDoorOptions,
   createFrontDoor,
   createFrontDoorServer,
+  defaultFrontDoorCloseTimeoutMs,
   type FrontDoor,
   type FrontDoorOptions,
   type FrontDoorServer,
+  type RunningFrontDoor,
   serveFrontDoor,
 } from './front-door.ts';
 export {
@@ -28,6 +57,7 @@ export {
 export type {
   Account,
   Admission,
+  AdmissionLimits,
   Directory,
   Home,
   HomePorts,

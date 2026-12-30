@@ -48,6 +48,21 @@ export default defineConfig([
     rules: pluginRules,
   },
   {
+    files: ['packages/host/src/**/*.ts'],
+    ignores: ['packages/host/src/sockets.ts'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector:
+            'CallExpression[callee.type="MemberExpression"][callee.property.name=/^(destroy|end|closeAllConnections|closeIdleConnections)$/]',
+          message:
+            'Close or end a socket or stream with destroySocket or endSocket from sockets.ts, so that a failure is recorded and never thrown.',
+        },
+      ],
+    },
+  },
+  {
     files: ['packages/dashboard/src/**'],
     languageOptions: { globals: globals.browser },
     rules: {

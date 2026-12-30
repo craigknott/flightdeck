@@ -1,10 +1,11 @@
+import { generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { lockFolder } from '@flightdeck/server';
+import { lockFolder, ticketKeyText } from '@flightdeck/server';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
-import { createSupervisor, nodeLauncher } from '../src/index.ts';
+import { createSupervisor, nodeLauncher, type Supervisor } from '../src/index.ts';
 import {
   assertPortFree,
   createFakeLauncher,
@@ -510,13 +511,13 @@ describe('createSupervisor', () => {
     supervisor.start('alpha');
 
     await clock.advance(200);
-    await viWaitUntil(() => seenRequests.length >= 1);
+    await viWaitUntil(() => seenRequests.length >= 1 && clock.hasTimerWithin(200));
     expect(seenRequests[0]).toBe('GET /healthz HTTP/1.0\r\nHost: alpha.example.com\r\n\r\n');
     expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
 
     reply = 'HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nokay';
     await clock.advance(200);
-    await viWaitUntil(() => seenRequests.length >= 2);
+    await viWaitUntil(() => seenRequests.length >= 2 && clock.hasTimerWithin(200));
     expect(supervisor.route('alpha')).toEqual({ state: 'starting' });
 
     reply = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok';
@@ -1361,35 +1362,14 @@ describe('createSupervisor', () => {
 
   it('starts the real Flightdeck server, probes /healthz with the home Host header, and frees ports on close', async () => {
     const range = await reserveFreePortRange(2);
-    const launcher = nodeLauncher({
-      cli: serverCliPath,
-      command: (launch, cli) => ({
-        file: process.execPath,
-        args: [
-          cli,
-          'start',
-          '--data',
-          launch.dataDir,
-          '--port',
-          String(launch.ports.dashboard),
-          '--host',
-          '127.0.0.1',
-          '--wall-port',
-          String(launch.ports.wall),
-          '--wall-host',
-          '127.0.0.1',
-          '--no-mdns',
-          '--allow-host',
-          new URL(launch.origin).hostname,
-        ],
-      }),
-    });
+    const launcher = nodeLauncher({ cli: serverCliPath });
 
+    const { publicKey } = generateKeyPairSync('ed25519');
     const supervisor = createSupervisor({
       root: rootDir,
       domain: 'example.com',
       frontDoor: 'https://app.example.com',
-      ticketKey: 'ed25519-public-key',
+      ticketKey: ticketKeyText(publicKey),
       launcher,
       ports: range,
     });
@@ -1420,6 +1400,20 @@ describe('createSupervisor', () => {
 
     await assertPortFree(active.ports.wall);
     await assertPortFree(active.ports.dashboard);
+  });
+
+  it('keeps Supervisor assignable from an object with only the five original members', async () => {
+    const legacySupervisor: Supervisor = {
+      start: () => undefined,
+      stop: () => Promise.resolve(),
+      remove: () => Promise.resolve(),
+      route: () => ({ state: 'unknown' }),
+      close: () => Promise.resolve(),
+    };
+    expect(legacySupervisor.route('alpha')).toEqual({ state: 'unknown' });
+    await expect(legacySupervisor.stop('alpha')).resolves.toBeUndefined();
+    await expect(legacySupervisor.remove('alpha')).resolves.toBeUndefined();
+    await expect(legacySupervisor.close()).resolves.toBeUndefined();
   });
 });
 
