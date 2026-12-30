@@ -1,8 +1,10 @@
+import { spawn } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { lockFolder, ticketKeyText } from '@flightdeck/server';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import { createSupervisor, nodeLauncher, type Supervisor } from '../src/index.ts';
@@ -1749,6 +1751,218 @@ describe('createSupervisor', () => {
     expect(betaStopCalls).toBe(1);
     await flushMicrotasks();
     await expect(sup.close({ timeoutMs: 2_000 })).resolves.toBeUndefined();
+  });
+
+  it('releases timed-out close waiters without retaining handlers across repeated retries on a pending stop', async () => {
+    const supervisorUrl = pathToFileURL(resolve(import.meta.dirname, '..', 'src', 'supervisor.ts')).href;
+    const childRoot = join(rootDir, 'gc-retention');
+    const script = [
+      'const [supervisorUrl, root] = process.argv.slice(1);',
+      'const { createSupervisor } = await import(supervisorUrl);',
+      'let resolveStop;',
+      'const sup = createSupervisor({',
+      '  root,',
+      "  domain: 'example.test',",
+      "  frontDoor: 'https://app.example.test',",
+      "  ticketKey: 'ed25519-public-key',",
+      '  ports: { first: 37_070, count: 2 },',
+      '  probe: async () => true,',
+      '  launcher: () => {',
+      '    let resolveExited;',
+      '    return {',
+      '      ready: Promise.resolve(),',
+      '      exited: new Promise((r) => { resolveExited = r; }),',
+      '      stop: () => {',
+      '        resolveExited();',
+      '        return new Promise((r) => { resolveStop = r; });',
+      '      },',
+      '    };',
+      '  },',
+      '});',
+      "sup.start('alpha');",
+      'await sup.close({ timeoutMs: 1 }).catch(() => undefined);',
+      'const origThen = Promise.prototype.then;',
+      'const refs = [];',
+      'let tracking = false;',
+      'Promise.prototype.then = function (onFulfilled, onRejected) {',
+      '  if (tracking) {',
+      "    if (typeof onFulfilled === 'function') refs.push(new WeakRef(onFulfilled));",
+      "    if (typeof onRejected === 'function') refs.push(new WeakRef(onRejected));",
+      '  }',
+      '  return origThen.call(this, onFulfilled, onRejected);',
+      '};',
+      'tracking = true;',
+      'for (let i = 0; i < 50; i += 1) {',
+      '  await sup.close({ timeoutMs: 1 }).catch(() => undefined);',
+      '}',
+      'tracking = false;',
+      'Promise.prototype.then = origThen;',
+      'for (let i = 0; i < 5; i += 1) {',
+      '  globalThis.gc();',
+      '  await new Promise((r) => setImmediate(r));',
+      '}',
+      'const aliveBeforeSettle = refs.filter((r) => r.deref() !== undefined).length;',
+      'resolveStop();',
+      'await sup.close({ timeoutMs: 50 });',
+      'for (let i = 0; i < 5; i += 1) {',
+      '  globalThis.gc();',
+      '  await new Promise((r) => setImmediate(r));',
+      '}',
+      'const aliveAfterSettle = refs.filter((r) => r.deref() !== undefined).length;',
+      'process.stdout.write(JSON.stringify({ totalTracked: refs.length, aliveBeforeSettle, aliveAfterSettle }));',
+    ].join('\n');
+
+    const child = spawn(
+      process.execPath,
+      ['--expose-gc', '--input-type=module', '-e', script, supervisorUrl, childRoot],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    onTestFinished(async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+        await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+      }
+    });
+
+    const outcome = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
+      (resolveOutcome, rejectOutcome) => {
+        let stdout = '';
+        let stderr = '';
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          rejectOutcome(new Error(`GC retention child timed out:\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+        }, 10_000);
+        child.stdout.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString('utf8');
+        });
+        child.stderr.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString('utf8');
+        });
+        child.once('error', (cause) => {
+          clearTimeout(timer);
+          rejectOutcome(cause);
+        });
+        child.once('close', (code) => {
+          clearTimeout(timer);
+          resolveOutcome({ code, stdout, stderr });
+        });
+      },
+    );
+
+    expect(outcome.stderr).toBe('');
+    expect(outcome.code).toBe(0);
+    const parsed = JSON.parse(outcome.stdout) as {
+      totalTracked: number;
+      aliveBeforeSettle: number;
+      aliveAfterSettle: number;
+    };
+    expect(parsed.totalTracked).toBeGreaterThan(0);
+    expect(parsed.aliveBeforeSettle).toBe(0);
+    expect(parsed.aliveAfterSettle).toBe(0);
+  });
+
+  it('observes underlying rejections when launcher stop returns a rejected Promise with a throwing or non-callable then', async () => {
+    const supervisorUrl = pathToFileURL(resolve(import.meta.dirname, '..', 'src', 'supervisor.ts')).href;
+    const childRoot = join(rootDir, 'rejected-throwing-then');
+    const script = [
+      "import assert from 'node:assert/strict';",
+      "import { join } from 'node:path';",
+      "import vm from 'node:vm';",
+      'const [supervisorUrl, root] = process.argv.slice(1);',
+      'const { createSupervisor } = await import(supervisorUrl);',
+      "const cases = ['same-realm-rejected-getter', 'late-rejected-getter', 'non-function-then', 'cross-realm-rejected-getter'];",
+      'for (let index = 0; index < cases.length; index += 1) {',
+      '  const label = cases[index];',
+      '  let betaStopCalls = 0;',
+      '  let rejectLate;',
+      '  const sup = createSupervisor({',
+      '    root: join(root, label),',
+      "    domain: 'example.test',",
+      "    frontDoor: 'https://app.example.test',",
+      "    ticketKey: 'ed25519-public-key',",
+      '    ports: { first: 37_080 + index * 4, count: 4 },',
+      '    probe: async () => true,',
+      '    launcher: (launch) => {',
+      '      let resolveExited;',
+      '      return {',
+      '        ready: Promise.resolve(),',
+      '        exited: new Promise((r) => { resolveExited = r; }),',
+      '        stop: () => {',
+      '          resolveExited();',
+      "          if (launch.name === 'alpha') {",
+      "            if (label === 'same-realm-rejected-getter') {",
+      "              const p = Promise.reject(new Error('inner-same-realm'));",
+      "              return Object.defineProperty(p, 'then', { get() { throw new Error('then-getter-boom'); } });",
+      '            }',
+      "            if (label === 'late-rejected-getter') {",
+      '              const p = new Promise((_r, rej) => { rejectLate = rej; });',
+      "              return Object.defineProperty(p, 'then', { get() { throw new Error('late-then-getter-boom'); } });",
+      '            }',
+      "            if (label === 'non-function-then') {",
+      "              const p = Promise.reject(new Error('inner-non-fn'));",
+      "              return Object.defineProperty(p, 'then', { value: 123 });",
+      '            }',
+      "            return vm.runInNewContext(\"const p = Promise.reject(new Error('inner-xrealm')); Object.defineProperty(p, 'then', { get() { throw new Error('xrealm-then-getter-boom'); } }); p;\");",
+      '          }',
+      '          betaStopCalls += 1;',
+      '          return Promise.resolve();',
+      '        },',
+      '      };',
+      '    },',
+      '  });',
+      "  sup.start('alpha');",
+      "  sup.start('beta');",
+      '  await assert.rejects(() => sup.close({ timeoutMs: 2_000 }));',
+      '  assert.equal(betaStopCalls, 1, label);',
+      '  await sup.close({ timeoutMs: 2_000 });',
+      "  if (label === 'late-rejected-getter') {",
+      "    setTimeout(() => rejectLate(new Error('inner-late')), 10);",
+      '  }',
+      '}',
+      'await new Promise((r) => setTimeout(r, 30));',
+    ].join('\n');
+
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, supervisorUrl, childRoot], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    onTestFinished(async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+        await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+      }
+    });
+
+    const outcome = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
+      (resolveOutcome, rejectOutcome) => {
+        let stdout = '';
+        let stderr = '';
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          rejectOutcome(
+            new Error(`Rejected throwing-then child timed out:\nstdout:\n${stdout}\nstderr:\n${stderr}`),
+          );
+        }, 10_000);
+        child.stdout.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString('utf8');
+        });
+        child.stderr.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString('utf8');
+        });
+        child.once('error', (cause) => {
+          clearTimeout(timer);
+          rejectOutcome(cause);
+        });
+        child.once('close', (code) => {
+          clearTimeout(timer);
+          resolveOutcome({ code, stdout, stderr });
+        });
+      },
+    );
+
+    expect(outcome.stderr).toBe('');
+    expect(outcome.code).toBe(0);
   });
 });
 
