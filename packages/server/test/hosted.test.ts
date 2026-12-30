@@ -2984,7 +2984,7 @@ describe('hosted Unix domain socket transport', () => {
     expect(readdirSync(sockDir)).toEqual([]);
   });
 
-  it('refuses to unlink a temporary probe pin replaced during the asynchronous probe', async () => {
+  it('refuses to unlink a temporary probe pin replaced before verification or during the asynchronous probe', async () => {
     const makeSocketStat = (ino: bigint, birthtimeNs: bigint) =>
       ({
         isSocket: () => true,
@@ -3054,5 +3054,66 @@ describe('hosted Unix domain socket transport', () => {
     ).rejects.toThrow(/already in use/i);
     expect(linkedPinsCase2).toHaveLength(1);
     expect(unlinkedCase2).toEqual([]);
+
+    const linkedPinsCase3: string[] = [];
+    const unlinkedCase3: string[] = [];
+    const fsCase3: UnixSocketFs = {
+      lstatSync: ((path: string) => {
+        if (path === targetPath) {
+          return makeSocketStat(42n, 100n);
+        }
+        return makeSocketStat(99n, 300n);
+      }) as UnixSocketFs['lstatSync'],
+      linkSync: (_existingPath, newPath) => {
+        linkedPinsCase3.push(String(newPath));
+      },
+      unlinkSync: (path) => {
+        unlinkedCase3.push(String(path));
+      },
+    };
+    await expect(
+      removeStaleUnixSocket(
+        targetPath,
+        async () => {
+          throw new Error('unexpected probe');
+        },
+        fsCase3,
+      ),
+    ).rejects.toThrow(/changed while probing/i);
+    expect(linkedPinsCase3).toHaveLength(1);
+    expect(unlinkedCase3).toEqual([]);
+
+    const linkedPinsCase4: string[] = [];
+    const unlinkedCase4: string[] = [];
+    const fsCase4: UnixSocketFs = {
+      lstatSync: ((path: string) => {
+        if (path === targetPath) {
+          return makeSocketStat(42n, 100n);
+        }
+        return {
+          isSocket: () => false,
+          dev: 1n,
+          ino: 42n,
+          birthtimeNs: 100n,
+        } as unknown as ReturnType<UnixSocketFs['lstatSync']>;
+      }) as UnixSocketFs['lstatSync'],
+      linkSync: (_existingPath, newPath) => {
+        linkedPinsCase4.push(String(newPath));
+      },
+      unlinkSync: (path) => {
+        unlinkedCase4.push(String(path));
+      },
+    };
+    await expect(
+      removeStaleUnixSocket(
+        targetPath,
+        async () => {
+          throw new Error('unexpected probe');
+        },
+        fsCase4,
+      ),
+    ).rejects.toThrow(/changed while probing/i);
+    expect(linkedPinsCase4).toHaveLength(1);
+    expect(unlinkedCase4).toEqual([]);
   });
 });

@@ -159,12 +159,13 @@ export async function removeStaleUnixSocket(
     }
     throw cause;
   }
-  let pinnedStat: BigIntStats | undefined;
+  let verifiedPin: BigIntStats | undefined;
   try {
-    pinnedStat = fsOps.lstatSync(pinPath, { bigint: true });
-    if (!sameSocketIdentity(pinnedStat, initial)) {
+    const pinned = fsOps.lstatSync(pinPath, { bigint: true });
+    if (!sameSocketIdentity(pinned, initial)) {
       throw new Error(`Socket path ${socketPath} changed while probing.`);
     }
+    verifiedPin = pinned;
     if (await probe(socketPath)) {
       throw new Error(`Socket path ${socketPath} is already in use by a live listener.`);
     }
@@ -177,7 +178,7 @@ export async function removeStaleUnixSocket(
       }
       throw cause;
     }
-    if (!sameSocketIdentity(afterProbe, pinnedStat)) {
+    if (!sameSocketIdentity(afterProbe, verifiedPin)) {
       throw new Error(`Socket path ${socketPath} changed while probing.`);
     }
     try {
@@ -190,21 +191,9 @@ export async function removeStaleUnixSocket(
     }
     return 'removed';
   } finally {
-    if (pinnedStat !== undefined) {
+    if (verifiedPin !== undefined) {
       try {
-        if (pinnedStat.isSocket()) {
-          unlinkIfMatches(pinPath, pinnedStat, fsOps);
-        } else {
-          const current = fsOps.lstatSync(pinPath, { bigint: true });
-          if (
-            !current.isSocket() &&
-            current.dev === pinnedStat.dev &&
-            current.ino === pinnedStat.ino &&
-            current.birthtimeNs === pinnedStat.birthtimeNs
-          ) {
-            fsOps.unlinkSync(pinPath);
-          }
-        }
+        unlinkIfMatches(pinPath, verifiedPin, fsOps);
       } catch {
         void 0;
       }
