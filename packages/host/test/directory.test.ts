@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, onTestFinished } from 'vitest';
@@ -705,12 +705,41 @@ describe('the host directory', () => {
     directory.close();
 
     const raw = new DatabaseSync(file);
-    expect(raw.prepare('PRAGMA user_version').get()).toEqual({ user_version: 1 });
+    expect(raw.prepare('PRAGMA user_version').get()).toEqual({ user_version: 2 });
     expect(raw.prepare('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' });
-    raw.exec('PRAGMA user_version = 2;');
+    raw.exec('PRAGMA user_version = 3;');
     raw.close();
 
-    expect(() => openDirectory(file)).toThrow(/version 2/i);
+    expect(() => openDirectory(file)).toThrow(/version 3/i);
+  });
+
+  it('preserves a future-version database in DELETE mode and reports version error in a read-only folder', () => {
+    const file = temporaryFile();
+    const parentDir = dirname(file);
+    const raw = new DatabaseSync(file);
+    raw.exec('PRAGMA journal_mode = DELETE; PRAGMA user_version = 3;');
+    raw.close();
+    chmodSync(file, 0o600);
+
+    const before = readFileSync(file);
+    expect(() => openDirectory(file)).toThrow(/version 3/i);
+    expect(Buffer.compare(readFileSync(file), before)).toBe(0);
+    expect(existsSync(`${file}-wal`)).toBe(false);
+    expect(existsSync(`${file}-shm`)).toBe(false);
+
+    const check = new DatabaseSync(file);
+    try {
+      expect(check.prepare('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'delete' });
+    } finally {
+      check.close();
+    }
+
+    chmodSync(parentDir, 0o500);
+    try {
+      expect(() => openDirectory(file)).toThrow(/version 3/i);
+    } finally {
+      chmodSync(parentDir, 0o700);
+    }
   });
 
   it('refuses new admissions with full at maxHomes while keeping the invitation, admitting existing accounts, and admitting after removeHome', () => {
@@ -784,5 +813,235 @@ describe('the host directory', () => {
     expect(withoutLimits?.created).toBe(true);
     expect(withoutLimits?.home.name).toBe('p3n8r5tv6y');
     expect(directory.homes()).toHaveLength(2);
+  });
+
+  it('migrates schema v1 directories to v2 and preserves non-isolated homes without UIDs', () => {
+    const file = temporaryFile();
+    const v1 = new DatabaseSync(file);
+    v1.exec(`
+      CREATE TABLE accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        issuer TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        email TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        last_used_at INTEGER NOT NULL,
+        UNIQUE (issuer, subject)
+      );
+      CREATE TABLE homes (
+        name TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE memberships (
+        home TEXT NOT NULL REFERENCES homes (name),
+        account_id INTEGER NOT NULL REFERENCES accounts (id),
+        PRIMARY KEY (home, account_id)
+      );
+      CREATE INDEX memberships_by_account ON memberships (account_id);
+      CREATE TABLE invitations (
+        email TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE retired_homes (
+        name TEXT PRIMARY KEY,
+        retired_at INTEGER NOT NULL
+      );
+      INSERT INTO homes (name, created_at) VALUES ('k7m2q9xw4d', 1000);
+      INSERT INTO retired_homes (name, retired_at) VALUES ('m3n4p5q6r7', 900);
+      PRAGMA user_version = 1;
+    `);
+    v1.close();
+
+    const directory = openDirectory(file);
+    onTestFinished(() => directory.close());
+    expect(directory.homes()).toEqual([{ name: 'k7m2q9xw4d', createdAt: 1_000 }]);
+    expect(directory.homes()[0]?.uid).toBeUndefined();
+    expect(directory.retiredHome('m3n4p5q6r7')).toEqual({
+      name: 'm3n4p5q6r7',
+      retiredAt: 900,
+      uidReleased: true,
+    });
+
+    const check = new DatabaseSync(file);
+    try {
+      expect(check.prepare('PRAGMA user_version').get()?.['user_version']).toBe(2);
+    } finally {
+      check.close();
+    }
+  });
+
+  it('allocates never-used UIDs, locks retired UIDs until released, and returns full when exhausted', () => {
+    const { directory } = openTemp(
+      sequence(['aaaaaaaaaa', 'bbbbbbbbbb', 'cccccccccc', 'dddddddddd', 'eeeeeeeeee']),
+    );
+    const uidRange = { first: 61_000, count: 2 };
+
+    directory.invite('u1@example.com', 1_000);
+    directory.invite('u2@example.com', 1_100);
+    directory.invite('u3@example.com', 1_200);
+
+    const a1 = directory.admit({ issuer: issuerA, subject: 'sub-1', email: 'u1@example.com' }, 2_000, {
+      uidRange,
+    });
+    const a2 = directory.admit({ issuer: issuerA, subject: 'sub-2', email: 'u2@example.com' }, 2_100, {
+      uidRange,
+    });
+    if (!a1 || a1 === 'full' || !a2 || a2 === 'full') throw new Error('Expected UID admissions.');
+    expect(a1.home.uid).toBe(61_000);
+    expect(a2.home.uid).toBe(61_001);
+
+    const full1 = directory.admit({ issuer: issuerA, subject: 'sub-3', email: 'u3@example.com' }, 2_200, {
+      uidRange,
+    });
+    expect(full1).toBe('full');
+    expect(directory.invitations()).toEqual(['u3@example.com']);
+
+    expect(directory.removeHome('aaaaaaaaaa', 2_300)).toBe(true);
+    expect(directory.retiredHome('aaaaaaaaaa')).toEqual({
+      name: 'aaaaaaaaaa',
+      retiredAt: 2_300,
+      uid: 61_000,
+      uidReleased: false,
+    });
+
+    const fullLocked = directory.admit(
+      { issuer: issuerA, subject: 'sub-3', email: 'u3@example.com' },
+      2_400,
+      { uidRange },
+    );
+    expect(fullLocked).toBe('full');
+
+    expect(directory.releaseRetiredUid('aaaaaaaaaa')).toBe(true);
+    expect(directory.releaseRetiredUid('aaaaaaaaaa')).toBe(false);
+    expect(directory.retiredHome('aaaaaaaaaa')?.uidReleased).toBe(true);
+
+    const a3 = directory.admit({ issuer: issuerA, subject: 'sub-3', email: 'u3@example.com' }, 2_500, {
+      uidRange,
+    });
+    if (!a3 || a3 === 'full') throw new Error('Expected UID reuse after release.');
+    expect(a3.home.name).toBe('cccccccccc');
+    expect(a3.home.uid).toBe(61_000);
+
+    expect(directory.removeHome('bbbbbbbbbb', 2_600)).toBe(true);
+    expect(directory.releaseRetiredUid('bbbbbbbbbb')).toBe(true);
+    expect(directory.removeHome('cccccccccc', 2_700)).toBe(true);
+    expect(directory.releaseRetiredUid('cccccccccc')).toBe(true);
+
+    directory.invite('u4@example.com', 2_800);
+    const a4 = directory.admit({ issuer: issuerA, subject: 'sub-4', email: 'u4@example.com' }, 2_900, {
+      uidRange,
+    });
+    if (!a4 || a4 === 'full') throw new Error('Expected oldest released UID reuse.');
+    expect(a4.home.uid).toBe(61_001);
+
+    expect(() =>
+      directory.admit({ issuer: issuerA, subject: 'sub-x', email: 'x@example.com' }, 3_000, {
+        uidRange: { first: 500, count: 2 },
+      }),
+    ).toThrow(/Invalid uidRange/i);
+  });
+
+  it('migrates schema v1 concurrently across two processes without duplicating ALTER TABLE', async () => {
+    for (let round = 0; round < 10; round += 1) {
+      const file = temporaryFile();
+      const v1 = new DatabaseSync(file);
+      v1.exec(`
+        CREATE TABLE accounts (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          issuer TEXT NOT NULL,
+          subject TEXT NOT NULL,
+          email TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          last_used_at INTEGER NOT NULL,
+          UNIQUE (issuer, subject)
+        );
+        CREATE TABLE homes (
+          name TEXT PRIMARY KEY,
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE memberships (
+          home TEXT NOT NULL REFERENCES homes (name),
+          account_id INTEGER NOT NULL REFERENCES accounts (id),
+          PRIMARY KEY (home, account_id)
+        );
+        CREATE INDEX memberships_by_account ON memberships (account_id);
+        CREATE TABLE invitations (
+          email TEXT PRIMARY KEY,
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE retired_homes (
+          name TEXT PRIMARY KEY,
+          retired_at INTEGER NOT NULL
+        );
+        INSERT INTO homes (name, created_at) VALUES ('k7m2q9xw4d', 1000);
+        INSERT INTO retired_homes (name, retired_at) VALUES ('m3n4p5q6r7', 900);
+        PRAGMA user_version = 1;
+      `);
+      v1.close();
+
+      const openElsewhere = () => {
+        const script = `
+          import { openDirectory } from ${JSON.stringify(directorySource)};
+          process.once('message', () => {
+            const directory = openDirectory(process.argv[1]);
+            directory.homes();
+            directory.close();
+            process.send('ok', () => process.disconnect());
+          });
+          process.send('ready');
+        `;
+        const child = spawn(process.execPath, ['--input-type=module', '-e', script, file], {
+          stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+        });
+        const exitPromise = new Promise<number | null>((resolveExit) => {
+          child.once('close', (code) => resolveExit(code));
+          child.once('error', () => resolveExit(1));
+        });
+        const next = () =>
+          new Promise<string>((resolveMsg, rejectMsg) => {
+            child.once('message', (msg) => resolveMsg(typeof msg === 'string' ? msg : ''));
+            child.once('error', rejectMsg);
+            child.once('exit', () => rejectMsg(new Error('Child exited early.')));
+          });
+        const ready = next().then((msg) => {
+          if (msg !== 'ready') throw new Error(`Expected ready, got ${msg}`);
+        });
+        return {
+          ready,
+          go: () => child.send('go'),
+          done: ready.then(async () => {
+            const msg = await next();
+            const code = await exitPromise;
+            return { msg, code };
+          }),
+        };
+      };
+
+      const first = openElsewhere();
+      const second = openElsewhere();
+      await Promise.all([first.ready, second.ready]);
+      first.go();
+      second.go();
+      const [r1, r2] = await Promise.all([first.done, second.done]);
+      expect(r1, `round ${round} child 1`).toEqual({ msg: 'ok', code: 0 });
+      expect(r2, `round ${round} child 2`).toEqual({ msg: 'ok', code: 0 });
+
+      const checkDb = new DatabaseSync(file);
+      const versionRow = checkDb.prepare('PRAGMA user_version').get();
+      checkDb.close();
+      expect(Number(versionRow?.['user_version']), `round ${round} user_version`).toBe(2);
+
+      const reopened = openDirectory(file);
+      try {
+        expect(reopened.homes(), `round ${round} homes`).toEqual([{ name: 'k7m2q9xw4d', createdAt: 1_000 }]);
+        expect(reopened.retiredHome('m3n4p5q6r7'), `round ${round} retired`).toEqual({
+          name: 'm3n4p5q6r7',
+          retiredAt: 900,
+          uidReleased: true,
+        });
+      } finally {
+        reopened.close();
+      }
+    }
   });
 });

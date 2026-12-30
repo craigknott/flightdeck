@@ -74,7 +74,7 @@ export default defineConfig([
   },
   {
     files: ['packages/host/src/**/*.ts'],
-    ignores: ['packages/host/src/cli.ts'],
+    ignores: ['packages/host/src/cli.ts', 'packages/host/src/home-ctl.ts'],
     rules: {
       'local/no-host-process-control': 'error',
     },

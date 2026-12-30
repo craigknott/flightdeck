@@ -373,12 +373,13 @@ the documents for users must say so.
 | A plugin and the machine | Public addresses only, checked when the name is looked up, also after a redirect |
 | Two homes on one machine | Each home is its own user of the machine, and the host is another. A home cannot read the folder of another home, the directory, or the key that signs tickets |
 
-**The last row is a condition, not something parts 1 and 2 build.** The supervisor of parts 1 and 2 starts homes as
-plain child processes of one user, which is right for tests and for a service with one customer. With that alone, a
-fault in the server or in a plugin, bad enough to run code, would reach the folders of the other homes, because the
-files are protected by their owner only. So the service takes no home of a second customer before part 3 has put each
-home under its own user (or an equal sandbox) and a test shows that one home cannot read another's folder or the host's
-files. The supervisor starts a home through one small step that part 3 replaces.
+**The last row is now built for Linux via `flightdeck-home-ctl` (and stays optional for single-customer development).**
+Without `--home-ctl-config`, the supervisor runs homes as plain child processes of one user, which is right only for
+tests and single-customer setups. With `--home-ctl-config`, `--socket-dir`, and `--max-homes`, each home receives a
+persistent UID in `directory.sqlite` (schema v2), runs inside its own OS user (`systemd-run` sandbox when available or
+permanent `setgroups`/`setgid`/`setuid` drop), cannot list or read sibling home folders, sockets, `directory.sqlite`,
+`host.lock`, or host secrets, and is tested by the automated Linux multi-UID isolation suite in CI
+(`packages/host/test/linux-isolation.test.ts`). See [Isolating homes on Linux](host.md#isolating-homes-on-linux).
 
 ### Who may sign up
 

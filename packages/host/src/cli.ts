@@ -23,13 +23,22 @@ import {
   deleteHomeFolder,
   hasAbortedHostCleanupFailed,
   hasHostCleanupFailed,
+  hasPendingDeferredHostLocks,
   type Host,
   type HostOptions,
   leaveTimeoutMs,
   registerSignalCleanupStart,
   startHost,
   validateHostDomain,
+  waitForPendingDeferredHostLocks,
 } from './host.ts';
+import {
+  createHomeCtlClient,
+  hasActiveIsolatedControls,
+  loadHomeCtlConfig,
+  validateHomeUidInRange,
+  waitForActiveIsolatedControls,
+} from './isolation.ts';
 import {
   defaultGraceMs,
   defaultPostKillTimeoutMs,
@@ -70,6 +79,9 @@ Options:
   --port-count <n>                  Number of ports for supervised homes
   --socket-dir <dir>                Unix socket directory for supervised homes
   --max-homes <n>                   Maximum homes when using --socket-dir (1..65535)
+  --home-ctl-config <path>          Root-owned home-ctl JSON config for per-home OS isolation
+  --home-ctl <path>                 Path to flightdeck-home-ctl helper (requires --home-ctl-config)
+  --home-ctl-sudo                   Invoke flightdeck-home-ctl through sudo (requires --home-ctl-config)
   --oidc-issuer <https url>         OpenID Connect issuer URL
   --oidc-client-id <text>           OpenID Connect client ID
   --oidc-client-secret-file <path>  File owned by this user (mode 0600) with client secret
@@ -94,6 +106,9 @@ interface ParsedCliValues {
   'port-count'?: string;
   'socket-dir'?: string;
   'max-homes'?: string;
+  'home-ctl-config'?: string;
+  'home-ctl'?: string;
+  'home-ctl-sudo'?: boolean;
   'oidc-issuer'?: string;
   'oidc-client-id'?: string;
   'oidc-client-secret-file'?: string;
@@ -233,6 +248,43 @@ function hasStartOnlyFlags(values: ParsedCliValues): boolean {
     values['oidc-client-id'] !== undefined ||
     values['oidc-client-secret-file'] !== undefined
   );
+}
+
+function hasIsolationFlags(values: ParsedCliValues): boolean {
+  return (
+    values['home-ctl-config'] !== undefined ||
+    values['home-ctl'] !== undefined ||
+    values['home-ctl-sudo'] !== undefined
+  );
+}
+
+function parseIsolationFlags(values: ParsedCliValues):
+  | {
+      readonly configPath: string;
+      readonly homeCtlPath?: string;
+      readonly useSudo?: boolean;
+    }
+  | undefined {
+  const configPath = values['home-ctl-config'];
+  const homeCtlPath = values['home-ctl'];
+  const useSudo = values['home-ctl-sudo'] === true;
+  if (configPath === undefined) {
+    if (homeCtlPath !== undefined || values['home-ctl-sudo'] !== undefined) {
+      throw new Error('--home-ctl and --home-ctl-sudo require --home-ctl-config <path>.');
+    }
+    return undefined;
+  }
+  if (configPath.trim().length === 0 || hasControlChars(configPath)) {
+    throw new Error('Invalid --home-ctl-config path.');
+  }
+  if (homeCtlPath !== undefined && (homeCtlPath.trim().length === 0 || hasControlChars(homeCtlPath))) {
+    throw new Error('Invalid --home-ctl path.');
+  }
+  return {
+    configPath: resolve(configPath),
+    ...(homeCtlPath !== undefined ? { homeCtlPath: resolve(homeCtlPath) } : {}),
+    ...(useSudo ? { useSudo: true } : {}),
+  };
 }
 
 function parseStartOptions(
@@ -389,6 +441,11 @@ function parseStartOptions(
     throw new Error('--socket-dir must not overlap --data.');
   }
 
+  const isolation = parseIsolationFlags(values);
+  if (isolation !== undefined && sockets === undefined) {
+    throw new Error('--home-ctl-config requires --socket-dir and --max-homes.');
+  }
+
   return {
     dataDir,
     domain,
@@ -398,6 +455,7 @@ function parseStartOptions(
     ...(healthListen !== undefined ? { healthListen, healthListenHost } : {}),
     ...(drainMs !== undefined ? { drainMs } : {}),
     ...(sockets !== undefined ? { sockets } : { ports: ports! }),
+    ...(isolation !== undefined ? { isolation } : {}),
     oidc: {
       issuer,
       clientId,
@@ -444,6 +502,9 @@ function prepareOrRunSync(
         'port-count': { type: 'string' },
         'socket-dir': { type: 'string' },
         'max-homes': { type: 'string' },
+        'home-ctl-config': { type: 'string' },
+        'home-ctl': { type: 'string' },
+        'home-ctl-sudo': { type: 'boolean' },
         'oidc-issuer': { type: 'string' },
         'oidc-client-id': { type: 'string' },
         'oidc-client-secret-file': { type: 'string' },
@@ -492,6 +553,11 @@ function prepareOrRunSync(
     return { kind: 'done', code: 1 };
   }
 
+  if (command !== 'remove-home' && hasIsolationFlags(values)) {
+    writeErr(`Isolation options can only be used with "start" or "remove-home".\n`);
+    return { kind: 'done', code: 1 };
+  }
+
   if (command === 'invite' || command === 'uninvite') {
     if (positionals.length !== 2) {
       writeErr(`Usage: flightdeck-host ${command} <e-mail>\n`);
@@ -532,17 +598,61 @@ function prepareOrRunSync(
         writeErr(formatSingleLineDiagnostic(`Unknown home "${shown}".`));
         return { kind: 'done', code: 1 };
       }
+      const isolation = parseIsolationFlags(values);
       const directory = openDirectory(join(dataDir, 'directory.sqlite'));
       let unlockHome: (() => void) | undefined;
       try {
-        if (directory.home(rawName) === undefined) {
+        const homeRecord = directory.home(rawName);
+        if (homeRecord === undefined) {
           writeErr(`Unknown home "${rawName}".\n`);
           return { kind: 'done', code: 1 };
         }
-        unlockHome = acquireHomeFolderLock(dataDir, rawName);
-        if (!directory.removeHome(rawName, io.now())) {
-          writeErr(`Unknown home "${rawName}".\n`);
-          return { kind: 'done', code: 1 };
+        if (isolation === undefined) {
+          if (homeRecord.uid !== undefined) {
+            writeErr(
+              `Home "${rawName}" is isolated under UID ${String(homeRecord.uid)}; pass --home-ctl-config <path>.\n`,
+            );
+            return { kind: 'done', code: 1 };
+          }
+          unlockHome = acquireHomeFolderLock(dataDir, rawName);
+          if (!directory.removeHome(rawName, io.now())) {
+            writeErr(`Unknown home "${rawName}".\n`);
+            return { kind: 'done', code: 1 };
+          }
+        } else {
+          const homeCtlConfig = loadHomeCtlConfig(isolation.configPath, {
+            requireRootOwner: isolation.useSudo === true || process.geteuid?.() === 0,
+          });
+          if (homeCtlConfig.dataDir !== dataDir) {
+            writeErr('home-ctl config dataDir does not match --data.\n');
+            return { kind: 'done', code: 1 };
+          }
+          if (homeRecord.uid === undefined) {
+            writeErr(`Home "${rawName}" has no assigned UID for isolated removal.\n`);
+            return { kind: 'done', code: 1 };
+          }
+          validateHomeUidInRange(homeRecord.uid, homeCtlConfig);
+          const homeCtlClient = createHomeCtlClient({
+            config: homeCtlConfig,
+            configPath: isolation.configPath,
+            homeCtlPath: isolation.homeCtlPath,
+            useSudo: isolation.useSudo,
+          });
+          homeCtlClient.checkStoppedSync(rawName, homeRecord.uid);
+          if (!directory.removeHome(rawName, io.now())) {
+            writeErr(`Unknown home "${rawName}".\n`);
+            return { kind: 'done', code: 1 };
+          }
+          const removed = homeCtlClient.removeSync(rawName, homeRecord.uid);
+          if (removed.folderRemoved && removed.socketRemoved) {
+            directory.releaseRetiredUid(rawName);
+          }
+          io.out(
+            removed.note === undefined
+              ? `Removed home ${rawName}.\n`
+              : `Removed home ${rawName} (${removed.note}).\n`,
+          );
+          return { kind: 'done', code: 0 };
         }
       } finally {
         try {
@@ -872,6 +982,8 @@ export interface ExitDeps {
   readonly flushTimeoutMs?: number;
   readonly killUnreaped?: () => void | Promise<void>;
   readonly hasUnconfirmed?: () => boolean | Promise<boolean>;
+  readonly hasIsolatedBarrier?: () => boolean;
+  readonly waitIsolatedBarrier?: () => Promise<void>;
 }
 
 export interface ExitController {
@@ -1027,6 +1139,16 @@ function formatUnexpectedErrorLine(cause: unknown): string {
   }
 }
 
+function defaultHasIsolatedBarrier(): boolean {
+  return hasPendingDeferredHostLocks() || hasActiveIsolatedControls();
+}
+
+async function defaultWaitIsolatedBarrier(): Promise<void> {
+  while (defaultHasIsolatedBarrier()) {
+    await Promise.all([waitForPendingDeferredHostLocks(), waitForActiveIsolatedControls()]);
+  }
+}
+
 export function createExit(deps?: ExitDeps): ExitController {
   const proc: ExitProcessLike = deps?.proc ?? process;
   const stdout: ExitStreamLike = deps?.stdout ?? process.stdout;
@@ -1041,6 +1163,8 @@ export function createExit(deps?: ExitDeps): ExitController {
   const flushTimeoutMs = deps?.flushTimeoutMs ?? defaultFlushTimeoutMs;
   const killUnreaped = deps?.killUnreaped ?? killUnreapedChildren;
   const hasUnconfirmed = deps?.hasUnconfirmed ?? hasUnconfirmedChildrenAfterBatch;
+  const hasIsolatedBarrier = deps?.hasIsolatedBarrier ?? defaultHasIsolatedBarrier;
+  const waitIsolatedBarrier = deps?.waitIsolatedBarrier ?? defaultWaitIsolatedBarrier;
 
   const stdoutTracker = trackOutputStream(stdout);
   const stderrTracker = trackOutputStream(stderr);
@@ -1159,6 +1283,19 @@ export function createExit(deps?: ExitDeps): ExitController {
     }
   };
 
+  const waitForIsolatedBarrierIfActive = async (): Promise<void> => {
+    if (!isStartCommand || !hasIsolatedBarrier()) return;
+    if (watchdogTimer !== undefined) {
+      clearTimer(watchdogTimer);
+      watchdogTimer = undefined;
+    }
+    try {
+      await waitIsolatedBarrier();
+    } catch {
+      void 0;
+    }
+  };
+
   const ensureWatchdog = () => {
     if (watchdogTimer !== undefined) return;
     const limitMs = stopWatchdogMs(activeOptions);
@@ -1170,7 +1307,12 @@ export function createExit(deps?: ExitDeps): ExitController {
       if (claimDiagnostic()) {
         stderrTracker.write(`Flightdeck host did not stop within ${limitMs} ms.\n`);
       }
-      if (initialSweep === undefined && allStreamsFlushed() && activeDrain === undefined) {
+      if (
+        initialSweep === undefined &&
+        allStreamsFlushed() &&
+        activeDrain === undefined &&
+        (!isStartCommand || !hasIsolatedBarrier())
+      ) {
         exitProcess(1);
         return;
       }
@@ -1184,6 +1326,7 @@ export function createExit(deps?: ExitDeps): ExitController {
         if (finalSweep !== undefined) {
           await finalSweep;
         }
+        await waitForIsolatedBarrierIfActive();
         exitProcess(1);
       })();
     }, limitMs);
@@ -1243,6 +1386,7 @@ export function createExit(deps?: ExitDeps): ExitController {
           await watchdogExitPromise;
           return;
         }
+        await waitForIsolatedBarrierIfActive();
         exitProcess(1);
       })();
     }
@@ -1341,6 +1485,7 @@ export function createExit(deps?: ExitDeps): ExitController {
           await watchdogExitPromise;
           return;
         }
+        await waitForIsolatedBarrierIfActive();
         exitProcess(finalStatus);
         return;
       }

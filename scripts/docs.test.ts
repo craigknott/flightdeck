@@ -262,6 +262,8 @@ describe('the host and hosted guides', () => {
     };
 
     const shortSocketDir = process.platform === 'win32' ? 'C:\\fd-sock' : '/tmp/fd-sock';
+    const homeCtlConfig = join(cliCheckDir, 'home-ctl.json');
+    const homeCtlBin = join(cliCheckDir, 'flightdeck-home-ctl');
     const startOptionValues = new Map<string, string | undefined>([
       ['--data', explicitDataDir],
       ['--domain', 'example.test'],
@@ -275,6 +277,9 @@ describe('the host and hosted guides', () => {
       ['--port-count', '4'],
       ['--socket-dir', shortSocketDir],
       ['--max-homes', '4'],
+      ['--home-ctl-config', homeCtlConfig],
+      ['--home-ctl', homeCtlBin],
+      ['--home-ctl-sudo', undefined],
       ['--oidc-issuer', 'https://login.example.test'],
       ['--oidc-client-id', 'docs-client'],
       ...(process.platform === 'win32' ? [] : ([['--oidc-client-secret-file', secretFile]] as const)),
@@ -292,10 +297,11 @@ describe('the host and hosted guides', () => {
 
     const tcpOnlyFlags = new Set(['--port-first', '--port-count']);
     const socketOnlyFlags = new Set(['--socket-dir', '--max-homes']);
+    const isolationOnlyFlags = new Set(['--home-ctl-config', '--home-ctl', '--home-ctl-sudo']);
     const fullStartArgs = [
       'start',
       ...[...startOptionValues.entries()]
-        .filter(([flag]) => !socketOnlyFlags.has(flag))
+        .filter(([flag]) => !socketOnlyFlags.has(flag) && !isolationOnlyFlags.has(flag))
         .flatMap(([flag, value]) => (value === undefined ? [flag] : [flag, value])),
     ];
     const startEnv: Record<string, string | undefined> =

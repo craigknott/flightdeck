@@ -227,9 +227,10 @@ describe('the lint rule for host process control', () => {
   ])('refuses %s outside cli.ts', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/src/host.ts')).toContain('local/no-host-process-control');
     expect(await rulesFor(code, 'packages/host/src/sockets.ts')).toContain('local/no-host-process-control');
+    expect(await rulesFor(code, 'packages/host/src/isolation.ts')).toContain('local/no-host-process-control');
   });
 
-  it('accepts process control in cli.ts', async () => {
+  it('accepts process control in cli.ts and home-ctl.ts', async () => {
     const code = [
       "process.on('SIGTERM', () => undefined);",
       'process.exitCode = 1;',
@@ -237,6 +238,7 @@ describe('the lint rule for host process control', () => {
       '',
     ].join('\n');
     expect(await rulesFor(code, 'packages/host/src/cli.ts')).toEqual([]);
+    expect(await rulesFor(code, 'packages/host/src/home-ctl.ts')).toEqual([]);
   });
 
   it('accepts permitted process reads and shadowed parameters outside cli.ts', async () => {

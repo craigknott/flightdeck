@@ -65,6 +65,9 @@ node packages/host/src/cli.ts start \
 | `--port-count <n>` | — | Number of ports for supervised homes (at least `2`; each running home uses two ports, so at most `Math.floor(n / 2)` homes run at once and new invited people are admitted only while fewer than `Math.floor(n / 2)` homes exist in the directory) |
 | `--socket-dir <dir>` | — | Unix domain socket directory for supervised homes (creates `<dir>/<name>/{wall,dashboard}.sock` with mode `0660`, path length capped at 103 bytes, must not overlap `--data`; use together with `--max-homes`, mutually exclusive with `--port-first`/`--port-count`) |
 | `--max-homes <n>` | — | Maximum number of homes when using `--socket-dir` (`1..65535`; bounds both running homes and new invited admissions) |
+| `--home-ctl-config <path>` | — | Root-owned `home-ctl` JSON configuration enabling per-home Linux OS user isolation (`start` and `remove-home`; `start` requires `--socket-dir` and `--max-homes`) |
+| `--home-ctl <path>` | — | Path to the `flightdeck-home-ctl` helper executable or script (requires `--home-ctl-config`; `start` and `remove-home`) |
+| `--home-ctl-sudo` | — | Invoke `flightdeck-home-ctl` through `sudo -n` (requires `--home-ctl-config`; `start` and `remove-home`) |
 | `--oidc-issuer <https url>` | — | Required. OpenID Connect issuer URL (`https://`, without query, fragment, or credentials) |
 | `--oidc-client-id <text>` | — | Required. OpenID Connect client ID |
 | `--oidc-client-secret-file <path>` | `FLIGHTDECK_HOST_OIDC_CLIENT_SECRET` | Required (give one, not both). Non-empty plain file owned by this user with exact mode `0600` (set-user-id, set-group-id, and sticky bits are refused), or the environment variable |
@@ -105,6 +108,66 @@ The Ed25519 key that signs tickets (and leave words) lives only in memory. Every
 pair, starts the homes it has port pairs for with the new public key, and parks any remaining homes (`stopped`). The
 front door also makes its AES-256-GCM cookie key in memory at every start, so a sign-in that was in progress when the
 host restarted starts over.
+
+## Isolating homes on Linux
+
+Before admitting a second customer, run each home as its own unprivileged Linux user separate from the host user via
+`flightdeck-home-ctl`, `--socket-dir`, `--max-homes`, and `--home-ctl-config <path>`.
+
+### Permissions and directory layout
+
+`flightdeck-home-ctl` prepares and enforces these owners and modes:
+
+- `<dataDir>`: `hostUid:hostGid`, mode `0711` (traversable without listing, so no home can list host files).
+- `<dataDir>/homes` and `<socketDir>`: `root:hostGid`, mode `0751` (writable only by root, readable/traversable by the
+  host group, and traverse-only for home UIDs so no home can list sibling homes or socket directories and a compromised
+  host user cannot swap either directory).
+- `<dataDir>/homes/<name>`: `<uid>:<uid>`, mode `0700` (unreadable by other homes and by the host user).
+- `<socketDir>/<name>`: `<uid>:<hostGid>`, mode `02750` (setgid so `wall.sock` and `dashboard.sock` created with mode
+  `0660` are reachable only by the home and the host router).
+
+### `home-ctl.json` configuration
+
+Keep the configuration file owned by `root:root`, mode `0644`, inside a root-owned directory not writable by group or
+others (no symlinks, hard links, or special bits):
+
+```json
+{
+  "hostUid": 60000,
+  "hostGid": 60000,
+  "uidFirst": 61000,
+  "uidCount": 100,
+  "dataDir": "/var/lib/flightdeck-host",
+  "socketDir": "/run/flightdeck-homes",
+  "nodeBin": "/usr/local/bin/node",
+  "serverCli": "/opt/flightdeck/packages/server/src/cli.ts",
+  "domain": "example.com",
+  "frontDoor": "https://app.example.com",
+  "sandbox": "auto",
+  "memoryMax": "512M",
+  "tasksMax": 128,
+  "denyPrivateNet": true,
+  "allowDnsIps": []
+}
+```
+
+- `sandbox`: `"auto"` uses `systemd-run` when `/run/systemd/system` and `systemd-run` are available, otherwise permanent
+  in-process `setgroups([])`/`setgid`/`setuid` dropping (`"systemd"` fails closed when systemd is unavailable; `"uid"`
+  always uses direct UID/GID dropping).
+- Under `systemd-run`, each home runs with `ProtectSystem=strict`, `PrivateTmp=yes`, `NoNewPrivileges=yes`,
+  `ProtectProc=invisible`, `ProcSubset=pid`, `RestrictNamespaces=yes`, `RestrictSUIDSGID=yes`, `LockPersonality=yes`,
+  `MemoryMax`, `TasksMax`, `ReadWritePaths` scoped to its own data and socket folders, `ProtectHome=yes` when paths live
+  outside `/home` and `/root`, and `IPAddressDeny` rules blocking loopback, link-local, and RFC 1918 / ULA ranges
+  (allowing only `allowDnsIps` when configured). Because `PrivateTmp=yes` isolates `/tmp` and `/var/tmp`, `dataDir` and
+  `socketDir` must live outside `/tmp` and `/var/tmp` (such as `/var/lib/flightdeck-host` and `/run/flightdeck-homes`).
+- `hostUid` and `hostGid` must stay outside `[uidFirst, uidFirst + uidCount - 1]`. Each home gets a unique persistent
+  UID in `directory.sqlite` (schema v2). Retired UIDs remain locked (`uid_released = 0`) until `flightdeck-home-ctl remove`
+  confirms both the home folder and socket directory are gone.
+- Pin `/etc/sudoers.d/flightdeck-host` (mode `0440`) with `Defaults:#<hostUid> !use_pty, !requiretty` to allow the
+  unprivileged host user to run only `node` with `flightdeck-home-ctl` and `--config /etc/flightdeck-host/home-ctl.json`
+  via `sudo -n`, then pass `--home-ctl-sudo`.
+- When removing an isolated home while the host is stopped, pass `--home-ctl-config <path>` (and `--home-ctl-sudo` when
+  using `sudo`) to `remove-home <name>`; omitting it refuses before changing `directory.sqlite`.
 
 ## People
 
@@ -284,7 +347,11 @@ until that line was handed to the system, and exits with status `1`; a home that
 its standard input closed. Of these lines only the first is printed.
 
 These limits hold while the process can run its timers; a disk operation that blocks the process is not bounded by
-them. Before an exit the command waits at most 2 seconds in all until its output was handed to the system, which does
+them. In isolated mode (`--home-ctl-config`), `flightdeck-host start` also keeps `host.lock` held and delays process exit
+past the watchdog limit while an isolated `stop` or `kill` helper (or unsettled isolated home run) is still alive, so a
+replacement host cannot launch a home into an active control helper; a permanently stuck helper can therefore hold
+shutdown open until terminated externally (for example by systemd's `TimeoutStopSec`). Before an exit the command waits
+at most 2 seconds in all until its output was handed to the system, which does
 not say that a reader has read it. Output that nobody reads any more (a closed pipe) does not change the status. A
 second `SIGTERM` or `SIGINT` during the stop changes nothing.
 

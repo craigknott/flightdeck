@@ -3529,5 +3529,37 @@ describe('the host command line', () => {
       code: 1,
       out: '--socket-dir must not overlap --data.\n',
     });
+
+    const cfgPath = join(overlapBase, 'home-ctl.json');
+    expect(
+      invoke([...overlapCommon, '--port-first', '19000', '--port-count', '4', '--home-ctl-config', cfgPath]),
+    ).toEqual({
+      code: 1,
+      out: '--home-ctl-config requires --socket-dir and --max-homes.\n',
+    });
+    expect(
+      invoke([...overlapCommon, '--socket-dir', '/tmp/fd-ok', '--max-homes', '2', '--home-ctl', '/tmp/hc']),
+    ).toEqual({
+      code: 1,
+      out: '--home-ctl and --home-ctl-sudo require --home-ctl-config <path>.\n',
+    });
+    expect(
+      invoke([...overlapCommon, '--socket-dir', '/tmp/fd-ok', '--max-homes', '2', '--home-ctl-sudo']),
+    ).toEqual({
+      code: 1,
+      out: '--home-ctl and --home-ctl-sudo require --home-ctl-config <path>.\n',
+    });
+    expect(invoke(['invite', 'a@example.test', '--home-ctl-config', cfgPath])).toEqual({
+      code: 1,
+      out: 'Isolation options can only be used with "start" or "remove-home".\n',
+    });
+    expect(invoke(['homes', '--home-ctl-sudo'])).toEqual({
+      code: 1,
+      out: 'Isolation options can only be used with "start" or "remove-home".\n',
+    });
+    expect(invoke(['remove-home', 'k7m2q9xw4d', '--data', overlapData, '--home-ctl-sudo'])).toEqual({
+      code: 1,
+      out: '--home-ctl and --home-ctl-sudo require --home-ctl-config <path>.\n',
+    });
   });
 });

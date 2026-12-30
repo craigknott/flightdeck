@@ -564,6 +564,9 @@ describe('front door', () => {
       homes: () => [],
       home: () => undefined,
       retired: () => false,
+      retiredHome: () => undefined,
+      unreleasedRetiredHomes: () => [],
+      releaseRetiredUid: () => false,
       removeHome: () => false,
       close: () => undefined,
     };
@@ -2039,6 +2042,9 @@ describe('front door', () => {
       homes: () => [],
       home: () => undefined,
       retired: () => false,
+      retiredHome: () => undefined,
+      unreleasedRetiredHomes: () => [],
+      releaseRetiredUid: () => false,
       removeHome: () => false,
       close: () => undefined,
     };
@@ -2110,6 +2116,9 @@ describe('front door', () => {
       homes: () => [],
       home: () => undefined,
       retired: () => false,
+      retiredHome: () => undefined,
+      unreleasedRetiredHomes: () => [],
+      releaseRetiredUid: () => false,
       removeHome: () => false,
       close: () => undefined,
     };
@@ -3632,6 +3641,9 @@ describe('front door', () => {
         homes: () => [],
         home: () => undefined,
         retired: () => false,
+        retiredHome: () => undefined,
+        unreleasedRetiredHomes: () => [],
+        releaseRetiredUid: () => false,
         removeHome: () => false,
         close: () => undefined,
       };

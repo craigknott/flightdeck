@@ -9,7 +9,7 @@ import type { HomePorts, HomeSockets, Launched, Launcher, Lookup, Route } from '
 const maxUnixSocketPathBytes = 103;
 const sampleSocketHomeName = 'a'.repeat(10);
 
-function canonicalizePath(targetPath: string): string {
+export function canonicalizePath(targetPath: string): string {
   const missing: string[] = [];
   let current = resolve(targetPath);
   for (;;) {
@@ -94,6 +94,8 @@ export interface SupervisorOptions {
   readonly portReuseCooldownMs?: number;
   readonly probe?: (port: number, host: string) => Promise<boolean>;
   readonly probeSocket?: (socketPath: string, host: string) => Promise<boolean>;
+  readonly uidOf?: (name: string) => number | undefined;
+  readonly skipDirSetup?: boolean;
   readonly timers?: { set: (run: () => void, ms: number) => unknown; clear: (timer: unknown) => void };
   readonly now?: () => number;
   readonly log?: (home: string, line: string) => void;
@@ -115,6 +117,8 @@ export interface Supervisor {
 export interface HomeSupervisor extends Supervisor {
   waitReady(name: string, timeoutMs?: number): Promise<boolean>;
   park(name: string): void;
+  hasUnsettledRuns(): boolean;
+  whenRunsSettled(): Promise<void>;
   close(options?: CloseSupervisorOptions): Promise<void>;
 }
 
@@ -392,6 +396,8 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
 
   const customProbe = options.probe;
   const customProbeSocket = options.probeSocket;
+  const uidOf = options.uidOf;
+  const skipDirSetup = options.skipDirSetup === true;
   const timers = options.timers ?? defaultTimers;
   const now = options.now ?? (() => Date.now());
   const rawCooldownNow = options.now ?? (() => performance.now());
@@ -431,6 +437,8 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
   let releaseSeq = 0;
   const homes = new Map<string, HomeRecord>();
   const settlingRuns = new Set<ActiveRun>();
+  const unsettledRuns = new Set<ActiveRun>();
+  const unsettledWaiters = new Set<() => void>();
   const readyWaiters = new Set<ReadyWaiter>();
   const allActiveProbes = new Set<RunningProbe>();
   const supervisorProbeFailures = new Set<Error>();
@@ -899,6 +907,10 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
   }
 
   function launchNow(home: HomeRecord): void {
+    const uid = uidOf === undefined ? undefined : uidOf(home.name);
+    if (uidOf !== undefined && uid === undefined) {
+      throw new Error(`No assigned UID for home "${home.name}".`);
+    }
     const dataDir = join(root, 'homes', home.name);
     let ports: HomePorts | undefined;
     let sockets: HomeSockets | undefined;
@@ -907,10 +919,14 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       if (activeSocketHomes.size >= socketConfig.maxHomes) {
         throw new NoFreePortsError('No free home slots in supervisor limit.');
       }
-      assertPlainDir(socketConfig.dir, 'Socket folder');
+      if (!skipDirSetup) {
+        assertPlainDir(socketConfig.dir, 'Socket folder');
+      }
       const homeSockDir = join(socketConfig.dir, home.name);
-      assertPlainDir(homeSockDir, 'Home socket folder');
-      chmodSync(homeSockDir, 0o700);
+      if (!skipDirSetup) {
+        assertPlainDir(homeSockDir, 'Home socket folder');
+        chmodSync(homeSockDir, 0o700);
+      }
       const wallSocket = join(homeSockDir, 'wall.sock');
       const dashboardSocket = join(homeSockDir, 'dashboard.sock');
       if (
@@ -922,14 +938,17 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       sockets = { wall: wallSocket, dashboard: dashboardSocket };
       activeSocketHomes.add(home.name);
       try {
-        mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-        chmodSync(dataDir, 0o700);
+        if (!skipDirSetup) {
+          mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+          chmodSync(dataDir, 0o700);
+        }
         launched = launcher({
           name: home.name,
           dataDir,
           origin: `https://${home.name}.${domain}`,
           frontDoor,
           ticketKey,
+          ...(uid !== undefined ? { uid } : {}),
           sockets,
         });
       } catch (cause) {
@@ -939,14 +958,17 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     } else {
       ports = allocatePorts(home.name);
       try {
-        mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-        chmodSync(dataDir, 0o700);
+        if (!skipDirSetup) {
+          mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+          chmodSync(dataDir, 0o700);
+        }
         launched = launcher({
           name: home.name,
           dataDir,
           origin: `https://${home.name}.${domain}`,
           frontDoor,
           ticketKey,
+          ...(uid !== undefined ? { uid } : {}),
           ports,
         });
       } catch (cause) {
@@ -980,10 +1002,19 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
 
     home.active = run;
     home.ready = false;
+    unsettledRuns.add(run);
 
     const onExit = () => {
       if (run.ended) return;
       run.ended = true;
+      unsettledRuns.delete(run);
+      if (unsettledRuns.size === 0 && unsettledWaiters.size > 0) {
+        const waiters = [...unsettledWaiters];
+        unsettledWaiters.clear();
+        for (const notify of waiters) {
+          notify();
+        }
+      }
       cancelProbes(run);
       if (ports !== undefined) {
         releasePorts(ports, home.name);
@@ -1327,5 +1358,16 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     }
   }
 
-  return { start, park, stop, remove, waitReady, route, close };
+  function hasUnsettledRuns(): boolean {
+    return unsettledRuns.size > 0;
+  }
+
+  function whenRunsSettled(): Promise<void> {
+    if (unsettledRuns.size === 0) return Promise.resolve();
+    return new Promise<void>((resolveSettled) => {
+      unsettledWaiters.add(resolveSettled);
+    });
+  }
+
+  return { start, park, stop, remove, waitReady, route, hasUnsettledRuns, whenRunsSettled, close };
 }

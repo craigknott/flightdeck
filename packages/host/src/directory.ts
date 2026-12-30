@@ -2,16 +2,54 @@ import { chmodSync, closeSync, constants, lstatSync, openSync, type Stats, statS
 import { basename, dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { drawName } from './names.ts';
-import type { Account, Admission, AdmissionLimits, Directory, Home, Person } from './types.ts';
+import type {
+  Account,
+  Admission,
+  AdmissionLimits,
+  Directory,
+  Home,
+  Person,
+  RetiredHome,
+  UidRange,
+} from './types.ts';
 
 export interface DirectoryOptions {
   readonly draw?: () => string;
   readonly chmod?: (path: string, mode: number) => void;
 }
 
-const schemaVersion = 1;
+const schemaVersion = 2;
+const minHomeUid = 1_000;
+const maxHomeUid = 2_147_483_647;
+const maxUidRangeCount = 65_535;
 const maxEmailLength = 254;
 const maxNameAttempts = 20;
+const sqliteBusy = 5;
+const sqliteLocked = 6;
+const busyRetryLimit = 40;
+const busyRetryDelayMs = 25;
+
+function isSqliteBusy(cause: unknown): boolean {
+  if (!(cause instanceof Error) || !('errcode' in cause)) return false;
+  const { errcode } = cause;
+  if (typeof errcode !== 'number') return false;
+  const primary = errcode & 0xff;
+  return primary === sqliteBusy || primary === sqliteLocked;
+}
+
+function retryBusy<T>(work: () => T): T {
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return work();
+    } catch (cause) {
+      if (!isSqliteBusy(cause) || attempt >= busyRetryLimit) {
+        throw cause;
+      }
+      Atomics.wait(wait, 0, 0, busyRetryDelayMs);
+    }
+  }
+}
 
 const schema = `
   CREATE TABLE IF NOT EXISTS accounts (
@@ -25,8 +63,10 @@ const schema = `
   );
   CREATE TABLE IF NOT EXISTS homes (
     name TEXT PRIMARY KEY,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    uid INTEGER
   );
+  CREATE UNIQUE INDEX IF NOT EXISTS homes_by_uid ON homes (uid) WHERE uid IS NOT NULL;
   CREATE TABLE IF NOT EXISTS memberships (
     home TEXT NOT NULL REFERENCES homes (name),
     account_id INTEGER NOT NULL REFERENCES accounts (id),
@@ -39,7 +79,9 @@ const schema = `
   );
   CREATE TABLE IF NOT EXISTS retired_homes (
     name TEXT PRIMARY KEY,
-    retired_at INTEGER NOT NULL
+    retired_at INTEGER NOT NULL,
+    uid INTEGER,
+    uid_released INTEGER NOT NULL DEFAULT 1
   );
 `;
 
@@ -145,10 +187,34 @@ function toAccount(row: Record<string, unknown>): Account {
 }
 
 function toHome(row: Record<string, unknown>): Home {
+  const uid = row['uid'];
   return {
     name: String(row['name']),
     createdAt: Number(row['created_at']),
+    ...(uid !== null && uid !== undefined ? { uid: Number(uid) } : {}),
   };
+}
+
+function toRetiredHome(row: Record<string, unknown>): RetiredHome {
+  const uid = row['uid'];
+  return {
+    name: String(row['name']),
+    retiredAt: Number(row['retired_at']),
+    ...(uid !== null && uid !== undefined ? { uid: Number(uid) } : {}),
+    uidReleased: Number(row['uid_released']) !== 0,
+  };
+}
+
+function isValidUidRange(range: UidRange): boolean {
+  return (
+    Number.isSafeInteger(range.first) &&
+    range.first >= minHomeUid &&
+    range.first <= maxHomeUid &&
+    Number.isSafeInteger(range.count) &&
+    range.count >= 1 &&
+    range.count <= maxUidRangeCount &&
+    range.first + range.count - 1 <= maxHomeUid
+  );
 }
 
 export function openDirectory(file: string, options?: DirectoryOptions): Directory {
@@ -159,7 +225,7 @@ export function openDirectory(file: string, options?: DirectoryOptions): Directo
 
   try {
     database.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 2000; PRAGMA synchronous = FULL;');
-    const versionRow = database.prepare('PRAGMA user_version').get();
+    const versionRow = retryBusy(() => database.prepare('PRAGMA user_version').get());
     const version = Number(versionRow?.['user_version'] ?? 0);
     if (version > schemaVersion || version < 0) {
       throw new Error(
@@ -167,12 +233,31 @@ export function openDirectory(file: string, options?: DirectoryOptions): Directo
       );
     }
     if (file !== ':memory:') {
-      database.exec('PRAGMA journal_mode = WAL;');
+      retryBusy(() => database.exec('PRAGMA journal_mode = WAL;'));
     }
-    if (version === 0) {
-      transact(database, () => {
-        database.exec(schema);
-        database.exec(`PRAGMA user_version = ${schemaVersion};`);
+    if (version < schemaVersion) {
+      retryBusy(() => {
+        transact(database, () => {
+          const currentRow = database.prepare('PRAGMA user_version').get();
+          const currentVersion = Number(currentRow?.['user_version'] ?? 0);
+          if (currentVersion > schemaVersion || currentVersion < 0) {
+            throw new Error(
+              `Directory version ${currentVersion} is not supported (this program supports version ${schemaVersion}).`,
+            );
+          }
+          if (currentVersion === 0) {
+            database.exec(schema);
+            database.exec(`PRAGMA user_version = ${schemaVersion};`);
+          } else if (currentVersion === 1) {
+            database.exec('ALTER TABLE homes ADD COLUMN uid INTEGER;');
+            database.exec(
+              'CREATE UNIQUE INDEX IF NOT EXISTS homes_by_uid ON homes (uid) WHERE uid IS NOT NULL;',
+            );
+            database.exec('ALTER TABLE retired_homes ADD COLUMN uid INTEGER;');
+            database.exec('ALTER TABLE retired_homes ADD COLUMN uid_released INTEGER NOT NULL DEFAULT 1;');
+            database.exec(`PRAGMA user_version = ${schemaVersion};`);
+          }
+        });
       });
     }
   } catch (cause) {
@@ -195,7 +280,7 @@ export function openDirectory(file: string, options?: DirectoryOptions): Directo
       'INSERT INTO accounts (issuer, subject, email, created_at, last_used_at) VALUES (?, ?, ?, ?, ?)',
     ),
     homeOf: database.prepare(
-      `SELECT h.name, h.created_at
+      `SELECT h.name, h.created_at, h.uid
        FROM homes h
        JOIN memberships m ON m.home = h.name
        WHERE m.account_id = ?
@@ -209,13 +294,28 @@ export function openDirectory(file: string, options?: DirectoryOptions): Directo
        WHERE m.home = ?
        ORDER BY a.id ASC`,
     ),
-    listHomes: database.prepare('SELECT name, created_at FROM homes ORDER BY created_at ASC, name ASC'),
+    listHomes: database.prepare('SELECT name, created_at, uid FROM homes ORDER BY created_at ASC, name ASC'),
     countHomes: database.prepare('SELECT COUNT(*) AS count FROM homes'),
-    findHome: database.prepare('SELECT name, created_at FROM homes WHERE name = ?'),
-    addHome: database.prepare('INSERT INTO homes (name, created_at) VALUES (?, ?)'),
+    findHome: database.prepare('SELECT name, created_at, uid FROM homes WHERE name = ?'),
+    addHome: database.prepare('INSERT INTO homes (name, created_at, uid) VALUES (?, ?, ?)'),
     addMembership: database.prepare('INSERT INTO memberships (home, account_id) VALUES (?, ?)'),
     findRetired: database.prepare('SELECT 1 FROM retired_homes WHERE name = ?'),
-    retireHome: database.prepare('INSERT INTO retired_homes (name, retired_at) VALUES (?, ?)'),
+    findRetiredHome: database.prepare(
+      'SELECT name, retired_at, uid, uid_released FROM retired_homes WHERE name = ?',
+    ),
+    unreleasedRetiredHomes: database.prepare(
+      'SELECT name, retired_at, uid, uid_released FROM retired_homes WHERE uid IS NOT NULL AND uid_released = 0 ORDER BY retired_at ASC, name ASC',
+    ),
+    usedHomeUids: database.prepare('SELECT uid FROM homes WHERE uid IS NOT NULL'),
+    retiredUids: database.prepare(
+      'SELECT uid, retired_at, uid_released FROM retired_homes WHERE uid IS NOT NULL ORDER BY retired_at ASC, name ASC',
+    ),
+    retireHome: database.prepare(
+      'INSERT INTO retired_homes (name, retired_at, uid, uid_released) VALUES (?, ?, ?, ?)',
+    ),
+    releaseRetiredUid: database.prepare(
+      'UPDATE retired_homes SET uid_released = 1 WHERE name = ? AND uid_released = 0',
+    ),
     deleteMemberships: database.prepare('DELETE FROM memberships WHERE home = ?'),
     deleteOrphanAccounts: database.prepare(
       'DELETE FROM accounts WHERE NOT EXISTS (SELECT 1 FROM memberships WHERE memberships.account_id = accounts.id)',
@@ -236,12 +336,48 @@ export function openDirectory(file: string, options?: DirectoryOptions): Directo
     throw new Error(`Could not find a free home name after ${maxNameAttempts} tries.`);
   }
 
+  function pickFreeUid(range: UidRange): number | undefined {
+    const end = range.first + range.count - 1;
+    const activeUids = new Set<number>();
+    for (const row of statements.usedHomeUids.all()) {
+      activeUids.add(Number(row['uid']));
+    }
+    const lockedRetiredUids = new Set<number>();
+    const allRetiredUids = new Set<number>();
+    const latestRetiredAt = new Map<number, number>();
+    for (const row of statements.retiredUids.all()) {
+      const uid = Number(row['uid']);
+      const retiredAt = Number(row['retired_at']);
+      const released = Number(row['uid_released']) !== 0;
+      allRetiredUids.add(uid);
+      if (!released) {
+        lockedRetiredUids.add(uid);
+      }
+      latestRetiredAt.set(uid, retiredAt);
+    }
+    for (let candidate = range.first; candidate <= end; candidate += 1) {
+      if (!activeUids.has(candidate) && !allRetiredUids.has(candidate)) {
+        return candidate;
+      }
+    }
+    const reusable = [...latestRetiredAt.entries()]
+      .filter(
+        ([uid]) => uid >= range.first && uid <= end && !activeUids.has(uid) && !lockedRetiredUids.has(uid),
+      )
+      .sort((a, b) => a[1] - b[1] || a[0] - b[0]);
+    return reusable[0]?.[0];
+  }
+
   function admit(person: Person, now: number): Admission | undefined;
   function admit(person: Person, now: number, limits?: AdmissionLimits): Admission | 'full' | undefined;
   function admit(person: Person, now: number, limits?: AdmissionLimits): Admission | 'full' | undefined {
     const maxHomes = limits?.maxHomes;
     if (maxHomes !== undefined && (!Number.isSafeInteger(maxHomes) || maxHomes < 0)) {
       throw new Error('Invalid maxHomes limit.');
+    }
+    const uidRange = limits?.uidRange;
+    if (uidRange !== undefined && !isValidUidRange(uidRange)) {
+      throw new Error('Invalid uidRange limit.');
     }
     return transact(database, () => {
       const claimed = claimedEmail(person.email);
@@ -273,11 +409,16 @@ export function openDirectory(file: string, options?: DirectoryOptions): Directo
         }
       }
 
+      const allocatedUid = uidRange === undefined ? undefined : pickFreeUid(uidRange);
+      if (uidRange !== undefined && allocatedUid === undefined) {
+        return 'full';
+      }
+
       const name = pickFreeName();
       statements.removeInvite.run(email);
       const inserted = statements.addAccount.run(person.issuer, person.subject, email, now, now);
       const id = Number(inserted.lastInsertRowid);
-      statements.addHome.run(name, now);
+      statements.addHome.run(name, now, allocatedUid ?? null);
       statements.addMembership.run(name, id);
       return {
         account: {
@@ -288,7 +429,7 @@ export function openDirectory(file: string, options?: DirectoryOptions): Directo
           createdAt: now,
           lastUsedAt: now,
         },
-        home: { name, createdAt: now },
+        home: { name, createdAt: now, ...(allocatedUid !== undefined ? { uid: allocatedUid } : {}) },
         created: true,
       };
     });
@@ -338,13 +479,27 @@ export function openDirectory(file: string, options?: DirectoryOptions): Directo
 
     retired: (name) => statements.findRetired.get(name) !== undefined,
 
+    retiredHome: (name) => {
+      const row = statements.findRetiredHome.get(name);
+      return row === undefined ? undefined : toRetiredHome(row);
+    },
+
+    unreleasedRetiredHomes: () => statements.unreleasedRetiredHomes.all().map(toRetiredHome),
+
+    releaseRetiredUid: (name) => {
+      const result = statements.releaseRetiredUid.run(name);
+      return Number(result.changes) > 0;
+    },
+
     removeHome: (name, now) =>
       transact(database, () => {
-        if (statements.findHome.get(name) === undefined) return false;
+        const homeRow = statements.findHome.get(name);
+        if (homeRow === undefined) return false;
+        const uid = homeRow['uid'] === null || homeRow['uid'] === undefined ? null : Number(homeRow['uid']);
         statements.deleteMemberships.run(name);
         statements.deleteOrphanAccounts.run();
         statements.deleteHome.run(name);
-        statements.retireHome.run(name, now);
+        statements.retireHome.run(name, now, uid, uid === null ? 1 : 0);
         return true;
       }),
 
