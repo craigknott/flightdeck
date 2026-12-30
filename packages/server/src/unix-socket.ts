@@ -1,5 +1,13 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, linkSync, lstatSync, realpathSync, unlinkSync } from 'node:fs';
+import {
+  type BigIntStats,
+  chmodSync,
+  linkSync,
+  lstatSync,
+  readdirSync,
+  realpathSync,
+  unlinkSync,
+} from 'node:fs';
 import type { Server } from 'node:http';
 import { connect as netConnect } from 'node:net';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -7,6 +15,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 export const maxUnixSocketPathBytes = 103;
 const privateSocketPrefix = '.s-';
 const pinSocketPrefix = '.p-';
+const internalSocketFilePattern = /^\.[sp]-[0-9a-f]{8}$/;
 const samplePrivateSocketName = `${privateSocketPrefix}00000000`;
 
 export interface UnixSocketFs {
@@ -150,9 +159,10 @@ export async function removeStaleUnixSocket(
     }
     throw cause;
   }
+  let pinnedStat: BigIntStats | undefined;
   try {
-    const pinned = fsOps.lstatSync(pinPath, { bigint: true });
-    if (!sameSocketIdentity(pinned, initial)) {
+    pinnedStat = fsOps.lstatSync(pinPath, { bigint: true });
+    if (!sameSocketIdentity(pinnedStat, initial)) {
       throw new Error(`Socket path ${socketPath} changed while probing.`);
     }
     if (await probe(socketPath)) {
@@ -167,7 +177,7 @@ export async function removeStaleUnixSocket(
       }
       throw cause;
     }
-    if (!sameSocketIdentity(afterProbe, pinned)) {
+    if (!sameSocketIdentity(afterProbe, pinnedStat)) {
       throw new Error(`Socket path ${socketPath} changed while probing.`);
     }
     try {
@@ -180,12 +190,48 @@ export async function removeStaleUnixSocket(
     }
     return 'removed';
   } finally {
-    try {
-      fsOps.unlinkSync(pinPath);
-    } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') {
+    if (pinnedStat !== undefined) {
+      try {
+        if (pinnedStat.isSocket()) {
+          unlinkIfMatches(pinPath, pinnedStat, fsOps);
+        } else {
+          const current = fsOps.lstatSync(pinPath, { bigint: true });
+          if (
+            !current.isSocket() &&
+            current.dev === pinnedStat.dev &&
+            current.ino === pinnedStat.ino &&
+            current.birthtimeNs === pinnedStat.birthtimeNs
+          ) {
+            fsOps.unlinkSync(pinPath);
+          }
+        }
+      } catch {
         void 0;
       }
+    }
+  }
+}
+
+async function sweepStaleInternalSockets(
+  dir: string,
+  excludeNames: ReadonlySet<string> = new Set(),
+  probe: (path: string) => Promise<boolean> = isUnixSocketAlive,
+  fsOps: UnixSocketFs = defaultUnixSocketFs,
+): Promise<void> {
+  let entries: string[];
+  try {
+    entries = readdirSync(dir).sort();
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (excludeNames.has(entry) || !internalSocketFilePattern.test(entry)) {
+      continue;
+    }
+    try {
+      await removeStaleUnixSocket(join(dir, entry), probe, fsOps);
+    } catch {
+      void 0;
     }
   }
 }
@@ -251,6 +297,7 @@ export async function listenOwnedUnixSocket(
       birthtimeNs: privateStat.birthtimeNs,
     };
     unlinkSync(privatePath);
+    await sweepStaleInternalSockets(dirname(socketPath), new Set([basename(pinPath)]));
     return publishedOwned;
   } catch (cause) {
     await closeServer(server);

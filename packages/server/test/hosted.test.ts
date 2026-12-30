@@ -22,6 +22,7 @@ import {
 } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import sharp from 'sharp';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import WebSocket from 'ws';
@@ -2891,5 +2892,167 @@ describe('hosted Unix domain socket transport', () => {
       ownedFs,
     );
     expect(ownedUnlinked).toEqual([ownedPin]);
+  });
+
+  it('reclaims stale pin files after repeated abrupt exits and keeps live pins until clean shutdown', async () => {
+    const sockDir = mkdtempSync('/tmp/fds-crash-');
+    onTestFinished(() => rmSync(sockDir, { recursive: true, force: true }));
+    const wallSocket = join(sockDir, 'wall.sock');
+    const apiSocket = join(sockDir, 'dashboard.sock');
+    const unixSocketUrl = pathToFileURL(
+      resolve(process.cwd(), 'packages', 'server', 'src', 'unix-socket.ts'),
+    ).href;
+    const crashScript = [
+      "import { createServer } from 'node:http';",
+      `import { listenOwnedUnixSocket } from ${JSON.stringify(unixSocketUrl)};`,
+      'const close = (srv) => new Promise((done) => (srv.listening ? srv.close(() => done()) : done()));',
+      'const wall = createServer();',
+      'const api = createServer();',
+      'await listenOwnedUnixSocket(wall, process.argv[1], close);',
+      'await listenOwnedUnixSocket(api, process.argv[2], close);',
+      "process.stdout.write('READY\\n');",
+      'setInterval(() => undefined, 60000);',
+    ].join('\n');
+
+    const previousCrashPins: string[] = [];
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const child = spawn(
+        process.execPath,
+        ['--input-type=module', '-e', crashScript, wallSocket, apiSocket],
+        {
+          stdio: ['ignore', 'pipe', 'ignore'],
+        },
+      );
+      const settled = new Promise<void>((resolveDone) => {
+        child.once('close', () => resolveDone());
+        child.once('error', () => resolveDone());
+      });
+      try {
+        await new Promise<void>((resolveReady, rejectReady) => {
+          const timer = setTimeout(() => rejectReady(new Error('crash fixture child timed out')), 5_000);
+          child.stdout.on('data', () => {
+            clearTimeout(timer);
+            resolveReady();
+          });
+          child.once('error', (cause) => {
+            clearTimeout(timer);
+            rejectReady(cause);
+          });
+        });
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+        }
+        await settled;
+      }
+      const crashPins = readdirSync(sockDir).filter((entry) => entry.startsWith('.p-'));
+      expect(crashPins).toHaveLength(2);
+      if (attempt > 0) {
+        for (const oldPin of previousCrashPins) {
+          expect(crashPins).not.toContain(oldPin);
+        }
+      }
+      previousCrashPins.length = 0;
+      previousCrashPins.push(...crashPins);
+    }
+
+    const beforeRestartPins = readdirSync(sockDir).filter((entry) => entry.startsWith('.p-'));
+    expect(beforeRestartPins).toHaveLength(2);
+
+    const server = await startServer({
+      dataDir,
+      pluginsDir,
+      dashboardDir,
+      wallSocket,
+      apiSocket,
+      hosted: hostedOptions,
+      discovery: false,
+    });
+    try {
+      const runningEntries = readdirSync(sockDir).sort();
+      const runningPins = runningEntries.filter((entry) => entry.startsWith('.p-'));
+      expect(runningEntries).toContain('wall.sock');
+      expect(runningEntries).toContain('dashboard.sock');
+      expect(runningPins).toHaveLength(2);
+      for (const oldPin of beforeRestartPins) {
+        expect(runningPins).not.toContain(oldPin);
+      }
+    } finally {
+      await server.close();
+    }
+
+    expect(readdirSync(sockDir)).toEqual([]);
+  });
+
+  it('refuses to unlink a temporary probe pin replaced during the asynchronous probe', async () => {
+    const makeSocketStat = (ino: bigint, birthtimeNs: bigint) =>
+      ({
+        isSocket: () => true,
+        dev: 1n,
+        ino,
+        birthtimeNs,
+      }) as unknown as ReturnType<UnixSocketFs['lstatSync']>;
+
+    const targetPath = '/tmp/fake-pin-replace/wall.sock';
+    const linkedPinsCase1: string[] = [];
+    const unlinkedCase1: string[] = [];
+    let pinStatCase1 = makeSocketStat(42n, 100n);
+    const fsCase1: UnixSocketFs = {
+      lstatSync: ((path: string) => {
+        if (path === targetPath) {
+          return makeSocketStat(42n, 100n);
+        }
+        return pinStatCase1;
+      }) as UnixSocketFs['lstatSync'],
+      linkSync: (_existingPath, newPath) => {
+        linkedPinsCase1.push(String(newPath));
+      },
+      unlinkSync: (path) => {
+        unlinkedCase1.push(String(path));
+      },
+    };
+
+    const result1 = await removeStaleUnixSocket(
+      targetPath,
+      async () => {
+        pinStatCase1 = makeSocketStat(99n, 300n);
+        return false;
+      },
+      fsCase1,
+    );
+    expect(result1).toBe('removed');
+    expect(linkedPinsCase1).toHaveLength(1);
+    expect(unlinkedCase1).toEqual([targetPath]);
+
+    const linkedPinsCase2: string[] = [];
+    const unlinkedCase2: string[] = [];
+    let pinStatCase2 = makeSocketStat(42n, 100n);
+    const fsCase2: UnixSocketFs = {
+      lstatSync: ((path: string) => {
+        if (path === targetPath) {
+          return makeSocketStat(42n, 100n);
+        }
+        return pinStatCase2;
+      }) as UnixSocketFs['lstatSync'],
+      linkSync: (_existingPath, newPath) => {
+        linkedPinsCase2.push(String(newPath));
+      },
+      unlinkSync: (path) => {
+        unlinkedCase2.push(String(path));
+      },
+    };
+
+    await expect(
+      removeStaleUnixSocket(
+        targetPath,
+        async () => {
+          pinStatCase2 = makeSocketStat(42n, 300n);
+          return true;
+        },
+        fsCase2,
+      ),
+    ).rejects.toThrow(/already in use/i);
+    expect(linkedPinsCase2).toHaveLength(1);
+    expect(unlinkedCase2).toEqual([]);
   });
 });
