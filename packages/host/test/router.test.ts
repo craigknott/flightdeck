@@ -105,6 +105,15 @@ async function startTestRouter(options: {
   readonly maxUndecided?: number;
   readonly maxFrontDoor?: number;
   readonly maxPerHome?: number;
+  readonly proxyProtocol?: boolean;
+  readonly maxPerIp?: number;
+  readonly maxUndecidedPerIp?: number;
+  readonly maxFrontDoorPerIp?: number;
+  readonly maxPerHomePerIp?: number;
+  readonly maxNewConnectionsPerIpPerMinute?: number;
+  readonly maxTrackedIps?: number;
+  readonly now?: () => number;
+  readonly onFrontDoorConnect?: (localPort: number, clientIp: string) => void;
 }): Promise<{ readonly server: net.Server; readonly port: number }> {
   const server = createRouter({
     domain: options.domain ?? 'example.com',
@@ -118,6 +127,15 @@ async function startTestRouter(options: {
     maxUndecided: options.maxUndecided,
     maxFrontDoor: options.maxFrontDoor,
     maxPerHome: options.maxPerHome,
+    proxyProtocol: options.proxyProtocol,
+    maxPerIp: options.maxPerIp,
+    maxUndecidedPerIp: options.maxUndecidedPerIp,
+    maxFrontDoorPerIp: options.maxFrontDoorPerIp,
+    maxPerHomePerIp: options.maxPerHomePerIp,
+    maxNewConnectionsPerIpPerMinute: options.maxNewConnectionsPerIpPerMinute,
+    maxTrackedIps: options.maxTrackedIps,
+    now: options.now,
+    onFrontDoorConnect: options.onFrontDoorConnect,
   });
   activeRouters.push(server);
   const port = await listenServer(server);
@@ -3377,6 +3395,311 @@ describe('host TCP router', () => {
         maxConnections: 9,
       }).maxConnections,
     ).toBe(9);
+
+    for (const bad of invalidNumbers) {
+      expect(() => createRouter({ ...base, maxPerIp: bad })).toThrow('Invalid router connection limit.');
+      expect(() => createRouter({ ...base, maxUndecidedPerIp: bad })).toThrow(
+        'Invalid router connection limit.',
+      );
+      expect(() => createRouter({ ...base, maxFrontDoorPerIp: bad })).toThrow(
+        'Invalid router connection limit.',
+      );
+      expect(() => createRouter({ ...base, maxPerHomePerIp: bad })).toThrow(
+        'Invalid router connection limit.',
+      );
+      expect(() => createRouter({ ...base, maxNewConnectionsPerIpPerMinute: bad })).toThrow(
+        'Invalid router connection limit.',
+      );
+      expect(() => createRouter({ ...base, maxTrackedIps: bad })).toThrow('Invalid router connection limit.');
+    }
+    expect(() => createRouter({ ...base, maxConnections: 1281, maxPerIp: 1282 })).toThrow(
+      'Invalid router connection limit.',
+    );
+    expect(() => createRouter({ ...base, maxFrontDoor: 10, maxFrontDoorPerIp: 11 })).toThrow(
+      'Invalid router connection limit.',
+    );
+    expect(() => createRouter({ ...base, maxPerHome: 10, maxPerHomePerIp: 11 })).toThrow(
+      'Invalid router connection limit.',
+    );
+  });
+
+  it('strips PROXY v1 headers byte-by-byte and coalesced without forwarding proxy bytes or headers', async () => {
+    const receivedChunks: Buffer[] = [];
+    const seenFrontDoorIps: string[] = [];
+    const wallStandIn = await startStandIn((socket) => {
+      socket.on('data', (chunk: Buffer) => {
+        receivedChunks.push(Buffer.from(chunk));
+        if (Buffer.concat(receivedChunks).includes('\r\n\r\n')) {
+          socket.end(
+            'HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok',
+          );
+        }
+      });
+    });
+    const frontStandIn = await startStandIn((socket) => {
+      socket.once('data', () => {
+        socket.end(
+          'HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndoor',
+        );
+      });
+    });
+
+    const { server: routerServer, port: routerPort } = await startTestRouter({
+      proxyProtocol: true,
+      frontDoor: { name: 'app.example.com', port: frontStandIn.port },
+      onFrontDoorConnect: (_localPort, ip) => {
+        seenFrontDoorIps.push(ip);
+      },
+      lookup: (name) =>
+        name === 'homea'
+          ? { state: 'running', ports: { wall: wallStandIn.port, dashboard: 1 } }
+          : { state: 'unknown' },
+    });
+
+    const httpReq = 'GET /healthz HTTP/1.0\r\nHost: homea.example.com\r\n\r\n';
+    const coalesced = `PROXY TCP4 198.51.100.42 10.0.0.1 55555 443\r\n${httpReq}`;
+    const reply1 = await sendRawRequest(routerPort, coalesced);
+    expect(reply1.toString('utf8')).toContain('200 OK');
+    expect(Buffer.concat(receivedChunks).toString('utf8')).toBe(httpReq);
+
+    receivedChunks.length = 0;
+    const splitClient = trackClient(net.connect({ host: '127.0.0.1', port: routerPort }));
+    await new Promise<void>((resolveConnect) => splitClient.once('connect', resolveConnect));
+    const splitPayload = `PROXY TCP6 ::ffff:203.0.113.9 ::ffff:10.0.0.1 50000 443\r\nGET / HTTP/1.0\r\nHost: app.example.com\r\n\r\n`;
+    const splitReplyPromise = new Promise<Buffer>((resolveReply) => {
+      const parts: Buffer[] = [];
+      splitClient.on('data', (chunk: Buffer) => parts.push(Buffer.from(chunk)));
+      splitClient.on('end', () => resolveReply(Buffer.concat(parts)));
+    });
+    for (let i = 0; i < splitPayload.length; i += 1) {
+      splitClient.write(splitPayload[i]!);
+      await new Promise<void>((resolveTick) => setImmediate(resolveTick));
+    }
+    const splitReply = await splitReplyPromise;
+    expect(splitReply.toString('utf8')).toContain('door');
+    expect(seenFrontDoorIps).toEqual(['203.0.113.9']);
+
+    await closeNetServer(routerServer);
+  });
+
+  it('forwards real Flightdeck wall /healthz and Upgrade: flightdeck-wall unchanged behind PROXY v1', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'flightdeck-router-proxy-'));
+    const server = await startServer({
+      dataDir,
+      pluginsDir: defaultPluginsDir,
+      apiPort: 0,
+      apiHost: '127.0.0.1',
+      wallPort: 0,
+      wallHost: '127.0.0.1',
+      allowedHosts: ['homea.example.com'],
+      pairByNumber: true,
+      discovery: false,
+    });
+    const { server: routerServer, port: routerPort } = await startTestRouter({
+      proxyProtocol: true,
+      lookup: (name) =>
+        name === 'homea'
+          ? { state: 'running', ports: { wall: server.wallPort, dashboard: server.apiPort } }
+          : { state: 'unknown' },
+    });
+    try {
+      const directHealth = await sendRawRequest(
+        server.wallPort,
+        'GET /healthz HTTP/1.0\r\nHost: homea.example.com\r\n\r\n',
+      );
+      const proxiedHealth = await sendRawRequest(
+        routerPort,
+        'PROXY TCP4 198.51.100.10 10.0.0.1 54321 443\r\nGET /healthz HTTP/1.0\r\nHost: homea.example.com\r\n\r\n',
+      );
+      const normalizeDateHeader = (raw: Buffer): Buffer => {
+        const separator = raw.indexOf('\r\n\r\n');
+        expect(separator).toBeGreaterThanOrEqual(0);
+        const head = raw.subarray(0, separator).toString('latin1');
+        const body = raw.subarray(separator);
+        const lines = head.split('\r\n');
+        const dateIndexes = lines.flatMap((line, index) => (line.startsWith('Date: ') ? [index] : []));
+        expect(dateIndexes).toHaveLength(1);
+        const dateIndex = dateIndexes[0]!;
+        const dateValue = lines[dateIndex]!.slice('Date: '.length);
+        expect(Number.isFinite(Date.parse(dateValue))).toBe(true);
+        lines[dateIndex] = 'Date: <date>';
+        return Buffer.concat([Buffer.from(lines.join('\r\n'), 'latin1'), body]);
+      };
+      expect(normalizeDateHeader(proxiedHealth).equals(normalizeDateHeader(directHealth))).toBe(true);
+      expect(proxiedHealth.toString('utf8')).toContain('200 OK');
+      expect(proxiedHealth.toString('utf8')).toMatch(/\r\n\r\nok$/);
+
+      const upgradeClient = trackClient(net.connect({ host: '127.0.0.1', port: routerPort }));
+      await new Promise<void>((resolveConnect) => upgradeClient.once('connect', resolveConnect));
+      const head = await new Promise<string>((resolveHead, rejectHead) => {
+        const chunks: Buffer[] = [];
+        const timer = setTimeout(() => rejectHead(new Error('Timed out waiting for 101')), 3000);
+        upgradeClient.on('data', (chunk: Buffer) => {
+          chunks.push(Buffer.from(chunk));
+          const combined = Buffer.concat(chunks);
+          const end = combined.indexOf('\r\n\r\n');
+          if (end >= 0) {
+            clearTimeout(timer);
+            resolveHead(combined.subarray(0, end).toString('utf8'));
+          }
+        });
+        upgradeClient.on('error', (cause) => {
+          clearTimeout(timer);
+          rejectHead(cause);
+        });
+        upgradeClient.write(
+          'PROXY TCP4 198.51.100.10 10.0.0.1 54322 443\r\nGET /wall?id=aabbcc&v=0.6.0&caps=rle,state,hmac HTTP/1.1\r\nHost: homea.example.com\r\nConnection: Upgrade\r\nUpgrade: flightdeck-wall\r\n\r\n',
+        );
+      });
+      expect(head).toContain('101 Switching Protocols');
+      expect(head.toLowerCase()).toContain('upgrade: flightdeck-wall');
+      upgradeClient.destroy();
+    } finally {
+      await closeNetServer(routerServer);
+      await server.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('destroys sockets immediately without dialing upstream or replying 400 when PROXY v1 is missing or malformed', async () => {
+    const upstreamHits: number[] = [];
+    const wallStandIn = await startStandIn((socket) => {
+      upstreamHits.push(1);
+      socket.destroy();
+    });
+    const { server: routerServer, port: routerPort } = await startTestRouter({
+      proxyProtocol: true,
+      lookup: () => ({ state: 'running', ports: { wall: wallStandIn.port, dashboard: wallStandIn.port } }),
+    });
+
+    const badPayloads = [
+      'GET /healthz HTTP/1.0\r\nHost: homea.example.com\r\n\r\n',
+      'PROXY TCP4 999.0.0.1 10.0.0.1 123 443\r\nGET /healthz HTTP/1.0\r\nHost: homea.example.com\r\n\r\n',
+      'PROXY UNKNOWN\nGET /healthz HTTP/1.0\r\nHost: homea.example.com\r\n\r\n',
+      `PROXY UNKNOWN ${'a'.repeat(120)}\r\nGET /healthz HTTP/1.0\r\nHost: homea.example.com\r\n\r\n`,
+      'PROXY TCP4 198.51.100.1 10.0.0.1 123',
+    ];
+    for (const payload of badPayloads) {
+      const reply = await new Promise<Buffer>((resolveReply) => {
+        const socket = trackClient(net.connect({ host: '127.0.0.1', port: routerPort }));
+        const parts: Buffer[] = [];
+        socket.on('data', (chunk: Buffer) => parts.push(Buffer.from(chunk)));
+        socket.on('close', () => resolveReply(Buffer.concat(parts)));
+        socket.on('error', () => undefined);
+        socket.once('connect', () => {
+          if (payload === 'PROXY TCP4 198.51.100.1 10.0.0.1 123') {
+            socket.end(payload);
+          } else {
+            socket.write(payload);
+          }
+        });
+      });
+      expect(reply.length).toBe(0);
+    }
+    expect(upstreamHits).toHaveLength(0);
+    await closeNetServer(routerServer);
+  });
+
+  it('enforces per-IP connection and rate limits while allowing a second IP and releasing counts on close', async () => {
+    const heldSockets = new Set<net.Socket>();
+    const wallStandIn = await startStandIn((socket) => {
+      heldSockets.add(socket);
+      socket.on('close', () => heldSockets.delete(socket));
+      socket.once('data', () => {
+        socket.write(
+          'HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n',
+        );
+      });
+    });
+    let clock = 1_000;
+    const { server: routerServer, port: routerPort } = await startTestRouter({
+      proxyProtocol: true,
+      maxPerIp: 2,
+      maxUndecidedPerIp: 1,
+      maxFrontDoorPerIp: 1,
+      maxPerHomePerIp: 1,
+      maxNewConnectionsPerIpPerMinute: 4,
+      now: () => clock,
+      frontDoor: { name: 'app.example.com', port: wallStandIn.port },
+      lookup: (name) =>
+        name === 'homea'
+          ? { state: 'running', ports: { wall: wallStandIn.port, dashboard: wallStandIn.port } }
+          : { state: 'unknown' },
+    });
+
+    const ipA1 = trackClient(net.connect({ host: '127.0.0.1', port: routerPort }));
+    await new Promise<void>((resolveConnect) => ipA1.once('connect', resolveConnect));
+    ipA1.write(
+      'PROXY TCP4 198.51.100.1 10.0.0.1 1001 443\r\nGET /healthz HTTP/1.0\r\nHost: homea.example.com\r\n\r\n',
+    );
+    await waitForCondition(() => heldSockets.size === 1);
+
+    const ipA2Refused = await new Promise<Buffer>((resolveReply) => {
+      const s = trackClient(net.connect({ host: '127.0.0.1', port: routerPort }));
+      const parts: Buffer[] = [];
+      s.on('data', (chunk: Buffer) => parts.push(Buffer.from(chunk)));
+      s.on('close', () => resolveReply(Buffer.concat(parts)));
+      s.on('error', () => undefined);
+      s.write(
+        'PROXY TCP4 198.51.100.1 10.0.0.1 1002 443\r\nGET /healthz HTTP/1.0\r\nHost: homea.example.com\r\n\r\n',
+      );
+    });
+    expect(ipA2Refused.length).toBe(0);
+
+    const ipB1 = trackClient(net.connect({ host: '127.0.0.1', port: routerPort }));
+    await new Promise<void>((resolveConnect) => ipB1.once('connect', resolveConnect));
+    ipB1.write(
+      'PROXY TCP4 198.51.100.2 10.0.0.1 2001 443\r\nGET /healthz HTTP/1.0\r\nHost: homea.example.com\r\n\r\n',
+    );
+    await waitForCondition(() => heldSockets.size === 2);
+
+    const ipA3 = trackClient(net.connect({ host: '127.0.0.1', port: routerPort }));
+    await new Promise<void>((resolveConnect) => ipA3.once('connect', resolveConnect));
+    ipA3.write(
+      'PROXY TCP4 198.51.100.1 10.0.0.1 1003 443\r\nGET / HTTP/1.0\r\nHost: app.example.com\r\n\r\n',
+    );
+    await waitForCondition(() => heldSockets.size === 3);
+
+    ipA1.destroy();
+    ipA3.destroy();
+    ipB1.destroy();
+    await waitForCondition(
+      async () => heldSockets.size === 0 && (await getServerConnectionCount(routerServer)) === 0,
+    );
+
+    const ipA4 = trackClient(net.connect({ host: '127.0.0.1', port: routerPort }));
+    await new Promise<void>((resolveConnect) => ipA4.once('connect', resolveConnect));
+    ipA4.write(
+      'PROXY TCP4 198.51.100.1 10.0.0.1 1004 443\r\nGET /healthz HTTP/1.0\r\nHost: homea.example.com\r\n\r\n',
+    );
+    await waitForCondition(() => heldSockets.size === 1);
+    ipA4.destroy();
+    await waitForCondition(
+      async () => heldSockets.size === 0 && (await getServerConnectionCount(routerServer)) === 0,
+    );
+
+    const ipA5RateLimited = await new Promise<Buffer>((resolveReply) => {
+      const s = trackClient(net.connect({ host: '127.0.0.1', port: routerPort }));
+      const parts: Buffer[] = [];
+      s.on('data', (chunk: Buffer) => parts.push(Buffer.from(chunk)));
+      s.on('close', () => resolveReply(Buffer.concat(parts)));
+      s.on('error', () => undefined);
+      s.write(
+        'PROXY TCP4 198.51.100.1 10.0.0.1 1005 443\r\nGET /healthz HTTP/1.0\r\nHost: homea.example.com\r\n\r\n',
+      );
+    });
+    expect(ipA5RateLimited.length).toBe(0);
+
+    clock += 60_000;
+    const ipAAfterWindow = trackClient(net.connect({ host: '127.0.0.1', port: routerPort }));
+    await new Promise<void>((resolveConnect) => ipAAfterWindow.once('connect', resolveConnect));
+    ipAAfterWindow.write(
+      'PROXY TCP4 198.51.100.1 10.0.0.1 1006 443\r\nGET /healthz HTTP/1.0\r\nHost: homea.example.com\r\n\r\n',
+    );
+    await waitForCondition(() => heldSockets.size === 1);
+    ipAAfterWindow.destroy();
+    await waitForCondition(() => heldSockets.size === 0);
+    await closeNetServer(routerServer);
   });
 
   it('re-checks the home route on upstream connect and drops without forwarding bytes when the port, state, or home changed', async () => {

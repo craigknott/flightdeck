@@ -1,5 +1,6 @@
 import { createCipheriv, createHash, generateKeyPairSync } from 'node:crypto';
 import { type OutgoingHttpHeaders, request as httpRequest } from 'node:http';
+import { connect as tcpConnect } from 'node:net';
 import { sealTicket, TicketGate } from '@flightdeck/server';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
@@ -4884,6 +4885,388 @@ describe('front door', () => {
         setTimeoutSpy.mockRestore();
         clearTimeoutSpy.mockRestore();
       }
+    });
+  });
+
+  describe('per-IP rate limits and exchange caps', () => {
+    it('validates maxExchangesPerIp and rateLimit options', () => {
+      const directory = new MemoryDirectory();
+      const { seal } = makeTestSealer();
+      const base = {
+        origin,
+        domain,
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        directory,
+        seal,
+        maxExchanges: 4,
+        allowLoopbackHttp: true,
+      };
+      for (const bad of [0, -1, 1.5, Number.NaN, 5]) {
+        expect(() => createFrontDoor({ ...base, maxExchangesPerIp: bad })).toThrow(
+          'Invalid front door maxExchangesPerIp',
+        );
+      }
+      for (const bad of [0, -1, 1.5, Number.NaN]) {
+        expect(() => createFrontDoor({ ...base, rateLimit: { maxTrackedIps: bad } })).toThrow(
+          'Invalid front door maxTrackedIps',
+        );
+      }
+    });
+
+    it('caps one IP at maxExchangesPerIp while allowing another IP to finish sign-in and releases counts on failure and stop', async () => {
+      const directory = new MemoryDirectory({ homeNames: [fixtureHomes.primary, fixtureHomes.second] });
+      directory.invite('honest@example.com', clock);
+      const { seal, sealed } = makeTestSealer();
+      let notifyTwoHeld!: () => void;
+      const waitTwoHeld = new Promise<void>((resolveWait) => {
+        notifyTwoHeld = resolveWait;
+      });
+      const heldReleases: (() => void)[] = [];
+      let honestCode = '';
+      const heldFetch: typeof fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith('/token')) {
+          const body = typeof init?.body === 'string' ? init.body : '';
+          const params = new URLSearchParams(body);
+          const code = params.get('code') ?? '';
+          if (code !== honestCode) {
+            await new Promise<void>((resolveRelease) => {
+              heldReleases.push(resolveRelease);
+              if (heldReleases.length === 2) notifyTwoHeld();
+            });
+            return new Response(JSON.stringify({ error: 'invalid_grant' }), {
+              status: 400,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+        }
+        return await fetch(input, init);
+      };
+
+      const door = createFrontDoor({
+        origin,
+        domain,
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        directory,
+        seal,
+        maxExchanges: 16,
+        maxExchangesPerIp: 2,
+        now: () => clock,
+        fetch: heldFetch,
+        allowLoopbackHttp: true,
+      });
+
+      const makeCallbackRequest = async (): Promise<Request> => {
+        const startRes = await door.handle(new Request(`${origin}/sign-in`));
+        const setCookie = startRes.headers.get('set-cookie') ?? '';
+        const cookiePair = setCookie.split(';')[0] ?? '';
+        const cbPath = callbackPathFromUrl(await authorizeAtIdp(startRes.headers.get('location') ?? ''));
+        return new Request(`${origin}${cbPath}`, { headers: { cookie: cookiePair } });
+      };
+
+      const ipAReqs = await Promise.all(Array.from({ length: 16 }, () => makeCallbackRequest()));
+      const pendingA1 = door.handle(ipAReqs[0]!, { clientIp: '198.51.100.10' });
+      const pendingA2 = door.handle(ipAReqs[1]!, { clientIp: '198.51.100.10' });
+      await waitTwoHeld;
+
+      for (let i = 2; i < ipAReqs.length; i += 1) {
+        const limited = await door.handle(ipAReqs[i]!, { clientIp: '198.51.100.10' });
+        expect(limited.status).toBe(429);
+        expectSecurityHeaders(limited.headers);
+        expect(limited.headers.get('retry-after')).toBe('5');
+        expect(limited.headers.get('set-cookie')).toBeNull();
+      }
+
+      idp.enqueueAccount({ sub: 'sub-honest-ip', email: 'honest@example.com', emailVerified: true });
+      const honestStart = await door.handle(
+        new Request(`${origin}/sign-in?home=${fixtureHomes.primary}&bind=${sampleBind}`),
+        { clientIp: '203.0.113.20' },
+      );
+      const honestCookie = (honestStart.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+      const honestCbPath = callbackPathFromUrl(
+        await authorizeAtIdp(honestStart.headers.get('location') ?? ''),
+      );
+      honestCode = new URL(honestCbPath, origin).searchParams.get('code') ?? '';
+      const honestRes = await door.handle(
+        new Request(`${origin}${honestCbPath}`, { headers: { cookie: honestCookie } }),
+        { clientIp: '203.0.113.20' },
+      );
+      expect(honestRes.status).toBe(302);
+      expect(honestRes.headers.get('location')).toContain('/auth/ticket?t=');
+      expect(sealed).toHaveLength(1);
+
+      for (const release of heldReleases) {
+        release();
+      }
+      const [resA1, resA2] = await Promise.all([pendingA1, pendingA2]);
+      expect(resA1.status).toBe(400);
+      expect(resA2.status).toBe(400);
+
+      idp.enqueueAccount({ sub: 'sub-honest-ip', email: 'honest@example.com', emailVerified: true });
+      const retryReq = await makeCallbackRequest();
+      honestCode = new URL(retryReq.url).searchParams.get('code') ?? '';
+      const retryRes = await door.handle(retryReq, { clientIp: '198.51.100.10' });
+      expect(retryRes.status).toBe(302);
+    });
+
+    it('rate-limits /sign-in, /callback, /delete/sign-in, GET/POST /delete/confirm per IP, cancels POST bodies, and prioritizes 503 after stop()', async () => {
+      const directory = new MemoryDirectory({ homeNames: [fixtureHomes.primary] });
+      const { seal } = makeTestSealer();
+      let removeCalls = 0;
+      const door = createFrontDoor({
+        origin,
+        domain,
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        directory,
+        seal,
+        remove: async () => {
+          removeCalls += 1;
+          return true;
+        },
+        rateLimit: {
+          signInPerMinute: 1,
+          callbackPerMinute: 1,
+          deletePerMinute: 1,
+          maxTrackedIps: 100,
+        },
+        now: () => clock,
+        allowLoopbackHttp: true,
+      });
+
+      const signIn1 = await door.handle(new Request(`${origin}/sign-in`), { clientIp: '198.51.100.5' });
+      expect(signIn1.status).toBe(302);
+      const signIn2 = await door.handle(new Request(`${origin}/sign-in`), { clientIp: '198.51.100.5' });
+      expect(signIn2.status).toBe(429);
+      expect(signIn2.headers.get('retry-after')).toBe('60');
+      expect(signIn2.headers.get('set-cookie')).toBeNull();
+      const signInOther = await door.handle(new Request(`${origin}/sign-in`), { clientIp: '198.51.100.6' });
+      expect(signInOther.status).toBe(302);
+
+      const cb1 = await door.handle(new Request(`${origin}/callback`), { clientIp: '198.51.100.5' });
+      expect(cb1.status).toBe(400);
+      const cb2 = await door.handle(new Request(`${origin}/callback`), { clientIp: '198.51.100.5' });
+      expect(cb2.status).toBe(429);
+
+      const del1 = await door.handle(new Request(`${origin}/delete/sign-in`), { clientIp: '198.51.100.5' });
+      expect(del1.status).toBe(302);
+      const delGetLimited = await door.handle(new Request(`${origin}/delete/confirm`), {
+        clientIp: '198.51.100.5',
+      });
+      expect(delGetLimited.status).toBe(429);
+      let cancelled = false;
+      const body = new ReadableStream<Uint8Array>({
+        cancel() {
+          cancelled = true;
+        },
+      });
+      const init: RequestInit & { readonly duplex: 'half' } = {
+        method: 'POST',
+        headers: {
+          origin,
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/x-www-form-urlencoded',
+        },
+        body,
+        duplex: 'half',
+      };
+      const del2 = await door.handle(new Request(`${origin}/delete/confirm`, init), {
+        clientIp: '198.51.100.5',
+      });
+      expect(del2.status).toBe(429);
+      expect(cancelled).toBe(true);
+      expect(removeCalls).toBe(0);
+
+      clock += 60_000;
+      const signInAfterWindow = await door.handle(new Request(`${origin}/sign-in`), {
+        clientIp: '198.51.100.5',
+      });
+      expect(signInAfterWindow.status).toBe(302);
+
+      const cbWindow = await door.handle(new Request(`${origin}/callback`), { clientIp: '198.51.100.5' });
+      expect(cbWindow.status).toBe(400);
+      const delWindow = await door.handle(new Request(`${origin}/delete/sign-in`), {
+        clientIp: '198.51.100.5',
+      });
+      expect(delWindow.status).toBe(302);
+
+      await door.stop();
+      expect((await door.handle(new Request(`${origin}/sign-in`), { clientIp: '198.51.100.5' })).status).toBe(
+        503,
+      );
+      expect(
+        (await door.handle(new Request(`${origin}/callback`), { clientIp: '198.51.100.5' })).status,
+      ).toBe(503);
+      expect(
+        (await door.handle(new Request(`${origin}/delete/sign-in`), { clientIp: '198.51.100.5' })).status,
+      ).toBe(503);
+      expect(
+        (await door.handle(new Request(`${origin}/delete/confirm`), { clientIp: '198.51.100.5' })).status,
+      ).toBe(503);
+      let stoppedCancelled = false;
+      const stoppedBody = new ReadableStream<Uint8Array>({
+        cancel() {
+          stoppedCancelled = true;
+        },
+      });
+      const stoppedPost = await door.handle(
+        new Request(`${origin}/delete/confirm`, { ...init, body: stoppedBody }),
+        { clientIp: '198.51.100.5' },
+      );
+      expect(stoppedPost.status).toBe(503);
+      expect(stoppedCancelled).toBe(true);
+    });
+
+    it('bounds rate limiter memory across 20,000 unique IPs by evicting old entries while retaining recent ones', async () => {
+      const directory = new MemoryDirectory();
+      const { seal } = makeTestSealer();
+      const door = createFrontDoor({
+        origin,
+        domain,
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        directory,
+        seal,
+        rateLimit: { signInPerMinute: 1, maxTrackedIps: 128 },
+        now: () => clock,
+        allowLoopbackHttp: true,
+      });
+
+      for (let i = 0; i < 20_000; i += 1) {
+        const oct3 = (i >> 8) & 0xff;
+        const oct4 = i & 0xff;
+        const res = await door.handle(new Request(`${origin}/sign-in`), {
+          clientIp: `192.0.${oct3}.${oct4}`,
+        });
+        expect(res.status).toBe(302);
+      }
+      const blocked = await door.handle(new Request(`${origin}/sign-in`), {
+        clientIp: '192.0.78.31',
+      });
+      expect(blocked.status).toBe(429);
+      const evictedAllowed = await door.handle(new Request(`${origin}/sign-in`), {
+        clientIp: '192.0.0.0',
+      });
+      expect(evictedAllowed.status).toBe(302);
+    });
+
+    it('releases activeExchangesByIp when an exchange fails or is aborted by stop()', async () => {
+      const directory = new MemoryDirectory();
+      const { seal } = makeTestSealer();
+      let failNext = true;
+      let notified!: () => void;
+      const started = new Promise<void>((resolveStarted) => {
+        notified = resolveStarted;
+      });
+      const hangingFetch: typeof fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith('/token')) {
+          if (failNext) {
+            failNext = false;
+            return new Response(JSON.stringify({ error: 'invalid_grant' }), {
+              status: 400,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          notified();
+          await new Promise<void>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+          });
+        }
+        return await fetch(input, init);
+      };
+      const door = createFrontDoor({
+        origin,
+        domain,
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        directory,
+        seal,
+        maxExchanges: 2,
+        maxExchangesPerIp: 1,
+        fetch: hangingFetch,
+        now: () => clock,
+        allowLoopbackHttp: true,
+      });
+      const start1 = await door.handle(new Request(`${origin}/sign-in`), { clientIp: '198.51.100.77' });
+      const cookie1 = (start1.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+      const cbPath1 = callbackPathFromUrl(await authorizeAtIdp(start1.headers.get('location') ?? ''));
+      const failedRes = await door.handle(
+        new Request(`${origin}${cbPath1}`, { headers: { cookie: cookie1 } }),
+        {
+          clientIp: '198.51.100.77',
+        },
+      );
+      expect(failedRes.status).toBe(400);
+
+      const start2 = await door.handle(new Request(`${origin}/sign-in`), { clientIp: '198.51.100.77' });
+      const cookie2 = (start2.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+      const cbPath2 = callbackPathFromUrl(await authorizeAtIdp(start2.headers.get('location') ?? ''));
+      const inFlight = door.handle(new Request(`${origin}${cbPath2}`, { headers: { cookie: cookie2 } }), {
+        clientIp: '198.51.100.77',
+      });
+      await started;
+      await door.stop();
+      const abortedRes = await inFlight;
+      expect(abortedRes.status).toBe(503);
+    });
+
+    it('invokes onSocketClose without resolveClientIp when Node rejects a malformed HTTP request', async () => {
+      const directory = new MemoryDirectory();
+      const { seal } = makeTestSealer();
+      const door = createFrontDoor({
+        origin,
+        domain,
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        directory,
+        seal,
+        allowLoopbackHttp: true,
+      });
+      const resolvedPorts: (number | undefined)[] = [];
+      let closedPort: number | undefined;
+      let notifyClosed!: () => void;
+      const closedPromise = new Promise<void>((resolveClosed) => {
+        notifyClosed = resolveClosed;
+      });
+      const server = await serveFrontDoor(door, 0, {
+        resolveClientIp: (socket) => {
+          resolvedPorts.push(socket.remotePort);
+          return '198.51.100.44';
+        },
+        onSocketClose: (remotePort) => {
+          closedPort = remotePort;
+          notifyClosed();
+        },
+      });
+      onTestFinished(async () => {
+        await server.close();
+        await door.stop();
+      });
+
+      const socket = tcpConnect({ host: '127.0.0.1', port: server.port });
+      let rawResponse = '';
+      socket.on('data', (chunk: Buffer) => {
+        rawResponse += chunk.toString('utf8');
+      });
+      await new Promise<void>((resolveConnect) => socket.once('connect', resolveConnect));
+      const clientLocalPort = socket.localPort;
+      socket.write('GET / HTTP/1.1\r\nHost: app.example.com\r\nContent-Length: invalid\r\n\r\n');
+      await new Promise<void>((resolveEnd) => socket.once('close', () => resolveEnd()));
+      await closedPromise;
+
+      expect(rawResponse).toContain('400 Bad Request');
+      expect(resolvedPorts).toEqual([]);
+      expect(clientLocalPort).toBeDefined();
+      expect(closedPort).toBe(clientLocalPort);
     });
   });
 });

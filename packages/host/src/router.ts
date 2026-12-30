@@ -1,4 +1,6 @@
 import * as net from 'node:net';
+import { canonicalizeClientIp, findProxyV1End, parseProxyV1Line } from './proxy-protocol.ts';
+import { createIpRateLimiter, type IpRateLimiter } from './rate-limit.ts';
 import {
   closeServerWithDeadline,
   destroySocket,
@@ -22,6 +24,15 @@ export interface RouterOptions {
   readonly maxFrontDoor?: number;
   readonly maxPerHome?: number;
   readonly upstreamHost?: string;
+  readonly proxyProtocol?: boolean;
+  readonly maxPerIp?: number;
+  readonly maxUndecidedPerIp?: number;
+  readonly maxFrontDoorPerIp?: number;
+  readonly maxPerHomePerIp?: number;
+  readonly maxNewConnectionsPerIpPerMinute?: number;
+  readonly maxTrackedIps?: number;
+  readonly now?: () => number;
+  readonly onFrontDoorConnect?: (localPort: number, clientIp: string) => void;
 }
 
 const DEFAULT_HEAD_TIMEOUT_MS = 5000;
@@ -31,6 +42,8 @@ const DEFAULT_LINGER_MS = 2000;
 const DEFAULT_MAX_CONNECTIONS = 4096;
 const DEFAULT_MAX_FRONT_DOOR = 1024;
 const DEFAULT_MAX_PER_HOME = 256;
+const DEFAULT_MAX_TRACKED_IPS = 10_000;
+const NEW_CONNECTIONS_WINDOW_MS = 60_000;
 const CLIENT_KEEP_ALIVE_MS = 60_000;
 const MAX_LINGER_BYTES = 16_384;
 const LONGEST_TIMER_MS = 2_147_483_647;
@@ -41,9 +54,30 @@ interface ShareState {
   undecided: number;
   frontDoor: number;
   readonly perHome: Map<string, number>;
+  readonly perIp: Map<string, number>;
+  readonly undecidedPerIp: Map<string, number>;
+  readonly frontDoorPerIp: Map<string, number>;
+  readonly perHomePerIp: Map<string, number>;
   readonly maxUndecided: number;
   readonly maxFrontDoor: number;
   readonly maxPerHome: number;
+  readonly maxPerIp: number | undefined;
+  readonly maxUndecidedPerIp: number | undefined;
+  readonly maxFrontDoorPerIp: number | undefined;
+  readonly maxPerHomePerIp: number | undefined;
+}
+
+function incrementMap(map: Map<string, number>, key: string): void {
+  map.set(key, (map.get(key) ?? 0) + 1);
+}
+
+function decrementMap(map: Map<string, number>, key: string): void {
+  const next = (map.get(key) ?? 1) - 1;
+  if (next <= 0) {
+    map.delete(key);
+  } else {
+    map.set(key, next);
+  }
 }
 
 type ShareBucket =
@@ -200,9 +234,17 @@ function resolveTarget(
   frontDoorPort: number,
   lookup: Lookup,
   shares: ShareState,
+  clientIp: string | undefined,
 ): Resolution {
   if (frontDoorName.length > 0 && host === frontDoorName) {
     if (shares.frontDoor >= shares.maxFrontDoor) {
+      return { kind: 'refuse' };
+    }
+    if (
+      shares.maxFrontDoorPerIp !== undefined &&
+      clientIp !== undefined &&
+      (shares.frontDoorPerIp.get(clientIp) ?? 0) >= shares.maxFrontDoorPerIp
+    ) {
       return { kind: 'refuse' };
     }
     return { kind: 'forward', port: frontDoorPort, share: { kind: 'frontDoor' } };
@@ -215,6 +257,13 @@ function resolveTarget(
     return { kind: 'reply', payload: REPLY_404, share: { kind: 'untargeted' } };
   }
   if ((shares.perHome.get(label) ?? 0) >= shares.maxPerHome) {
+    return { kind: 'refuse' };
+  }
+  if (
+    shares.maxPerHomePerIp !== undefined &&
+    clientIp !== undefined &&
+    (shares.perHomePerIp.get(`${label}\0${clientIp}`) ?? 0) >= shares.maxPerHomePerIp
+  ) {
     return { kind: 'refuse' };
   }
   let route;
@@ -252,37 +301,96 @@ function handleConnection(
   flushMs: number,
   lingerMs: number,
   upstreamHost: string,
+  proxyProtocol: boolean,
+  newConnectionLimiter: IpRateLimiter | undefined,
+  onFrontDoorConnect: ((localPort: number, clientIp: string) => void) | undefined,
   shares: ShareState,
   trackedConnections: Set<TrackedConnection>,
   recordFailure: (err: Error | undefined) => void,
 ): void {
   shares.undecided += 1;
   let bucket: ShareBucket = { kind: 'undecided' };
+  let clientIp: string | undefined;
+  let ipTracked = false;
+  let ipBucket: 'none' | 'undecided' | 'frontDoor' | 'home' = 'none';
+  let ipHomeKey = '';
   const releaseBucket = () => {
-    if (bucket.kind === 'none') return;
+    if (bucket.kind !== 'none') {
+      if (bucket.kind === 'undecided') {
+        shares.undecided -= 1;
+      } else if (bucket.kind === 'frontDoor') {
+        shares.frontDoor -= 1;
+      } else {
+        decrementMap(shares.perHome, bucket.name);
+      }
+      bucket = { kind: 'none' };
+    }
+    if (ipTracked && clientIp !== undefined) {
+      decrementMap(shares.perIp, clientIp);
+      ipTracked = false;
+    }
+    if (ipBucket !== 'none' && clientIp !== undefined) {
+      if (ipBucket === 'undecided') {
+        decrementMap(shares.undecidedPerIp, clientIp);
+      } else if (ipBucket === 'frontDoor') {
+        decrementMap(shares.frontDoorPerIp, clientIp);
+      } else {
+        decrementMap(shares.perHomePerIp, ipHomeKey);
+      }
+      ipBucket = 'none';
+      ipHomeKey = '';
+    }
+  };
+  const admitClientIp = (resolvedIp: string): boolean => {
+    if (newConnectionLimiter !== undefined && !newConnectionLimiter.take(resolvedIp).allowed) {
+      return false;
+    }
+    if (shares.maxPerIp !== undefined && (shares.perIp.get(resolvedIp) ?? 0) >= shares.maxPerIp) {
+      return false;
+    }
+    if (
+      shares.maxUndecidedPerIp !== undefined &&
+      (shares.undecidedPerIp.get(resolvedIp) ?? 0) >= shares.maxUndecidedPerIp
+    ) {
+      return false;
+    }
+    clientIp = resolvedIp;
+    incrementMap(shares.perIp, resolvedIp);
+    ipTracked = true;
+    incrementMap(shares.undecidedPerIp, resolvedIp);
+    ipBucket = 'undecided';
+    return true;
+  };
+  const moveBucket = (share: TargetShare) => {
+    if (share.kind === 'untargeted') return;
     if (bucket.kind === 'undecided') {
       shares.undecided -= 1;
     } else if (bucket.kind === 'frontDoor') {
       shares.frontDoor -= 1;
-    } else {
-      const next = (shares.perHome.get(bucket.name) ?? 1) - 1;
-      if (next <= 0) {
-        shares.perHome.delete(bucket.name);
-      } else {
-        shares.perHome.set(bucket.name, next);
-      }
+    } else if (bucket.kind === 'home') {
+      decrementMap(shares.perHome, bucket.name);
     }
-    bucket = { kind: 'none' };
-  };
-  const moveBucket = (share: TargetShare) => {
-    if (share.kind === 'untargeted') return;
-    releaseBucket();
     if (share.kind === 'frontDoor') {
       shares.frontDoor += 1;
       bucket = { kind: 'frontDoor' };
+      if (clientIp !== undefined) {
+        if (ipBucket === 'undecided') {
+          decrementMap(shares.undecidedPerIp, clientIp);
+        }
+        incrementMap(shares.frontDoorPerIp, clientIp);
+        ipBucket = 'frontDoor';
+      }
     } else {
-      shares.perHome.set(share.name, (shares.perHome.get(share.name) ?? 0) + 1);
+      incrementMap(shares.perHome, share.name);
       bucket = { kind: 'home', name: share.name };
+      if (clientIp !== undefined) {
+        if (ipBucket === 'undecided') {
+          decrementMap(shares.undecidedPerIp, clientIp);
+        }
+        ipHomeKey = `${share.name}\0${clientIp}`;
+        incrementMap(shares.perHomePerIp, ipHomeKey);
+        ipBucket = 'home';
+      }
     }
   };
   client.once('close', releaseBucket);
@@ -290,7 +398,9 @@ function handleConnection(
   client.setNoDelay(true);
   client.setKeepAlive(true, CLIENT_KEEP_ALIVE_MS);
 
-  let phase: 'head' | 'connecting' | 'proxying' | 'done' = 'head';
+  let phase: 'proxy' | 'head' | 'connecting' | 'proxying' | 'done' = proxyProtocol ? 'proxy' : 'head';
+  const proxyChunks: Buffer[] = [];
+  let proxyTotalBytes = 0;
   const chunks: Buffer[] = [];
   let totalBytes = 0;
   let matched = 0;
@@ -305,8 +415,9 @@ function handleConnection(
 
   let headTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
     headTimer = undefined;
-    if (phase !== 'head') return;
+    if (phase !== 'head' && phase !== 'proxy') return;
     phase = 'done';
+    proxyChunks.length = 0;
     chunks.length = 0;
     recordFailure(destroySocket(client));
   }, headTimeoutMs);
@@ -430,6 +541,7 @@ function handleConnection(
     }
     if (!lingering) {
       lingering = true;
+      client.off('data', onProxyData);
       client.off('data', onHeadData);
       if (onClientData) {
         client.off('data', onClientData);
@@ -470,9 +582,10 @@ function handleConnection(
 
   client.on('end', () => {
     clientEnded = true;
-    if (phase === 'head') {
+    if (phase === 'head' || phase === 'proxy') {
       phase = 'done';
       clearTimers();
+      proxyChunks.length = 0;
       chunks.length = 0;
       recordFailure(destroySocket(client));
       return;
@@ -495,6 +608,7 @@ function handleConnection(
   client.on('close', (hadError) => {
     try {
       clearTimers();
+      proxyChunks.length = 0;
       chunks.length = 0;
       if (!upstream || upstream.destroyed || hasSocketDestroyFailed(upstream)) return;
       if (phase !== 'proxying' || hadError || clientFailed || !clientEnded) {
@@ -572,6 +686,7 @@ function handleConnection(
       frontDoorPort,
       lookup,
       shares,
+      clientIp,
     );
     if (resolution.kind === 'refuse') {
       phase = 'done';
@@ -661,6 +776,15 @@ function handleConnection(
       phase = 'proxying';
       target.setNoDelay(true);
 
+      if (
+        resolution.share.kind === 'frontDoor' &&
+        onFrontDoorConnect !== undefined &&
+        target.localPort !== undefined &&
+        clientIp !== undefined
+      ) {
+        onFrontDoorConnect(target.localPort, clientIp);
+      }
+
       let canWrite = true;
       for (const saved of chunks) {
         canWrite = target.write(saved);
@@ -742,7 +866,56 @@ function handleConnection(
     });
   };
 
-  client.on('data', onHeadData);
+  const onProxyData = (chunk: Buffer) => {
+    if (phase !== 'proxy') return;
+    proxyChunks.push(chunk);
+    proxyTotalBytes += chunk.length;
+    const scan = findProxyV1End(proxyChunks, proxyTotalBytes);
+    if (scan.status === 'need-more') {
+      return;
+    }
+    proxyChunks.length = 0;
+    if (scan.status === 'invalid') {
+      phase = 'done';
+      clearTimers();
+      recordFailure(destroySocket(client));
+      return;
+    }
+    const parsedProxy = parseProxyV1Line(scan.headerBytes);
+    if (!parsedProxy.ok) {
+      phase = 'done';
+      clearTimers();
+      recordFailure(destroySocket(client));
+      return;
+    }
+    if (!admitClientIp(parsedProxy.clientIp ?? 'unknown')) {
+      phase = 'done';
+      clearTimers();
+      releaseBucket();
+      recordFailure(destroySocket(client));
+      return;
+    }
+    client.off('data', onProxyData);
+    client.on('data', onHeadData);
+    phase = 'head';
+    if (scan.remainder.length > 0) {
+      onHeadData(scan.remainder);
+    }
+  };
+
+  if (proxyProtocol) {
+    client.on('data', onProxyData);
+  } else {
+    const initialIp = canonicalizeClientIp(client.remoteAddress ?? '') ?? 'unknown';
+    if (!admitClientIp(initialIp)) {
+      phase = 'done';
+      clearTimers();
+      releaseBucket();
+      recordFailure(destroySocket(client));
+      return;
+    }
+    client.on('data', onHeadData);
+  }
 }
 
 function isValidShareLimit(value: number): boolean {
@@ -768,25 +941,59 @@ export function createRouter(options: RouterOptions): net.Server {
   const maxUndecided = options.maxUndecided ?? maxConnections;
   const maxFrontDoor = options.maxFrontDoor ?? DEFAULT_MAX_FRONT_DOOR;
   const maxPerHome = options.maxPerHome ?? DEFAULT_MAX_PER_HOME;
+  const proxyProtocol = options.proxyProtocol === true;
+  const maxPerIp = options.maxPerIp;
+  const maxUndecidedPerIp = options.maxUndecidedPerIp;
+  const maxFrontDoorPerIp = options.maxFrontDoorPerIp;
+  const maxPerHomePerIp = options.maxPerHomePerIp;
+  const maxNewConnectionsPerIpPerMinute = options.maxNewConnectionsPerIpPerMinute;
+  const maxTrackedIps = options.maxTrackedIps ?? DEFAULT_MAX_TRACKED_IPS;
   if (
     !isValidShareLimit(maxConnections) ||
     !isValidShareLimit(maxUndecided) ||
     !isValidShareLimit(maxFrontDoor) ||
     !isValidShareLimit(maxPerHome) ||
+    !isValidShareLimit(maxTrackedIps) ||
     (options.maxUndecided === undefined
       ? maxFrontDoor >= maxConnections - maxPerHome
-      : maxUndecided > maxConnections - maxFrontDoor - maxPerHome)
+      : maxUndecided > maxConnections - maxFrontDoor - maxPerHome) ||
+    (maxPerIp !== undefined && (!isValidShareLimit(maxPerIp) || maxPerIp > maxConnections)) ||
+    (maxUndecidedPerIp !== undefined &&
+      (!isValidShareLimit(maxUndecidedPerIp) || maxUndecidedPerIp > maxUndecided)) ||
+    (maxFrontDoorPerIp !== undefined &&
+      (!isValidShareLimit(maxFrontDoorPerIp) || maxFrontDoorPerIp > maxFrontDoor)) ||
+    (maxPerHomePerIp !== undefined &&
+      (!isValidShareLimit(maxPerHomePerIp) || maxPerHomePerIp > maxPerHome)) ||
+    (maxNewConnectionsPerIpPerMinute !== undefined && !isValidShareLimit(maxNewConnectionsPerIpPerMinute))
   ) {
     throw new Error('Invalid router connection limit.');
   }
+  const newConnectionLimiter =
+    maxNewConnectionsPerIpPerMinute === undefined
+      ? undefined
+      : createIpRateLimiter({
+          limit: maxNewConnectionsPerIpPerMinute,
+          windowMs: NEW_CONNECTIONS_WINDOW_MS,
+          maxKeys: maxTrackedIps,
+          now: options.now,
+        });
+  const onFrontDoorConnect = options.onFrontDoorConnect;
   const upstreamHost = options.upstreamHost ?? DEFAULT_UPSTREAM_HOST;
   const shares: ShareState = {
     undecided: 0,
     frontDoor: 0,
     perHome: new Map<string, number>(),
+    perIp: new Map<string, number>(),
+    undecidedPerIp: new Map<string, number>(),
+    frontDoorPerIp: new Map<string, number>(),
+    perHomePerIp: new Map<string, number>(),
     maxUndecided,
     maxFrontDoor,
     maxPerHome,
+    maxPerIp,
+    maxUndecidedPerIp,
+    maxFrontDoorPerIp,
+    maxPerHomePerIp,
   };
 
   const trackedConnections = new Set<TrackedConnection>();
@@ -865,6 +1072,9 @@ export function createRouter(options: RouterOptions): net.Server {
       flushMs,
       lingerMs,
       upstreamHost,
+      proxyProtocol,
+      newConnectionLimiter,
+      onFrontDoorConnect,
       shares,
       trackedConnections,
       recordFailure,

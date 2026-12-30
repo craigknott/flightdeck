@@ -23,7 +23,10 @@ sign-in was tested only against a stand-in for the sign-in service.
   proxy) to the router's port from a private network address. It must pass the `101 Switching Protocols` reply for
   `Upgrade: flightdeck-wall` and the raw stream after it, and it must add no proxy headers (`Forwarded`,
   `X-Forwarded-For`, `Via`) and no CORS or `Sec-Fetch-Site` headers; the wall server refuses requests with any of them
-  (`403`). See [docs/install.md](install.md#one-home-behind-a-tls-front-end).
+  (`403`). When the front end prepends HAProxy PROXY protocol v1 on the router port, pass `--proxy-protocol` so the
+  router strips that line before forwarding raw HTTP bytes unchanged and uses the client address only for per-IP rate
+  limits (never forwarding it to homes or walls), and pass `--health-listen` for plain HTTP `/healthz` probes without
+  PROXY protocol. See [docs/install.md](install.md#one-home-behind-a-tls-front-end).
 - **An OpenID Connect client** at the sign-in service with an `https://` issuer address (without query, fragment, or
   credentials) and the redirect address `https://app.example.com/callback`. The sign-in service must sign ID tokens
   with `RS256` or `ES256` and include a verified `email` claim (`email_verified: true`).
@@ -54,6 +57,10 @@ node packages/host/src/cli.ts start \
 | `--domain <name>` | — | Required. Base domain (`<home>.<domain>` for homes, `app.<domain>` for the front door) |
 | `--listen <port>` | — | Required. Router TCP port (must not fall inside the home port range) |
 | `--listen-host <address>` | — | `127.0.0.1` — router bind address |
+| `--proxy-protocol` | — | off — expect and strip a strict HAProxy PROXY protocol v1 line on the router port (never forwarded to homes or walls), and enable default per-IP connection, rate, and front-door OIDC exchange limits |
+| `--health-listen <port>` | — | off — optional plain HTTP `GET`/`HEAD /healthz` listener port without PROXY protocol for load balancer health checks and graceful draining (must not fall inside the home port range or match `--listen`) |
+| `--health-listen-host <address>` | — | `127.0.0.1` — health listener bind address (requires `--health-listen`) |
+| `--drain-ms <ms>` | — | `0` — milliseconds (`0..60000`) to answer `503 draining` on `/healthz` before closing listeners and homes on stop (`> 0` requires `--health-listen`) |
 | `--port-first <n>` | — | Required. First localhost TCP port for supervised homes |
 | `--port-count <n>` | — | Required. Number of ports for supervised homes (at least `2`; each running home uses two ports, so at most `Math.floor(n / 2)` homes run at once and new invited people are admitted only while fewer than `Math.floor(n / 2)` homes exist in the directory) |
 | `--oidc-issuer <https url>` | — | Required. OpenID Connect issuer URL (`https://`, without query, fragment, or credentials) |
@@ -246,10 +253,13 @@ notices that its standard input closed and shuts down by itself shortly afterwar
 (`lock.db`). Because a home can still be finishing its shutdown right after a killed host, `flightdeck-host remove-home`
 checks `<data>/homes/<name>/lock.db` before changing `directory.sqlite` or deleting the folder.
 
-When `close()` runs on the host (or `SIGTERM` / `SIGINT` arrives after start), the host closes the router and its
-connections, stops the front door (`stop()` aborts running requests to the sign-in service, ends home-readiness waits
-and in-flight delete form reads, and answers `503` to new work), carries any home removal already running to its end,
-then stops the homes, closes `directory.sqlite`, and releases `host.lock`.
+When `close()` runs on the host (or `SIGTERM` / `SIGINT` arrives after start), the host switches its `/healthz`
+listener (when `--health-listen` is set) to `503 draining` and waits `--drain-ms` while keeping routed traffic served
+(new removals are refused while draining, and any removal already running is tracked from the moment `close()` starts).
+Once draining finishes, the host closes the router and its connections and the health listener, stops the front door
+(`stop()` aborts running requests to the sign-in service, ends home-readiness waits and in-flight delete form reads, and
+answers `503` to new work), carries any home removal already running to its end, then stops the homes, closes
+`directory.sqlite`, and releases `host.lock`.
 
 `flightdeck-host start` prints at most one plain line on standard error for a failure, and never a stack trace. A line
 break inside a message is printed as a space, so the line stays one line. The steps of the stop have time limits: a home
@@ -261,10 +271,11 @@ was not seen. A home whose exit was seen gets no signal any more. When the start
 error of the start, also when a signal arrives while it cleans up. When something in the process throws an error that
 no code handles, the command prints `Flightdeck host stopped after an unexpected error: <message>` (one line, at most
 500 characters of the message), stops as for a signal, and exits with status `1`. When the stop has not ended after 41
-seconds (the time that a running removal, the stop of a home, the closes, and the last write of the output can take
-together), the command prints `Flightdeck host did not stop within 41000 ms.`, kills every home whose exit it did not
-see, waits at most 2 seconds until that line was handed to the system, and exits with status `1`; a home that still
-runs then ends by itself, because its standard input closed. Of these lines only the first is printed.
+seconds plus `--drain-ms` (`41000 ms` when `--drain-ms` is `0`, covering the drain wait, a running removal, the stop of
+a home, the closes, and the last write of the output together), the command prints
+`Flightdeck host did not stop within <limit> ms.`, kills every home whose exit it did not see, waits at most 2 seconds
+until that line was handed to the system, and exits with status `1`; a home that still runs then ends by itself, because
+its standard input closed. Of these lines only the first is printed.
 
 These limits hold while the process can run its timers; a disk operation that blocks the process is not bounded by
 them. Before an exit the command waits at most 2 seconds in all until its output was handed to the system, which does

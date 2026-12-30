@@ -61,6 +61,10 @@ Options:
   --domain <name>                   Base domain (homes: <home>.<domain>, front door: app.<domain>)
   --listen <port>                   Router TCP port
   --listen-host <address>           Router bind address (default: 127.0.0.1)
+  --proxy-protocol                  Expect and strip HAProxy PROXY protocol v1 on the router port
+  --health-listen <port>            Plain HTTP /healthz listener port (no PROXY protocol)
+  --health-listen-host <address>    Health listener bind address (default: 127.0.0.1)
+  --drain-ms <ms>                   Milliseconds to answer 503 on /healthz before closing on stop (0..60000)
   --port-first <n>                  First port for supervised homes
   --port-count <n>                  Number of ports for supervised homes
   --oidc-issuer <https url>         OpenID Connect issuer URL
@@ -77,6 +81,10 @@ interface ParsedCliValues {
   domain?: string;
   listen?: string;
   'listen-host'?: string;
+  'proxy-protocol'?: boolean;
+  'health-listen'?: string;
+  'health-listen-host'?: string;
+  'drain-ms'?: string;
   'port-first'?: string;
   'port-count'?: string;
   'oidc-issuer'?: string;
@@ -206,6 +214,10 @@ function hasStartOnlyFlags(values: ParsedCliValues): boolean {
     values.domain !== undefined ||
     values.listen !== undefined ||
     values['listen-host'] !== undefined ||
+    values['proxy-protocol'] !== undefined ||
+    values['health-listen'] !== undefined ||
+    values['health-listen-host'] !== undefined ||
+    values['drain-ms'] !== undefined ||
     values['port-first'] !== undefined ||
     values['port-count'] !== undefined ||
     values['oidc-issuer'] !== undefined ||
@@ -240,6 +252,31 @@ function parseStartOptions(
     throw new Error('Invalid --listen-host address.');
   }
 
+  const proxyProtocol = values['proxy-protocol'] === true;
+
+  const rawHealthListen = values['health-listen'];
+  const healthListen =
+    rawHealthListen === undefined ? undefined : parseStrictInt(rawHealthListen, '--health-listen', 0, 65535);
+
+  const rawHealthListenHost = values['health-listen-host'];
+  if (rawHealthListenHost !== undefined && healthListen === undefined) {
+    throw new Error('--health-listen-host requires --health-listen <port>.');
+  }
+  const healthListenHost = rawHealthListenHost ?? '127.0.0.1';
+  if (
+    healthListenHost.trim().length === 0 ||
+    healthListenHost.trim() !== healthListenHost ||
+    hasControlChars(healthListenHost)
+  ) {
+    throw new Error('Invalid --health-listen-host address.');
+  }
+
+  const rawDrainMs = values['drain-ms'];
+  const drainMs = rawDrainMs === undefined ? undefined : parseStrictInt(rawDrainMs, '--drain-ms', 0, 60_000);
+  if (drainMs !== undefined && drainMs > 0 && healthListen === undefined) {
+    throw new Error('--drain-ms greater than 0 requires --health-listen <port>.');
+  }
+
   const rawFirst = values['port-first'];
   if (rawFirst === undefined || rawFirst.length === 0) {
     throw new Error('flightdeck-host start requires --port-first <n>.');
@@ -256,6 +293,14 @@ function parseStartOptions(
   }
   if (listen > 0 && listen >= portFirst && listen < portFirst + portCount) {
     throw new Error('The --listen port must not fall inside the home port range.');
+  }
+  if (healthListen !== undefined && healthListen > 0) {
+    if (healthListen >= portFirst && healthListen < portFirst + portCount) {
+      throw new Error('The --health-listen port must not fall inside the home port range.');
+    }
+    if (listen > 0 && healthListen === listen) {
+      throw new Error('The --health-listen port and the --listen port must not be the same.');
+    }
   }
 
   const issuer = values['oidc-issuer'];
@@ -302,6 +347,9 @@ function parseStartOptions(
     domain,
     listen,
     listenHost,
+    ...(proxyProtocol ? { proxyProtocol: true } : {}),
+    ...(healthListen !== undefined ? { healthListen, healthListenHost } : {}),
+    ...(drainMs !== undefined ? { drainMs } : {}),
     ports: { first: portFirst, count: portCount },
     oidc: {
       issuer,
@@ -341,6 +389,10 @@ function prepareOrRunSync(
         domain: { type: 'string' },
         listen: { type: 'string' },
         'listen-host': { type: 'string' },
+        'proxy-protocol': { type: 'boolean' },
+        'health-listen': { type: 'string' },
+        'health-listen-host': { type: 'string' },
+        'drain-ms': { type: 'string' },
         'port-first': { type: 'string' },
         'port-count': { type: 'string' },
         'oidc-issuer': { type: 'string' },
@@ -545,6 +597,7 @@ const cleanStopFailureLine = 'Failed to stop Flightdeck host cleanly.\n';
 export const defaultFlushTimeoutMs = 2_000;
 
 export interface StopWatchdogOptions {
+  readonly drainMs?: number;
   readonly childStopGraceMs?: number;
   readonly childPostKillTimeoutMs?: number;
   readonly closeTimeoutMs?: number;
@@ -552,12 +605,13 @@ export interface StopWatchdogOptions {
 }
 
 export function stopWatchdogMs(options?: StopWatchdogOptions): number {
+  const drainMs = options?.drainMs ?? 0;
   const graceMs = options?.childStopGraceMs ?? defaultGraceMs;
   const postKillMs = options?.childPostKillTimeoutMs ?? defaultPostKillTimeoutMs;
   const closeMs = options?.closeTimeoutMs ?? defaultRouterCloseTimeoutMs;
   const flushMs = options?.flushTimeoutMs ?? defaultFlushTimeoutMs;
   const removalMs = leaveTimeoutMs + graceMs + postKillMs;
-  return removalMs + graceMs + postKillMs + 2 * closeMs + flushMs + 1_000;
+  return drainMs + removalMs + graceMs + postKillMs + 2 * closeMs + flushMs + 1_000;
 }
 
 interface RunMainOutcome {

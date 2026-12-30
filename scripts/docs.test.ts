@@ -261,11 +261,15 @@ describe('the host and hosted guides', () => {
       return { code, out };
     };
 
-    const startOptionValues = new Map<string, string>([
+    const startOptionValues = new Map<string, string | undefined>([
       ['--data', explicitDataDir],
       ['--domain', 'example.test'],
       ['--listen', '8780'],
       ['--listen-host', '127.0.0.1'],
+      ['--proxy-protocol', undefined],
+      ['--health-listen', '8781'],
+      ['--health-listen-host', '127.0.0.1'],
+      ['--drain-ms', '0'],
       ['--port-first', '19000'],
       ['--port-count', '4'],
       ['--oidc-issuer', 'https://login.example.test'],
@@ -283,7 +287,12 @@ describe('the host and hosted guides', () => {
       }
     }
 
-    const fullStartArgs = ['start', ...[...startOptionValues.entries()].flat()];
+    const fullStartArgs = [
+      'start',
+      ...[...startOptionValues.entries()].flatMap(([flag, value]) =>
+        value === undefined ? [flag] : [flag, value],
+      ),
+    ];
     const startEnv: Record<string, string | undefined> =
       process.platform === 'win32'
         ? { HOME: fallbackHome, FLIGHTDECK_HOST_OIDC_CLIENT_SECRET: 'win-secret' }

@@ -92,6 +92,14 @@ export function busyPage(): string {
   });
 }
 
+export function tooManyRequestsPage(): string {
+  return renderPage({
+    title: 'Too many requests',
+    heading: 'Too many sign-in attempts.',
+    message: 'Wait a moment and try again.',
+  });
+}
+
 export function homeStartingPage(): string {
   return renderPage({
     title: 'Starting your home',

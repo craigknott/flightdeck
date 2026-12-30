@@ -20,7 +20,9 @@ import {
   notFoundPage,
   signInPage,
   startAgainPage,
+  tooManyRequestsPage,
 } from './pages.ts';
+import { createIpRateLimiter } from './rate-limit.ts';
 import {
   bindAbortableServer,
   closeServerWithDeadline,
@@ -30,6 +32,17 @@ import {
   socketCloseFailure,
 } from './sockets.ts';
 import type { Account, Directory, Sealer } from './types.ts';
+
+export interface FrontDoorRequestContext {
+  readonly clientIp?: string;
+}
+
+export interface FrontDoorRateLimitOptions {
+  readonly signInPerMinute?: number;
+  readonly callbackPerMinute?: number;
+  readonly deletePerMinute?: number;
+  readonly maxTrackedIps?: number;
+}
 
 export interface FrontDoorOptions {
   readonly origin: string;
@@ -45,7 +58,9 @@ export interface FrontDoorOptions {
   readonly maxHomes?: number;
   readonly cookieKey?: Uint8Array;
   readonly maxExchanges?: number;
+  readonly maxExchangesPerIp?: number;
   readonly maxRememberedStates?: number;
+  readonly rateLimit?: FrontDoorRateLimitOptions;
   readonly now?: () => number;
   readonly fetch?: typeof fetch;
   readonly random?: (bytes: number) => Buffer;
@@ -63,7 +78,7 @@ export interface StopFrontDoorOptions extends CloseFrontDoorOptions {
 }
 
 export interface FrontDoor {
-  readonly handle: (request: Request) => Promise<Response>;
+  readonly handle: (request: Request, context?: FrontDoorRequestContext) => Promise<Response>;
   readonly stop?: (options?: StopFrontDoorOptions) => Promise<void>;
 }
 
@@ -385,6 +400,20 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
     throw new Error('Invalid front door maxExchanges');
   }
 
+  const maxExchangesPerIp = options.maxExchangesPerIp;
+  if (
+    maxExchangesPerIp !== undefined &&
+    (!Number.isSafeInteger(maxExchangesPerIp) || maxExchangesPerIp < 1 || maxExchangesPerIp > maxExchanges)
+  ) {
+    throw new Error('Invalid front door maxExchangesPerIp');
+  }
+
+  const rateLimit = options.rateLimit;
+  const maxTrackedIps = rateLimit?.maxTrackedIps;
+  if (maxTrackedIps !== undefined && (!Number.isSafeInteger(maxTrackedIps) || maxTrackedIps < 1)) {
+    throw new Error('Invalid front door maxTrackedIps');
+  }
+
   const readyTimeoutMs = options.readyTimeoutMs ?? defaultReadyTimeoutMs;
   if (!Number.isFinite(readyTimeoutMs) || readyTimeoutMs <= 0 || readyTimeoutMs > longestTimerMs) {
     throw new Error('Invalid front door readyTimeoutMs');
@@ -442,7 +471,36 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
     signal: stopController.signal,
   });
 
+  const signInLimiter =
+    rateLimit?.signInPerMinute === undefined
+      ? undefined
+      : createIpRateLimiter({
+          limit: rateLimit.signInPerMinute,
+          windowMs: 60_000,
+          maxKeys: maxTrackedIps,
+          now,
+        });
+  const callbackLimiter =
+    rateLimit?.callbackPerMinute === undefined
+      ? undefined
+      : createIpRateLimiter({
+          limit: rateLimit.callbackPerMinute,
+          windowMs: 60_000,
+          maxKeys: maxTrackedIps,
+          now,
+        });
+  const deleteLimiter =
+    rateLimit?.deletePerMinute === undefined
+      ? undefined
+      : createIpRateLimiter({
+          limit: rateLimit.deletePerMinute,
+          windowMs: 60_000,
+          maxKeys: maxTrackedIps,
+          now,
+        });
+
   let activeExchanges = 0;
+  const activeExchangesByIp = new Map<string, number>();
   let lastRememberedAt = Number.NEGATIVE_INFINITY;
   const rememberedStates = new Map<string, number>();
   let lastFailedAt = Number.NEGATIVE_INFINITY;
@@ -1029,7 +1087,16 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
       Refresh: busyRetryAfterSeconds,
     });
 
-  const handleCallback = async (request: Request, url: URL): Promise<Response> => {
+  const tooManyRequestsResponse = (retryAfterSeconds: number): Response =>
+    htmlResponse(429, tooManyRequestsPage(), {
+      'Retry-After': String(Math.max(1, retryAfterSeconds)),
+    });
+
+  const handleCallback = async (
+    request: Request,
+    url: URL,
+    clientIp: string | undefined,
+  ): Promise<Response> => {
     const cookies = readDoorCookies(request.headers.get('cookie'));
     if (cookies === 'oversize' || cookies.length !== 1) {
       return failBeforeStateMatch();
@@ -1072,7 +1139,17 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
       return failAfterStateMatch();
     }
 
-    if (stopped || activeExchanges >= maxExchanges) {
+    if (stopped) {
+      return busyResponse();
+    }
+    if (
+      maxExchangesPerIp !== undefined &&
+      clientIp !== undefined &&
+      (activeExchangesByIp.get(clientIp) ?? 0) >= maxExchangesPerIp
+    ) {
+      return tooManyRequestsResponse(Number(busyRetryAfterSeconds));
+    }
+    if (activeExchanges >= maxExchanges) {
       return busyResponse();
     }
     if (rememberedStates.size + activeExchanges >= maxRememberedStates) {
@@ -1087,6 +1164,9 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
       let verifiedToken = false;
       let admittedAt = currentTime;
       activeExchanges += 1;
+      if (clientIp !== undefined) {
+        activeExchangesByIp.set(clientIp, (activeExchangesByIp.get(clientIp) ?? 0) + 1);
+      }
       inFlightStates.add(entry.state);
       try {
         verified = await oidc.exchangeCode({
@@ -1108,6 +1188,14 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
         }
         inFlightStates.delete(entry.state);
         activeExchanges -= 1;
+        if (clientIp !== undefined) {
+          const nextCount = (activeExchangesByIp.get(clientIp) ?? 1) - 1;
+          if (nextCount <= 0) {
+            activeExchangesByIp.delete(clientIp);
+          } else {
+            activeExchangesByIp.set(clientIp, nextCount);
+          }
+        }
       }
 
       if (stopped) {
@@ -1183,7 +1271,7 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
     }
   };
 
-  const handleInner = async (request: Request): Promise<Response> => {
+  const handleInner = async (request: Request, context?: FrontDoorRequestContext): Promise<Response> => {
     let url: URL;
     try {
       url = new URL(request.url);
@@ -1218,11 +1306,23 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
       return htmlResponse(405, methodNotAllowedPage(), { Allow: 'GET' });
     }
 
+    const rawClientIp = context?.clientIp;
+    const clientIp = typeof rawClientIp === 'string' && rawClientIp.length > 0 ? rawClientIp : undefined;
+
     try {
       if (pathname === '/') {
         return htmlResponse(200, signInPage());
       }
       if (pathname === '/sign-in') {
+        if (stopped) {
+          return busyResponse();
+        }
+        if (signInLimiter !== undefined && clientIp !== undefined) {
+          const check = signInLimiter.take(clientIp);
+          if (!check.allowed) {
+            return tooManyRequestsResponse(check.retryAfterSeconds);
+          }
+        }
         return await handleSignIn(request, url);
       }
       if (pathname === '/delete') {
@@ -1232,21 +1332,55 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
         return htmlResponse(200, deleteHomePage());
       }
       if (pathname === '/delete/sign-in') {
+        if (stopped) {
+          return busyResponse();
+        }
+        if (deleteLimiter !== undefined && clientIp !== undefined) {
+          const check = deleteLimiter.take(clientIp);
+          if (!check.allowed) {
+            return tooManyRequestsResponse(check.retryAfterSeconds);
+          }
+        }
         return await handleDeleteSignIn(url);
       }
       if (pathname === '/delete/confirm') {
-        return request.method === 'POST'
-          ? await handleDeleteConfirmPost(request, url)
-          : handleDeleteConfirmGet(request, url);
+        if (stopped) {
+          if (request.method === 'POST') {
+            detachCancel(request.body);
+          }
+          return busyResponse();
+        }
+        if (deleteLimiter !== undefined && clientIp !== undefined) {
+          const check = deleteLimiter.take(clientIp);
+          if (!check.allowed) {
+            if (request.method === 'POST') {
+              detachCancel(request.body);
+            }
+            return tooManyRequestsResponse(check.retryAfterSeconds);
+          }
+        }
+        if (request.method === 'POST') {
+          return await handleDeleteConfirmPost(request, url);
+        }
+        return handleDeleteConfirmGet(request, url);
       }
-      return await handleCallback(request, url);
+      if (stopped) {
+        return busyResponse();
+      }
+      if (callbackLimiter !== undefined && clientIp !== undefined) {
+        const check = callbackLimiter.take(clientIp);
+        if (!check.allowed) {
+          return tooManyRequestsResponse(check.retryAfterSeconds);
+        }
+      }
+      return await handleCallback(request, url, clientIp);
     } catch {
       return htmlResponse(400, startAgainPage());
     }
   };
 
-  const handle = (request: Request): Promise<Response> => {
-    const responsePromise = handleInner(request);
+  const handle = (request: Request, context?: FrontDoorRequestContext): Promise<Response> => {
+    const responsePromise = handleInner(request, context);
     const tracked = responsePromise.then(
       () => undefined,
       () => undefined,
@@ -1437,12 +1571,19 @@ async function writeOutgoingResponse(
   endSocket(res, body, [req.socket ?? undefined]);
 }
 
-export function createFrontDoorServer(frontDoor: FrontDoor): Server {
+export interface FrontDoorServerOptions {
+  readonly resolveClientIp?: (socket: Socket) => string | undefined;
+}
+
+export function createFrontDoorServer(frontDoor: FrontDoor, options?: FrontDoorServerOptions): Server {
+  const resolveClientIp = options?.resolveClientIp;
   return createServer((req, res) => {
+    const clientIp = req.socket ? resolveClientIp?.(req.socket) : undefined;
+    const context = clientIp !== undefined && clientIp.length > 0 ? { clientIp } : undefined;
     void (async () => {
       try {
         const request = buildIncomingRequest(req);
-        const response = await frontDoor.handle(request);
+        const response = await frontDoor.handle(request, context);
         await writeOutgoingResponse(req, res, response);
       } catch {
         if (!res.headersSent) {
@@ -1471,6 +1612,8 @@ function makeAbortError(): Error {
 export interface ServeFrontDoorOptions {
   readonly signal?: AbortSignal;
   readonly closeTimeoutMs?: number;
+  readonly resolveClientIp?: (socket: Socket) => string | undefined;
+  readonly onSocketClose?: (remotePort: number | undefined, socket: Socket) => void;
   readonly onAbortCleanupFailure?: (cause: unknown) => void;
   readonly onLateBindCleanupFailure?: (cause: unknown) => void;
 }
@@ -1484,12 +1627,15 @@ export async function serveFrontDoor(
   if (!Number.isFinite(defaultCloseMs) || defaultCloseMs < 0 || defaultCloseMs > longestTimerMs) {
     throw new Error('Invalid front door close timeout.');
   }
-  const server = createFrontDoorServer(frontDoor);
+  const server = createFrontDoorServer(frontDoor, { resolveClientIp: options?.resolveClientIp });
   const acceptedSockets = new Set<Socket>();
   const recordedFailures = new Set<Error>();
+  const onSocketClose = options?.onSocketClose;
   server.on('connection', (socket: Socket) => {
+    const remotePort = socket.remotePort;
     acceptedSockets.add(socket);
     socket.once('close', () => {
+      onSocketClose?.(remotePort, socket);
       const err = socketCloseFailure(socket);
       if (err !== undefined) {
         recordedFailures.add(err);

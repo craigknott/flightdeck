@@ -29,10 +29,12 @@ import {
 import { openDirectory } from './directory.ts';
 import {
   createFrontDoor,
+  type FrontDoorRateLimitOptions,
   type FrontDoorServer,
   type RunningFrontDoor,
   serveFrontDoor,
 } from './front-door.ts';
+import { type HealthServer, serveHealthCheck } from './health.ts';
 import { defaultGraceMs, defaultPostKillTimeoutMs, nodeLauncher } from './launcher.ts';
 import { isName } from './names.ts';
 import { closeRouter, createRouter, defaultRouterCloseTimeoutMs, isTrackedRouter } from './router.ts';
@@ -68,9 +70,9 @@ export function registerSignalCleanupStart(signal: AbortSignal, onCleanupStart: 
 
 export class ListenerPortRangeError extends Error {
   override readonly name = 'ListenerPortRangeError';
-  readonly listener: 'router' | 'frontDoor';
+  readonly listener: 'router' | 'frontDoor' | 'health';
 
-  constructor(listener: 'router' | 'frontDoor', message: string) {
+  constructor(listener: 'router' | 'frontDoor' | 'health', message: string) {
     super(message);
     this.listener = listener;
   }
@@ -84,6 +86,17 @@ export interface HostOptions {
   readonly listen?: number;
   readonly listenHost?: string;
   readonly frontDoorPort?: number;
+  readonly proxyProtocol?: boolean;
+  readonly healthListen?: number;
+  readonly healthListenHost?: string;
+  readonly drainMs?: number;
+  readonly maxPerIp?: number;
+  readonly maxFrontDoorPerIp?: number;
+  readonly maxPerHomePerIp?: number;
+  readonly maxUndecidedPerIp?: number;
+  readonly maxNewConnectionsPerIpPerMinute?: number;
+  readonly maxExchangesPerIp?: number;
+  readonly frontDoorRateLimit?: FrontDoorRateLimitOptions;
   readonly closeTimeoutMs?: number;
   readonly childStopGraceMs?: number;
   readonly childPostKillTimeoutMs?: number;
@@ -99,6 +112,7 @@ export interface HostOptions {
 export interface Host {
   readonly port: number;
   readonly frontDoorPort?: number;
+  readonly healthPort?: number;
   stopHome(name: string): Promise<void>;
   removeHome(name: string): Promise<boolean>;
   close(): Promise<void>;
@@ -108,6 +122,19 @@ const defaultListenHost = '127.0.0.1';
 const defaultReadyTimeoutMs = 20_000;
 export const leaveTimeoutMs = 10_000;
 const longestTimerMs = 2_147_483_647;
+const maxDrainMs = 60_000;
+const defaultProxyMaxPerIp = 64;
+const defaultProxyMaxUndecidedPerIp = 8;
+const defaultProxyMaxFrontDoorPerIp = 16;
+const defaultProxyMaxPerHomePerIp = 16;
+const defaultProxyMaxNewConnectionsPerIpPerMinute = 120;
+const defaultProxyMaxExchangesPerIp = 2;
+const defaultProxyFrontDoorRateLimit: FrontDoorRateLimitOptions = {
+  signInPerMinute: 20,
+  callbackPerMinute: 20,
+  deletePerMinute: 10,
+  maxTrackedIps: 10_000,
+};
 const maxPortAttempts = 8;
 const maxDomainLength = 242;
 const domainPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
@@ -713,6 +740,52 @@ export async function startHost(options: HostOptions): Promise<Host> {
     throw new Error('Invalid listen host address.');
   }
 
+  const requestedHealthPort = options.healthListen;
+  if (
+    requestedHealthPort !== undefined &&
+    (!Number.isInteger(requestedHealthPort) || requestedHealthPort < 0 || requestedHealthPort > 65535)
+  ) {
+    throw new Error(
+      `Invalid health listen port "${String(options.healthListen)}". Use a port between 0 and 65535.`,
+    );
+  }
+
+  const healthListenHost = options.healthListenHost ?? defaultListenHost;
+  if (
+    typeof healthListenHost !== 'string' ||
+    healthListenHost.trim().length === 0 ||
+    healthListenHost.trim() !== healthListenHost ||
+    hasControlChars(healthListenHost)
+  ) {
+    throw new Error('Invalid health listen host address.');
+  }
+
+  const drainMs = options.drainMs ?? 0;
+  if (!Number.isSafeInteger(drainMs) || drainMs < 0 || drainMs > maxDrainMs) {
+    throw new Error(`Invalid drainMs: expected an integer between 0 and ${maxDrainMs}.`);
+  }
+  if (drainMs > 0 && requestedHealthPort === undefined) {
+    throw new Error('drainMs greater than 0 requires healthListen.');
+  }
+
+  const proxyProtocol = options.proxyProtocol === true;
+  const maxPerIp = options.maxPerIp ?? (proxyProtocol ? defaultProxyMaxPerIp : undefined);
+  const maxUndecidedPerIp =
+    options.maxUndecidedPerIp ?? (proxyProtocol ? defaultProxyMaxUndecidedPerIp : undefined);
+  const maxFrontDoorPerIp =
+    options.maxFrontDoorPerIp ?? (proxyProtocol ? defaultProxyMaxFrontDoorPerIp : undefined);
+  const maxPerHomePerIp =
+    options.maxPerHomePerIp ?? (proxyProtocol ? defaultProxyMaxPerHomePerIp : undefined);
+  const maxNewConnectionsPerIpPerMinute =
+    options.maxNewConnectionsPerIpPerMinute ??
+    (proxyProtocol ? defaultProxyMaxNewConnectionsPerIpPerMinute : undefined);
+  const maxExchangesPerIp =
+    options.maxExchangesPerIp ?? (proxyProtocol ? defaultProxyMaxExchangesPerIp : undefined);
+  const frontDoorRateLimit =
+    options.frontDoorRateLimit ?? (proxyProtocol ? defaultProxyFrontDoorRateLimit : undefined);
+  const trackFrontDoorClientIp =
+    proxyProtocol || maxExchangesPerIp !== undefined || frontDoorRateLimit !== undefined;
+
   const { first, count } = options.ports;
   if (
     !Number.isInteger(first) ||
@@ -731,8 +804,19 @@ export async function startHost(options: HostOptions): Promise<Host> {
   if (requestedFrontDoorPort > 0 && isHomePort(requestedFrontDoorPort)) {
     throw new Error('The front door listen port must not fall inside the home port range.');
   }
+  if (requestedHealthPort !== undefined && requestedHealthPort > 0 && isHomePort(requestedHealthPort)) {
+    throw new Error('The health listen port must not fall inside the home port range.');
+  }
   if (listenPort > 0 && requestedFrontDoorPort > 0 && listenPort === requestedFrontDoorPort) {
     throw new Error('The router listen port and the front door listen port must not be the same.');
+  }
+  if (requestedHealthPort !== undefined && requestedHealthPort > 0) {
+    if (listenPort > 0 && requestedHealthPort === listenPort) {
+      throw new Error('The health listen port and the router listen port must not be the same.');
+    }
+    if (requestedFrontDoorPort > 0 && requestedHealthPort === requestedFrontDoorPort) {
+      throw new Error('The health listen port and the front door listen port must not be the same.');
+    }
   }
 
   const readyTimeoutMs = options.readyTimeoutMs ?? defaultReadyTimeoutMs;
@@ -784,10 +868,21 @@ export async function startHost(options: HostOptions): Promise<Host> {
   let supervisor: HomeSupervisor | undefined;
   let frontDoor: RunningFrontDoor | undefined;
   let frontDoorServer: FrontDoorServer | undefined;
+  let healthServer: HealthServer | undefined;
   let router: NetServer | undefined;
   let routerClosedCleanly = false;
+  let healthServerClosedCleanly = false;
   let frontDoorStoppedCleanly = false;
   let frontDoorServerClosedCleanly = false;
+  let started = false;
+  let draining = false;
+  interface FrontDoorIpEntry {
+    readonly ip: string;
+    bound: boolean;
+  }
+  const frontDoorPortIps = new Map<number, FrontDoorIpEntry[]>();
+  const socketClientIps = new WeakMap<Socket, string>();
+  const socketBoundEntries = new WeakMap<Socket, FrontDoorIpEntry>();
   const routerSockets = new Set<Socket>();
   const deletingHomes = new Set<string>();
   const activeRemovals = new Set<Promise<boolean>>();
@@ -806,10 +901,17 @@ export async function startHost(options: HostOptions): Promise<Host> {
   const close = (): Promise<void> => {
     if (completedCleanClose !== undefined) return completedCleanClose;
     if (inFlightClose !== undefined) return inFlightClose;
-    closing = true;
+    draining = true;
+    healthServer?.setDraining();
     if (options.signal !== undefined) {
       signalCleanupListeners.get(options.signal)?.();
     }
+    const removalsAtClose = [...activeRemovals];
+    let removalsEnded = removalsAtClose.length === 0;
+    const removalOutcomes = Promise.allSettled(removalsAtClose).then((outcomes) => {
+      removalsEnded = true;
+      return outcomes;
+    });
     const currentClose = (async () => {
       const failures: Error[] = [];
       const seenFailures = new Set<Error>();
@@ -837,12 +939,12 @@ export async function startHost(options: HostOptions): Promise<Host> {
       for (const item of stickyCloseFailures) {
         pushFailure(item);
       }
-      const removalsAtClose = [...activeRemovals];
-      let removalsEnded = removalsAtClose.length === 0;
-      const removalOutcomes = Promise.allSettled(removalsAtClose).then((outcomes) => {
-        removalsEnded = true;
-        return outcomes;
-      });
+      if (started && drainMs > 0) {
+        await new Promise<void>((resolveDrain) => {
+          setTimeout(resolveDrain, drainMs);
+        });
+      }
+      closing = true;
 
       try {
         let closeDeadlineAt = Date.now() + closeTimeoutMs;
@@ -852,6 +954,15 @@ export async function startHost(options: HostOptions): Promise<Host> {
           try {
             await closeRouter(router, { timeoutMs: remainingCloseMs() });
             routerClosedCleanly = true;
+          } catch (cause) {
+            pushFailure(cause);
+          }
+        }
+
+        if (healthServer !== undefined && !healthServerClosedCleanly) {
+          try {
+            await healthServer.close({ timeoutMs: remainingCloseMs() });
+            healthServerClosedCleanly = true;
           } catch (cause) {
             pushFailure(cause);
           }
@@ -1006,6 +1117,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
           }
         }
       } finally {
+        frontDoorPortIps.clear();
         if (!lockReleased) {
           lockReleased = true;
           try {
@@ -1077,7 +1189,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
     const activeSupervisor = supervisor;
 
     const executeRemove = async (name: string, account?: Account): Promise<boolean> => {
-      if (!isName(name) || closing || deletingHomes.has(name)) {
+      if (!isName(name) || draining || closing || deletingHomes.has(name)) {
         return false;
       }
       if (activeDirectory.home(name) === undefined) {
@@ -1187,6 +1299,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
       directory: activeDirectory,
       seal,
       maxHomes: Math.floor(count / 2),
+      maxExchangesPerIp,
+      rateLimit: frontDoorRateLimit,
       readyTimeoutMs,
       allowLoopbackHttp: options.allowLoopbackHttp,
       now,
@@ -1203,11 +1317,53 @@ export async function startHost(options: HostOptions): Promise<Host> {
       },
     });
 
+    const resolveFrontDoorClientIp = trackFrontDoorClientIp
+      ? (socket: Socket): string | undefined => {
+          const cached = socketClientIps.get(socket);
+          if (cached !== undefined) return cached;
+          const remotePort = socket.remotePort;
+          if (remotePort === undefined) return undefined;
+          const queue = frontDoorPortIps.get(remotePort);
+          if (queue === undefined) return undefined;
+          const entry = queue.find((item) => !item.bound);
+          if (entry === undefined) return undefined;
+          entry.bound = true;
+          socketBoundEntries.set(socket, entry);
+          socketClientIps.set(socket, entry.ip);
+          return entry.ip;
+        }
+      : undefined;
+
+    const handleFrontDoorSocketClose = trackFrontDoorClientIp
+      ? (remotePort: number | undefined, socket: Socket): void => {
+          if (remotePort === undefined) return;
+          const queue = frontDoorPortIps.get(remotePort);
+          if (queue === undefined) return;
+          const boundEntry = socketBoundEntries.get(socket);
+          if (boundEntry !== undefined) {
+            const index = queue.indexOf(boundEntry);
+            if (index >= 0) {
+              queue.splice(index, 1);
+            }
+          } else {
+            const index = queue.findIndex((item) => !item.bound);
+            if (index >= 0) {
+              queue.splice(index, 1);
+            }
+          }
+          if (queue.length === 0) {
+            frontDoorPortIps.delete(remotePort);
+          }
+        }
+      : undefined;
+
     if (requestedFrontDoorPort > 0) {
       throwIfAborted();
       frontDoorServer = await serveFrontDoor(frontDoor, requestedFrontDoorPort, {
         signal: options.signal,
         closeTimeoutMs,
+        resolveClientIp: resolveFrontDoorClientIp,
+        onSocketClose: handleFrontDoorSocketClose,
         onAbortCleanupFailure: (closeCause) => {
           startupCleanupFailures.push(closeCause);
         },
@@ -1220,6 +1376,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
         const candidate = await serveFrontDoor(frontDoor, 0, {
           signal: options.signal,
           closeTimeoutMs,
+          resolveClientIp: resolveFrontDoorClientIp,
+          onSocketClose: handleFrontDoorSocketClose,
           onAbortCleanupFailure: (closeCause) => {
             startupCleanupFailures.push(closeCause);
           },
@@ -1233,7 +1391,13 @@ export async function startHost(options: HostOptions): Promise<Host> {
           }
           throw makeAbortError();
         }
-        if (!isHomePort(candidate.port) && (listenPort === 0 || candidate.port !== listenPort)) {
+        if (
+          !isHomePort(candidate.port) &&
+          (listenPort === 0 || candidate.port !== listenPort) &&
+          (requestedHealthPort === undefined ||
+            requestedHealthPort === 0 ||
+            candidate.port !== requestedHealthPort)
+        ) {
           frontDoorServer = candidate;
           break;
         }
@@ -1253,10 +1417,85 @@ export async function startHost(options: HostOptions): Promise<Host> {
       }
     }
 
+    if (requestedHealthPort !== undefined) {
+      if (requestedHealthPort > 0) {
+        throwIfAborted();
+        healthServer = await serveHealthCheck(requestedHealthPort, healthListenHost, {
+          initialState: 'starting',
+          signal: options.signal,
+          closeTimeoutMs,
+          onAbortCleanupFailure: (closeCause) => {
+            startupCleanupFailures.push(closeCause);
+          },
+          onLateBindCleanupFailure: recordLateBindCleanupFailure,
+        });
+        throwIfAborted();
+      } else {
+        for (let attempt = 0; attempt < maxPortAttempts; attempt += 1) {
+          throwIfAborted();
+          const candidate = await serveHealthCheck(0, healthListenHost, {
+            initialState: 'starting',
+            signal: options.signal,
+            closeTimeoutMs,
+            onAbortCleanupFailure: (closeCause) => {
+              startupCleanupFailures.push(closeCause);
+            },
+            onLateBindCleanupFailure: recordLateBindCleanupFailure,
+          });
+          if (options.signal?.aborted) {
+            try {
+              await candidate.close({ timeoutMs: closeTimeoutMs });
+            } catch (closeCause) {
+              startupCleanupFailures.push(closeCause);
+            }
+            throw makeAbortError();
+          }
+          if (
+            !isHomePort(candidate.port) &&
+            candidate.port !== frontDoorServer.port &&
+            (listenPort === 0 || candidate.port !== listenPort)
+          ) {
+            healthServer = candidate;
+            break;
+          }
+          try {
+            await candidate.close({ timeoutMs: closeTimeoutMs });
+          } catch (closeCause) {
+            startupCleanupFailures.push(closeCause);
+            throw closeCause;
+          }
+          throwIfAborted();
+        }
+        if (healthServer === undefined) {
+          throw new ListenerPortRangeError(
+            'health',
+            'The health listener found no port outside the home port range.',
+          );
+        }
+      }
+    }
+
     router = createRouter({
       domain,
       frontDoor: { name: frontDoorHost, port: frontDoorServer.port },
       lookup: activeSupervisor.route,
+      proxyProtocol,
+      maxPerIp,
+      maxUndecidedPerIp,
+      maxFrontDoorPerIp,
+      maxPerHomePerIp,
+      maxNewConnectionsPerIpPerMinute,
+      now,
+      onFrontDoorConnect: trackFrontDoorClientIp
+        ? (localPort, clientIp) => {
+            let queue = frontDoorPortIps.get(localPort);
+            if (queue === undefined) {
+              queue = [];
+              frontDoorPortIps.set(localPort, queue);
+            }
+            queue.push({ ip: clientIp, bound: false });
+          }
+        : undefined,
     });
     router.on('connection', (socket) => {
       if (closing) {
@@ -1323,7 +1562,11 @@ export async function startHost(options: HostOptions): Promise<Host> {
           }
           throw makeAbortError();
         }
-        if (!isHomePort(candidatePort) && candidatePort !== frontDoorServer.port) {
+        if (
+          !isHomePort(candidatePort) &&
+          candidatePort !== frontDoorServer.port &&
+          candidatePort !== healthServer?.port
+        ) {
           boundPort = candidatePort;
           break;
         }
@@ -1345,9 +1588,12 @@ export async function startHost(options: HostOptions): Promise<Host> {
     }
 
     canReportStartupCleanupFailures = false;
+    healthServer?.setReady();
+    started = true;
     return {
       port: boundPort,
       frontDoorPort: frontDoorServer.port,
+      ...(healthServer !== undefined ? { healthPort: healthServer.port } : {}),
       stopHome: (name) => activeSupervisor.stop(name),
       removeHome: (name) => executeRemove(name),
       close,

@@ -40,11 +40,34 @@ export {
   defaultFrontDoorCloseTimeoutMs,
   type FrontDoor,
   type FrontDoorOptions,
+  type FrontDoorRateLimitOptions,
+  type FrontDoorRequestContext,
   type FrontDoorServer,
+  type FrontDoorServerOptions,
   type RunningFrontDoor,
   serveFrontDoor,
   type StopFrontDoorOptions,
 } from './front-door.ts';
+export {
+  defaultHealthCloseTimeoutMs,
+  type HealthServer,
+  type HealthServerOptions,
+  serveHealthCheck,
+} from './health.ts';
+export {
+  canonicalizeClientIp,
+  findProxyV1End,
+  maxProxyV1Bytes,
+  parseProxyV1Line,
+  type ProxyV1Result,
+  type ProxyV1ScanResult,
+} from './proxy-protocol.ts';
+export {
+  createIpRateLimiter,
+  type IpRateLimiter,
+  type IpRateLimiterOptions,
+  type RateLimitResult,
+} from './rate-limit.ts';
 export {
   type AuthorizationUrlInput,
   createOidcClient,

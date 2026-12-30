@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { request as httpRequest } from 'node:http';
-import { type AddressInfo, connect as tcpConnect, Server as NetServer } from 'node:net';
+import { type AddressInfo, connect as tcpConnect, Server as NetServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { lockFolder, ticketKeyFrom, waitingPicture } from '@flightdeck/server';
@@ -21,8 +21,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { font, headerHeight } from '../../canvas/src/index.ts';
 import { SimWall } from '../../server/test/support/sim-wall.ts';
+import type * as FrontDoorModule from '../src/front-door.ts';
 import type * as LauncherModule from '../src/launcher.ts';
 import type * as OidcModule from '../src/oidc.ts';
+import type * as RouterModule from '../src/router.ts';
 import type * as SupervisorModule from '../src/supervisor.ts';
 import {
   acquireHostLock,
@@ -44,6 +46,10 @@ import {
 import { type StandInIdp, startStandInIdp } from './support/idp.ts';
 
 interface HostTestSeamHooks {
+  onCreateRouter?: (
+    actual: typeof RouterModule.createRouter,
+    options: Parameters<typeof RouterModule.createRouter>[0],
+  ) => ReturnType<typeof RouterModule.createRouter>;
   onNodeLauncher?: (
     actual: typeof LauncherModule.nodeLauncher,
     options: LauncherModule.NodeLauncherOptions,
@@ -51,12 +57,38 @@ interface HostTestSeamHooks {
   onOidcClient?: (
     client: ReturnType<typeof OidcModule.createOidcClient>,
   ) => ReturnType<typeof OidcModule.createOidcClient>;
+  onServeFrontDoor?: (
+    actual: typeof FrontDoorModule.serveFrontDoor,
+    args: Parameters<typeof FrontDoorModule.serveFrontDoor>,
+  ) => ReturnType<typeof FrontDoorModule.serveFrontDoor>;
   onSupervisor?: (
     sup: ReturnType<typeof SupervisorModule.createSupervisor>,
   ) => ReturnType<typeof SupervisorModule.createSupervisor>;
 }
 
 const hostSeamHooks: HostTestSeamHooks = {};
+
+vi.mock('../src/front-door.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof FrontDoorModule>();
+  return {
+    ...actual,
+    serveFrontDoor: (...args: Parameters<typeof FrontDoorModule.serveFrontDoor>) =>
+      hostSeamHooks.onServeFrontDoor
+        ? hostSeamHooks.onServeFrontDoor(actual.serveFrontDoor, args)
+        : actual.serveFrontDoor(...args),
+  };
+});
+
+vi.mock('../src/router.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof RouterModule>();
+  return {
+    ...actual,
+    createRouter: (options: Parameters<typeof RouterModule.createRouter>[0]) =>
+      hostSeamHooks.onCreateRouter
+        ? hostSeamHooks.onCreateRouter(actual.createRouter, options)
+        : actual.createRouter(options),
+  };
+});
 
 vi.mock('../src/launcher.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof LauncherModule>();
@@ -4640,5 +4672,703 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     expect(() => validateHostDomain('a\vb\fc\u0085d\u2028e\u2029f')).toThrow(
       'Invalid host domain "a b c d e f".',
     );
+  });
+
+  it('serves plain HTTP /healthz with drain on close, strips PROXY v1 to homes, and isolates per-IP front-door exchange caps', async () => {
+    const aliceHome = 'k7m2q9xw4d';
+    const range = await reserveFreePortRange(4);
+    const dataRoot = join(rootDir, 'proxy-health-host');
+    mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
+    const seededDir = openDirectory(join(dataRoot, 'directory.sqlite'), { draw: () => aliceHome });
+    try {
+      seededDir.invite('alice@example.test', 1_000);
+      seededDir.invite('bob@example.test', 1_100);
+      seededDir.admit({ issuer: idp.issuer, subject: 'sub-alice', email: 'alice@example.test' }, 1_000);
+    } finally {
+      seededDir.close();
+    }
+
+    let notifyTwoHeld!: () => void;
+    const twoHeld = new Promise<void>((resolveTwo) => {
+      notifyTwoHeld = resolveTwo;
+    });
+    const heldReleases: (() => void)[] = [];
+    let honestCode = '';
+    const originalFetch = globalThis.fetch;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/token')) {
+        const body = typeof init?.body === 'string' ? init.body : '';
+        const code = new URLSearchParams(body).get('code') ?? '';
+        if (code !== honestCode) {
+          await new Promise<void>((resolveRelease) => {
+            heldReleases.push(resolveRelease);
+            if (heldReleases.length === 2) notifyTwoHeld();
+          });
+          return new Response(JSON.stringify({ error: 'invalid_grant' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+      }
+      return await originalFetch(input, init);
+    });
+
+    const host = await startHost({
+      dataDir: dataRoot,
+      domain,
+      listen: 0,
+      frontDoorPort: 0,
+      healthListen: 0,
+      drainMs: 150,
+      proxyProtocol: true,
+      ports: { first: range.first, count: 4 },
+      oidc: {
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+      },
+      allowLoopbackHttp: true,
+    });
+    onTestFinished(async () => {
+      for (const release of heldReleases) release();
+      fetchSpy.mockRestore();
+      await host.close();
+    });
+
+    expect(host.healthPort).toBeDefined();
+    const healthPort = host.healthPort!;
+
+    const rawHealth = (
+      method: string,
+      path: string,
+    ): Promise<{ readonly status: number; readonly body: string }> =>
+      new Promise((resolveReply, rejectReply) => {
+        const req = httpRequest(
+          { hostname: '127.0.0.1', port: healthPort, method, path, agent: false },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => chunks.push(chunk));
+            res.on('end', () =>
+              resolveReply({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }),
+            );
+          },
+        );
+        req.on('error', rejectReply);
+        req.end();
+      });
+
+    expect(await rawHealth('GET', '/healthz')).toEqual({ status: 200, body: 'ok' });
+    expect(await rawHealth('HEAD', '/healthz')).toEqual({ status: 200, body: '' });
+    expect(await rawHealth('GET', '/other')).toEqual({ status: 404, body: 'not found' });
+    expect(await rawHealth('POST', '/healthz')).toEqual({ status: 405, body: 'method not allowed' });
+
+    const proxyGet = (
+      clientIp: string,
+      hostHeader: string,
+      path: string,
+      cookie?: string,
+    ): Promise<RouterReply> =>
+      new Promise((resolveReply, rejectReply) => {
+        const socket = tcpConnect({ host: '127.0.0.1', port: host.port });
+        const parts: Buffer[] = [];
+        socket.on('data', (chunk: Buffer) => parts.push(Buffer.from(chunk)));
+        socket.on('error', rejectReply);
+        socket.on('end', () => {
+          const raw = Buffer.concat(parts).toString('utf8');
+          const split = raw.indexOf('\r\n\r\n');
+          const head = split >= 0 ? raw.slice(0, split) : raw;
+          const body = split >= 0 ? raw.slice(split + 4) : '';
+          const lines = head.split('\r\n');
+          const status = Number((lines[0] ?? '').split(' ')[1] ?? '0');
+          const headers: Record<string, string | string[] | undefined> = {};
+          const setCookies: string[] = [];
+          for (const line of lines.slice(1)) {
+            const colon = line.indexOf(':');
+            if (colon < 0) continue;
+            const key = line.slice(0, colon).trim().toLowerCase();
+            const val = line.slice(colon + 1).trim();
+            if (key === 'set-cookie') setCookies.push(val);
+            headers[key] = val;
+          }
+          resolveReply({ status, headers, setCookies, body });
+        });
+        socket.once('connect', () => {
+          const cookieLine = cookie ? `Cookie: ${cookie}\r\n` : '';
+          socket.write(
+            `PROXY TCP4 ${clientIp} 10.0.0.1 40000 443\r\nGET ${path} HTTP/1.0\r\nHost: ${hostHeader}\r\n${cookieLine}\r\n`,
+          );
+        });
+      });
+
+    const authorizePath = async (location: string): Promise<string> => {
+      const response = await originalFetch(location, { redirect: 'manual' });
+      const next = response.headers.get('location') ?? '';
+      const parsed = new URL(next);
+      return `${parsed.pathname}${parsed.search}`;
+    };
+
+    const makeProxiedCallback = async (clientIp: string) => {
+      const startReply = await proxyGet(clientIp, frontDoorHost, '/sign-in');
+      expect(startReply.status).toBe(302);
+      const cookie = (startReply.setCookies[0] ?? '').split(';')[0] ?? '';
+      const location = String(startReply.headers['location'] ?? '');
+      const cbPath = await authorizePath(location);
+      return { cookie, cbPath };
+    };
+
+    await vi.waitFor(
+      async () => {
+        const res = await proxyGet('198.51.100.50', `${aliceHome}.${domain}`, '/healthz');
+        expect(res.status).toBe(200);
+        expect(res.body).toBe('ok');
+      },
+      { timeout: 20_000, interval: 100 },
+    );
+
+    const a1 = await makeProxiedCallback('198.51.100.1');
+    const a2 = await makeProxiedCallback('198.51.100.1');
+    const a3 = await makeProxiedCallback('198.51.100.1');
+
+    const pendingA1 = proxyGet('198.51.100.1', frontDoorHost, a1.cbPath, a1.cookie);
+    const pendingA2 = proxyGet('198.51.100.1', frontDoorHost, a2.cbPath, a2.cookie);
+    await twoHeld;
+
+    const a3Reply = await proxyGet('198.51.100.1', frontDoorHost, a3.cbPath, a3.cookie);
+    expect(a3Reply.status).toBe(429);
+    expect(a3Reply.headers['retry-after']).toBe('5');
+
+    idp.enqueueAccount({ sub: 'sub-bob-proxy', email: 'bob@example.test', emailVerified: true });
+    const bStart = await makeProxiedCallback('203.0.113.2');
+    honestCode = new URL(bStart.cbPath, frontDoorOrigin).searchParams.get('code') ?? '';
+    const bReply = await proxyGet('203.0.113.2', frontDoorHost, bStart.cbPath, bStart.cookie);
+    expect(bReply.status).toBe(302);
+    expect(String(bReply.headers['location'] ?? '')).toMatch(/^https:\/\/[a-z0-9]{10}\.example\.test\/$/);
+
+    for (const release of heldReleases) release();
+    const [a1Res, a2Res] = await Promise.all([pendingA1, pendingA2]);
+    expect(a1Res.status).toBe(400);
+    expect(a2Res.status).toBe(400);
+    fetchSpy.mockRestore();
+
+    const preCloseSocket = tcpConnect({ host: '127.0.0.1', port: host.port });
+    preCloseSocket.resume();
+    await new Promise<void>((resolveConnect) => preCloseSocket.once('connect', resolveConnect));
+    preCloseSocket.end('PROXY TCP4 198.51.100.9 10.0.0.1 40001 443\r\n');
+    await new Promise<void>((resolveClose) => preCloseSocket.once('close', () => resolveClose()));
+
+    const malformedSocket = tcpConnect({ host: '127.0.0.1', port: host.port });
+    malformedSocket.resume();
+    await new Promise<void>((resolveConnect) => malformedSocket.once('connect', resolveConnect));
+    malformedSocket.write(`PROXY TCP4 198.51.100.9 10.0.0.1 40002 443\r\nBAD\r\n\r\n`);
+    await new Promise<void>((resolveClose) => malformedSocket.once('close', () => resolveClose()));
+
+    const keepAliveSocket = tcpConnect({ host: '127.0.0.1', port: host.port });
+    await new Promise<void>((resolveConnect) => keepAliveSocket.once('connect', resolveConnect));
+    const readHttpResponseCount = (expected: number): Promise<string> =>
+      new Promise((resolveData, rejectData) => {
+        let text = '';
+        const timer = setTimeout(() => rejectData(new Error(`Only got: ${text}`)), 5_000);
+        const onData = (chunk: Buffer) => {
+          text += chunk.toString('utf8');
+          const matches = text.match(/HTTP\/1\.1 200 OK/g) ?? [];
+          if (matches.length >= expected) {
+            clearTimeout(timer);
+            keepAliveSocket.off('data', onData);
+            resolveData(text);
+          }
+        };
+        keepAliveSocket.on('data', onData);
+      });
+    const kaDone = readHttpResponseCount(2);
+    keepAliveSocket.write(
+      `PROXY TCP4 203.0.113.5 10.0.0.1 40003 443\r\nGET / HTTP/1.1\r\nHost: ${frontDoorHost}\r\n\r\nGET / HTTP/1.1\r\nHost: ${frontDoorHost}\r\nConnection: close\r\n\r\n`,
+    );
+    const kaText = await kaDone;
+    expect(kaText.match(/HTTP\/1\.1 200 OK/g)).toHaveLength(2);
+    keepAliveSocket.destroy();
+
+    const closePromise = host.close();
+    const drainingReply = await rawHealth('GET', '/healthz');
+    expect(drainingReply).toEqual({ status: 503, body: 'draining' });
+    const routedDuringDrain = await proxyGet('198.51.100.50', `${aliceHome}.${domain}`, '/healthz');
+    expect(routedDuringDrain.status).toBe(200);
+    expect(routedDuringDrain.body).toBe('ok');
+    await closePromise;
+    await assertPortFree(healthPort);
+    await assertPortFree(host.port);
+  });
+
+  it('rejects close() with a removal failure that settles during drainMs', async () => {
+    const targetHome = 'k7m2q9xw4d';
+    const range = await reserveFreePortRange(4);
+    const dataRoot = join(rootDir, 'drain-removal-fail');
+    mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
+    const seededDir = openDirectory(join(dataRoot, 'directory.sqlite'), { draw: () => targetHome });
+    try {
+      seededDir.invite('drain@example.test', 1_000);
+      seededDir.admit({ issuer: idp.issuer, subject: 'sub-drain', email: 'drain@example.test' }, 1_000);
+    } finally {
+      seededDir.close();
+    }
+
+    const removalError = new Error('drain removal boom');
+    hostSeamHooks.onSupervisor = (sup) => ({
+      ...sup,
+      remove: async (name: string) => {
+        await sup.remove(name);
+        throw removalError;
+      },
+    });
+    onTestFinished(() => {
+      delete hostSeamHooks.onSupervisor;
+    });
+
+    let notifyLeaveEntered!: () => void;
+    const leaveEntered = new Promise<void>((resolveEntered) => {
+      notifyLeaveEntered = resolveEntered;
+    });
+    let releaseLeave!: () => void;
+    const leaveGate = new Promise<void>((resolveGate) => {
+      releaseLeave = resolveGate;
+    });
+
+    const host = await startHost({
+      dataDir: dataRoot,
+      domain,
+      listen: 0,
+      frontDoorPort: 0,
+      healthListen: 0,
+      drainMs: 300,
+      ports: { first: range.first, count: 2 },
+      oidc: { issuer: idp.issuer, clientId: idp.clientId, clientSecret: idp.clientSecret },
+      allowLoopbackHttp: true,
+      sendLeave: async () => {
+        notifyLeaveEntered();
+        await leaveGate;
+      },
+    });
+    onTestFinished(async () => {
+      releaseLeave();
+      await host.close().catch(() => undefined);
+    });
+
+    await vi.waitFor(
+      async () => {
+        const res = await new Promise<number>((resolveStatus, rejectStatus) => {
+          const req = httpRequest(
+            {
+              hostname: '127.0.0.1',
+              port: host.port,
+              method: 'GET',
+              path: '/healthz',
+              headers: { Host: `${targetHome}.${domain}` },
+              agent: false,
+            },
+            (reply) => {
+              reply.resume();
+              resolveStatus(reply.statusCode ?? 0);
+            },
+          );
+          req.on('error', rejectStatus);
+          req.end();
+        });
+        expect(res).toBe(200);
+      },
+      { timeout: 20_000, interval: 100 },
+    );
+
+    const removePromise = host.removeHome(targetHome);
+    removePromise.catch(() => undefined);
+    await leaveEntered;
+
+    const realSetTimeout = globalThis.setTimeout;
+    let releaseDrainTimer: (() => void) | undefined;
+    let placeholderTimer: ReturnType<typeof setTimeout> | undefined;
+    let notifyDrainTimerStarted!: () => void;
+    const drainTimerStarted = new Promise<void>((resolveTimer) => {
+      notifyDrainTimerStarted = resolveTimer;
+    });
+    const timeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      callback: (...args: unknown[]) => void,
+      delay?: number,
+      ...args: unknown[]
+    ) => {
+      if (delay === 300 && releaseDrainTimer === undefined) {
+        timeoutSpy.mockRestore();
+        releaseDrainTimer = () => {
+          if (placeholderTimer !== undefined) {
+            clearTimeout(placeholderTimer);
+            placeholderTimer = undefined;
+          }
+          callback(...args);
+        };
+        notifyDrainTimerStarted();
+        placeholderTimer = realSetTimeout(() => undefined, 60_000);
+        return placeholderTimer;
+      }
+      return realSetTimeout(callback, delay, ...args);
+    }) as typeof globalThis.setTimeout);
+    onTestFinished(() => {
+      timeoutSpy.mockRestore();
+      releaseDrainTimer?.();
+    });
+
+    const closePromise = host.close();
+    let closeSettled = false;
+    void closePromise.then(
+      () => {
+        closeSettled = true;
+      },
+      () => {
+        closeSettled = true;
+      },
+    );
+    await drainTimerStarted;
+
+    const drainStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
+      const req = httpRequest(
+        { hostname: '127.0.0.1', port: host.healthPort!, method: 'GET', path: '/healthz', agent: false },
+        (reply) => {
+          reply.resume();
+          resolveStatus(reply.statusCode ?? 0);
+        },
+      );
+      req.on('error', rejectStatus);
+      req.end();
+    });
+    expect(drainStatus).toBe(503);
+
+    releaseLeave();
+    await expect(removePromise).rejects.toBe(removalError);
+    expect(closeSettled).toBe(false);
+
+    const stillDrainingStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
+      const req = httpRequest(
+        { hostname: '127.0.0.1', port: host.healthPort!, method: 'GET', path: '/healthz', agent: false },
+        (reply) => {
+          reply.resume();
+          resolveStatus(reply.statusCode ?? 0);
+        },
+      );
+      req.on('error', rejectStatus);
+      req.end();
+    });
+    expect(stillDrainingStatus).toBe(503);
+
+    releaseDrainTimer?.();
+    releaseDrainTimer = undefined;
+    let closeError: unknown;
+    try {
+      await closePromise;
+    } catch (cause) {
+      closeError = cause;
+    }
+    expect(closeError).toBeInstanceOf(AggregateError);
+    expect((closeError as AggregateError).errors).toContain(removalError);
+  });
+
+  it('cleans up unbound front-door IP registrations on parser rejection and preserves client IP across keep-alive requests on a limited route', async () => {
+    const range = await reserveFreePortRange(4);
+    const dataRoot = join(rootDir, 'unbound-and-keepalive-host');
+    mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
+
+    const events: Array<{
+      readonly event: 'register' | 'resolve' | 'close';
+      readonly port: number | undefined;
+      readonly ip?: string;
+    }> = [];
+    let capturedResolveClientIp: ((socket: Socket) => string | undefined) | undefined;
+    let notifyParserSocketClosed!: () => void;
+    let parserRejectedPort: number | undefined;
+    const parserSocketClosed = new Promise<void>((resolveClosed) => {
+      notifyParserSocketClosed = resolveClosed;
+    });
+
+    hostSeamHooks.onCreateRouter = (actual, options) =>
+      actual({
+        ...options,
+        onFrontDoorConnect: options.onFrontDoorConnect
+          ? (localPort, clientIp) => {
+              events.push({ event: 'register', port: localPort, ip: clientIp });
+              if (clientIp === '198.51.100.19') {
+                parserRejectedPort = localPort;
+              }
+              options.onFrontDoorConnect!(localPort, clientIp);
+            }
+          : undefined,
+      });
+    hostSeamHooks.onServeFrontDoor = (actual, [frontDoor, port, options]) => {
+      capturedResolveClientIp = options?.resolveClientIp;
+      return actual(frontDoor, port, {
+        ...options,
+        resolveClientIp: options?.resolveClientIp
+          ? (socket) => {
+              const ip = options.resolveClientIp!(socket);
+              events.push({ event: 'resolve', port: socket.remotePort, ip });
+              return ip;
+            }
+          : undefined,
+        onSocketClose: options?.onSocketClose
+          ? (remotePort, socket) => {
+              events.push({ event: 'close', port: remotePort });
+              options.onSocketClose!(remotePort, socket);
+              if (parserRejectedPort !== undefined && remotePort === parserRejectedPort) {
+                notifyParserSocketClosed();
+              }
+            }
+          : undefined,
+      });
+    };
+    onTestFinished(() => {
+      delete hostSeamHooks.onCreateRouter;
+      delete hostSeamHooks.onServeFrontDoor;
+    });
+
+    const host = await startHost({
+      dataDir: dataRoot,
+      domain,
+      listen: 0,
+      frontDoorPort: 0,
+      proxyProtocol: true,
+      frontDoorRateLimit: {
+        signInPerMinute: 1,
+        callbackPerMinute: 20,
+        deletePerMinute: 10,
+      },
+      ports: { first: range.first, count: 2 },
+      oidc: {
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+      },
+      allowLoopbackHttp: true,
+    });
+    onTestFinished(async () => {
+      await host.close();
+    });
+
+    const invalidHttpSocket = tcpConnect({ host: '127.0.0.1', port: host.port });
+    let invalidHttpRaw = '';
+    invalidHttpSocket.on('data', (chunk: Buffer) => {
+      invalidHttpRaw += chunk.toString('utf8');
+    });
+    await new Promise<void>((resolveConnect) => invalidHttpSocket.once('connect', resolveConnect));
+    invalidHttpSocket.write(
+      `PROXY TCP4 198.51.100.19 10.0.0.1 40004 443\r\nGET / HTTP/1.1\r\nHost: ${frontDoorHost}\r\nContent-Length: invalid\r\n\r\n`,
+    );
+    await new Promise<void>((resolveClose) => invalidHttpSocket.once('close', () => resolveClose()));
+    await parserSocketClosed;
+
+    expect(invalidHttpRaw).toContain('400 Bad Request');
+    expect(parserRejectedPort).toBeDefined();
+    expect(events.filter((entry) => entry.port === parserRejectedPort)).toEqual([
+      { event: 'register', port: parserRejectedPort, ip: '198.51.100.19' },
+      { event: 'close', port: parserRejectedPort },
+    ]);
+    expect(capturedResolveClientIp?.({ remotePort: parserRejectedPort } as Socket)).toBeUndefined();
+
+    const readOneHttpResponse = (
+      socket: Socket,
+      state: { buffer: Buffer },
+    ): Promise<{ readonly status: number }> =>
+      new Promise((resolveResponse, rejectResponse) => {
+        const timer = setTimeout(() => rejectResponse(new Error('Timed out reading HTTP response')), 5_000);
+        const tryParse = (): boolean => {
+          const split = state.buffer.indexOf('\r\n\r\n');
+          if (split < 0) return false;
+          const head = state.buffer.subarray(0, split).toString('utf8');
+          const lines = head.split('\r\n');
+          const lengthHeader = lines.find((line) => line.toLowerCase().startsWith('content-length:'));
+          const contentLength =
+            lengthHeader !== undefined ? Number(lengthHeader.slice('content-length:'.length).trim()) : 0;
+          const totalBytes = split + 4 + contentLength;
+          if (state.buffer.length < totalBytes) return false;
+          state.buffer = state.buffer.subarray(totalBytes);
+          const status = Number((lines[0] ?? '').split(' ')[1] ?? '0');
+          clearTimeout(timer);
+          socket.off('data', onData);
+          resolveResponse({ status });
+          return true;
+        };
+        const onData = (chunk: Buffer) => {
+          state.buffer = Buffer.concat([state.buffer, chunk]);
+          tryParse();
+        };
+        if (tryParse()) return;
+        socket.on('data', onData);
+      });
+
+    const keepAliveSocket = tcpConnect({ host: '127.0.0.1', port: host.port });
+    const keepAliveState = { buffer: Buffer.alloc(0) };
+    await new Promise<void>((resolveConnect) => keepAliveSocket.once('connect', resolveConnect));
+    keepAliveSocket.write(
+      `PROXY TCP4 203.0.113.5 10.0.0.1 40010 443\r\nGET /sign-in HTTP/1.1\r\nHost: ${frontDoorHost}\r\n\r\n`,
+    );
+    const firstSignIn = await readOneHttpResponse(keepAliveSocket, keepAliveState);
+    expect(firstSignIn.status).toBe(302);
+
+    keepAliveSocket.write(`GET /sign-in HTTP/1.1\r\nHost: ${frontDoorHost}\r\nConnection: close\r\n\r\n`);
+    const secondSignIn = await readOneHttpResponse(keepAliveSocket, keepAliveState);
+    expect(secondSignIn.status).toBe(429);
+    await new Promise<void>((resolveClose) => keepAliveSocket.once('close', () => resolveClose()));
+
+    const otherSocket = tcpConnect({ host: '127.0.0.1', port: host.port });
+    const otherState = { buffer: Buffer.alloc(0) };
+    await new Promise<void>((resolveConnect) => otherSocket.once('connect', resolveConnect));
+    otherSocket.write(
+      `PROXY TCP4 203.0.113.6 10.0.0.1 40011 443\r\nGET /sign-in HTTP/1.1\r\nHost: ${frontDoorHost}\r\nConnection: close\r\n\r\n`,
+    );
+    const otherSignIn = await readOneHttpResponse(otherSocket, otherState);
+    expect(otherSignIn.status).toBe(302);
+    await new Promise<void>((resolveClose) => otherSocket.once('close', () => resolveClose()));
+  });
+
+  it('keeps /healthz at 503 starting until the router binds, and frees healthListen on startup abort', async () => {
+    const range = await reserveFreePortRange(4);
+    await expect(
+      startHost({
+        dataDir: join(rootDir, 'bad-drain'),
+        domain,
+        listen: 0,
+        drainMs: 100,
+        ports: { first: range.first, count: 2 },
+        oidc: { issuer: idp.issuer, clientId: idp.clientId, clientSecret: idp.clientSecret },
+        allowLoopbackHttp: true,
+      }),
+    ).rejects.toThrow('drainMs greater than 0 requires healthListen.');
+
+    await expect(
+      startHost({
+        dataDir: join(rootDir, 'bad-health-port'),
+        domain,
+        listen: range.first + 2,
+        healthListen: range.first + 2,
+        ports: { first: range.first, count: 2 },
+        oidc: { issuer: idp.issuer, clientId: idp.clientId, clientSecret: idp.clientSecret },
+        allowLoopbackHttp: true,
+      }),
+    ).rejects.toThrow('The health listen port and the router listen port must not be the same.');
+
+    const originalListen = Reflect.get(NetServer.prototype, 'listen') as (
+      this: NetServer,
+      ...args: unknown[]
+    ) => NetServer;
+
+    let observedHealthPort: number | undefined;
+    let notifyRouterBindHeld!: () => void;
+    const routerBindHeld = new Promise<void>((resolveHeld) => {
+      notifyRouterBindHeld = resolveHeld;
+    });
+    let releaseRouterBind!: () => void;
+    const routerBindGate = new Promise<void>((resolveGate) => {
+      releaseRouterBind = resolveGate;
+    });
+    let holdCalls = 0;
+    const holdSpy = vi.spyOn(NetServer.prototype, 'listen').mockImplementation(function (
+      this: NetServer,
+      ...args: unknown[]
+    ) {
+      holdCalls += 1;
+      if (holdCalls === 2) {
+        this.once('listening', () => {
+          const addr = this.address();
+          if (addr && typeof addr !== 'string') {
+            observedHealthPort = addr.port;
+          }
+        });
+      }
+      if (holdCalls === 3) {
+        notifyRouterBindHeld();
+        void routerBindGate.then(() => {
+          originalListen.apply(this, args);
+        });
+        return this;
+      }
+      return originalListen.apply(this, args);
+    });
+
+    const startPromise = startHost({
+      dataDir: join(rootDir, 'starting-health'),
+      domain,
+      listen: 0,
+      frontDoorPort: 0,
+      healthListen: 0,
+      ports: { first: range.first, count: 2 },
+      oidc: { issuer: idp.issuer, clientId: idp.clientId, clientSecret: idp.clientSecret },
+      allowLoopbackHttp: true,
+    });
+    let startedHost: Awaited<ReturnType<typeof startHost>> | undefined;
+    try {
+      await routerBindHeld;
+      expect(observedHealthPort).toBeDefined();
+      const readHealth = (port: number): Promise<{ readonly status: number; readonly body: string }> =>
+        new Promise((resolveReply, rejectReply) => {
+          const req = httpRequest(
+            { hostname: '127.0.0.1', port, method: 'GET', path: '/healthz', agent: false },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on('data', (chunk: Buffer) => chunks.push(chunk));
+              res.on('end', () =>
+                resolveReply({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }),
+              );
+            },
+          );
+          req.on('error', rejectReply);
+          req.end();
+        });
+      expect(await readHealth(observedHealthPort!)).toEqual({ status: 503, body: 'starting' });
+      releaseRouterBind();
+      startedHost = await startPromise;
+      expect(await readHealth(startedHost.healthPort!)).toEqual({ status: 200, body: 'ok' });
+    } finally {
+      releaseRouterBind();
+      holdSpy.mockRestore();
+      await startedHost?.close();
+    }
+
+    const controller = new AbortController();
+    let abortedHealthPort: number | undefined;
+    let listenCalls = 0;
+    const listenSpy = vi.spyOn(NetServer.prototype, 'listen').mockImplementation(function (
+      this: NetServer,
+      ...args: unknown[]
+    ) {
+      listenCalls += 1;
+      if (listenCalls === 2) {
+        this.once('listening', () => {
+          const addr = this.address();
+          if (addr && typeof addr !== 'string') {
+            abortedHealthPort = addr.port;
+          }
+          controller.abort();
+        });
+      }
+      return originalListen.apply(this, args);
+    });
+    let leaked: Awaited<ReturnType<typeof startHost>> | undefined;
+    try {
+      await expect(
+        startHost({
+          dataDir: join(rootDir, 'abort-health'),
+          domain,
+          listen: 0,
+          frontDoorPort: 0,
+          healthListen: 0,
+          ports: { first: range.first, count: 2 },
+          signal: controller.signal,
+          oidc: { issuer: idp.issuer, clientId: idp.clientId, clientSecret: idp.clientSecret },
+          allowLoopbackHttp: true,
+        }).then((started) => {
+          leaked = started;
+          return started;
+        }),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      expect(abortedHealthPort).toBeDefined();
+      await assertPortFree(abortedHealthPort!);
+    } finally {
+      listenSpy.mockRestore();
+      await leaked?.close();
+    }
   });
 });
