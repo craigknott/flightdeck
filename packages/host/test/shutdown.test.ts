@@ -45,7 +45,14 @@ import {
   startHost,
   stopWatchdogMs,
 } from '../src/index.ts';
-import { rawHttp10Get, reserveFreePortRange } from './support/harness.ts';
+import {
+  findHomePids,
+  isConfirmedFixturePid,
+  isPidAlive,
+  killConfirmedHomePids,
+  rawHttp10Get,
+  reserveFreePortRange,
+} from './support/harness.ts';
 
 interface ShutdownSeamHooks {
   onDirectory?: (
@@ -130,64 +137,6 @@ function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'flightdeck-host-shutdown-'));
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
-}
-
-function findHomePids(homeDataDir: string): number[] {
-  try {
-    const raw = execFileSync('pgrep', ['-f', '--', `--data=${homeDataDir}`], { encoding: 'utf8' });
-    return raw
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => /^\d+$/.test(line))
-      .map((line) => Number(line))
-      .filter((pid) => pid !== process.pid);
-  } catch {
-    return [];
-  }
-}
-
-function isPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function isConfirmedFixturePid(pid: number, expectedMarker: string): boolean {
-  if (!isPidAlive(pid)) return false;
-  if (existsSync(`/proc/${pid}/cmdline`)) {
-    try {
-      const cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
-      if (cmdline.length > 0) {
-        return cmdline.includes(expectedMarker);
-      }
-    } catch {
-      return false;
-    }
-  }
-  try {
-    const out = execFileSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8' }).trim();
-    return out.length > 0 && out.includes(expectedMarker);
-  } catch {
-    return false;
-  }
-}
-
-function killConfirmedHomePids(trackedHomePids: Iterable<number>, homeDataDir: string): void {
-  const marker = `--data=${homeDataDir}`;
-  const seen = new Set<number>();
-  for (const pid of [...trackedHomePids, ...findHomePids(homeDataDir)]) {
-    if (seen.has(pid)) continue;
-    seen.add(pid);
-    if (!isConfirmedFixturePid(pid, marker)) continue;
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch {
-      void 0;
-    }
-  }
 }
 
 function expectPortRefused(port: number): Promise<void> {
@@ -2889,13 +2838,8 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       killSpy.mockRestore();
       releaseWithheldChildClose?.();
       await hostChildren.close().catch(() => undefined);
-      for (const pid of [...findHomePids(homeOneDataDir), ...findHomePids(homeTwoDataDir)]) {
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {
-          void 0;
-        }
-      }
+      killConfirmedHomePids([], homeOneDataDir);
+      killConfirmedHomePids([], homeTwoDataDir);
     });
 
     await vi.waitFor(
@@ -3216,106 +3160,147 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     expect(stderr).toMatch(/^[^\n]*EADDRINUSE[^\n]*\n$/);
 
     const runRejectedCandidateCase = async (target: 'front-door' | 'router'): Promise<void> => {
-      const candRange = await reserveFreePortRange(3);
-      const forcedHomePort = candRange.first;
-      const candPreloadPath = join(root, `fail-candidate-${target}.mjs`);
-      writeFileSync(
-        candPreloadPath,
-        [
-          "import { Server as NetServer } from 'node:net';",
-          `const target = ${JSON.stringify(target)};`,
-          `const forcedPort = ${forcedHomePort};`,
-          'const origListen = NetServer.prototype.listen;',
-          'const origClose = NetServer.prototype.close;',
-          'let zeroListenCalls = 0;',
-          'let poisonedServer;',
-          'NetServer.prototype.listen = function (...args) {',
-          '  if (args[0] === 0) {',
-          '    zeroListenCalls += 1;',
-          "    const match = (target === 'front-door' && zeroListenCalls === 1) || (target === 'router' && zeroListenCalls === 2);",
-          '    if (match) {',
-          '      poisonedServer = this;',
-          '      const nextArgs = [...args];',
-          '      nextArgs[0] = forcedPort;',
-          '      return origListen.apply(this, nextArgs);',
-          '    }',
-          '  }',
-          '  return origListen.apply(this, args);',
-          '};',
-          'NetServer.prototype.close = function (...args) {',
-          '  if (this === poisonedServer) {',
-          `    throw new Error(${JSON.stringify(`${target}-candidate-close-boom`)});`,
-          '  }',
-          '  return origClose.apply(this, args);',
-          '};',
-        ].join('\n'),
-      );
-
-      const candChild = spawn(
-        process.execPath,
-        [
-          '--import',
-          pathToFileURL(candPreloadPath).href,
-          hostCliPath,
-          'start',
-          '--data',
-          join(root, `cli-cand-${target}`),
-          '--domain',
-          'example.test',
-          '--listen',
-          '0',
-          '--port-first',
-          String(forcedHomePort),
-          '--port-count',
-          '2',
-          '--oidc-issuer',
-          'https://accounts.example.test',
-          '--oidc-client-id',
-          'client-1',
-          '--oidc-client-secret-file',
-          secretFile,
-        ],
-        {
-          env: { PATH: process.env['PATH'] ?? '', HOME: root },
-          stdio: ['ignore', 'pipe', 'pipe'],
-        },
-      );
-      onTestFinished(async () => {
-        if (candChild.exitCode === null && candChild.signalCode === null) {
-          candChild.kill('SIGKILL');
-          await new Promise<void>((resolveExit) => candChild.once('exit', () => resolveExit()));
-        }
-      });
-
-      let candOut = '';
-      let candErr = '';
-      candChild.stdout.on('data', (chunk: Buffer) => {
-        candOut += chunk.toString('utf8');
-      });
-      candChild.stderr.on('data', (chunk: Buffer) => {
-        candErr += chunk.toString('utf8');
-      });
-
-      const candExit = await new Promise<{
-        readonly code: number | null;
-        readonly signal: NodeJS.Signals | null;
-      }>((resolveClose, rejectClose) => {
-        const timer = setTimeout(
-          () =>
-            rejectClose(
-              new Error(`Candidate-${target} CLI stayed alive:\nstdout:\n${candOut}\nstderr:\n${candErr}`),
-            ),
-          15_000,
+      let lastOutcome:
+        | {
+            readonly candExit: { readonly code: number | null; readonly signal: NodeJS.Signals | null };
+            readonly candOut: string;
+            readonly candErr: string;
+          }
+        | undefined;
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const candRange = await reserveFreePortRange(3);
+        const forcedHomePort = candRange.first;
+        const faultStateFile = join(root, `candidate-state-${target}-${attempt}.txt`);
+        const candPreloadPath = join(root, `fail-candidate-${target}-${attempt}.mjs`);
+        writeFileSync(
+          candPreloadPath,
+          [
+            "import { renameSync, writeFileSync } from 'node:fs';",
+            "import { Server as NetServer } from 'node:net';",
+            `const target = ${JSON.stringify(target)};`,
+            `const forcedPort = ${forcedHomePort};`,
+            `const faultStateFile = ${JSON.stringify(faultStateFile)};`,
+            'let stateSeq = 0;',
+            'const writeState = (value) => {',
+            '  stateSeq += 1;',
+            '  const temp = `${faultStateFile}.tmp.${process.pid}.${stateSeq}`;',
+            '  writeFileSync(temp, value);',
+            '  renameSync(temp, faultStateFile);',
+            '};',
+            'const origListen = NetServer.prototype.listen;',
+            'const origClose = NetServer.prototype.close;',
+            'let zeroListenCalls = 0;',
+            'let poisonedServer;',
+            'let faultInjected = false;',
+            'NetServer.prototype.listen = function (...args) {',
+            "  this.prependOnceListener('error', (err) => {",
+            "    if (!faultInjected && err && err.code === 'EADDRINUSE') {",
+            "      writeState('pre-fault-eaddrinuse');",
+            '    }',
+            '  });',
+            '  if (args[0] === 0) {',
+            '    zeroListenCalls += 1;',
+            "    const match = (target === 'front-door' && zeroListenCalls === 1) || (target === 'router' && zeroListenCalls === 2);",
+            '    if (match) {',
+            '      poisonedServer = this;',
+            '      const nextArgs = [...args];',
+            '      nextArgs[0] = forcedPort;',
+            '      return origListen.apply(this, nextArgs);',
+            '    }',
+            '  }',
+            '  return origListen.apply(this, args);',
+            '};',
+            'NetServer.prototype.close = function (...args) {',
+            '  if (this === poisonedServer) {',
+            '    faultInjected = true;',
+            "    writeState('fault-injected');",
+            `    throw new Error(${JSON.stringify(`${target}-candidate-close-boom`)});`,
+            '  }',
+            '  return origClose.apply(this, args);',
+            '};',
+          ].join('\n'),
         );
-        candChild.once('close', (code, signal) => {
-          clearTimeout(timer);
-          resolveClose({ code, signal });
-        });
-      });
 
-      expect(candExit).toEqual({ code: 1, signal: null });
-      expect(candOut).toBe('');
-      expect(candErr).toBe(`${target}-candidate-close-boom\n`);
+        const candChild = spawn(
+          process.execPath,
+          [
+            '--import',
+            pathToFileURL(candPreloadPath).href,
+            hostCliPath,
+            'start',
+            '--data',
+            join(root, `cli-cand-${target}-${attempt}`),
+            '--domain',
+            'example.test',
+            '--listen',
+            '0',
+            '--port-first',
+            String(forcedHomePort),
+            '--port-count',
+            '2',
+            '--oidc-issuer',
+            'https://accounts.example.test',
+            '--oidc-client-id',
+            'client-1',
+            '--oidc-client-secret-file',
+            secretFile,
+          ],
+          {
+            env: { PATH: process.env['PATH'] ?? '', HOME: root },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        );
+        onTestFinished(async () => {
+          if (candChild.exitCode === null && candChild.signalCode === null) {
+            candChild.kill('SIGKILL');
+            await new Promise<void>((resolveExit) => candChild.once('exit', () => resolveExit()));
+          }
+        });
+
+        let candOut = '';
+        let candErr = '';
+        candChild.stdout.on('data', (chunk: Buffer) => {
+          candOut += chunk.toString('utf8');
+        });
+        candChild.stderr.on('data', (chunk: Buffer) => {
+          candErr += chunk.toString('utf8');
+        });
+
+        const candExit = await new Promise<{
+          readonly code: number | null;
+          readonly signal: NodeJS.Signals | null;
+        }>((resolveClose, rejectClose) => {
+          const timer = setTimeout(
+            () =>
+              rejectClose(
+                new Error(`Candidate-${target} CLI stayed alive:\nstdout:\n${candOut}\nstderr:\n${candErr}`),
+              ),
+            15_000,
+          );
+          candChild.once('close', (code, signal) => {
+            clearTimeout(timer);
+            resolveClose({ code, signal });
+          });
+        });
+
+        lastOutcome = { candExit, candOut, candErr };
+        const confirmedPreFaultCollision =
+          existsSync(faultStateFile) && readFileSync(faultStateFile, 'utf8') === 'pre-fault-eaddrinuse';
+        if (
+          candExit.code === 1 &&
+          candOut === '' &&
+          confirmedPreFaultCollision &&
+          !candErr.includes(`${target}-candidate-close-boom`) &&
+          attempt < 4
+        ) {
+          continue;
+        }
+        break;
+      }
+
+      expect(lastOutcome?.candExit).toEqual({ code: 1, signal: null });
+      expect(lastOutcome?.candOut).toBe('');
+      expect(lastOutcome?.candErr).toBe(`${target}-candidate-close-boom\n`);
     };
 
     await runRejectedCandidateCase('front-door');
@@ -4382,13 +4367,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
             child.kill('SIGKILL');
             await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
           }
-          for (const pid of findHomePids(homeDataDir)) {
-            try {
-              process.kill(pid, 'SIGKILL');
-            } catch {
-              void 0;
-            }
-          }
+          killConfirmedHomePids([], homeDataDir);
         });
 
         let stdout = '';
@@ -4526,18 +4505,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     const homeDataDir = join(sigstopDataDir, 'homes', seededHome);
     const trackedPids = new Set<number>();
     const reapStoppedHome = async (): Promise<void> => {
-      for (const pid of [...trackedPids, ...findHomePids(homeDataDir)]) {
-        try {
-          process.kill(pid, 'SIGCONT');
-        } catch {
-          void 0;
-        }
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {
-          void 0;
-        }
-      }
+      killConfirmedHomePids(trackedPids, homeDataDir, { resumeFirst: true });
       await vi.waitFor(
         () => {
           for (const pid of trackedPids) {
@@ -4547,6 +4515,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         },
         { timeout: 10_000 },
       );
+      trackedPids.clear();
     };
 
     const host = await startHost({
@@ -4648,7 +4617,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     onTestFinished(async () => {
       directProcKillSpy.mockRestore();
       directKillSpy.mockRestore();
-      if (spawnedChildPid !== undefined) {
+      if (spawnedChildPid !== undefined && isConfirmedFixturePid(spawnedChildPid, launcherScript)) {
         try {
           process.kill(spawnedChildPid, 'SIGCONT');
         } catch {
@@ -4660,6 +4629,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
           void 0;
         }
       }
+      spawnedChildPid = undefined;
     });
 
     const launched = directLauncher({
@@ -4681,10 +4651,11 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
 
     directProcKillSpy.mockRestore();
     directKillSpy.mockRestore();
-    if (spawnedChildPid !== undefined) {
+    if (spawnedChildPid !== undefined && isConfirmedFixturePid(spawnedChildPid, launcherScript)) {
       process.kill(spawnedChildPid, 'SIGKILL');
     }
     await launched.exited;
+    spawnedChildPid = undefined;
     expect(exitedSettled).toBe(true);
   });
 
@@ -4865,13 +4836,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       connectSpy.mockRestore();
       for (const cleanup of realProbeDestroys) cleanup();
       await host.close().catch(() => undefined);
-      for (const pid of findHomePids(homeDataDir)) {
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {
-          void 0;
-        }
-      }
+      killConfirmedHomePids([], homeDataDir);
     });
 
     await vi.waitFor(
@@ -6330,7 +6295,22 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     );
     const origProcessKill = process.kill.bind(process);
 
-    for (const faultMode of ['stdin-destroy-throw', 'prepended-exit-throw'] as const) {
+    for (const faultMode of [
+      'stdin-destroy-throw',
+      'prepended-exit-throw',
+      'prepended-exit-throw-signal',
+    ] as const) {
+      const modeScript = join(root, `exit-throw-child-${faultMode}.mjs`);
+      writeFileSync(
+        modeScript,
+        faultMode === 'prepended-exit-throw-signal'
+          ? ["process.stdout.write('Flightdeck is running.\\n');", 'setInterval(() => {}, 1000);'].join('\n')
+          : [
+              "process.on('SIGTERM', () => process.exit(0));",
+              "process.stdout.write('Flightdeck is running.\\n');",
+              'setInterval(() => {}, 1000);',
+            ].join('\n'),
+      );
       const caughtUncaught: Error[] = [];
       const onUncaught = (err: Error) => {
         if (
@@ -6345,19 +6325,21 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       process.on('uncaughtException', onUncaught);
 
       const spawnedChildren: ChildProcess[] = [];
-      const recordedProcessKills: Array<{
+      const recordedStaleKills: Array<{
+        readonly api: string;
         readonly signal: NodeJS.Signals | number | undefined;
         readonly alive: boolean;
         readonly exit: number | null;
         readonly sig: NodeJS.Signals | null;
       }> = [];
+      let initialSignalSent = false;
 
       const wrappedSpawn = function (this: ChildProcess, ...args: unknown[]) {
         const res = origChildSpawn.apply(this, args);
         const cmdArgs = (args[0] as { args?: string[] } | undefined)?.args ?? [];
-        if (cmdArgs.includes(childScript)) {
+        if (cmdArgs.includes(modeScript)) {
           spawnedChildren.push(this);
-          if (faultMode === 'prepended-exit-throw') {
+          if (faultMode === 'prepended-exit-throw' || faultMode === 'prepended-exit-throw-signal') {
             this.prependOnceListener('exit', () => {
               throw new Error('unit-f1-prepended-exit-boom');
             });
@@ -6367,15 +6349,45 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       };
       Reflect.set(ChildProcess.prototype, 'spawn', wrappedSpawn);
 
+      const recordIfStale = (
+        api: string,
+        activeChild: ChildProcess,
+        pid: number,
+        signal: NodeJS.Signals | number | undefined,
+      ) => {
+        let alive: boolean;
+        try {
+          origProcessKill(pid, 0);
+          alive = true;
+        } catch {
+          alive = false;
+        }
+        if (initialSignalSent || !alive || activeChild.exitCode !== null || activeChild.signalCode !== null) {
+          recordedStaleKills.push({
+            api,
+            signal,
+            alive,
+            exit: activeChild.exitCode,
+            sig: activeChild.signalCode,
+          });
+        }
+      };
+
       const childKillSpy = vi.spyOn(ChildProcess.prototype, 'kill').mockImplementation(function (
         this: ChildProcess,
         signal?: NodeJS.Signals | number,
       ) {
-        if (this === spawnedChildren[0] && (signal === 'SIGTERM' || signal === undefined)) {
-          if (faultMode === 'stdin-destroy-throw' && this.stdin) {
-            this.stdin.destroy = () => {
-              throw new Error('unit-f1-stdin-destroy-boom');
-            };
+        if (this === spawnedChildren[0]) {
+          if (this.pid !== undefined && signal !== 0) {
+            recordIfStale('child.kill', this, this.pid, signal);
+          }
+          if (signal === 'SIGTERM' || signal === undefined) {
+            initialSignalSent = true;
+            if (faultMode === 'stdin-destroy-throw' && this.stdin) {
+              this.stdin.destroy = () => {
+                throw new Error('unit-f1-stdin-destroy-boom');
+              };
+            }
           }
         }
         return origChildKill.call(this, signal);
@@ -6387,19 +6399,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       ) => {
         const activeChild = spawnedChildren[0];
         if (activeChild !== undefined && pid === activeChild.pid && signal !== 0) {
-          let alive: boolean;
-          try {
-            origProcessKill(pid, 0);
-            alive = true;
-          } catch {
-            alive = false;
-          }
-          recordedProcessKills.push({
-            signal,
-            alive,
-            exit: activeChild.exitCode,
-            sig: activeChild.signalCode,
-          });
+          recordIfStale('process.kill', activeChild, pid, signal);
         }
         return origProcessKill(pid, signal);
       }) as typeof process.kill);
@@ -6410,7 +6410,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         childKillSpy.mockRestore();
         processKillSpy.mockRestore();
         const activeChild = spawnedChildren[0];
-        if (activeChild?.pid !== undefined && isConfirmedFixturePid(activeChild.pid, childScript)) {
+        if (activeChild?.pid !== undefined && isConfirmedFixturePid(activeChild.pid, modeScript)) {
           try {
             origProcessKill(activeChild.pid, 'SIGKILL');
           } catch {
@@ -6420,7 +6420,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       });
 
       const directLauncher = nodeLauncher({
-        cli: childScript,
+        cli: modeScript,
         command: (_launch, cli) => ({ file: process.execPath, args: [cli] }),
         graceMs: 500,
         postKillTimeoutMs: 500,
@@ -6439,7 +6439,17 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
 
       await Promise.allSettled([launched.stop()]);
       await vi.waitFor(() => expect(caughtUncaught.length).toBe(1), { timeout: 5_000 });
-      await vi.waitFor(() => expect(spawnedChildren[0]!.exitCode).toBe(0), { timeout: 5_000 });
+      if (faultMode === 'prepended-exit-throw-signal') {
+        await vi.waitFor(
+          () => {
+            expect(spawnedChildren[0]!.exitCode).toBeNull();
+            expect(spawnedChildren[0]!.signalCode).toBe('SIGTERM');
+          },
+          { timeout: 5_000 },
+        );
+      } else {
+        await vi.waitFor(() => expect(spawnedChildren[0]!.exitCode).toBe(0), { timeout: 5_000 });
+      }
       expect(hasUnconfirmedChildren(), faultMode).toBe(false);
       await killUnreapedChildren();
 
@@ -6448,7 +6458,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       childKillSpy.mockRestore();
       processKillSpy.mockRestore();
 
-      expect(recordedProcessKills, faultMode).toEqual([]);
+      expect(recordedStaleKills, faultMode).toEqual([]);
     }
   });
 

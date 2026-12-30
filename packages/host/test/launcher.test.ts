@@ -9,6 +9,7 @@ import { ticketKeyText } from '@flightdeck/server';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { homeCommand, nodeLauncher } from '../src/index.ts';
 import type { Launch } from '../src/types.ts';
+import { isConfirmedFixturePid, isPidAlive } from './support/harness.ts';
 
 const sampleLaunch: Launch = {
   name: 'k7m2q9xw4d',
@@ -22,28 +23,21 @@ const sampleLaunch: Launch = {
   },
 };
 
-const trackedPids = new Set<number>();
+const trackedPids = new Map<number, string>();
 let tempDir = '';
-
-function isPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 beforeEach(() => {
   tempDir = mkdtempSync(join(tmpdir(), 'flightdeck-host-launcher-'));
 });
 
 afterEach(() => {
-  for (const pid of trackedPids) {
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch {
-      void 0;
+  for (const [pid, marker] of trackedPids) {
+    if (isConfirmedFixturePid(pid, marker)) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        void 0;
+      }
     }
   }
   trackedPids.clear();
@@ -714,7 +708,7 @@ describe('homeCommand and nodeLauncher', () => {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     if (parent.pid !== undefined) {
-      trackedPids.add(parent.pid);
+      trackedPids.set(parent.pid, parentScript);
     }
 
     let parentOut = '';
@@ -745,7 +739,7 @@ describe('homeCommand and nodeLauncher', () => {
       });
     });
 
-    trackedPids.add(childPid);
+    trackedPids.set(childPid, childScript);
     expect(isPidAlive(childPid)).toBe(true);
 
     await new Promise<void>((resolveParentExit) => {

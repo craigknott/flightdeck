@@ -1,5 +1,164 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { createServer, connect as tcpConnect, type Server } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { Launch, Launched, Launcher } from '../../src/types.ts';
+
+const defaultPortLeaseDbPath = join(tmpdir(), `flightdeck-test-ports-${process.getuid?.() ?? 'user'}.sqlite`);
+const portLeaseTtlMs = 120_000;
+let atomicWriteCounter = 0;
+
+export interface ReservePortRangeOptions {
+  readonly dbPath?: string;
+  readonly now?: () => number;
+}
+
+interface PortLease {
+  readonly first: number;
+  readonly count: number;
+  readonly pid: number;
+  readonly at: number;
+}
+
+export function writeFileAtomic(
+  filePath: string,
+  content: string,
+  options?: { readonly mode?: number },
+): void {
+  atomicWriteCounter += 1;
+  const tempPath = `${filePath}.tmp.${process.pid}.${atomicWriteCounter}`;
+  if (options?.mode !== undefined) {
+    writeFileSync(tempPath, content, { mode: options.mode });
+  } else {
+    writeFileSync(tempPath, content);
+  }
+  renameSync(tempPath, filePath);
+}
+
+export function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function findHomePids(homeDataDir: string): number[] {
+  try {
+    const raw = execFileSync('pgrep', ['-f', '--', `--data=${homeDataDir}`], { encoding: 'utf8' });
+    return raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => /^\d+$/.test(line))
+      .map((line) => Number(line))
+      .filter((pid) => pid > 0 && pid !== process.pid);
+  } catch {
+    return [];
+  }
+}
+
+export function isConfirmedFixturePid(pid: number, expectedMarker: string): boolean {
+  if (!isPidAlive(pid)) return false;
+  if (existsSync(`/proc/${pid}/cmdline`)) {
+    try {
+      const cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
+      if (cmdline.length > 0) {
+        return cmdline.includes(expectedMarker);
+      }
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const out = execFileSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8' }).trim();
+    return out.length > 0 && out.includes(expectedMarker);
+  } catch {
+    return false;
+  }
+}
+
+export function killConfirmedHomePids(
+  trackedHomePids: Iterable<number>,
+  homeDataDir: string,
+  options?: { readonly resumeFirst?: boolean },
+): void {
+  const marker = `--data=${homeDataDir}`;
+  const seen = new Set<number>();
+  for (const pid of [...trackedHomePids, ...findHomePids(homeDataDir)]) {
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    if (!isConfirmedFixturePid(pid, marker)) continue;
+    if (options?.resumeFirst) {
+      try {
+        process.kill(pid, 'SIGCONT');
+      } catch {
+        void 0;
+      }
+    }
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      void 0;
+    }
+  }
+}
+
+function isSqliteBusyError(cause: unknown): boolean {
+  if (typeof cause === 'object' && cause !== null) {
+    const err = cause as { readonly errcode?: unknown; readonly message?: unknown };
+    if (err.errcode === 5 || err.errcode === 6) return true;
+    if (typeof err.message === 'string' && /locked|busy/i.test(err.message)) return true;
+  }
+  return false;
+}
+
+async function withPortLeaseDb<T>(dbPath: string, run: (db: DatabaseSync) => T): Promise<T> {
+  const deadline = Date.now() + 15_000;
+  while (true) {
+    let db: DatabaseSync | undefined;
+    let begun = false;
+    try {
+      db = new DatabaseSync(dbPath);
+      db.exec('PRAGMA busy_timeout = 0;');
+      db.exec('BEGIN IMMEDIATE;');
+      begun = true;
+      db.exec(
+        'CREATE TABLE IF NOT EXISTS leases (first INTEGER NOT NULL, count INTEGER NOT NULL, pid INTEGER NOT NULL, at INTEGER NOT NULL);',
+      );
+      const value = run(db);
+      db.exec('COMMIT;');
+      begun = false;
+      return value;
+    } catch (cause) {
+      if (begun && db !== undefined) {
+        try {
+          db.exec('ROLLBACK;');
+        } catch {
+          void 0;
+        }
+      }
+      if (isSqliteBusyError(cause) && Date.now() < deadline) {
+        db?.close();
+        db = undefined;
+        await new Promise<void>((resolveWait) => {
+          setTimeout(resolveWait, 5 + Math.floor(Math.random() * 15));
+        });
+        continue;
+      }
+      throw cause;
+    } finally {
+      db?.close();
+    }
+  }
+}
+
+function overlapsLease(first: number, count: number, leases: readonly PortLease[]): boolean {
+  const end = first + count;
+  return leases.some((lease) => first < lease.first + lease.count && lease.first < end);
+}
 
 export interface ScheduledTimer {
   readonly id: number;
@@ -182,16 +341,60 @@ function closeNetServer(server: Server): Promise<void> {
   return new Promise((resolve) => server.close(() => resolve()));
 }
 
-export async function reserveFreePortRange(count: number): Promise<{ first: number; count: number }> {
+export async function reserveFreePortRange(
+  count: number,
+  options?: ReservePortRangeOptions,
+): Promise<{ first: number; count: number }> {
   const minPort = 20_000;
-  const span = 10_000;
-  const startSeed = minPort + Math.floor(Math.random() * span);
-  for (let attempt = 0; attempt < 200; attempt += 1) {
-    const first = minPort + ((startSeed - minPort + attempt * count) % span);
+  const span = 12_000;
+  const dbPath = options?.dbPath ?? defaultPortLeaseDbPath;
+  const now = options?.now ?? Date.now;
+  const tried = new Set<number>();
+
+  for (let outerAttempt = 0; outerAttempt < 200; outerAttempt += 1) {
+    const nowMs = now();
+    const candidate = await withPortLeaseDb(dbPath, (db) => {
+      const rows = db.prepare('SELECT rowid, first, count, pid, at FROM leases').all() as Array<{
+        readonly rowid: number;
+        readonly first: number;
+        readonly count: number;
+        readonly pid: number;
+        readonly at: number;
+      }>;
+      const deleteExpired = db.prepare('DELETE FROM leases WHERE rowid = ?');
+      const active: PortLease[] = [];
+      for (const row of rows) {
+        if (nowMs - row.at > portLeaseTtlMs || !isPidAlive(row.pid)) {
+          deleteExpired.run(row.rowid);
+        } else {
+          active.push({ first: row.first, count: row.count, pid: row.pid, at: row.at });
+        }
+      }
+      const startSeed = minPort + Math.floor(Math.random() * span);
+      for (let attempt = 0; attempt < 400; attempt += 1) {
+        const offsetSeed = (startSeed - minPort + attempt * count) % span;
+        if (offsetSeed + count > span) continue;
+        const first = minPort + offsetSeed;
+        if (tried.has(first) || overlapsLease(first, count, active)) continue;
+        db.prepare('INSERT INTO leases (first, count, pid, at) VALUES (?, ?, ?, ?)').run(
+          first,
+          count,
+          process.pid,
+          nowMs,
+        );
+        return first;
+      }
+      return undefined;
+    });
+
+    if (candidate === undefined) {
+      break;
+    }
+
     const bound: Server[] = [];
     let allFree = true;
     for (let offset = 0; offset < count; offset += 1) {
-      const server = await tryBindPort(first + offset);
+      const server = await tryBindPort(candidate + offset);
       if (!server) {
         allFree = false;
         break;
@@ -200,9 +403,19 @@ export async function reserveFreePortRange(count: number): Promise<{ first: numb
     }
     await Promise.all(bound.map(closeNetServer));
     if (allFree) {
-      return { first, count };
+      return { first: candidate, count };
     }
+
+    tried.add(candidate);
+    await withPortLeaseDb(dbPath, (db) => {
+      db.prepare('DELETE FROM leases WHERE first = ? AND count = ? AND pid = ?').run(
+        candidate,
+        count,
+        process.pid,
+      );
+    });
   }
+
   throw new Error('Could not find a free local port range for test.');
 }
 

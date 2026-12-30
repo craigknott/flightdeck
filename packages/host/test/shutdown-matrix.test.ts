@@ -19,7 +19,14 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { openDirectory, stopWatchdogMs } from '../src/index.ts';
-import { rawHttp10Get, reserveFreePortRange } from './support/harness.ts';
+import {
+  findHomePids,
+  isPidAlive,
+  killConfirmedHomePids,
+  rawHttp10Get,
+  reserveFreePortRange,
+  writeFileAtomic,
+} from './support/harness.ts';
 
 const hostCliPath = resolve(import.meta.dirname, '..', 'src', 'cli.ts');
 const seededHomeName = 'k7m2q9xw4d';
@@ -28,64 +35,6 @@ function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'flightdeck-host-matrix-'));
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
-}
-
-function findHomePids(homeDataDir: string): number[] {
-  try {
-    const raw = execFileSync('pgrep', ['-f', '--', `--data=${homeDataDir}`], { encoding: 'utf8' });
-    return raw
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => /^\d+$/.test(line))
-      .map((line) => Number(line))
-      .filter((pid) => pid > 0 && pid !== process.pid);
-  } catch {
-    return [];
-  }
-}
-
-function isPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function isConfirmedFixturePid(pid: number, expectedMarker: string): boolean {
-  if (!isPidAlive(pid)) return false;
-  if (existsSync(`/proc/${pid}/cmdline`)) {
-    try {
-      const cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
-      if (cmdline.length > 0) {
-        return cmdline.includes(expectedMarker);
-      }
-    } catch {
-      return false;
-    }
-  }
-  try {
-    const out = execFileSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8' }).trim();
-    return out.length > 0 && out.includes(expectedMarker);
-  } catch {
-    return false;
-  }
-}
-
-function killConfirmedHomePids(trackedHomePids: Iterable<number>, homeDataDir: string): void {
-  const marker = `--data=${homeDataDir}`;
-  const seen = new Set<number>();
-  for (const pid of [...trackedHomePids, ...findHomePids(homeDataDir)]) {
-    if (seen.has(pid)) continue;
-    seen.add(pid);
-    if (!isConfirmedFixturePid(pid, marker)) continue;
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch {
-      void 0;
-    }
-  }
 }
 
 function expectPortRefused(port: number): Promise<void> {
@@ -225,8 +174,15 @@ interface MatrixRow {
 }
 
 const basePortRecorderLines = [
-  "import { writeFileSync as recordWriteFileSync } from 'node:fs';",
+  "import { renameSync as __atomicRenameSync, writeFileSync as __atomicWriteFileSync } from 'node:fs';",
   "import { Server as RecordNetServer } from 'node:net';",
+  'let __atomicCounter = 0;',
+  'function writeAtomic(filePath, content) {',
+  '  __atomicCounter += 1;',
+  '  const tempPath = `${filePath}.tmp.${process.pid}.${__atomicCounter}`;',
+  '  __atomicWriteFileSync(tempPath, content);',
+  '  __atomicRenameSync(tempPath, filePath);',
+  '}',
   'const recordFrontDoorPortFile = process.env.FRONT_DOOR_PORT_FILE;',
   'const origBaseListen = RecordNetServer.prototype.listen;',
   'RecordNetServer.prototype.listen = function (...args) {',
@@ -234,7 +190,7 @@ const basePortRecorderLines = [
   "    this.prependOnceListener('listening', () => {",
   '      const addr = this.address();',
   "      if (addr && typeof addr === 'object' && recordFrontDoorPortFile) {",
-  '        recordWriteFileSync(recordFrontDoorPortFile, String(addr.port));',
+  '        writeAtomic(recordFrontDoorPortFile, String(addr.port));',
   '      }',
   '    });',
   '  }',
@@ -262,7 +218,7 @@ async function setupAcknowledgedBindGate(
     sock.on('data', (chunk: Buffer) => {
       buf += chunk.toString('utf8');
       if (buf.includes('pending\n') && !existsSync(ctx.readyFlagFile)) {
-        writeFileSync(ctx.readyFlagFile, '1');
+        writeFileAtomic(ctx.readyFlagFile, '1');
       }
       if (buf.includes('aborted\n')) {
         markAbortSeen();
@@ -365,7 +321,7 @@ async function setupLateBindAfterAbortDeadlineGate(
     sock.on('data', (chunk: Buffer) => {
       buf += chunk.toString('utf8');
       if (buf.includes('pending\n') && !existsSync(ctx.readyFlagFile)) {
-        writeFileSync(ctx.readyFlagFile, '1');
+        writeFileAtomic(ctx.readyFlagFile, '1');
       }
       if (buf.includes('deadline-expired\n')) {
         markDeadlineExpired();
@@ -560,7 +516,6 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
     maxElapsedMs: 10_000,
     setup: (ctx) => ({
       preloadLines: [
-        "import { writeFileSync } from 'node:fs';",
         `const readyFlag = ${JSON.stringify(ctx.readyFlagFile)};`,
         'const origStderrWrite = process.stderr.write.bind(process.stderr);',
         'let flagged = false;',
@@ -568,7 +523,7 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
         '  const res = origStderrWrite(...args);',
         '  if (!flagged) {',
         '    flagged = true;',
-        "    writeFileSync(readyFlag, '1');",
+        "    writeAtomic(readyFlag, '1');",
         '  }',
         '  return res;',
         '};',
@@ -803,7 +758,7 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
           for (const pid of homePids) {
             process.kill(pid, 'SIGSTOP');
           }
-          writeFileSync(armKillThrowFile, '1');
+          writeFileAtomic(armKillThrowFile, '1');
         },
       };
     },
@@ -834,7 +789,7 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
           head += chunk.toString('latin1');
           if (head.includes('\r\n\r\n') && probeAcceptedAt === 0) {
             probeAcceptedAt = Date.now();
-            writeFileSync(ctx.readyFlagFile, '1');
+            writeFileAtomic(ctx.readyFlagFile, '1');
           }
         });
       });
@@ -908,7 +863,7 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
           '};',
         ],
         beforeWait: async () => {
-          writeFileSync(armFile, '1');
+          writeFileAtomic(armFile, '1');
           const client = tcpConnect({ port: ctx.listenPort, host: '127.0.0.1' });
           client.on('error', () => undefined);
           await new Promise<void>((resolveConn, rejectConn) => {
@@ -938,11 +893,10 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
       const firedFile = join(ctx.root, 'timer-uncaught-fired.flag');
       return {
         preloadLines: [
-          "import { writeFileSync } from 'node:fs';",
           `const firedFile = ${JSON.stringify(firedFile)};`,
           "process.on('SIGUSR2', () => {",
           '  setTimeout(() => {',
-          "    writeFileSync(firedFile, '1');",
+          "    writeAtomic(firedFile, '1');",
           '    setTimeout(() => {',
           "      throw new Error('ignored-second-uncaught');",
           '    }, 5);',
@@ -972,10 +926,9 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
       const firedFile = join(ctx.root, 'rejection-fired.flag');
       return {
         preloadLines: [
-          "import { writeFileSync } from 'node:fs';",
           `const firedFile = ${JSON.stringify(firedFile)};`,
           "process.on('SIGUSR2', () => {",
-          "  writeFileSync(firedFile, '1');",
+          "  writeAtomic(firedFile, '1');",
           "  void Promise.reject(new Error('matrix-unhandled-rejection-boom'));",
           "  void Promise.reject(new Error('ignored-second-rejection'));",
           '});',
@@ -1002,10 +955,9 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
       const firedFile = join(ctx.root, 'non-error-fired.flag');
       return {
         preloadLines: [
-          "import { writeFileSync } from 'node:fs';",
           `const firedFile = ${JSON.stringify(firedFile)};`,
           "process.on('SIGUSR2', () => {",
-          "  writeFileSync(firedFile, '1');",
+          "  writeAtomic(firedFile, '1');",
           "  void Promise.reject('raw-non-error-reason');",
           '});',
         ],
@@ -1158,7 +1110,6 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
       return {
         preloadLines: [
           "import { ChildProcess } from 'node:child_process';",
-          "import { writeFileSync } from 'node:fs';",
           `const fakedCloseFile = ${JSON.stringify(fakedCloseFile)};`,
           'let leakedHandle;',
           'ChildProcess.prototype.kill = function (signal) {',
@@ -1171,7 +1122,7 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
           '    setImmediate(() => {',
           "      this.emit('exit', 0, null);",
           "      this.emit('close', 0, null);",
-          "      writeFileSync(fakedCloseFile, '1');",
+          "      writeAtomic(fakedCloseFile, '1');",
           '    });',
           '    return true;',
           '  }',
@@ -1308,7 +1259,6 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
       const threwDuringFlushFile = join(ctx.root, 'threw-during-flush.flag');
       return {
         preloadLines: [
-          "import { writeFileSync } from 'node:fs';",
           "import { Server as NetServer } from 'node:net';",
           `const routerPort = ${ctx.listenPort};`,
           `const threwFile = ${JSON.stringify(threwDuringFlushFile)};`,
@@ -1335,7 +1285,7 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
           '  if (!scheduled) {',
           '    scheduled = true;',
           '    setTimeout(() => {',
-          "      writeFileSync(threwFile, '1');",
+          "      writeAtomic(threwFile, '1');",
           "      throw new Error('timer-throw-during-flush-7b');",
           '    }, 10);',
           '  }',
@@ -1389,24 +1339,36 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
           '  return res;',
           '};',
           'const origKill = ChildProcess.prototype.kill;',
+          'let initialTermSeen = false;',
+          'const recordAttempt = (api, target, pid, signal) => {',
+          '  let alive = false;',
+          '  try {',
+          '    origProcessKill(pid, 0);',
+          '    alive = true;',
+          '  } catch {',
+          '    alive = false;',
+          '  }',
+          '  if (initialTermSeen || !alive || target.exitCode !== null || target.signalCode !== null) {',
+          '    appendFileSync(attemptsFile, JSON.stringify({ api, signal, alive, exit: target.exitCode, sig: target.signalCode }) + "\\n");',
+          '  }',
+          '};',
           'ChildProcess.prototype.kill = function (signal) {',
-          "  if (this === homeChild && (signal === 'SIGTERM' || signal === undefined) && this.stdin) {",
-          '    this.stdin.destroy = () => {',
-          "      throw new Error('r6-f1-stdin-destroy-boom');",
-          '    };',
+          '  if (this === homeChild && signal !== 0) {',
+          "    recordAttempt('child.kill', this, this.pid, signal);",
+          "    if (signal === 'SIGTERM' || signal === undefined) {",
+          '      initialTermSeen = true;',
+          '      if (this.stdin) {',
+          '        this.stdin.destroy = () => {',
+          "          throw new Error('r6-f1-stdin-destroy-boom');",
+          '        };',
+          '      }',
+          '    }',
           '  }',
           '  return origKill.call(this, signal);',
           '};',
           'process.kill = function (pid, signal) {',
           '  if (homeChild && pid === homeChild.pid && signal !== 0) {',
-          '    let alive = false;',
-          '    try {',
-          '      origProcessKill(pid, 0);',
-          '      alive = true;',
-          '    } catch {',
-          '      alive = false;',
-          '    }',
-          '    appendFileSync(attemptsFile, JSON.stringify({ signal, alive, exit: homeChild.exitCode, sig: homeChild.signalCode }) + "\\n");',
+          "    recordAttempt('process.kill', homeChild, pid, signal);",
           '  }',
           '  return origProcessKill(pid, signal);',
           '};',
@@ -1420,6 +1382,7 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
                 .map(
                   (line) =>
                     JSON.parse(line) as {
+                      readonly api: string;
                       readonly signal: string;
                       readonly alive: boolean;
                       readonly exit: number | null;
@@ -1463,16 +1426,32 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
           '  });',
           '  return res;',
           '};',
+          'const origKill = ChildProcess.prototype.kill;',
+          'let initialTermSeen = false;',
+          'const recordAttempt = (api, target, pid, signal) => {',
+          '  let alive = false;',
+          '  try {',
+          '    origProcessKill(pid, 0);',
+          '    alive = true;',
+          '  } catch {',
+          '    alive = false;',
+          '  }',
+          '  if (initialTermSeen || !alive || target.exitCode !== null || target.signalCode !== null) {',
+          '    appendFileSync(attemptsFile, JSON.stringify({ api, signal, alive, exit: target.exitCode, sig: target.signalCode }) + "\\n");',
+          '  }',
+          '};',
+          'ChildProcess.prototype.kill = function (signal) {',
+          '  if (this === homeChild && signal !== 0) {',
+          "    recordAttempt('child.kill', this, this.pid, signal);",
+          "    if (signal === 'SIGTERM' || signal === undefined) {",
+          '      initialTermSeen = true;',
+          '    }',
+          '  }',
+          '  return origKill.call(this, signal);',
+          '};',
           'process.kill = function (pid, signal) {',
           '  if (homeChild && pid === homeChild.pid && signal !== 0) {',
-          '    let alive = false;',
-          '    try {',
-          '      origProcessKill(pid, 0);',
-          '      alive = true;',
-          '    } catch {',
-          '      alive = false;',
-          '    }',
-          '    appendFileSync(attemptsFile, JSON.stringify({ signal, alive, exit: homeChild.exitCode, sig: homeChild.signalCode }) + "\\n");',
+          "    recordAttempt('process.kill', homeChild, pid, signal);",
           '  }',
           '  return origProcessKill(pid, signal);',
           '};',
@@ -1486,6 +1465,7 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
                 .map(
                   (line) =>
                     JSON.parse(line) as {
+                      readonly api: string;
                       readonly signal: string;
                       readonly alive: boolean;
                       readonly exit: number | null;
@@ -1497,6 +1477,87 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
             (item) => !item.alive || item.exit !== null || item.sig !== null,
           );
           expect(staleAttempts).toEqual([]);
+        },
+      };
+    },
+  },
+  {
+    id: 'r6-finding-1c-no-sigkill-after-signal-prepended-exit-throw',
+    seedHome: true,
+    expectHomeHealthyBeforeTrigger: true,
+    waitEvent: 'running-and-home',
+    signal: 'SIGTERM',
+    expectedStatus: 1,
+    expectedStderr: 'Flightdeck host stopped after an unexpected error: r6-f1-signal-prepended-exit-boom\n',
+    minElapsedMs: 0,
+    maxElapsedMs: stopWatchdogMs(),
+    setup: (ctx) => {
+      const attemptsFile = join(ctx.root, 'f1c-kill-attempts.jsonl');
+      return {
+        preloadLines: [
+          "import { ChildProcess } from 'node:child_process';",
+          "import { appendFileSync } from 'node:fs';",
+          `const attemptsFile = ${JSON.stringify(attemptsFile)};`,
+          'const origProcessKill = process.kill.bind(process);',
+          'let homeChild;',
+          'const origSpawn = ChildProcess.prototype.spawn;',
+          'ChildProcess.prototype.spawn = function (...args) {',
+          '  const res = origSpawn.apply(this, args);',
+          '  homeChild = this;',
+          "  this.prependOnceListener('exit', () => {",
+          "    throw new Error('r6-f1-signal-prepended-exit-boom');",
+          '  });',
+          '  return res;',
+          '};',
+          'const origKill = ChildProcess.prototype.kill;',
+          'let initialKillSent = false;',
+          'const recordAttempt = (api, target, pid, signal) => {',
+          '  let alive = false;',
+          '  try {',
+          '    origProcessKill(pid, 0);',
+          '    alive = true;',
+          '  } catch {',
+          '    alive = false;',
+          '  }',
+          '  if (initialKillSent || !alive || target.exitCode !== null || target.signalCode !== null) {',
+          '    appendFileSync(attemptsFile, JSON.stringify({ api, signal, alive, exit: target.exitCode, sig: target.signalCode }) + "\\n");',
+          '  }',
+          '};',
+          'ChildProcess.prototype.kill = function (signal) {',
+          '  if (this === homeChild && signal !== 0) {',
+          "    if (!initialKillSent && (signal === 'SIGTERM' || signal === undefined)) {",
+          '      initialKillSent = true;',
+          "      return origKill.call(this, 'SIGKILL');",
+          '    }',
+          "    recordAttempt('child.kill', this, this.pid, signal);",
+          '  }',
+          '  return origKill.call(this, signal);',
+          '};',
+          'process.kill = function (pid, signal) {',
+          '  if (homeChild && pid === homeChild.pid && signal !== 0) {',
+          "    recordAttempt('process.kill', homeChild, pid, signal);",
+          '  }',
+          '  return origProcessKill(pid, signal);',
+          '};',
+        ],
+        afterExit: async () => {
+          const lines = existsSync(attemptsFile)
+            ? readFileSync(attemptsFile, 'utf8')
+                .trim()
+                .split('\n')
+                .filter((line) => line.length > 0)
+                .map(
+                  (line) =>
+                    JSON.parse(line) as {
+                      readonly api: string;
+                      readonly signal: string;
+                      readonly alive: boolean;
+                      readonly exit: number | null;
+                      readonly sig: string | null;
+                    },
+                )
+            : [];
+          expect(lines).toEqual([]);
         },
       };
     },
@@ -1559,7 +1620,6 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
       const writeAckFile = join(ctx.root, 'f3-watchdog-write-ack.txt');
       return {
         preloadLines: [
-          "import { writeFileSync } from 'node:fs';",
           `const writeAckFile = ${JSON.stringify(writeAckFile)};`,
           'const leaked = setInterval(() => {}, 60_000);',
           'void leaked;',
@@ -1569,7 +1629,7 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
           '  const res = origStderrWrite(...args);',
           '  if (!recorded) {',
           '    recorded = true;',
-          '    writeFileSync(writeAckFile, String(process.stderr.writableLength));',
+          '    writeAtomic(writeAckFile, String(process.stderr.writableLength));',
           '  }',
           '  return res;',
           '};',
@@ -1726,7 +1786,6 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
       const fatalAtFile = join(ctx.root, 'f7-fatal-at.txt');
       return {
         preloadLines: [
-          "import { writeFileSync } from 'node:fs';",
           `const fatalAtFile = ${JSON.stringify(fatalAtFile)};`,
           "process.prependOnceListener('SIGTERM', () => {",
           '  process.stdout.cork();',
@@ -1739,7 +1798,7 @@ const shutdownMatrixRows: readonly MatrixRow[] = [
           "  if (!armed && chunk === '') {",
           '    armed = true;',
           '    setTimeout(() => {',
-          '      writeFileSync(fatalAtFile, String(Date.now()));',
+          '      writeAtomic(fatalAtFile, String(Date.now()));',
           "      throw new Error('r6-f7-overlap-boom');",
           '    }, 120);',
           '    setTimeout(() => {',
@@ -1944,7 +2003,6 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
   const stderrDrainAckLines =
     row.fullPipe === 'stderr-drained'
       ? [
-          "import { writeFileSync as ackWriteFileSync } from 'node:fs';",
           `const stderrDrainAckPath = ${JSON.stringify(stderrDrainAckFile)};`,
           'const origDrainStderrWrite = process.stderr.write.bind(process.stderr);',
           'let drainStderrAcked = false;',
@@ -1952,7 +2010,7 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
           '  const res = origDrainStderrWrite(...args);',
           '  if (!drainStderrAcked) {',
           '    drainStderrAcked = true;',
-          '    ackWriteFileSync(stderrDrainAckPath, String(process.stderr.writableLength));',
+          '    writeAtomic(stderrDrainAckPath, String(process.stderr.writableLength));',
           '  }',
           '  return res;',
           '};',
@@ -2055,7 +2113,7 @@ async function runMatrixRow(row: MatrixRow): Promise<void> {
   }
   closeClosedPipeWrite?.();
   if (child.pid !== undefined) {
-    writeFileSync(join(root, 'host.pid'), String(child.pid));
+    writeFileAtomic(join(root, 'host.pid'), String(child.pid));
   }
 
   const trackedHomePids = new Set<number>();
