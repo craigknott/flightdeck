@@ -30,12 +30,13 @@ const waitDisconnected = (targetHub: WallHub) =>
     timeout: 5_000,
   });
 let nextLightMarker = 31;
-async function syncApprovedFeed(targetHub: WallHub, feed: Feed): Promise<void> {
+async function syncApprovedFeed(targetHub: WallHub, feed: Feed): Promise<number> {
   const marker = nextLightMarker;
   nextLightMarker = nextLightMarker >= 69 ? 31 : nextLightMarker + 1;
   const before = feed.of('L').filter((body) => body[0] === marker).length;
   targetHub.setLight({ on: true, brightness: marker, alert: false });
   await feed.until(() => feed.of('L').filter((body) => body[0] === marker).length > before);
+  return marker;
 }
 
 function image(fill: number): Buffer {
@@ -832,15 +833,18 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     putFirmware(deck.folder.firmware, '0.2.0', image(0x21));
     await deck.updateWall(id, { update: '0.2.0' });
     await legacy.until(() => legacy.of('U').length === 1);
-    const lightBefore = legacy.of('L').length;
-    const heard = legacy.heard.filter(({ kind }) => kind !== 'T' && kind !== 'F' && kind !== 'L').length;
+    const beforeCount = legacy.heard.length;
+    const heard = legacy.heard.filter(({ kind }) => kind !== 'T' && kind !== 'F').length;
     deck.approveWall(id, 'Den');
-    await syncApprovedFeed(deck.hub, legacy);
-    expect(legacy.of('L')).toHaveLength(lightBefore + 1);
-    expect(legacy.of('U')).toHaveLength(1);
-    expect(legacy.heard.filter(({ kind }) => kind !== 'T' && kind !== 'F' && kind !== 'L')).toHaveLength(
-      heard,
+    const marker = await syncApprovedFeed(deck.hub, legacy);
+    const markerIndex = legacy.heard.findIndex(
+      (message, index) => index >= beforeCount && message.kind === 'L' && message.body[0] === marker,
     );
+    expect(markerIndex).toBeGreaterThanOrEqual(beforeCount);
+    const throughMarker = legacy.heard.slice(0, markerIndex + 1);
+    expect(throughMarker.filter(({ kind }) => kind === 'U')).toHaveLength(1);
+    expect(throughMarker.filter(({ kind }) => kind !== 'T' && kind !== 'F')).toHaveLength(heard + 1);
+    expect(new Set(throughMarker.map(({ kind }) => kind))).toEqual(new Set(['T', 'L', 'F', 'U']));
     expect(new Set(legacy.heard.map(({ kind }) => kind))).toEqual(new Set(['T', 'L', 'F', 'U']));
     expect(deck.access.wall(id)).toMatchObject({ name: 'Den', update: null });
     expect((await rawGet(running.wallPort, '/firmware.bin')).status).toBe(403);

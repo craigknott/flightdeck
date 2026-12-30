@@ -94,11 +94,18 @@ describe('the lint rule for host process control', () => {
       'process.setUncaughtExceptionCaptureCallback(() => undefined);',
     ],
     ['named import exit', "import { exit } from 'node:process'; export const x = exit;"],
+    ['named default import process exit', "import { default as p } from 'node:process'; p.exit(1);"],
     [
       'default import process handler',
       "import proc from 'node:process'; proc.on('SIGTERM', () => undefined);",
     ],
     ['destructured process exit', 'const { exit } = process; export const x = exit;'],
+    ['quoted destructured process exit', 'const { "exit": quit } = process; export const x = quit;'],
+    ['destructured globalThis process alias', 'const { process: p } = globalThis; p.exit(1);'],
+    ['nested globalThis process exit', 'const { process: { exit } } = globalThis; export const x = exit;'],
+    ['array destructured exitCode assignment', '[process.exitCode] = [1];'],
+    ['object destructured exitCode assignment', '({ a: process.exitCode } = { a: 1 });'],
+    ['for-of exitCode assignment', 'for (process.exitCode of [1]) { void 0; }'],
     ['aliased process exit', 'const p = process; p.exit(1);'],
   ])('refuses %s outside cli.ts', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/src/host.ts')).toContain('local/no-host-process-control');
@@ -121,6 +128,8 @@ describe('the lint rule for host process control', () => {
       'export const path = process.env.PATH;',
       'export const bin = process.execPath;',
       "export function killChild(pid: number) { process.kill(pid, 'SIGKILL'); }",
+      'export const { exitCode } = process;',
+      "import { exitCode as importedExitCode } from 'node:process'; export const code = importedExitCode;",
       'export function run(process: { exit(): void }) { process.exit(); }',
       '',
     ].join('\n');
@@ -151,6 +160,10 @@ describe('the lint rule for waitForTimeout in e2e tests', () => {
       'destructuring',
       'export function run(page: { waitForTimeout(ms: number): Promise<void> }) { const { waitForTimeout } = page; return waitForTimeout; }',
     ],
+    [
+      'quoted destructuring',
+      'export function run(page: { waitForTimeout(ms: number): Promise<void> }) { const { "waitForTimeout": sleep } = page; return sleep; }',
+    ],
   ])('refuses %s in e2e files', async (_name, code) => {
     expect(await rulesFor(code, 'e2e/planted.spec.ts')).toContain('local/no-wait-for-timeout');
   });
@@ -170,7 +183,14 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
     ['zero timeout', 'await vi.waitFor(() => true, { timeout: 0 });'],
     ['negative timeout', 'await vi.waitFor(() => true, { timeout: -1 });'],
     ['NaN timeout', 'await vi.waitFor(() => true, { timeout: NaN });'],
+    ['Number.NaN timeout', 'await vi.waitFor(() => true, { timeout: Number.NaN });'],
     ['Infinity timeout', 'await vi.waitFor(() => true, { timeout: Infinity });'],
+    [
+      'Number.POSITIVE_INFINITY timeout',
+      'await vi.waitFor(() => true, { timeout: Number.POSITIVE_INFINITY });',
+    ],
+    ['zero divided by zero timeout', 'await vi.waitFor(() => true, { timeout: 0 / 0 });'],
+    ['const zero timeout', 'const timeout = 0; await vi.waitFor(() => true, { timeout });'],
     [
       'trailing spread after timeout',
       'const opts = {}; await vi.waitFor(() => true, { timeout: 5_000, ...opts });',
@@ -180,7 +200,21 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
     ['opaque options variable', 'const opts = { timeout: 5_000 }; await vi.waitFor(() => true, opts);'],
     ['computed waitFor', "await vi['waitFor'](() => true);"],
     ['destructured waitFor', 'const { waitFor } = vi; await waitFor(() => true);'],
+    ['quoted destructured waitFor', 'const { "waitFor": wait } = vi; await wait(() => true);'],
     ['aliased vi import', "import { vi as v } from 'vitest'; await v.waitFor(() => true);"],
+    [
+      'destructured vitest namespace vi',
+      "import * as vitest from 'vitest'; const { vi } = vitest; await vi.waitFor(() => true);",
+    ],
+    [
+      'nested destructured vitest namespace waitFor',
+      "import * as vitest from 'vitest'; const { vi: { waitFor } } = vitest; await waitFor(() => true);",
+    ],
+    ['chained waitFor member alias', 'const w1 = vi.waitFor; const w2 = w1; await w2(() => true);'],
+    [
+      'chained destructured waitFor alias',
+      'const { waitFor: w1 } = vi; const w2 = w1; await w2(() => true);',
+    ],
   ])('refuses %s in test and spec files', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).toContain(
       'local/require-waitfor-timeout',
@@ -194,8 +228,11 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'const opts = {};',
       'const timeout = 5_000;',
       'await vi.waitFor(() => true, { timeout: 5_000 });',
+      'await vi.waitFor(() => true, { "timeout": 500 });',
       'await vi.waitFor(() => true, { ...opts, timeout: 5_000 });',
       'await vi.waitFor(() => true, { timeout, interval: 25 });',
+      'let mutableTimeout = 0; if (Object.keys(opts).length === 0) mutableTimeout = 5_000; await vi.waitFor(() => true, { timeout: mutableTimeout });',
+      'export function wait(t: number) { return vi.waitFor(() => true, { timeout: t }); }',
       'await vi.waitFor(() => true, 5_000);',
       'export function run() { const vi = { waitFor: (cb: () => void) => cb() }; vi.waitFor(() => undefined); }',
       '',
