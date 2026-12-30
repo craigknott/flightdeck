@@ -404,19 +404,6 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     }
   }
 
-  function observePromise(value: unknown): void {
-    if (!types.isPromise(value)) return;
-    try {
-      void Promise.prototype.then.call(
-        value,
-        () => undefined,
-        () => undefined,
-      );
-    } catch {
-      void 0;
-    }
-  }
-
   function notifyStopWaiters(run: ActiveRun): void {
     if (run.stopWaiters.size === 0) return;
     if (run.stopError !== undefined) {
@@ -464,20 +451,24 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       finishSettlement(cause, true);
       return;
     }
-    let resolved: Promise<unknown> | undefined;
+    if (types.isPromise(stopResult)) {
+      try {
+        void Promise.prototype.then.call(
+          stopResult,
+          () => finishSettlement(),
+          (cause: unknown) => finishSettlement(cause, true),
+        );
+      } catch (cause) {
+        finishSettlement(cause, true);
+      }
+      return;
+    }
     try {
-      resolved = Promise.resolve(stopResult);
-      resolved.then(
+      Promise.resolve(stopResult).then(
         () => finishSettlement(),
-        (cause: unknown) => {
-          if (resolved !== stopResult) {
-            observePromise(stopResult);
-          }
-          finishSettlement(cause, true);
-        },
+        (cause: unknown) => finishSettlement(cause, true),
       );
     } catch (cause) {
-      observePromise(stopResult);
       finishSettlement(cause, true);
     }
   }

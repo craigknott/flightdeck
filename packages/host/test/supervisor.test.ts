@@ -1711,46 +1711,74 @@ describe('createSupervisor', () => {
     await runSubcase('reentrant-stop-resolve', 37_050, false);
   });
 
-  it('stops remaining homes and clears settlingRuns when launcher stop returns a Promise with a throwing then getter', async () => {
-    let betaStopCalls = 0;
-    const sup = createSupervisor({
-      root: join(rootDir, 'throwing-then-getter'),
-      domain: 'example.test',
-      frontDoor: 'https://app.example.test',
-      ticketKey: 'ed25519-public-key',
-      ports: { first: 37_060, count: 4 },
-      probe: async () => true,
-      launcher: (launch) => {
-        let resolveExited!: () => void;
-        return {
-          ready: Promise.resolve(),
-          exited: new Promise<void>((resolve) => {
-            resolveExited = resolve;
-          }),
-          stop: () => {
-            resolveExited();
-            if (launch.name === 'alpha') {
-              const bad = Promise.resolve();
-              return Object.defineProperty(bad, 'then', {
-                get() {
-                  throw new Error('then-getter-boom');
-                },
-              });
-            }
-            betaStopCalls += 1;
-            return Promise.resolve();
-          },
-        };
-      },
-    });
+  it('stops remaining homes and clears settlingRuns for malformed thenables, fulfilled native Promises with throwing then, and throwing constructor getters', async () => {
+    const scenarios = [
+      { label: 'thenable-throwing-then', expectedError: 'then-getter-boom' },
+      { label: 'fulfilled-promise-throwing-then', expectedError: undefined },
+      { label: 'fulfilled-promise-throwing-ctor', expectedError: 'ctor-getter-boom' },
+    ] as const;
 
-    sup.start('alpha');
-    sup.start('beta');
+    for (let index = 0; index < scenarios.length; index += 1) {
+      const scenario = scenarios[index]!;
+      let betaStopCalls = 0;
+      const sup = createSupervisor({
+        root: join(rootDir, `malformed-${scenario.label}`),
+        domain: 'example.test',
+        frontDoor: 'https://app.example.test',
+        ticketKey: 'ed25519-public-key',
+        ports: { first: 37_060 + index * 4, count: 4 },
+        probe: async () => true,
+        launcher: (launch) => {
+          let resolveExited!: () => void;
+          return {
+            ready: Promise.resolve(),
+            exited: new Promise<void>((resolve) => {
+              resolveExited = resolve;
+            }),
+            stop: () => {
+              resolveExited();
+              if (launch.name === 'alpha') {
+                if (scenario.label === 'thenable-throwing-then') {
+                  return {
+                    get then() {
+                      throw new Error('then-getter-boom');
+                    },
+                  } as unknown as Promise<void>;
+                }
+                if (scenario.label === 'fulfilled-promise-throwing-then') {
+                  const fulfilled = Promise.resolve();
+                  return Object.defineProperty(fulfilled, 'then', {
+                    get() {
+                      throw new Error('then-getter-boom');
+                    },
+                  });
+                }
+                const fulfilled = Promise.resolve();
+                return Object.defineProperty(fulfilled, 'constructor', {
+                  get() {
+                    throw new Error('ctor-getter-boom');
+                  },
+                });
+              }
+              betaStopCalls += 1;
+              return Promise.resolve();
+            },
+          };
+        },
+      });
 
-    await expect(sup.close({ timeoutMs: 2_000 })).rejects.toThrow('then-getter-boom');
-    expect(betaStopCalls).toBe(1);
-    await flushMicrotasks();
-    await expect(sup.close({ timeoutMs: 2_000 })).resolves.toBeUndefined();
+      sup.start('alpha');
+      sup.start('beta');
+
+      if (scenario.expectedError !== undefined) {
+        await expect(sup.close({ timeoutMs: 2_000 }), scenario.label).rejects.toThrow(scenario.expectedError);
+      } else {
+        await expect(sup.close({ timeoutMs: 2_000 }), scenario.label).resolves.toBeUndefined();
+      }
+      expect(betaStopCalls, scenario.label).toBe(1);
+      await flushMicrotasks();
+      await expect(sup.close({ timeoutMs: 2_000 }), scenario.label).resolves.toBeUndefined();
+    }
   });
 
   it('releases timed-out close waiters without retaining handlers across repeated retries on a pending stop', async () => {
@@ -1872,7 +1900,8 @@ describe('createSupervisor', () => {
       "import vm from 'node:vm';",
       'const [supervisorUrl, root] = process.argv.slice(1);',
       'const { createSupervisor } = await import(supervisorUrl);',
-      "const cases = ['same-realm-rejected-getter', 'late-rejected-getter', 'non-function-then', 'cross-realm-rejected-getter'];",
+      "const cases = ['same-realm-rejected-getter', 'late-rejected-getter', 'non-function-then', 'cross-realm-rejected-getter', 'cross-realm-non-function-then', 'subclass-non-function-then'];",
+      'class SubPromise extends Promise {}',
       'for (let index = 0; index < cases.length; index += 1) {',
       '  const label = cases[index];',
       '  let betaStopCalls = 0;',
@@ -1904,7 +1933,14 @@ describe('createSupervisor', () => {
       "              const p = Promise.reject(new Error('inner-non-fn'));",
       "              return Object.defineProperty(p, 'then', { value: 123 });",
       '            }',
-      "            return vm.runInNewContext(\"const p = Promise.reject(new Error('inner-xrealm')); Object.defineProperty(p, 'then', { get() { throw new Error('xrealm-then-getter-boom'); } }); p;\");",
+      "            if (label === 'cross-realm-rejected-getter') {",
+      "              return vm.runInNewContext(\"const p = Promise.reject(new Error('inner-xrealm-getter')); Object.defineProperty(p, 'then', { get() { throw new Error('xrealm-then-getter-boom'); } }); p;\");",
+      '            }',
+      "            if (label === 'cross-realm-non-function-then') {",
+      "              return vm.runInNewContext(\"const p = Promise.reject(new Error('inner-xrealm-non-fn')); Object.defineProperty(p, 'then', { value: 123 }); p;\");",
+      '            }',
+      "            const p = SubPromise.reject(new Error('inner-subclass-non-fn'));",
+      "            return Object.defineProperty(p, 'then', { value: 123 });",
       '          }',
       '          betaStopCalls += 1;',
       '          return Promise.resolve();',
@@ -1914,12 +1950,14 @@ describe('createSupervisor', () => {
       '  });',
       "  sup.start('alpha');",
       "  sup.start('beta');",
-      '  await assert.rejects(() => sup.close({ timeoutMs: 2_000 }));',
-      '  assert.equal(betaStopCalls, 1, label);',
-      '  await sup.close({ timeoutMs: 2_000 });',
+      "  const expected = { 'same-realm-rejected-getter': /inner-same-realm/, 'late-rejected-getter': /inner-late/, 'non-function-then': /inner-non-fn/, 'cross-realm-rejected-getter': /inner-xrealm-getter/, 'cross-realm-non-function-then': /inner-xrealm-non-fn/, 'subclass-non-function-then': /inner-subclass-non-fn/ }[label];",
+      '  const closing = sup.close({ timeoutMs: 2_000 });',
       "  if (label === 'late-rejected-getter') {",
       "    setTimeout(() => rejectLate(new Error('inner-late')), 10);",
       '  }',
+      "  await assert.rejects(() => closing, (err) => err instanceof Error && (expected.test(err.message) || expected.test(String(err.cause?.message ?? ''))));",
+      '  assert.equal(betaStopCalls, 1, label);',
+      '  await sup.close({ timeoutMs: 2_000 });',
       '}',
       'await new Promise((r) => setTimeout(r, 30));',
     ].join('\n');
