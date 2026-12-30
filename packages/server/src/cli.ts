@@ -23,8 +23,10 @@ Options:
   --data <dir>         Data folder (default: ~/.flightdeck, env: FLIGHTDECK_DATA)
   --port <num>         Dashboard/API port (default: 8771, env: FLIGHTDECK_PORT)
   --host <addr>        Dashboard/API bind address (default: 0.0.0.0, env: FLIGHTDECK_HOST)
+  --socket <path>      Dashboard/API Unix domain socket path (--hosted only)
   --wall-port <num>    Wall stream port (default: 8770, env: FLIGHTDECK_WALL_PORT)
   --wall-host <addr>   Wall stream bind address (default: 0.0.0.0, env: FLIGHTDECK_WALL_HOST)
+  --wall-socket <path> Wall stream Unix domain socket path (--hosted only)
   --no-mdns            Do not announce the wall port on the network (env: FLIGHTDECK_MDNS=0)
   --allow-host <name>  Extra allowed Host header (repeatable, env: FLIGHTDECK_ALLOW_HOSTS)
   --dashboard <dir>    Built dashboard folder (env: FLIGHTDECK_DASHBOARD)
@@ -70,8 +72,10 @@ const cliOptions = {
   data: { type: 'string' },
   port: { type: 'string' },
   host: { type: 'string' },
+  socket: { type: 'string' },
   'wall-port': { type: 'string' },
   'wall-host': { type: 'string' },
+  'wall-socket': { type: 'string' },
   'no-mdns': { type: 'boolean' },
   'allow-host': { type: 'string', multiple: true },
   dashboard: { type: 'string' },
@@ -136,6 +140,9 @@ async function main(): Promise<void> {
     if (values['stop-with-stdin'] === true) {
       throw new Error('--stop-with-stdin is only valid for start.');
     }
+    if (values.socket !== undefined || values['wall-socket'] !== undefined) {
+      throw new Error('--socket and --wall-socket are only valid for start.');
+    }
     const folder = openDataFolder(dataDir);
     const unlock = lockFolder(folder.path, folder.lock);
     try {
@@ -185,11 +192,32 @@ async function main(): Promise<void> {
     values['ticket-key'] !== undefined || (process.env['FLIGHTDECK_TICKET_KEY'] ?? '') !== '';
 
   const stopWithStdin = values['stop-with-stdin'] === true;
+  const rawApiSocket = values.socket;
+  const rawWallSocket = values['wall-socket'];
+
+  if (rawApiSocket !== undefined && (values.port !== undefined || values.host !== undefined)) {
+    throw new Error('--socket cannot be combined with --port or --host.');
+  }
+  if (
+    rawWallSocket !== undefined &&
+    (values['wall-port'] !== undefined || values['wall-host'] !== undefined)
+  ) {
+    throw new Error('--wall-socket cannot be combined with --wall-port or --wall-host.');
+  }
+  if (rawApiSocket !== undefined && rawApiSocket.trim().length === 0) {
+    throw new Error('Invalid --socket path.');
+  }
+  if (rawWallSocket !== undefined && rawWallSocket.trim().length === 0) {
+    throw new Error('Invalid --wall-socket path.');
+  }
 
   let hosted: HostedOptions | undefined;
   if (!isHosted) {
     if (stopWithStdin) {
       throw new Error('--stop-with-stdin requires --hosted.');
+    }
+    if (rawApiSocket !== undefined || rawWallSocket !== undefined) {
+      throw new Error('--socket and --wall-socket require --hosted.');
     }
     if (hasOrigin || hasFrontDoor || hasTicketKey) {
       throw new Error('--origin, --front-door, and --ticket-key require --hosted.');
@@ -211,14 +239,19 @@ async function main(): Promise<void> {
     hosted = { origin, frontDoor, ticketKey };
   }
 
+  const apiSocket = rawApiSocket !== undefined ? resolve(rawApiSocket) : undefined;
+  const wallSocket = rawWallSocket !== undefined ? resolve(rawWallSocket) : undefined;
+
   const running = await startServer({
     dataDir,
     pluginsDir,
     dashboardDir,
     apiPort,
     apiHost,
+    ...(apiSocket !== undefined ? { apiSocket } : {}),
     wallPort,
     wallHost,
+    ...(wallSocket !== undefined ? { wallSocket } : {}),
     allowedHosts,
     discovery,
     streamOnly,
@@ -245,8 +278,16 @@ async function main(): Promise<void> {
   const displayHost = formatUrlHost(apiHost);
   const wallDisplayHost = formatUrlHost(wallHost);
   process.stdout.write(`Flightdeck is running.\n`);
-  process.stdout.write(`Dashboard: http://${displayHost}:${running.apiPort}\n`);
-  process.stdout.write(`Wall feed: http://${wallDisplayHost}:${running.wallPort}\n`);
+  process.stdout.write(
+    running.apiSocket !== undefined
+      ? `Dashboard: unix://${running.apiSocket}\n`
+      : `Dashboard: http://${displayHost}:${running.apiPort}\n`,
+  );
+  process.stdout.write(
+    running.wallSocket !== undefined
+      ? `Wall feed: unix://${running.wallSocket}\n`
+      : `Wall feed: http://${wallDisplayHost}:${running.wallPort}\n`,
+  );
   const found = {
     on: 'walls find this server by themselves',
     waiting: 'waiting for a private network to announce on',

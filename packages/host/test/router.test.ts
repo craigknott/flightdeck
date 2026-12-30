@@ -1,11 +1,11 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import * as http from 'node:http';
 import * as net from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isAllowedDashboardHost, startServer } from '@flightdeck/server';
+import { isAllowedDashboardHost, startServer, ticketKeyText } from '@flightdeck/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 let captureUpstreamConnects = false;
@@ -3790,6 +3790,153 @@ describe('host TCP router', () => {
       expect(callCount, item.label).toBe(2);
       expect(reply, item.label).toEqual(item.expected);
       expect(Buffer.concat(receivedBytes).length, item.label).toBe(0);
+    }
+  });
+
+  it('forwards real Flightdeck wall and dashboard over Unix sockets unchanged and rejects changed socket path on connect', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'flightdeck-router-unix-data-'));
+    const sockDir = mkdtempSync('/tmp/fds-rt-');
+    const wallSocket = join(sockDir, 'wall.sock');
+    const apiSocket = join(sockDir, 'dashboard.sock');
+    const { publicKey } = generateKeyPairSync('ed25519');
+    const homeHost = 'homeu.example.com';
+    const server = await startServer({
+      dataDir,
+      pluginsDir: defaultPluginsDir,
+      wallSocket,
+      apiSocket,
+      hosted: {
+        origin: `https://${homeHost}`,
+        frontDoor: 'https://app.example.com',
+        ticketKey: ticketKeyText(publicKey),
+      },
+      discovery: false,
+    });
+    const sendUnixRaw = (socketPath: string, payload: string): Promise<Buffer> =>
+      new Promise((resolveRaw, rejectRaw) => {
+        const socket = trackClient(net.connect({ path: socketPath }));
+        const parts: Buffer[] = [];
+        socket.on('data', (chunk: Buffer) => parts.push(Buffer.from(chunk)));
+        socket.on('end', () => resolveRaw(Buffer.concat(parts)));
+        socket.on('error', rejectRaw);
+        socket.once('connect', () => {
+          socket.write(payload);
+        });
+      });
+
+    try {
+      const { port: routerPort } = await startTestRouter({
+        lookup: (name) =>
+          name === 'homeu'
+            ? { state: 'running', sockets: { wall: wallSocket, dashboard: apiSocket } }
+            : { state: 'unknown' },
+      });
+      const normalizeDateHeader = (raw: Buffer): Buffer => {
+        const separator = raw.indexOf('\r\n\r\n');
+        expect(separator).toBeGreaterThanOrEqual(0);
+        const head = raw.subarray(0, separator).toString('latin1');
+        const body = raw.subarray(separator);
+        const lines = head.split('\r\n');
+        const dateIndexes = lines.flatMap((line, index) => (line.startsWith('Date: ') ? [index] : []));
+        expect(dateIndexes).toHaveLength(1);
+        const dateIndex = dateIndexes[0]!;
+        expect(Number.isFinite(Date.parse(lines[dateIndex]!.slice('Date: '.length)))).toBe(true);
+        lines[dateIndex] = 'Date: <date>';
+        return Buffer.concat([Buffer.from(lines.join('\r\n'), 'latin1'), body]);
+      };
+
+      const healthReq = `GET /healthz HTTP/1.0\r\nHost: ${homeHost}\r\n\r\n`;
+      const directHealth = await sendUnixRaw(wallSocket, healthReq);
+      const routedHealth = await sendRawRequest(routerPort, healthReq);
+      expect(normalizeDateHeader(routedHealth).equals(normalizeDateHeader(directHealth))).toBe(true);
+      expect(routedHealth.toString('utf8')).toMatch(/\r\n\r\nok$/);
+
+      const statusReq = `GET /api/auth/status HTTP/1.0\r\nHost: ${homeHost}\r\n\r\n`;
+      const directStatus = await sendUnixRaw(apiSocket, statusReq);
+      const routedStatus = await sendRawRequest(routerPort, statusReq);
+      expect(normalizeDateHeader(routedStatus).equals(normalizeDateHeader(directStatus))).toBe(true);
+      expect(JSON.parse(routedStatus.toString('utf8').split('\r\n\r\n')[1] ?? '')).toMatchObject({
+        hosted: true,
+      });
+
+      const upgradeHead = await new Promise<string>((resolveHead, rejectHead) => {
+        const client = trackClient(net.connect({ host: '127.0.0.1', port: routerPort }));
+        const chunks: Buffer[] = [];
+        const timer = setTimeout(() => rejectHead(new Error('Timed out waiting for 101')), 5_000);
+        client.on('data', (chunk: Buffer) => {
+          chunks.push(Buffer.from(chunk));
+          const combined = Buffer.concat(chunks).toString('utf8');
+          const end = combined.indexOf('\r\n\r\n');
+          if (end >= 0) {
+            clearTimeout(timer);
+            client.destroy();
+            resolveHead(combined.slice(0, end));
+          }
+        });
+        client.on('error', (cause) => {
+          clearTimeout(timer);
+          rejectHead(cause);
+        });
+        client.once('connect', () => {
+          client.write(
+            `GET /wall?id=aabbcc&v=0.6.0&caps=rle,state,hmac HTTP/1.1\r\nHost: ${homeHost}\r\nConnection: Upgrade\r\nUpgrade: flightdeck-wall\r\n\r\n`,
+          );
+        });
+      });
+      expect(upgradeHead).toContain('HTTP/1.1 101 Switching Protocols');
+      expect(upgradeHead.toLowerCase()).toContain('upgrade: flightdeck-wall');
+
+      const receivedBytes: Buffer[] = [];
+      let acceptedCount = 0;
+      let notifyAccepted!: () => void;
+      const upstreamAccepted = new Promise<void>((resolveAccepted) => {
+        notifyAccepted = resolveAccepted;
+      });
+      let notifyClosed!: () => void;
+      const upstreamClosed = new Promise<void>((resolveClosed) => {
+        notifyClosed = resolveClosed;
+      });
+      const impostorSock = join(sockDir, 'impostor.sock');
+      const impostorServer = net.createServer((socket) => {
+        socket.on('error', () => undefined);
+        acceptedCount += 1;
+        notifyAccepted();
+        socket.on('data', (chunk: Buffer) => receivedBytes.push(Buffer.from(chunk)));
+        socket.once('close', () => notifyClosed());
+      });
+      await new Promise<void>((resolveListen) => impostorServer.listen(impostorSock, resolveListen));
+      try {
+        let calls = 0;
+        const { port: recheckPort } = await startTestRouter({
+          lookup: (name) => {
+            if (name !== 'homeu') return { state: 'unknown' };
+            calls += 1;
+            return {
+              state: 'running',
+              sockets: {
+                wall: impostorSock,
+                dashboard: calls === 1 ? impostorSock : join(sockDir, 'other.sock'),
+              },
+            };
+          },
+        });
+        const reply = await sendRawRequest(
+          recheckPort,
+          `GET /api/state HTTP/1.0\r\nHost: ${homeHost}\r\nCookie: __Host-fd-session=secret\r\n\r\n`,
+        );
+        await upstreamAccepted;
+        await upstreamClosed;
+        expect(calls).toBe(2);
+        expect(acceptedCount).toBe(1);
+        expect(reply.toString('utf8')).toContain('503 Service Unavailable');
+        expect(Buffer.concat(receivedBytes).length).toBe(0);
+      } finally {
+        await closeNetServer(impostorServer);
+      }
+    } finally {
+      await server.close();
+      rmSync(sockDir, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
     }
   });
 });

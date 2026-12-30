@@ -25,6 +25,7 @@ export interface WallServerOptions {
   readonly hub: WallHub;
   readonly firmware: FirmwareStore;
   readonly allowedHosts?: readonly string[];
+  readonly unixSocket?: boolean;
 }
 
 interface Answer {
@@ -128,7 +129,17 @@ function reached(req: IncomingMessage): string {
   return `${normalizeAddress(req.socket.localAddress)}:${String(req.socket.localPort)}`;
 }
 
-function helloOf(req: IncomingMessage, hub: WallHub, target: string): WallHello | Answer {
+function remoteAddressOf(req: IncomingMessage, unixSocket?: boolean): string {
+  if (unixSocket === true && req.socket.remoteAddress === undefined) return 'local';
+  return normalizeAddress(req.socket.remoteAddress);
+}
+
+function helloOf(
+  req: IncomingMessage,
+  hub: WallHub,
+  target: string,
+  unixSocket?: boolean,
+): WallHello | Answer {
   const parsedId = wallId.safeParse(paramsOf(target).get('id') ?? '');
   if (!parsedId.success) return badId;
   const id = parsedId.data;
@@ -136,11 +147,11 @@ function helloOf(req: IncomingMessage, hub: WallHub, target: string): WallHello 
   if (hasSignature(target) && !entry) return unauthorized;
   const params = paramsOf(entry?.signed ?? target);
   const dialled = entry ? params.get('at') : null;
-  if (dialled !== null && dialled !== reached(req)) return unauthorized;
+  if (dialled !== null && (unixSocket === true || dialled !== reached(req))) return unauthorized;
   const caps = parseCaps(params.get('caps'));
   const hello: WallHello = {
     id,
-    address: normalizeAddress(req.socket.remoteAddress),
+    address: remoteAddressOf(req, unixSocket),
     version: parseVersion(params.get('v')),
     signal: parseIntParam(params.get('rssi'), -200, 0),
     heap: parseIntParam(params.get('heap'), 0, 100_000_000),
@@ -151,8 +162,14 @@ function helloOf(req: IncomingMessage, hub: WallHub, target: string): WallHello 
   return { ...hello, caps, ...(entry ? { keys: entry.keys, films } : {}) };
 }
 
-function handleStream(req: IncomingMessage, res: ServerResponse, hub: WallHub, target: string): void {
-  const hello = helloOf(req, hub, target);
+function handleStream(
+  req: IncomingMessage,
+  res: ServerResponse,
+  hub: WallHub,
+  target: string,
+  unixSocket?: boolean,
+): void {
+  const hello = helloOf(req, hub, target, unixSocket);
   if ('status' in hello) {
     reply(res, hello.status, hello.text);
     return;
@@ -285,13 +302,13 @@ function handleUpgrade(
   req: IncomingMessage,
   head: Buffer,
   server: Server,
-  { hub, allowedHosts }: WallServerOptions,
+  { hub, allowedHosts, unixSocket }: WallServerOptions,
 ): void {
   const { socket } = req;
   const target = req.url ?? '/';
   const hasBody = 'content-length' in req.headers || 'transfer-encoding' in req.headers;
   const wrong = target.startsWith('/wall?') ? (hasBody ? badRequest : undefined) : notFound;
-  const refused = refusalOf(req, hub, allowedHosts) ?? wrong;
+  const refused = refusalOf(req, hub, allowedHosts, unixSocket) ?? wrong;
   if (refused) {
     hangUp(socket, refused);
     return;
@@ -329,7 +346,7 @@ function handleUpgrade(
   const open = () => {
     if (!server.listening) socket.destroy();
     if (socket.destroyed) return;
-    const hello = helloOf(req, hub, target);
+    const hello = helloOf(req, hub, target, unixSocket);
     if ('status' in hello) {
       hangUp(socket, hello);
       return;
@@ -422,9 +439,19 @@ export function createWallServer(options: WallServerOptions): Server {
   return server;
 }
 
-function refusalOf(req: IncomingMessage, hub: WallHub, allowedHosts?: readonly string[]): Answer | undefined {
+function refusalOf(
+  req: IncomingMessage,
+  hub: WallHub,
+  allowedHosts?: readonly string[],
+  unixSocket?: boolean,
+): Answer | undefined {
   if (req.method !== 'GET') return { status: 405, text: 'method not allowed' };
-  if (!isPrivateIp(req.socket.remoteAddress)) return forbidden;
+  if (
+    !(unixSocket === true && req.socket.remoteAddress === undefined) &&
+    !isPrivateIp(req.socket.remoteAddress)
+  ) {
+    return forbidden;
+  }
   if (hasProxyHeaders(req.headers) || hasCorsHeaders(req.headers)) return forbidden;
   const isKnown = hub.pairsByNumber ? isNamedHost : isAllowedWallHost;
   return isKnown(req.headers.host, allowedHosts) ? undefined : forbidden;
@@ -433,15 +460,15 @@ function refusalOf(req: IncomingMessage, hub: WallHub, allowedHosts?: readonly s
 function answer(
   req: IncomingMessage,
   res: ServerResponse,
-  { hub, firmware, allowedHosts }: WallServerOptions,
+  { hub, firmware, allowedHosts, unixSocket }: WallServerOptions,
 ): void {
   res.useChunkedEncodingByDefault = false;
-  const refused = refusalOf(req, hub, allowedHosts);
+  const refused = refusalOf(req, hub, allowedHosts, unixSocket);
   if (refused) {
     reply(res, refused.status, refused.text, refused.status === 405 ? { Allow: 'GET' } : {});
     return;
   }
-  const address = normalizeAddress(req.socket.remoteAddress);
+  const address = remoteAddressOf(req, unixSocket);
   let url: URL;
   try {
     url = new URL(req.url ?? '/', 'http://wall.local');
@@ -491,7 +518,7 @@ function answer(
   }
 
   if (url.pathname === '/wall') {
-    onceStillThere(req, res, () => handleStream(req, res, hub, target));
+    onceStillThere(req, res, () => handleStream(req, res, hub, target, unixSocket));
     return;
   }
 

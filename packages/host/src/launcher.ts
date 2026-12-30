@@ -72,16 +72,22 @@ export interface NodeLauncherOptions {
 }
 
 export function homeCommand(launch: Launch, cli: string): { file: string; args: string[] } {
+  const listenArgs =
+    launch.sockets !== undefined
+      ? [`--socket=${launch.sockets.dashboard}`, `--wall-socket=${launch.sockets.wall}`]
+      : [
+          `--port=${String(launch.ports.dashboard)}`,
+          '--host=127.0.0.1',
+          `--wall-port=${String(launch.ports.wall)}`,
+          '--wall-host=127.0.0.1',
+        ];
   return {
     file: process.execPath,
     args: [
       cli,
       'start',
       `--data=${launch.dataDir}`,
-      `--port=${String(launch.ports.dashboard)}`,
-      '--host=127.0.0.1',
-      `--wall-port=${String(launch.ports.wall)}`,
-      '--wall-host=127.0.0.1',
+      ...listenArgs,
       '--no-mdns',
       '--hosted',
       '--stop-with-stdin',

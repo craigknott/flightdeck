@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -124,10 +124,10 @@ describe('createSupervisor', () => {
     }
 
     const activePorts = new Set([
-      alphaRoute.ports.wall,
-      alphaRoute.ports.dashboard,
-      betaRoute.ports.wall,
-      betaRoute.ports.dashboard,
+      alphaRoute.ports!.wall,
+      alphaRoute.ports!.dashboard,
+      betaRoute.ports!.wall,
+      betaRoute.ports!.dashboard,
     ]);
     expect(activePorts.size).toBe(4);
     for (const port of activePorts) {
@@ -154,10 +154,10 @@ describe('createSupervisor', () => {
       throw new Error('Expected gamma to run.');
     }
     const afterRemovePorts = new Set([
-      betaRoute.ports.wall,
-      betaRoute.ports.dashboard,
-      gammaRoute.ports.wall,
-      gammaRoute.ports.dashboard,
+      betaRoute.ports!.wall,
+      betaRoute.ports!.dashboard,
+      gammaRoute.ports!.wall,
+      gammaRoute.ports!.dashboard,
     ]);
     expect(afterRemovePorts.size).toBe(4);
 
@@ -803,7 +803,7 @@ describe('createSupervisor', () => {
       cli: childScript,
       command: (launch, cli) => ({
         file: process.execPath,
-        args: [cli, String(launch.ports.wall)],
+        args: [cli, String(launch.ports!.wall)],
       }),
       log: (_home, line) => {
         lines.push(line);
@@ -1386,11 +1386,11 @@ describe('createSupervisor', () => {
       throw new Error('Expected home alpha to be running.');
     }
 
-    const allowedReply = await rawHttp10Get(active.ports.wall, '/healthz', 'alpha.example.com');
+    const allowedReply = await rawHttp10Get(active.ports!.wall, '/healthz', 'alpha.example.com');
     expect(allowedReply.statusLine).toContain('200');
     expect(allowedReply.body).toBe('ok');
 
-    const refusedReply = await rawHttp10Get(active.ports.wall, '/healthz', 'other.example.com');
+    const refusedReply = await rawHttp10Get(active.ports!.wall, '/healthz', 'other.example.com');
     expect(refusedReply.statusLine).toContain('403');
 
     await supervisor.close();
@@ -1400,8 +1400,8 @@ describe('createSupervisor', () => {
     const unlock = lockFolder(dataDir, join(dataDir, 'lock.db'));
     unlock();
 
-    await assertPortFree(active.ports.wall);
-    await assertPortFree(active.ports.dashboard);
+    await assertPortFree(active.ports!.wall);
+    await assertPortFree(active.ports!.dashboard);
   });
 
   it('keeps Supervisor assignable from an object with only the five original members', async () => {
@@ -2444,6 +2444,190 @@ describe('createSupervisor', () => {
       state: 'running',
       ports: { wall: 38_370, dashboard: 38_371 },
     });
+  });
+
+  it('supervises homes over Unix sockets, enforces maxHomes, probes socket /healthz, restarts cleanly, and refuses symlink or long socket dirs', async () => {
+    const sockDir = mkdtempSync('/tmp/fds-sup-');
+    onTestFinished(() => rmSync(sockDir, { recursive: true, force: true }));
+    const linkTarget = join(rootDir, 'real-sock-target');
+    const linkDir = join(rootDir, 'link-sock');
+    symlinkSync(linkTarget, linkDir);
+
+    expect(() =>
+      createSupervisor({
+        root: rootDir,
+        domain: 'example.com',
+        frontDoor: 'https://app.example.com',
+        ticketKey: 'ticket-key',
+        launcher: createFakeLauncher({ autoExitOnStop: true }).launcher,
+        sockets: { dir: linkDir, maxHomes: 2 },
+      }),
+    ).toThrow(/plain folder/i);
+
+    expect(() =>
+      createSupervisor({
+        root: rootDir,
+        domain: 'example.com',
+        frontDoor: 'https://app.example.com',
+        ticketKey: 'ticket-key',
+        launcher: createFakeLauncher({ autoExitOnStop: true }).launcher,
+        sockets: { dir: `/${'s'.repeat(90)}`, maxHomes: 2 },
+      }),
+    ).toThrow(/too long/i);
+
+    expect(() =>
+      createSupervisor({
+        root: rootDir,
+        domain: 'example.com',
+        frontDoor: 'https://app.example.com',
+        ticketKey: 'ticket-key',
+        launcher: createFakeLauncher({ autoExitOnStop: true }).launcher,
+        ports: { first: 19000 } as never,
+      }),
+    ).toThrow('Invalid supervisor port range.');
+
+    expect(() =>
+      createSupervisor({
+        root: rootDir,
+        domain: 'example.com',
+        frontDoor: 'https://app.example.com',
+        ticketKey: 'ticket-key',
+        launcher: createFakeLauncher({ autoExitOnStop: true }).launcher,
+        ports: { first: 19000, count: null } as never,
+      }),
+    ).toThrow('Invalid supervisor port range.');
+
+    expect(() =>
+      createSupervisor({
+        root: rootDir,
+        domain: 'example.com',
+        frontDoor: 'https://app.example.com',
+        ticketKey: 'ticket-key',
+        launcher: createFakeLauncher({ autoExitOnStop: true }).launcher,
+        sockets: { dir: sockDir, maxHomes: 0 },
+      }),
+    ).toThrow('Invalid supervisor maxHomes limit.');
+
+    expect(() =>
+      createSupervisor({
+        root: rootDir,
+        domain: 'example.com',
+        frontDoor: 'https://app.example.com',
+        ticketKey: 'ticket-key',
+        launcher: createFakeLauncher({ autoExitOnStop: true }).launcher,
+        sockets: { dir: sockDir, maxHomes: 65_536 },
+      }),
+    ).toThrow('Invalid supervisor maxHomes limit.');
+
+    const overlapRoot = mkdtempSync('/tmp/fds-ov-');
+    const overlapAlias = mkdtempSync('/tmp/fds-ova-');
+    onTestFinished(() => {
+      rmSync(overlapAlias, { recursive: true, force: true });
+      rmSync(overlapRoot, { recursive: true, force: true });
+    });
+    symlinkSync(overlapRoot, join(overlapAlias, 'link'));
+    expect(() =>
+      createSupervisor({
+        root: overlapRoot,
+        domain: 'example.com',
+        frontDoor: 'https://app.example.com',
+        ticketKey: 'ticket-key',
+        launcher: createFakeLauncher({ autoExitOnStop: true }).launcher,
+        sockets: { dir: join(overlapRoot, 'homes'), maxHomes: 2 },
+      }),
+    ).toThrow(/must not overlap/i);
+    expect(() =>
+      createSupervisor({
+        root: overlapRoot,
+        domain: 'example.com',
+        frontDoor: 'https://app.example.com',
+        ticketKey: 'ticket-key',
+        launcher: createFakeLauncher({ autoExitOnStop: true }).launcher,
+        sockets: { dir: join(overlapAlias, 'link', 'homes'), maxHomes: 2 },
+      }),
+    ).toThrow(/must not overlap/i);
+
+    const { publicKey } = generateKeyPairSync('ed25519');
+    const supervisor = createSupervisor({
+      root: rootDir,
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: ticketKeyText(publicKey),
+      launcher: nodeLauncher({ cli: serverCliPath }),
+      sockets: { dir: sockDir, maxHomes: 1 },
+    });
+    onTestFinished(() => supervisor.close());
+
+    supervisor.start('alpha');
+    expect(() => supervisor.start('beta')).toThrow(/limit 1/i);
+    await viWaitUntil(() => supervisor.route('alpha').state === 'running', 15_000);
+
+    const active = supervisor.route('alpha');
+    expect(active.state).toBe('running');
+    if (active.state !== 'running' || active.sockets === undefined) {
+      throw new Error('Expected Unix socket route.');
+    }
+    expect(active.sockets.wall).toBe(join(sockDir, 'alpha', 'wall.sock'));
+    expect(active.sockets.dashboard).toBe(join(sockDir, 'alpha', 'dashboard.sock'));
+    expect(statSync(active.sockets.wall).isSocket()).toBe(true);
+    expect(statSync(active.sockets.dashboard).isSocket()).toBe(true);
+
+    await supervisor.stop('alpha');
+    expect(existsSync(active.sockets.wall)).toBe(false);
+    expect(existsSync(active.sockets.dashboard)).toBe(false);
+
+    const staleChild = spawn(
+      process.execPath,
+      [
+        '-e',
+        "const net=require('node:net');const s=net.createServer();s.listen(process.argv[1],()=>process.stdout.write('READY\\n'));setInterval(()=>undefined,60000);",
+        active.sockets.wall,
+      ],
+      { stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    const staleExit = new Promise<void>((resolveDone) => {
+      staleChild.once('close', () => resolveDone());
+      staleChild.once('error', () => resolveDone());
+    });
+    try {
+      await new Promise<void>((resolveReady, rejectReady) => {
+        const timer = setTimeout(() => rejectReady(new Error('stale socket child timed out')), 5_000);
+        staleChild.stdout.on('data', () => {
+          clearTimeout(timer);
+          resolveReady();
+        });
+        staleChild.once('error', (cause) => {
+          clearTimeout(timer);
+          rejectReady(cause);
+        });
+      });
+    } finally {
+      if (staleChild.exitCode === null && staleChild.signalCode === null) {
+        staleChild.kill('SIGKILL');
+      }
+      await staleExit;
+    }
+    expect(statSync(active.sockets.wall).isSocket()).toBe(true);
+
+    supervisor.start('alpha');
+    await viWaitUntil(() => supervisor.route('alpha').state === 'running', 15_000);
+    await supervisor.close();
+    expect(supervisor.route('alpha')).toEqual({ state: 'stopped' });
+  });
+
+  it('settles close-or-error fixture cleanup when spawning fails', async () => {
+    const missing = spawn(join(rootDir, 'does-not-exist-binary'), [], { stdio: 'ignore' });
+    const settled = new Promise<void>((resolveDone) => {
+      missing.once('close', () => resolveDone());
+      missing.once('error', () => resolveDone());
+    });
+    await expect(
+      new Promise<void>((resolveReady, rejectReady) => {
+        missing.once('spawn', () => resolveReady());
+        missing.once('error', (cause) => rejectReady(cause));
+      }),
+    ).rejects.toThrow();
+    await settled;
   });
 });
 

@@ -88,6 +88,7 @@ export type {
   Directory,
   Home,
   HomePorts,
+  HomeSockets,
   Launch,
   Launched,
   Launcher,

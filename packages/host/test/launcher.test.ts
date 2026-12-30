@@ -113,9 +113,9 @@ describe('homeCommand and nodeLauncher', () => {
       expect(parsed.positionals).toEqual(['start']);
       expect(parsed.values).toEqual({
         data: launch.dataDir,
-        port: String(launch.ports.dashboard),
+        port: String(launch.ports!.dashboard),
         host: '127.0.0.1',
-        'wall-port': String(launch.ports.wall),
+        'wall-port': String(launch.ports!.wall),
         'wall-host': '127.0.0.1',
         'no-mdns': true,
         hosted: true,
@@ -752,5 +752,29 @@ describe('homeCommand and nodeLauncher', () => {
     if (parent.pid !== undefined) {
       trackedPids.delete(parent.pid);
     }
+  });
+
+  it('builds --socket and --wall-socket args without TCP flags when launch.sockets is set', () => {
+    const socketLaunch: Launch = {
+      name: 'k7m2q9xw4d',
+      dataDir: '/srv/flightdeck/homes/k7m2q9xw4d',
+      origin: 'https://k7m2q9xw4d.example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-ticket-key',
+      sockets: {
+        wall: '/tmp/fd-sock/k7m2q9xw4d/wall.sock',
+        dashboard: '/tmp/fd-sock/k7m2q9xw4d/dashboard.sock',
+      },
+    };
+    const built = homeCommand(socketLaunch, '/opt/flightdeck/cli.ts');
+    expect(built.file).toBe(process.execPath);
+    expect(built.args).toContain('--socket=/tmp/fd-sock/k7m2q9xw4d/dashboard.sock');
+    expect(built.args).toContain('--wall-socket=/tmp/fd-sock/k7m2q9xw4d/wall.sock');
+    expect(built.args.some((arg) => arg.startsWith('--port='))).toBe(false);
+    expect(built.args.some((arg) => arg.startsWith('--host='))).toBe(false);
+    expect(built.args.some((arg) => arg.startsWith('--wall-port='))).toBe(false);
+    expect(built.args.some((arg) => arg.startsWith('--wall-host='))).toBe(false);
+    expect(built.args).toContain('--hosted');
+    expect(built.args).toContain('--stop-with-stdin');
   });
 });

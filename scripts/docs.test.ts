@@ -261,6 +261,7 @@ describe('the host and hosted guides', () => {
       return { code, out };
     };
 
+    const shortSocketDir = process.platform === 'win32' ? 'C:\\fd-sock' : '/tmp/fd-sock';
     const startOptionValues = new Map<string, string | undefined>([
       ['--data', explicitDataDir],
       ['--domain', 'example.test'],
@@ -272,6 +273,8 @@ describe('the host and hosted guides', () => {
       ['--drain-ms', '0'],
       ['--port-first', '19000'],
       ['--port-count', '4'],
+      ['--socket-dir', shortSocketDir],
+      ['--max-homes', '4'],
       ['--oidc-issuer', 'https://login.example.test'],
       ['--oidc-client-id', 'docs-client'],
       ...(process.platform === 'win32' ? [] : ([['--oidc-client-secret-file', secretFile]] as const)),
@@ -287,11 +290,13 @@ describe('the host and hosted guides', () => {
       }
     }
 
+    const tcpOnlyFlags = new Set(['--port-first', '--port-count']);
+    const socketOnlyFlags = new Set(['--socket-dir', '--max-homes']);
     const fullStartArgs = [
       'start',
-      ...[...startOptionValues.entries()].flatMap(([flag, value]) =>
-        value === undefined ? [flag] : [flag, value],
-      ),
+      ...[...startOptionValues.entries()]
+        .filter(([flag]) => !socketOnlyFlags.has(flag))
+        .flatMap(([flag, value]) => (value === undefined ? [flag] : [flag, value])),
     ];
     const startEnv: Record<string, string | undefined> =
       process.platform === 'win32'
@@ -299,6 +304,15 @@ describe('the host and hosted guides', () => {
         : { HOME: fallbackHome };
     const fullStartRun = invokeHostCli(fullStartArgs, startEnv);
     expect(fullStartRun.out).toBe('Run flightdeck-host start as a process or call startHost().\n');
+
+    const socketStartArgs = [
+      'start',
+      ...[...startOptionValues.entries()]
+        .filter(([flag]) => !tcpOnlyFlags.has(flag))
+        .flatMap(([flag, value]) => (value === undefined ? [flag] : [flag, value])),
+    ];
+    const socketStartRun = invokeHostCli(socketStartArgs, startEnv);
+    expect(socketStartRun.out).toBe('Run flightdeck-host start as a process or call startHost().\n');
 
     const undocumentedRun = invokeHostCli(['start', '--undocumented-flag']);
     expect(undocumentedRun.code).toBe(1);

@@ -216,10 +216,19 @@ function parseHead(headBytes: Buffer): ParsedHead {
   return { ok: true, host: normalizeHostValue(hostValue), path };
 }
 
+type UpstreamTarget =
+  { readonly kind: 'tcp'; readonly port: number } | { readonly kind: 'unix'; readonly path: string };
+
+function targetsEqual(a: UpstreamTarget, b: UpstreamTarget): boolean {
+  if (a.kind === 'tcp' && b.kind === 'tcp') return a.port === b.port;
+  if (a.kind === 'unix' && b.kind === 'unix') return a.path === b.path;
+  return false;
+}
+
 type Resolution =
   | {
       readonly kind: 'forward';
-      readonly port: number;
+      readonly target: UpstreamTarget;
       readonly share: TargetShare;
       readonly homeRoute?: { readonly name: string; readonly target: 'wall' | 'dashboard' };
     }
@@ -247,7 +256,11 @@ function resolveTarget(
     ) {
       return { kind: 'refuse' };
     }
-    return { kind: 'forward', port: frontDoorPort, share: { kind: 'frontDoor' } };
+    return {
+      kind: 'forward',
+      target: { kind: 'tcp', port: frontDoorPort },
+      share: { kind: 'frontDoor' },
+    };
   }
   if (domainSuffix.length <= 1 || !host.endsWith(domainSuffix)) {
     return { kind: 'reply', payload: REPLY_404, share: { kind: 'untargeted' } };
@@ -280,9 +293,19 @@ function resolveTarget(
       return { kind: 'reply', payload: REPLY_503, share: { kind: 'home', name: label } };
     case 'running': {
       const targetKind = WALL_PATHS.has(path) ? 'wall' : 'dashboard';
+      const target: UpstreamTarget =
+        route.sockets !== undefined
+          ? {
+              kind: 'unix',
+              path: targetKind === 'wall' ? route.sockets.wall : route.sockets.dashboard,
+            }
+          : {
+              kind: 'tcp',
+              port: targetKind === 'wall' ? route.ports.wall : route.ports.dashboard,
+            };
       return {
         kind: 'forward',
-        port: targetKind === 'wall' ? route.ports.wall : route.ports.dashboard,
+        target,
         share: { kind: 'home', name: label },
         homeRoute: { name: label, target: targetKind },
       };
@@ -704,11 +727,17 @@ function handleConnection(
     }
 
     phase = 'connecting';
-    const target = net.connect({
-      host: upstreamHost,
-      port: resolution.port,
-      allowHalfOpen: true,
-    });
+    const target =
+      resolution.target.kind === 'unix'
+        ? net.connect({
+            path: resolution.target.path,
+            allowHalfOpen: true,
+          })
+        : net.connect({
+            host: upstreamHost,
+            port: resolution.target.port,
+            allowHalfOpen: true,
+          });
     upstream = target;
     upstreamClosed = false;
     upstreamClosedPromise = new Promise<void>((resolveUpstream) => {
@@ -759,13 +788,25 @@ function handleConnection(
           endClient(REPLY_404);
           return;
         }
-        const expectedPort =
+        const expectedTarget: UpstreamTarget | undefined =
           currentRoute.state === 'running'
-            ? resolution.homeRoute.target === 'wall'
-              ? currentRoute.ports.wall
-              : currentRoute.ports.dashboard
+            ? currentRoute.sockets !== undefined
+              ? {
+                  kind: 'unix',
+                  path:
+                    resolution.homeRoute.target === 'wall'
+                      ? currentRoute.sockets.wall
+                      : currentRoute.sockets.dashboard,
+                }
+              : {
+                  kind: 'tcp',
+                  port:
+                    resolution.homeRoute.target === 'wall'
+                      ? currentRoute.ports.wall
+                      : currentRoute.ports.dashboard,
+                }
             : undefined;
-        if (expectedPort !== resolution.port) {
+        if (expectedTarget === undefined || !targetsEqual(expectedTarget, resolution.target)) {
           phase = 'done';
           chunks.length = 0;
           recordFailure(destroySocket(target));
@@ -774,7 +815,9 @@ function handleConnection(
         }
       }
       phase = 'proxying';
-      target.setNoDelay(true);
+      if (resolution.target.kind === 'tcp') {
+        target.setNoDelay(true);
+      }
 
       if (
         resolution.share.kind === 'frontDoor' &&

@@ -3419,4 +3419,115 @@ describe('the host command line', () => {
       'Flightdeck host stopped after an unexpected error: idle-overlap-fatal\n',
     ]);
   });
+
+  it('validates --socket-dir and --max-homes pairing, mutual exclusion, path length, and start-only refusal', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'flightdeck-cli-sock-'));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const secretFile = join(dir, 'secret.txt');
+    writeFileSync(secretFile, 'cli-secret\n', { mode: 0o600 });
+    chmodSync(secretFile, 0o600);
+    const invoke = (argv: readonly string[]) => {
+      let out = '';
+      const code = run(argv, {
+        out: (text) => {
+          out += text;
+        },
+        env: {},
+        now: () => 1_700_000_000_000,
+      });
+      return { code, out };
+    };
+    const common = [
+      'start',
+      '--data',
+      join(dir, 'data'),
+      '--domain',
+      'example.test',
+      '--listen',
+      '8780',
+      '--oidc-issuer',
+      'https://login.example.test',
+      '--oidc-client-id',
+      'cid',
+      '--oidc-client-secret-file',
+      secretFile,
+    ];
+
+    expect(invoke([...common, '--socket-dir', '/tmp/fd-ok', '--max-homes', '2']).out).toBe(
+      'Run flightdeck-host start as a process or call startHost().\n',
+    );
+    expect(invoke([...common, '--socket-dir', '/tmp/fd-ok'])).toEqual({
+      code: 1,
+      out: 'flightdeck-host start with --socket-dir requires --max-homes <n>.\n',
+    });
+    expect(invoke([...common, '--max-homes', '2'])).toEqual({
+      code: 1,
+      out: 'flightdeck-host start with --max-homes requires --socket-dir <dir>.\n',
+    });
+    expect(
+      invoke([...common, '--socket-dir', '/tmp/fd-ok', '--max-homes', '2', '--port-first', '19000']),
+    ).toEqual({
+      code: 1,
+      out: '--socket-dir and --max-homes cannot be combined with --port-first or --port-count.\n',
+    });
+    expect(invoke([...common, '--socket-dir', '/tmp/fd-ok', '--max-homes', '0']).code).toBe(1);
+    expect(invoke([...common, '--socket-dir', `/${'a'.repeat(90)}`, '--max-homes', '2']).out).toContain(
+      'too long',
+    );
+    expect(invoke(['invite', 'a@example.test', '--socket-dir', '/tmp/fd-ok'])).toEqual({
+      code: 1,
+      out: 'Start options cannot be used with "invite".\n',
+    });
+    expect(invoke(['homes', '--max-homes', '2'])).toEqual({
+      code: 1,
+      out: 'Start options cannot be used with "homes".\n',
+    });
+    expect(invoke(['remove-home', 'k7m2q9xw4d', '--socket-dir', '/tmp/fd-ok'])).toEqual({
+      code: 1,
+      out: 'Start options cannot be used with "remove-home".\n',
+    });
+
+    const overlapBase = mkdtempSync('/tmp/fds-cli-');
+    const overlapAlias = mkdtempSync('/tmp/fds-clia-');
+    onTestFinished(() => {
+      rmSync(overlapAlias, { recursive: true, force: true });
+      rmSync(overlapBase, { recursive: true, force: true });
+    });
+    const overlapData = join(overlapBase, 'data');
+    mkdirSync(overlapData, { recursive: true, mode: 0o700 });
+    symlinkSync(overlapData, join(overlapAlias, 'data-link'));
+    const overlapCommon = [
+      'start',
+      '--data',
+      overlapData,
+      '--domain',
+      'example.test',
+      '--listen',
+      '8780',
+      '--oidc-issuer',
+      'https://login.example.test',
+      '--oidc-client-id',
+      'cid',
+      '--oidc-client-secret-file',
+      secretFile,
+    ];
+    expect(
+      invoke([...overlapCommon, '--socket-dir', join(overlapData, 'homes'), '--max-homes', '2']),
+    ).toEqual({
+      code: 1,
+      out: '--socket-dir must not overlap --data.\n',
+    });
+    expect(
+      invoke([
+        ...overlapCommon,
+        '--socket-dir',
+        join(overlapAlias, 'data-link', 'homes'),
+        '--max-homes',
+        '2',
+      ]),
+    ).toEqual({
+      code: 1,
+      out: '--socket-dir must not overlap --data.\n',
+    });
+  });
 });

@@ -13,7 +13,13 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { request as httpRequest } from 'node:http';
-import { type AddressInfo, connect as tcpConnect, Server as NetServer, type Socket } from 'node:net';
+import {
+  type AddressInfo,
+  connect as tcpConnect,
+  createServer as createNetServer,
+  Server as NetServer,
+  type Socket,
+} from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { lockFolder, ticketKeyFrom, waitingPicture } from '@flightdeck/server';
@@ -5370,5 +5376,296 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
       listenSpy.mockRestore();
       await leaked?.close();
     }
+  });
+
+  it('runs homes over Unix sockets end-to-end, delivers /auth/leave to a paired wall over dashboard.sock, frees slots, cleans only retired socket entries, and refuses overlapping/symlink socket dirs', async () => {
+    const shortRoot = mkdtempSync('/tmp/fds-host-');
+    const sockDir = join(shortRoot, 's');
+    const dataRoot = join(shortRoot, 'd');
+    mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
+    onTestFinished(() => rmSync(shortRoot, { recursive: true, force: true }));
+
+    const linkDir = join(shortRoot, 'link');
+    symlinkSync(join(shortRoot, 'target'), linkDir);
+    await expect(
+      startHost({
+        dataDir: join(shortRoot, 'bad'),
+        domain,
+        listen: 0,
+        frontDoorPort: 0,
+        sockets: { dir: linkDir, maxHomes: 2 },
+        oidc: { issuer: idp.issuer, clientId: idp.clientId, clientSecret: idp.clientSecret },
+        allowLoopbackHttp: true,
+      }),
+    ).rejects.toThrow(/plain folder/i);
+
+    const dataAliasParent = mkdtempSync('/tmp/fds-da-');
+    onTestFinished(() => rmSync(dataAliasParent, { recursive: true, force: true }));
+    symlinkSync(dataRoot, join(dataAliasParent, 'data-link'));
+    for (const badSockDir of [
+      dataRoot,
+      join(dataRoot, 'homes'),
+      join(dataAliasParent, 'data-link', 'homes'),
+    ]) {
+      await expect(
+        startHost({
+          dataDir: dataRoot,
+          domain,
+          listen: 0,
+          frontDoorPort: 0,
+          sockets: { dir: badSockDir, maxHomes: 2 },
+          oidc: { issuer: idp.issuer, clientId: idp.clientId, clientSecret: idp.clientSecret },
+          allowLoopbackHttp: true,
+        }),
+      ).rejects.toThrow(/must not overlap/i);
+    }
+
+    const createStaleSocket = async (path: string): Promise<void> => {
+      const child = spawn(
+        process.execPath,
+        [
+          '-e',
+          "const net=require('node:net');const s=net.createServer();s.listen(process.argv[1],()=>process.stdout.write('READY\\n'));setInterval(()=>undefined,60000);",
+          path,
+        ],
+        { stdio: ['ignore', 'pipe', 'ignore'] },
+      );
+      const exited = new Promise<void>((resolveDone) => {
+        child.once('close', () => resolveDone());
+        child.once('error', () => resolveDone());
+      });
+      try {
+        await new Promise<void>((resolveReady, rejectReady) => {
+          const timer = setTimeout(() => rejectReady(new Error('stale socket child timed out')), 5_000);
+          child.stdout.on('data', () => {
+            clearTimeout(timer);
+            resolveReady();
+          });
+          child.once('error', (cause) => {
+            clearTimeout(timer);
+            rejectReady(cause);
+          });
+        });
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+        }
+        await exited;
+      }
+    };
+
+    const seededDir = openDirectory(join(dataRoot, 'directory.sqlite'));
+    let retiredCleanName = '';
+    let retiredDirtyName = '';
+    let retiredLiveName = '';
+    try {
+      seededDir.invite('u1@example.test', 1_000);
+      seededDir.invite('u2@example.test', 1_100);
+      seededDir.invite('u3@example.test', 1_200);
+      seededDir.invite('seed1@example.test', 900);
+      const seeded1 = seededDir.admit(
+        { issuer: idp.issuer, subject: 'sub-retired-1', email: 'seed1@example.test' },
+        900,
+      );
+      if (seeded1) {
+        retiredCleanName = seeded1.home.name;
+        seededDir.removeHome(retiredCleanName, 910);
+      }
+      seededDir.invite('seed2@example.test', 920);
+      const seeded2 = seededDir.admit(
+        { issuer: idp.issuer, subject: 'sub-retired-2', email: 'seed2@example.test' },
+        920,
+      );
+      if (seeded2) {
+        retiredDirtyName = seeded2.home.name;
+        seededDir.removeHome(retiredDirtyName, 930);
+      }
+      seededDir.invite('seed3@example.test', 940);
+      const seeded3 = seededDir.admit(
+        { issuer: idp.issuer, subject: 'sub-retired-3', email: 'seed3@example.test' },
+        940,
+      );
+      if (seeded3) {
+        retiredLiveName = seeded3.home.name;
+        seededDir.removeHome(retiredLiveName, 950);
+      }
+    } finally {
+      seededDir.close();
+    }
+    expect(retiredCleanName.length).toBe(10);
+    expect(retiredDirtyName.length).toBe(10);
+    expect(retiredLiveName.length).toBe(10);
+
+    mkdirSync(join(sockDir, retiredCleanName), { recursive: true, mode: 0o700 });
+    await createStaleSocket(join(sockDir, retiredCleanName, 'wall.sock'));
+    await createStaleSocket(join(sockDir, retiredCleanName, 'dashboard.sock'));
+    mkdirSync(join(sockDir, retiredDirtyName), { recursive: true, mode: 0o700 });
+    writeFileSync(join(sockDir, retiredDirtyName, 'keep.txt'), 'do-not-delete');
+
+    const retiredLiveDir = join(sockDir, retiredLiveName);
+    const retiredLiveSock = join(retiredLiveDir, 'wall.sock');
+    mkdirSync(retiredLiveDir, { recursive: true, mode: 0o700 });
+    const liveRetiredServer = createNetServer((socket) => {
+      socket.on('error', () => undefined);
+      socket.end('live-retired');
+    });
+    await new Promise<void>((resolveListen) => liveRetiredServer.listen(retiredLiveSock, resolveListen));
+    onTestFinished(
+      () =>
+        new Promise<void>((resolveClose) => {
+          if (!liveRetiredServer.listening) {
+            resolveClose();
+            return;
+          }
+          liveRetiredServer.close(() => resolveClose());
+        }),
+    );
+
+    const hostLogs: string[] = [];
+    const host = await startHost({
+      dataDir: dataRoot,
+      domain,
+      listen: 0,
+      frontDoorPort: 0,
+      sockets: { dir: sockDir, maxHomes: 2 },
+      oidc: { issuer: idp.issuer, clientId: idp.clientId, clientSecret: idp.clientSecret },
+      allowLoopbackHttp: true,
+      log: (home, line) => {
+        hostLogs.push(`[${home}] ${line}`);
+      },
+    });
+    onTestFinished(async () => {
+      await host.close();
+    });
+
+    expect(existsSync(join(sockDir, retiredCleanName))).toBe(false);
+    expect(readFileSync(join(sockDir, retiredDirtyName, 'keep.txt'), 'utf8')).toBe('do-not-delete');
+    expect(existsSync(retiredLiveSock)).toBe(true);
+    const liveRetiredReply = await new Promise<string>((resolveReply, rejectReply) => {
+      const client = tcpConnect({ path: retiredLiveSock });
+      let text = '';
+      client.on('data', (chunk: Buffer) => {
+        text += chunk.toString('utf8');
+      });
+      client.on('end', () => resolveReply(text));
+      client.on('error', rejectReply);
+    });
+    expect(liveRetiredReply).toBe('live-retired');
+    expect(
+      hostLogs.some((line) => line.startsWith(`[${retiredLiveName}]`) && line.includes('already in use')),
+    ).toBe(true);
+
+    const requestRouter = (
+      method: string,
+      hostHeader: string,
+      path: string,
+      headers: Record<string, string> = {},
+      body?: string,
+    ): Promise<{
+      readonly status: number;
+      readonly headers: Record<string, string | string[] | undefined>;
+      readonly body: string;
+    }> =>
+      new Promise((resolveReq, rejectReq) => {
+        const req = httpRequest(
+          {
+            hostname: '127.0.0.1',
+            port: host.port,
+            method,
+            path,
+            headers: { Host: hostHeader, ...headers },
+            agent: false,
+          },
+          (res) => {
+            const parts: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => parts.push(chunk));
+            res.on('end', () =>
+              resolveReq({
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                body: Buffer.concat(parts).toString('utf8'),
+              }),
+            );
+          },
+        );
+        req.on('error', rejectReq);
+        if (body !== undefined) req.write(body);
+        req.end();
+      });
+
+    idp.setAccount({ sub: 'sub-u1', email: 'u1@example.test', emailVerified: true });
+    const jar1 = new CookieJar();
+    const { home: u1Home, homeHost: u1Host } = await signInFromFrontDoor(host.port, jar1);
+
+    idp.setAccount({ sub: 'sub-u2', email: 'u2@example.test', emailVerified: true });
+    const jar2 = new CookieJar();
+    const { home: u2Home } = await signInFromFrontDoor(host.port, jar2);
+
+    idp.enqueueAccount({ sub: 'sub-u3', email: 'u3@example.test', emailVerified: true });
+    const u3Start = await requestRouter('GET', frontDoorHost, '/sign-in');
+    expect(u3Start.status).toBe(302);
+    const u3StartCookieRaw = u3Start.headers['set-cookie'];
+    const u3StartCookie =
+      (Array.isArray(u3StartCookieRaw) ? u3StartCookieRaw[0] : u3StartCookieRaw)?.split(';')[0] ?? '';
+    const u3IdpRes = await fetch(String(u3Start.headers['location'] ?? ''), { redirect: 'manual' });
+    const u3CbUrl = new URL(u3IdpRes.headers.get('location') ?? '');
+    const u3Full = await requestRouter('GET', frontDoorHost, `${u3CbUrl.pathname}${u3CbUrl.search}`, {
+      Cookie: u3StartCookie,
+    });
+    expect(u3Full.status).toBe(503);
+
+    const wallHealth1 = await requestRouter('GET', `${u1Home}.${domain}`, '/healthz');
+    expect(wallHealth1.status).toBe(200);
+    expect(wallHealth1.body).toBe('ok');
+    const dashStatus2 = await requestRouter('GET', `${u2Home}.${domain}`, '/api/auth/status');
+    expect(dashStatus2.status).toBe(200);
+    expect(JSON.parse(dashStatus2.body)).toMatchObject({ hosted: true });
+
+    const wall1 = await pairSimWallThroughRouter(host.port, u1Host, jar1, '0a1b2c', 'Unix Wall');
+    onTestFinished(() => {
+      wall1.wall.drop();
+    });
+
+    expect(existsSync(join(sockDir, u1Home, 'dashboard.sock'))).toBe(true);
+    const removed = await host.removeHome(u1Home);
+    expect(removed).toBe(true);
+
+    await wall1.feed.until(() => wall1.feed.ended);
+    expect(wall1.wall.unsealed(wall1.feed).at(-1)).toEqual({ kind: 'K', body: Buffer.alloc(0) });
+    expect(wall1.feed.tags?.wrong).toBe(0);
+    expect(hostLogs.some((line) => line.includes('leave request failed'))).toBe(false);
+    expect(
+      hostLogs.some((line) => line.includes(`[${u1Home}] deleted home ${u1Home} (folder removed)`)),
+    ).toBe(true);
+    expect(existsSync(join(dataRoot, 'homes', u1Home))).toBe(false);
+    expect(existsSync(join(sockDir, u1Home))).toBe(false);
+
+    const afterDelete = await requestRouter('GET', `${u1Home}.${domain}`, '/healthz');
+    expect(afterDelete.status).toBe(404);
+
+    idp.setAccount({ sub: 'sub-u3', email: 'u3@example.test', emailVerified: true });
+    const jar3 = new CookieJar();
+    const { home: u3Home } = await signInFromFrontDoor(host.port, jar3);
+    expect(u3Home.length).toBe(10);
+    await host.close();
+
+    const parkLogs: string[] = [];
+    const parkedHost = await startHost({
+      dataDir: dataRoot,
+      domain,
+      listen: 0,
+      frontDoorPort: 0,
+      sockets: { dir: sockDir, maxHomes: 1 },
+      oidc: { issuer: idp.issuer, clientId: idp.clientId, clientSecret: idp.clientSecret },
+      allowLoopbackHttp: true,
+      log: (home, line) => {
+        parkLogs.push(`[${home}] ${line}`);
+      },
+    });
+    onTestFinished(async () => {
+      await parkedHost.close();
+    });
+    expect(parkLogs).toContain(`[${u3Home}] no free home slots`);
+    await parkedHost.close();
   });
 });

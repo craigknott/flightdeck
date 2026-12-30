@@ -1,11 +1,28 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, type KeyObject, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
-import type { AddressInfo, Socket } from 'node:net';
+import {
+  type AddressInfo,
+  connect as tcpConnect,
+  createServer as createNetServer,
+  type Socket,
+} from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import sharp from 'sharp';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import WebSocket from 'ws';
@@ -15,15 +32,19 @@ import {
   lastWordMs,
   parseHttpsOrigin,
   realDisk,
+  removeStaleUnixSocket,
   type RunningServer,
   sealLeave,
   sealTicket,
   startServer,
   type TicketClaims,
   ticketKeyText,
+  type UnixSocketFs,
+  unlinkOwnedUnixSocket,
 } from '../src/index.ts';
 import type { PictureLink } from '../src/link.ts';
 import { NumberBook } from '../src/numbers.ts';
+import { newWallKey, signTarget } from '../src/wall-auth.ts';
 import { pictureBytes } from '../src/wire.ts';
 import { rawGet, SimWall } from './support/sim-wall.ts';
 
@@ -2261,5 +2282,838 @@ describe('hosted origin, Host header, plugin reach, shipped plugins, and mDNS is
     expect(JSON.parse(leaveRes.body.toString('utf8'))).toEqual({ walls: 1 });
     expect(server.deck.access.walls).toEqual([]);
     expect(server.deck.vault.wallKey(idStuck)).toBeUndefined();
+  });
+});
+
+describe('hosted Unix domain socket transport', () => {
+  const sendUnixHttp = (
+    socketPath: string,
+    method: string,
+    path: string,
+    headers: Record<string, string> = {},
+    body?: string | Buffer,
+  ): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: Buffer }> =>
+    new Promise((resolveReq, rejectReq) => {
+      const req = httpRequest({ socketPath, method, path, headers }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () =>
+          resolveReq({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }),
+        );
+      });
+      req.on('error', rejectReq);
+      if (body !== undefined) req.write(body);
+      req.end();
+    });
+
+  it('serves wall, dashboard, WebSocket, and leave over mode-0660 Unix sockets, replaces stale sockets, refuses non-sockets, and unlinks on close', async () => {
+    const sockDir = mkdtempSync('/tmp/fds-');
+    onTestFinished(() => rmSync(sockDir, { recursive: true, force: true }));
+    const wallSocket = join(sockDir, 'wall.sock');
+    const apiSocket = join(sockDir, 'dashboard.sock');
+
+    const staleChild = spawn(
+      process.execPath,
+      [
+        '-e',
+        "const net=require('node:net');const s=net.createServer();s.listen(process.argv[1],()=>process.stdout.write('READY\\n'));setInterval(()=>undefined,60000);",
+        wallSocket,
+      ],
+      { stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    const staleExit = new Promise<void>((resolveDone) => {
+      staleChild.once('close', () => resolveDone());
+      staleChild.once('error', () => resolveDone());
+    });
+    try {
+      await new Promise<void>((resolveReady, rejectReady) => {
+        const timer = setTimeout(() => rejectReady(new Error('stale socket child timed out')), 5_000);
+        staleChild.stdout.on('data', () => {
+          clearTimeout(timer);
+          resolveReady();
+        });
+        staleChild.once('error', (cause) => {
+          clearTimeout(timer);
+          rejectReady(cause);
+        });
+      });
+    } finally {
+      if (staleChild.exitCode === null && staleChild.signalCode === null) {
+        staleChild.kill('SIGKILL');
+      }
+      await staleExit;
+    }
+    expect(statSync(wallSocket).isSocket()).toBe(true);
+
+    const server = await startServer({
+      dataDir,
+      pluginsDir,
+      dashboardDir,
+      wallSocket,
+      apiSocket,
+      hosted: hostedOptions,
+      discovery: false,
+      now: () => 1_700_000_000_000,
+    });
+    expect(server.wallPort).toBe(0);
+    expect(server.apiPort).toBe(0);
+    expect(server.wallSocket).toBe(wallSocket);
+    expect(server.apiSocket).toBe(apiSocket);
+    expect(statSync(wallSocket).mode & 0o777).toBe(0o660);
+    expect(statSync(apiSocket).mode & 0o777).toBe(0o660);
+
+    const health = await sendUnixHttp(wallSocket, 'GET', '/healthz', { Host: homeHost });
+    expect(health.status).toBe(200);
+    expect(health.body.toString('utf8')).toBe('ok');
+
+    const challenge = await sendUnixHttp(wallSocket, 'GET', '/challenge?id=aabbcc', { Host: homeHost });
+    expect(challenge.status).toBe(404);
+
+    const wallKeyHex = newWallKey();
+    server.deck.access.recordWall('112233', 'Unix Wall');
+    server.deck.vault.setWallKey('112233', wallKeyHex);
+    const signedChallenge = await sendUnixHttp(wallSocket, 'GET', '/challenge?id=112233', { Host: homeHost });
+    expect(signedChallenge.status).toBe(200);
+    const nonce = signedChallenge.body.toString('utf8');
+    const signedAtTarget = signTarget(
+      Buffer.from(wallKeyHex, 'hex'),
+      `/wall?id=112233&n=${nonce}&wn=0123456789abcdef&at=:undefined`,
+    );
+    const enterSpy = vi.spyOn(server.deck.hub, 'enter');
+    try {
+      const atRes = await sendUnixHttp(wallSocket, 'GET', signedAtTarget, { Host: homeHost });
+      expect(enterSpy).toHaveBeenCalledTimes(1);
+      expect(enterSpy.mock.results[0]?.value).toBeDefined();
+      expect(atRes.status).toBe(401);
+      expect(atRes.body.toString('utf8')).toBe('unauthorized');
+    } finally {
+      enterSpy.mockRestore();
+    }
+
+    const upgradeHead = await new Promise<string>((resolveHead, rejectHead) => {
+      const sock = tcpConnect({ path: wallSocket });
+      const parts: Buffer[] = [];
+      const timer = setTimeout(() => {
+        sock.destroy();
+        rejectHead(new Error('Timed out waiting for 101 over Unix socket'));
+      }, 5_000);
+      sock.once('connect', () => {
+        sock.write(
+          `GET /wall?id=aabbcc&v=0.6.0&caps=rle,state,hmac HTTP/1.1\r\nHost: ${homeHost}\r\nConnection: Upgrade\r\nUpgrade: flightdeck-wall\r\n\r\n`,
+        );
+      });
+      sock.on('data', (chunk: Buffer) => {
+        parts.push(Buffer.from(chunk));
+        const text = Buffer.concat(parts).toString('utf8');
+        const split = text.indexOf('\r\n\r\n');
+        if (split >= 0) {
+          clearTimeout(timer);
+          sock.destroy();
+          resolveHead(text.slice(0, split));
+        }
+      });
+      sock.on('error', (cause) => {
+        clearTimeout(timer);
+        rejectHead(cause);
+      });
+    });
+    expect(upgradeHead).toContain('HTTP/1.1 101 Switching Protocols');
+    expect(upgradeHead.toLowerCase()).toContain('upgrade: flightdeck-wall');
+
+    const statusRes = await sendUnixHttp(apiSocket, 'GET', '/api/auth/status', { Host: homeHost });
+    expect(statusRes.status).toBe(200);
+    expect(JSON.parse(statusRes.body.toString('utf8'))).toMatchObject({ hosted: true });
+
+    const signInRes = await sendUnixHttp(apiSocket, 'GET', '/auth/sign-in', { Host: homeHost });
+    expect(signInRes.status).toBe(302);
+    const bindCookie = parseCookieLine(setCookiesOf(signInRes.headers)[0] ?? '');
+    const ticket = makeTicket(bindCookie.value, {
+      sub: 'acct-unix',
+      at: 1_700_000_000_000,
+    });
+    const handoff = await sendUnixHttp(apiSocket, 'GET', `/auth/ticket?t=${encodeURIComponent(ticket)}`, {
+      Host: homeHost,
+      Cookie: `__Host-fd-signin=${bindCookie.value}`,
+    });
+    expect(handoff.status).toBe(200);
+    const sessionCookie = setCookiesOf(handoff.headers)
+      .map(parseCookieLine)
+      .find((item) => item.name === '__Host-fd-session');
+    if (!sessionCookie) throw new Error('Expected __Host-fd-session cookie');
+
+    const ws = new WebSocket(`ws+unix://${apiSocket}:/api/live`, {
+      headers: {
+        Host: homeHost,
+        Origin: homeOrigin,
+        Cookie: `__Host-fd-session=${sessionCookie.value}`,
+      },
+    });
+    const wsOpen = new Promise<void>((resolveOpen, rejectOpen) => {
+      const timer = setTimeout(() => rejectOpen(new Error('WS over unix timed out')), 5_000);
+      ws.once('open', () => {
+        clearTimeout(timer);
+        resolveOpen();
+      });
+      ws.once('error', (cause) => {
+        clearTimeout(timer);
+        rejectOpen(cause);
+      });
+    });
+    await wsOpen;
+    ws.close();
+    await once(ws, 'close');
+
+    const leaveWord = sealLeave(
+      {
+        v: 1,
+        kind: 'leave',
+        home: homeHost,
+        id: randomBytes(16).toString('base64url'),
+        at: 1_700_000_000_000,
+      },
+      keyPair.privateKey,
+    );
+    const leaveRes = await sendUnixHttp(
+      apiSocket,
+      'POST',
+      '/auth/leave',
+      { Host: homeHost, 'Content-Type': 'text/plain' },
+      leaveWord,
+    );
+    expect(leaveRes.status).toBe(200);
+
+    await server.close();
+    expect(existsSync(wallSocket)).toBe(false);
+    expect(existsSync(apiSocket)).toBe(false);
+    expect(readdirSync(sockDir)).toEqual([]);
+
+    const regularFile = join(sockDir, 'not-a-socket.txt');
+    writeFileSync(regularFile, 'keep-me');
+    await expect(
+      startServer({
+        dataDir,
+        pluginsDir,
+        dashboardDir,
+        wallSocket: regularFile,
+        apiSocket,
+        hosted: hostedOptions,
+        discovery: false,
+      }),
+    ).rejects.toThrow(/not a Unix socket/i);
+    expect(readFileSync(regularFile, 'utf8')).toBe('keep-me');
+    expect(existsSync(apiSocket)).toBe(false);
+  });
+
+  it('rejects Unix sockets without --hosted, duplicate paths, >103-byte paths, and invalid CLI combinations', async () => {
+    const sockDir = mkdtempSync('/tmp/fds-');
+    onTestFinished(() => rmSync(sockDir, { recursive: true, force: true }));
+    const sockA = join(sockDir, 'a.sock');
+    const tooLong = `/${'a'.repeat(104)}.sock`;
+
+    await expect(
+      startServer({
+        dataDir,
+        pluginsDir,
+        dashboardDir,
+        wallSocket: sockA,
+        discovery: false,
+      }),
+    ).rejects.toThrow(/require --hosted/i);
+
+    await expect(
+      startServer({
+        dataDir,
+        pluginsDir,
+        dashboardDir,
+        wallSocket: sockA,
+        apiSocket: sockA,
+        hosted: hostedOptions,
+        discovery: false,
+      }),
+    ).rejects.toThrow(/different paths/i);
+
+    await expect(
+      startServer({
+        dataDir,
+        pluginsDir,
+        dashboardDir,
+        wallSocket: tooLong,
+        hosted: hostedOptions,
+        discovery: false,
+      }),
+    ).rejects.toThrow(/103 bytes/i);
+
+    expect(runCli(['start', '--data', dataDir, `--socket=${sockA}`]).stderr).toContain(
+      '--socket and --wall-socket require --hosted.',
+    );
+    expect(
+      runCli([
+        'start',
+        '--data',
+        dataDir,
+        '--hosted',
+        `--origin=${homeOrigin}`,
+        `--front-door=${frontDoorOrigin}`,
+        `--ticket-key=${hostedOptions.ticketKey}`,
+        `--socket=${sockA}`,
+        '--port=8771',
+      ]).stderr,
+    ).toContain('--socket cannot be combined with --port or --host.');
+    expect(
+      runCli([
+        'start',
+        '--data',
+        dataDir,
+        '--hosted',
+        `--origin=${homeOrigin}`,
+        `--front-door=${frontDoorOrigin}`,
+        `--ticket-key=${hostedOptions.ticketKey}`,
+        `--wall-socket=${sockA}`,
+        '--wall-host=127.0.0.1',
+      ]).stderr,
+    ).toContain('--wall-socket cannot be combined with --wall-port or --wall-host.');
+    expect(runCli(['reset-password', '--data', dataDir, `--socket=${sockA}`]).stderr).toContain(
+      '--socket and --wall-socket are only valid for start.',
+    );
+  });
+
+  it('refuses live listeners, rejects canonical path aliases, and preserves a replacement socket bound during shutdown', async () => {
+    const sockDir = mkdtempSync('/tmp/fds-own-');
+    const aliasParent = mkdtempSync('/tmp/fds-alias-');
+    onTestFinished(() => {
+      rmSync(aliasParent, { recursive: true, force: true });
+      rmSync(sockDir, { recursive: true, force: true });
+    });
+
+    const aliasDir = join(aliasParent, 'link');
+    symlinkSync(sockDir, aliasDir);
+    await expect(
+      startServer({
+        dataDir,
+        pluginsDir,
+        dashboardDir,
+        wallSocket: join(sockDir, 'same.sock'),
+        apiSocket: join(aliasDir, 'same.sock'),
+        hosted: hostedOptions,
+        discovery: false,
+      }),
+    ).rejects.toThrow(/different paths/i);
+
+    const liveSock = join(sockDir, 'live.sock');
+    const liveServer = createNetServer((socket) => {
+      socket.on('error', () => undefined);
+      socket.end('still-alive');
+    });
+    await new Promise<void>((resolveListen) => liveServer.listen(liveSock, resolveListen));
+    onTestFinished(
+      () =>
+        new Promise<void>((resolveClose) => {
+          if (!liveServer.listening) {
+            resolveClose();
+            return;
+          }
+          liveServer.close(() => resolveClose());
+        }),
+    );
+
+    await expect(
+      startServer({
+        dataDir,
+        pluginsDir,
+        dashboardDir,
+        wallSocket: liveSock,
+        apiSocket: join(sockDir, 'unused-api.sock'),
+        hosted: hostedOptions,
+        discovery: false,
+      }),
+    ).rejects.toThrow(/already in use/i);
+    expect(existsSync(join(sockDir, 'unused-api.sock'))).toBe(false);
+
+    const stillAliveReply = await new Promise<string>((resolveReply, rejectReply) => {
+      const client = tcpConnect({ path: liveSock });
+      let text = '';
+      client.on('data', (chunk: Buffer) => {
+        text += chunk.toString('utf8');
+      });
+      client.on('end', () => resolveReply(text));
+      client.on('error', rejectReply);
+    });
+    expect(stillAliveReply).toBe('still-alive');
+
+    const wallSocket = join(sockDir, 'wall-rep.sock');
+    const apiSocket = join(sockDir, 'api-rep.sock');
+    const server1 = await startServer({
+      dataDir,
+      pluginsDir,
+      dashboardDir,
+      wallSocket,
+      apiSocket,
+      hosted: hostedOptions,
+      discovery: false,
+    });
+
+    const realDeckStop = server1.deck.stop.bind(server1.deck);
+    let notifyDeckStop!: () => void;
+    const deckStopEntered = new Promise<void>((resolveEntered) => {
+      notifyDeckStop = resolveEntered;
+    });
+    let releaseDeckStop!: () => void;
+    const deckStopGate = new Promise<void>((resolveGate) => {
+      releaseDeckStop = resolveGate;
+    });
+    const stopSpy = vi.spyOn(server1.deck, 'stop').mockImplementation(async () => {
+      notifyDeckStop();
+      await deckStopGate;
+      await realDeckStop();
+    });
+    onTestFinished(() => {
+      releaseDeckStop();
+      stopSpy.mockRestore();
+    });
+
+    const apiClosed = once(server1.apiServer, 'close');
+    const closePromise = server1.close();
+    await deckStopEntered;
+    await apiClosed;
+
+    expect(existsSync(apiSocket)).toBe(true);
+    unlinkSync(apiSocket);
+    const replacement = createNetServer((socket) => {
+      socket.on('error', () => undefined);
+      socket.end('replacement-ok');
+    });
+    await new Promise<void>((resolveListen) => replacement.listen(apiSocket, resolveListen));
+    onTestFinished(
+      () =>
+        new Promise<void>((resolveClose) => {
+          if (!replacement.listening) {
+            resolveClose();
+            return;
+          }
+          replacement.close(() => resolveClose());
+        }),
+    );
+
+    releaseDeckStop();
+    await closePromise;
+
+    expect(statSync(apiSocket).isSocket()).toBe(true);
+    const replacementReply = await new Promise<string>((resolveReply, rejectReply) => {
+      const client = tcpConnect({ path: apiSocket });
+      let text = '';
+      client.on('data', (chunk: Buffer) => {
+        text += chunk.toString('utf8');
+      });
+      client.on('end', () => resolveReply(text));
+      client.on('error', rejectReply);
+    });
+    expect(replacementReply).toBe('replacement-ok');
+  });
+
+  it('refuses to unlink a socket replaced during the startup probe or replaced before server.close()', async () => {
+    const sockDir = mkdtempSync('/tmp/fds-race-');
+    onTestFinished(() => rmSync(sockDir, { recursive: true, force: true }));
+
+    const createStale = async (socketPath: string): Promise<void> => {
+      const child = spawn(
+        process.execPath,
+        [
+          '-e',
+          "const net=require('node:net');const s=net.createServer();s.listen(process.argv[1],()=>process.stdout.write('READY\\n'));setInterval(()=>undefined,60000);",
+          socketPath,
+        ],
+        { stdio: ['ignore', 'pipe', 'ignore'] },
+      );
+      const exited = new Promise<void>((resolveDone) => {
+        child.once('close', () => resolveDone());
+        child.once('error', () => resolveDone());
+      });
+      try {
+        await new Promise<void>((resolveReady, rejectReady) => {
+          const timer = setTimeout(() => rejectReady(new Error('stale socket child timed out')), 5_000);
+          child.stdout.on('data', () => {
+            clearTimeout(timer);
+            resolveReady();
+          });
+          child.once('error', (cause) => {
+            clearTimeout(timer);
+            rejectReady(cause);
+          });
+        });
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+        }
+        await exited;
+      }
+    };
+
+    const readSocketReply = (socketPath: string): Promise<string> =>
+      new Promise((resolveReply, rejectReply) => {
+        const client = tcpConnect({ path: socketPath });
+        let text = '';
+        client.on('data', (chunk: Buffer) => {
+          text += chunk.toString('utf8');
+        });
+        client.on('end', () => resolveReply(text));
+        client.on('error', rejectReply);
+      });
+
+    const probeRaceSock = join(sockDir, 'probe-race.sock');
+    await createStale(probeRaceSock);
+    const probeReplacement = createNetServer((socket) => {
+      socket.on('error', () => undefined);
+      socket.end('probe-replacement-alive');
+    });
+    onTestFinished(
+      () =>
+        new Promise<void>((resolveClose) => {
+          if (!probeReplacement.listening) {
+            resolveClose();
+            return;
+          }
+          probeReplacement.close(() => resolveClose());
+        }),
+    );
+
+    await expect(
+      removeStaleUnixSocket(probeRaceSock, async () => {
+        unlinkSync(probeRaceSock);
+        await new Promise<void>((resolveListen) => probeReplacement.listen(probeRaceSock, resolveListen));
+        return false;
+      }),
+    ).rejects.toThrow(/changed while probing/i);
+    expect(statSync(probeRaceSock).isSocket()).toBe(true);
+    expect(await readSocketReply(probeRaceSock)).toBe('probe-replacement-alive');
+
+    const wallSocket = join(sockDir, 'wall-bc.sock');
+    const apiSocket = join(sockDir, 'api-bc.sock');
+    const server = await startServer({
+      dataDir,
+      pluginsDir,
+      dashboardDir,
+      wallSocket,
+      apiSocket,
+      hosted: hostedOptions,
+      discovery: false,
+    });
+
+    unlinkSync(apiSocket);
+    const beforeCloseReplacement = createNetServer((socket) => {
+      socket.on('error', () => undefined);
+      socket.end('replacement-before-close');
+    });
+    await new Promise<void>((resolveListen) => beforeCloseReplacement.listen(apiSocket, resolveListen));
+    onTestFinished(
+      () =>
+        new Promise<void>((resolveClose) => {
+          if (!beforeCloseReplacement.listening) {
+            resolveClose();
+            return;
+          }
+          beforeCloseReplacement.close(() => resolveClose());
+        }),
+    );
+
+    await server.close();
+
+    expect(existsSync(wallSocket)).toBe(false);
+    expect(statSync(apiSocket).isSocket()).toBe(true);
+    expect(await readSocketReply(apiSocket)).toBe('replacement-before-close');
+  });
+
+  it('refuses to unlink a replacement socket that reuses the same device and inode with a different birth time', async () => {
+    const makeSocketStat = (birthtimeNs: bigint) =>
+      ({
+        isSocket: () => true,
+        dev: 1n,
+        ino: 42n,
+        birthtimeNs,
+      }) as unknown as ReturnType<UnixSocketFs['lstatSync']>;
+
+    const targetPath = '/tmp/fake-reuse/wall.sock';
+    const linkedPins: string[] = [];
+    const probeUnlinked: string[] = [];
+    let currentBirth = 100n;
+    const probeFs: UnixSocketFs = {
+      lstatSync: ((path: string) => {
+        if (path === targetPath) {
+          return makeSocketStat(currentBirth);
+        }
+        return makeSocketStat(100n);
+      }) as UnixSocketFs['lstatSync'],
+      linkSync: (_existingPath, newPath) => {
+        linkedPins.push(String(newPath));
+      },
+      unlinkSync: (path) => {
+        probeUnlinked.push(String(path));
+      },
+    };
+
+    await expect(
+      removeStaleUnixSocket(
+        targetPath,
+        async () => {
+          currentBirth = 200n;
+          return false;
+        },
+        probeFs,
+      ),
+    ).rejects.toThrow(/changed while probing/i);
+    expect(linkedPins).toHaveLength(1);
+    expect(probeUnlinked).toEqual(linkedPins);
+
+    const ownedPath = '/tmp/fake-reuse/api.sock';
+    const ownedPin = '/tmp/fake-reuse/.p-12345678';
+    const ownedUnlinked: string[] = [];
+    const ownedFs: UnixSocketFs = {
+      lstatSync: ((path: string) => {
+        if (path === ownedPath) {
+          return makeSocketStat(200n);
+        }
+        return makeSocketStat(100n);
+      }) as UnixSocketFs['lstatSync'],
+      linkSync: () => {
+        throw new Error('unexpected linkSync');
+      },
+      unlinkSync: (path) => {
+        ownedUnlinked.push(String(path));
+      },
+    };
+
+    unlinkOwnedUnixSocket(
+      {
+        path: ownedPath,
+        pinPath: ownedPin,
+        dev: 1n,
+        ino: 42n,
+        birthtimeNs: 100n,
+      },
+      ownedFs,
+    );
+    expect(ownedUnlinked).toEqual([ownedPin]);
+  });
+
+  it('reclaims stale pin files after repeated abrupt exits and keeps live pins until clean shutdown', async () => {
+    const sockDir = mkdtempSync('/tmp/fds-crash-');
+    onTestFinished(() => rmSync(sockDir, { recursive: true, force: true }));
+    const wallSocket = join(sockDir, 'wall.sock');
+    const apiSocket = join(sockDir, 'dashboard.sock');
+    const unixSocketUrl = pathToFileURL(
+      resolve(process.cwd(), 'packages', 'server', 'src', 'unix-socket.ts'),
+    ).href;
+    const crashScript = [
+      "import { createServer } from 'node:http';",
+      `import { listenOwnedUnixSocket } from ${JSON.stringify(unixSocketUrl)};`,
+      'const close = (srv) => new Promise((done) => (srv.listening ? srv.close(() => done()) : done()));',
+      'const wall = createServer();',
+      'const api = createServer();',
+      'await listenOwnedUnixSocket(wall, process.argv[1], close);',
+      'await listenOwnedUnixSocket(api, process.argv[2], close);',
+      "process.stdout.write('READY\\n');",
+      'setInterval(() => undefined, 60000);',
+    ].join('\n');
+
+    const previousCrashPins: string[] = [];
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const child = spawn(
+        process.execPath,
+        ['--input-type=module', '-e', crashScript, wallSocket, apiSocket],
+        {
+          stdio: ['ignore', 'pipe', 'ignore'],
+        },
+      );
+      const settled = new Promise<void>((resolveDone) => {
+        child.once('close', () => resolveDone());
+        child.once('error', () => resolveDone());
+      });
+      try {
+        await new Promise<void>((resolveReady, rejectReady) => {
+          const timer = setTimeout(() => rejectReady(new Error('crash fixture child timed out')), 5_000);
+          child.stdout.on('data', () => {
+            clearTimeout(timer);
+            resolveReady();
+          });
+          child.once('error', (cause) => {
+            clearTimeout(timer);
+            rejectReady(cause);
+          });
+        });
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+        }
+        await settled;
+      }
+      const crashPins = readdirSync(sockDir).filter((entry) => entry.startsWith('.p-'));
+      expect(crashPins).toHaveLength(2);
+      if (attempt > 0) {
+        for (const oldPin of previousCrashPins) {
+          expect(crashPins).not.toContain(oldPin);
+        }
+      }
+      previousCrashPins.length = 0;
+      previousCrashPins.push(...crashPins);
+    }
+
+    const beforeRestartPins = readdirSync(sockDir).filter((entry) => entry.startsWith('.p-'));
+    expect(beforeRestartPins).toHaveLength(2);
+
+    const server = await startServer({
+      dataDir,
+      pluginsDir,
+      dashboardDir,
+      wallSocket,
+      apiSocket,
+      hosted: hostedOptions,
+      discovery: false,
+    });
+    try {
+      const runningEntries = readdirSync(sockDir).sort();
+      const runningPins = runningEntries.filter((entry) => entry.startsWith('.p-'));
+      expect(runningEntries).toContain('wall.sock');
+      expect(runningEntries).toContain('dashboard.sock');
+      expect(runningPins).toHaveLength(2);
+      for (const oldPin of beforeRestartPins) {
+        expect(runningPins).not.toContain(oldPin);
+      }
+    } finally {
+      await server.close();
+    }
+
+    expect(readdirSync(sockDir)).toEqual([]);
+  });
+
+  it('refuses to unlink a temporary probe pin replaced before verification or during the asynchronous probe', async () => {
+    const makeSocketStat = (ino: bigint, birthtimeNs: bigint) =>
+      ({
+        isSocket: () => true,
+        dev: 1n,
+        ino,
+        birthtimeNs,
+      }) as unknown as ReturnType<UnixSocketFs['lstatSync']>;
+
+    const targetPath = '/tmp/fake-pin-replace/wall.sock';
+    const linkedPinsCase1: string[] = [];
+    const unlinkedCase1: string[] = [];
+    let pinStatCase1 = makeSocketStat(42n, 100n);
+    const fsCase1: UnixSocketFs = {
+      lstatSync: ((path: string) => {
+        if (path === targetPath) {
+          return makeSocketStat(42n, 100n);
+        }
+        return pinStatCase1;
+      }) as UnixSocketFs['lstatSync'],
+      linkSync: (_existingPath, newPath) => {
+        linkedPinsCase1.push(String(newPath));
+      },
+      unlinkSync: (path) => {
+        unlinkedCase1.push(String(path));
+      },
+    };
+
+    const result1 = await removeStaleUnixSocket(
+      targetPath,
+      async () => {
+        pinStatCase1 = makeSocketStat(99n, 300n);
+        return false;
+      },
+      fsCase1,
+    );
+    expect(result1).toBe('removed');
+    expect(linkedPinsCase1).toHaveLength(1);
+    expect(unlinkedCase1).toEqual([targetPath]);
+
+    const linkedPinsCase2: string[] = [];
+    const unlinkedCase2: string[] = [];
+    let pinStatCase2 = makeSocketStat(42n, 100n);
+    const fsCase2: UnixSocketFs = {
+      lstatSync: ((path: string) => {
+        if (path === targetPath) {
+          return makeSocketStat(42n, 100n);
+        }
+        return pinStatCase2;
+      }) as UnixSocketFs['lstatSync'],
+      linkSync: (_existingPath, newPath) => {
+        linkedPinsCase2.push(String(newPath));
+      },
+      unlinkSync: (path) => {
+        unlinkedCase2.push(String(path));
+      },
+    };
+
+    await expect(
+      removeStaleUnixSocket(
+        targetPath,
+        async () => {
+          pinStatCase2 = makeSocketStat(42n, 300n);
+          return true;
+        },
+        fsCase2,
+      ),
+    ).rejects.toThrow(/already in use/i);
+    expect(linkedPinsCase2).toHaveLength(1);
+    expect(unlinkedCase2).toEqual([]);
+
+    const linkedPinsCase3: string[] = [];
+    const unlinkedCase3: string[] = [];
+    const fsCase3: UnixSocketFs = {
+      lstatSync: ((path: string) => {
+        if (path === targetPath) {
+          return makeSocketStat(42n, 100n);
+        }
+        return makeSocketStat(99n, 300n);
+      }) as UnixSocketFs['lstatSync'],
+      linkSync: (_existingPath, newPath) => {
+        linkedPinsCase3.push(String(newPath));
+      },
+      unlinkSync: (path) => {
+        unlinkedCase3.push(String(path));
+      },
+    };
+    await expect(
+      removeStaleUnixSocket(
+        targetPath,
+        async () => {
+          throw new Error('unexpected probe');
+        },
+        fsCase3,
+      ),
+    ).rejects.toThrow(/changed while probing/i);
+    expect(linkedPinsCase3).toHaveLength(1);
+    expect(unlinkedCase3).toEqual([]);
+
+    const linkedPinsCase4: string[] = [];
+    const unlinkedCase4: string[] = [];
+    const fsCase4: UnixSocketFs = {
+      lstatSync: ((path: string) => {
+        if (path === targetPath) {
+          return makeSocketStat(42n, 100n);
+        }
+        return {
+          isSocket: () => false,
+          dev: 1n,
+          ino: 42n,
+          birthtimeNs: 100n,
+        } as unknown as ReturnType<UnixSocketFs['lstatSync']>;
+      }) as UnixSocketFs['lstatSync'],
+      linkSync: (_existingPath, newPath) => {
+        linkedPinsCase4.push(String(newPath));
+      },
+      unlinkSync: (path) => {
+        unlinkedCase4.push(String(path));
+      },
+    };
+    await expect(
+      removeStaleUnixSocket(
+        targetPath,
+        async () => {
+          throw new Error('unexpected probe');
+        },
+        fsCase4,
+      ),
+    ).rejects.toThrow(/changed while probing/i);
+    expect(linkedPinsCase4).toHaveLength(1);
+    expect(unlinkedCase4).toEqual([]);
   });
 });
