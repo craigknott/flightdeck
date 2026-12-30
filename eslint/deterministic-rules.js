@@ -1161,26 +1161,6 @@ const requireWaitforTimeout = {
       range: null,
     };
 
-    function containsTypeAssertion(expr) {
-      if (!expr || typeof expr !== 'object') return false;
-      if (expr.type === 'TSAsExpression' || expr.type === 'TSTypeAssertion') return true;
-      if (functionTypes.has(expr.type)) return false;
-      for (const key of Object.keys(expr)) {
-        if (key === 'parent' || key === 'loc' || key === 'range' || key === 'tokens' || key === 'comments') {
-          continue;
-        }
-        const child = expr[key];
-        if (Array.isArray(child)) {
-          for (const item of child) {
-            if (containsTypeAssertion(item)) return true;
-          }
-        } else if (child && typeof child === 'object' && typeof child.type === 'string') {
-          if (containsTypeAssertion(child)) return true;
-        }
-      }
-      return false;
-    }
-
     function isNumericTypeNode(typeNode) {
       if (!typeNode) return false;
       if (
@@ -1212,28 +1192,26 @@ const requireWaitforTimeout = {
       return false;
     }
 
-    function isGuaranteedNumericExpr(target) {
+    function isGuaranteedNumericExpr(target, visited, env) {
       if (target.type !== 'Identifier') return false;
       const variable = resolveVariable(context, target);
-      if (!variable || variable.defs.length !== 1) return false;
+      if (!variable || variable.defs.length !== 1 || visited.has(variable)) return false;
       const def = variable.defs[0];
       if (
-        (def?.type !== 'Parameter' && def?.type !== 'Variable') ||
+        def?.type !== 'Parameter' ||
         def.name?.type !== 'Identifier' ||
         !isNumericTypeNode(def.name.typeAnnotation?.typeAnnotation)
       ) {
         return false;
       }
-      if (def.node?.type === 'VariableDeclarator' && def.node.init && containsTypeAssertion(def.node.init)) {
-        return false;
-      }
-      if (def.name.parent?.type === 'AssignmentPattern' && containsTypeAssertion(def.name.parent.right)) {
-        return false;
-      }
       for (const ref of variable.references) {
-        if (!ref.isWrite()) continue;
-        const source = extractWriteSource(ref.identifier);
-        if (!source || containsTypeAssertion(source.rootExpr)) return false;
+        if (ref.isWrite() && ref.identifier !== def.name) return false;
+      }
+      if (def.name.parent?.type === 'AssignmentPattern' && def.name.parent.left === def.name) {
+        const nextVisited = new Set(visited);
+        nextVisited.add(variable);
+        const defaultDomain = analyzeTimeoutDomain(def.name.parent.right, nextVisited, env);
+        if (defaultDomain.cyclic || !defaultDomain.numeric) return false;
       }
       return true;
     }
@@ -1857,7 +1835,7 @@ const requireWaitforTimeout = {
       if (target.type === 'SequenceExpression') {
         return analyzeTimeoutDomain(target.expressions.at(-1), visited, env);
       }
-      return isGuaranteedNumericExpr(target) ? unknownNumericDomain : unknownDomain;
+      return isGuaranteedNumericExpr(target, visited, env) ? unknownNumericDomain : unknownDomain;
     }
 
     function isValidTimeoutValue(expr) {

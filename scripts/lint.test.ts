@@ -519,6 +519,14 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'type-asserted member receiver nullish fallback with remainder by zero conditional timeout',
       'export function f(raw: { ms: number | string | null }, ms: number) { return vi.waitFor(() => true, { timeout: (((raw as { ms: number | null }).ms ?? 1_000) + (ms % 0)) ? 0 : 5_000 }); }',
     ],
+    [
+      'reassigned parameter via IIFE type assertion with remainder by zero conditional timeout',
+      'export function f(raw: number | string, y: number, x?: number) { y = (() => raw as number)(); return vi.waitFor(() => true, { timeout: (x && (y + (y % 0))) ? 0 : 5_000 }); }',
+    ],
+    [
+      'parameter default via IIFE type assertion with remainder by zero conditional timeout',
+      'export function f(raw: number | string, y: number = (() => raw as number)(), x?: number) { return vi.waitFor(() => true, { timeout: (x && (y + (y % 0))) ? 0 : 5_000 }); }',
+    ],
   ])('refuses %s in test and spec files', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).toContain(
       'local/require-waitfor-timeout',
@@ -650,6 +658,10 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'optional number logical-and remainder by zero conditional falsy branch timeout',
       'export function f(x?: number) { return vi.waitFor(() => true, { timeout: (x && (x % 0)) ? 0 : 5_000 }); }',
     ],
+    [
+      'defaulted numeric parameter addition with remainder by zero conditional falsy branch timeout',
+      'export function f(ms: number = 1_000) { return vi.waitFor(() => true, { timeout: (ms + (ms % 0)) ? 0 : 5_000 }); }',
+    ],
   ])('does not refuse %s', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).not.toContain(
       'local/require-waitfor-timeout',
@@ -664,11 +676,27 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
     );
     expect(refused?.messages.map(({ ruleId }) => ruleId) ?? []).toContain('local/require-waitfor-timeout');
 
+    const [refusedIife] = await typeAwareEslint.lintText(
+      "import { vi } from 'vitest';\nexport function f(raw: number | string, y: number, x?: number) { y = (() => raw as number)(); return vi.waitFor(() => true, { timeout: (x && (y + (y % 0))) ? 0 : 5_000 }); }\n",
+      { filePath: 'packages/host/test/host.test.ts' },
+    );
+    expect(refusedIife?.messages.map(({ ruleId }) => ruleId) ?? []).toContain(
+      'local/require-waitfor-timeout',
+    );
+
     const [accepted] = await typeAwareEslint.lintText(
       "import { vi } from 'vitest';\nexport function f(x?: number) { return vi.waitFor(() => true, { timeout: (x && (x % 0)) ? 0 : 5_000 }); }\n",
       { filePath: 'packages/host/test/host.test.ts' },
     );
     expect(accepted?.messages.map(({ ruleId }) => ruleId) ?? []).not.toContain(
+      'local/require-waitfor-timeout',
+    );
+
+    const [acceptedDefault] = await typeAwareEslint.lintText(
+      "import { vi } from 'vitest';\nexport function f(ms: number = 1_000) { return vi.waitFor(() => true, { timeout: (ms + (ms % 0)) ? 0 : 5_000 }); }\n",
+      { filePath: 'packages/host/test/host.test.ts' },
+    );
+    expect(acceptedDefault?.messages.map(({ ruleId }) => ruleId) ?? []).not.toContain(
       'local/require-waitfor-timeout',
     );
   }, 15_000);
