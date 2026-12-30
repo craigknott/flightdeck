@@ -2002,6 +2002,449 @@ describe('createSupervisor', () => {
     expect(outcome.stderr).toBe('');
     expect(outcome.code).toBe(0);
   });
+
+  it('avoids immediately reassigning a recently released port to a different home while falling back to the oldest released port when all free ports are cooling', async () => {
+    const clock = new FakeClock();
+    const fake = createFakeLauncher({ autoExitOnStop: true });
+
+    for (const badCooldown of [-1, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648]) {
+      expect(() =>
+        createSupervisor({
+          root: rootDir,
+          domain: 'example.com',
+          frontDoor: 'https://app.example.com',
+          ticketKey: 'ed25519-public-key',
+          launcher: fake.launcher,
+          ports: { first: 38_000, count: 6 },
+          portReuseCooldownMs: badCooldown,
+        }),
+      ).toThrow('Invalid supervisor port reuse cooldown.');
+    }
+
+    const supervisor = createSupervisor({
+      root: rootDir,
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: fake.launcher,
+      ports: { first: 38_000, count: 6 },
+      probe: async () => true,
+      timers: clock.timers,
+      now: clock.now,
+    });
+
+    supervisor.start('alpha');
+    supervisor.start('beta');
+    supervisor.start('gamma');
+    await clock.advance(200);
+    expect(supervisor.route('alpha')).toEqual({
+      state: 'running',
+      ports: { wall: 38_000, dashboard: 38_001 },
+    });
+    expect(supervisor.route('gamma')).toEqual({
+      state: 'running',
+      ports: { wall: 38_004, dashboard: 38_005 },
+    });
+
+    await clock.advance(800);
+    await supervisor.stop('gamma');
+
+    await clock.advance(1_000);
+    await supervisor.stop('alpha');
+
+    supervisor.start('delta');
+    await clock.advance(200);
+    expect(supervisor.route('delta')).toEqual({
+      state: 'running',
+      ports: { wall: 38_004, dashboard: 38_005 },
+    });
+
+    await clock.advance(800);
+    await supervisor.stop('delta');
+
+    await clock.advance(9_000);
+    supervisor.start('epsilon');
+    await clock.advance(200);
+    expect(supervisor.route('epsilon')).toEqual({
+      state: 'running',
+      ports: { wall: 38_000, dashboard: 38_001 },
+    });
+
+    await supervisor.close();
+
+    const sameHomeClock = new FakeClock();
+    const sameHomeFake = createFakeLauncher({ autoExitOnStop: true });
+    const sameHomeSupervisor = createSupervisor({
+      root: join(rootDir, 'same-home-cooldown'),
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: sameHomeFake.launcher,
+      ports: { first: 38_100, count: 4 },
+      probe: async () => true,
+      timers: sameHomeClock.timers,
+      now: sameHomeClock.now,
+    });
+
+    sameHomeSupervisor.start('alpha');
+    sameHomeSupervisor.start('beta');
+    await sameHomeClock.advance(200);
+    await sameHomeSupervisor.stop('beta');
+    await sameHomeClock.advance(500);
+    await sameHomeSupervisor.stop('alpha');
+    sameHomeSupervisor.start('alpha');
+    await sameHomeClock.advance(200);
+    expect(sameHomeSupervisor.route('alpha')).toEqual({
+      state: 'running',
+      ports: { wall: 38_100, dashboard: 38_101 },
+    });
+    await sameHomeSupervisor.close();
+
+    const zeroCooldownClock = new FakeClock();
+    const zeroCooldownFake = createFakeLauncher({ autoExitOnStop: true });
+    const zeroCooldownSupervisor = createSupervisor({
+      root: join(rootDir, 'zero-cooldown'),
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: zeroCooldownFake.launcher,
+      ports: { first: 38_200, count: 6 },
+      portReuseCooldownMs: 0,
+      probe: async () => true,
+      timers: zeroCooldownClock.timers,
+      now: zeroCooldownClock.now,
+    });
+
+    zeroCooldownSupervisor.start('alpha');
+    zeroCooldownSupervisor.start('beta');
+    zeroCooldownSupervisor.start('gamma');
+    await zeroCooldownClock.advance(200);
+    await zeroCooldownClock.advance(800);
+    await zeroCooldownSupervisor.stop('gamma');
+    await zeroCooldownClock.advance(1_000);
+    await zeroCooldownSupervisor.stop('alpha');
+    zeroCooldownSupervisor.start('delta');
+    await zeroCooldownClock.advance(200);
+    expect(zeroCooldownSupervisor.route('delta')).toEqual({
+      state: 'running',
+      ports: { wall: 38_200, dashboard: 38_201 },
+    });
+    await zeroCooldownSupervisor.close();
+  });
+
+  it('preserves port cooldown history when launcher throws or second port allocation fails', async () => {
+    const clock = new FakeClock();
+    const fake = createFakeLauncher({ autoExitOnStop: true });
+    let failLaunchOnce = false;
+    const supervisor = createSupervisor({
+      root: join(rootDir, 'cooldown-launch-rollback'),
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: (launch) => {
+        if (failLaunchOnce) {
+          failLaunchOnce = false;
+          throw new Error('launch-boom');
+        }
+        return fake.launcher(launch);
+      },
+      ports: { first: 38_300, count: 4 },
+      probe: async () => true,
+      timers: clock.timers,
+      now: clock.now,
+    });
+
+    supervisor.start('alpha');
+    supervisor.start('beta');
+    await clock.advance(200);
+    await clock.advance(800);
+    await supervisor.stop('beta');
+    await clock.advance(1_000);
+    await supervisor.stop('alpha');
+
+    failLaunchOnce = true;
+    expect(() => supervisor.start('alpha')).toThrow('launch-boom');
+
+    supervisor.start('gamma');
+    await clock.advance(200);
+    expect(supervisor.route('gamma')).toEqual({
+      state: 'running',
+      ports: { wall: 38_302, dashboard: 38_303 },
+    });
+    await supervisor.close();
+
+    const clockB = new FakeClock();
+    const fakeB = createFakeLauncher({ autoExitOnStop: true });
+    let throwOnSecondNow = false;
+    let nowCalls = 0;
+    const supervisorB = createSupervisor({
+      root: join(rootDir, 'cooldown-second-port-rollback'),
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: fakeB.launcher,
+      ports: { first: 38_310, count: 4 },
+      probe: async () => true,
+      timers: clockB.timers,
+      now: () => {
+        if (throwOnSecondNow) {
+          nowCalls += 1;
+          if (nowCalls === 2) {
+            throwOnSecondNow = false;
+            throw new Error('clock-boom');
+          }
+        }
+        return clockB.now();
+      },
+    });
+
+    supervisorB.start('alpha');
+    supervisorB.start('beta');
+    await clockB.advance(200);
+    await clockB.advance(800);
+    await supervisorB.stop('beta');
+    await clockB.advance(1_000);
+    await supervisorB.stop('alpha');
+
+    nowCalls = 0;
+    throwOnSecondNow = true;
+    expect(() => supervisorB.start('alpha')).toThrow('clock-boom');
+
+    supervisorB.start('gamma');
+    await clockB.advance(200);
+    expect(supervisorB.route('gamma')).toEqual({
+      state: 'running',
+      ports: { wall: 38_312, dashboard: 38_313 },
+    });
+    await supervisorB.close();
+  });
+
+  it('keeps oldest-released port preference and cooldown monotonicity across backward clock jumps', async () => {
+    const runSubcase = async (label: string, firstPort: number, jumpTarget: number) => {
+      const clock = new FakeClock();
+      let currentTime = 1_000;
+      const fake = createFakeLauncher({ autoExitOnStop: true });
+      const supervisor = createSupervisor({
+        root: join(rootDir, label),
+        domain: 'example.com',
+        frontDoor: 'https://app.example.com',
+        ticketKey: 'ed25519-public-key',
+        launcher: fake.launcher,
+        ports: { first: firstPort, count: 4 },
+        probe: async () => true,
+        timers: clock.timers,
+        now: () => currentTime,
+      });
+
+      supervisor.start('alpha');
+      supervisor.start('beta');
+      await clock.advance(200);
+
+      currentTime = 1_000;
+      await supervisor.stop('beta');
+      currentTime = 500;
+      await supervisor.stop('alpha');
+
+      currentTime = jumpTarget;
+      supervisor.start('gamma');
+      await clock.advance(200);
+      expect(supervisor.route('gamma'), label).toEqual({
+        state: 'running',
+        ports: { wall: firstPort + 2, dashboard: firstPort + 3 },
+      });
+      await supervisor.close();
+    };
+
+    await runSubcase('cooldown-rollback-immediate', 38_320, 500);
+    await runSubcase('cooldown-rollback-forward', 38_330, 10_600);
+  });
+
+  it('completes exit cleanup and restarts cleanly when an injected clock throws during exit', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const clock = new FakeClock();
+    const fake = createFakeLauncher({ autoReady: false, autoExitOnStop: true });
+    let throwOnExit = false;
+    const supervisor = createSupervisor({
+      root: join(rootDir, 'exit-clock-throw'),
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: fake.launcher,
+      ports: { first: 38_340, count: 4 },
+      probe: async () => true,
+      timers: clock.timers,
+      now: () => {
+        if (throwOnExit) {
+          throwOnExit = false;
+          throw new Error('exit-clock-boom');
+        }
+        return clock.now();
+      },
+    });
+    onTestFinished(() => supervisor.close());
+
+    supervisor.start('alpha');
+    expect(fake.processes).toHaveLength(1);
+
+    throwOnExit = true;
+    fake.processes[0]!.exit();
+    await flushMicrotasks();
+
+    expect(unhandled).toEqual([]);
+    await clock.advance(1_000);
+    expect(fake.processes).toHaveLength(2);
+    fake.processes[1]!.markReady();
+    await flushMicrotasks();
+    await clock.advance(200);
+    expect(supervisor.route('alpha').state).toBe('running');
+  });
+
+  it('preserves cooldown order and avoids premature expiry when initial clock samples are non-finite before recovering to zero', async () => {
+    const clock = new FakeClock();
+    const fake = createFakeLauncher({ autoExitOnStop: true });
+    let sample = Number.NaN;
+    const supervisor = createSupervisor({
+      root: join(rootDir, 'nan-clock-recovery'),
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: fake.launcher,
+      ports: { first: 38_350, count: 4 },
+      probe: async () => true,
+      timers: clock.timers,
+      now: () => sample,
+    });
+    onTestFinished(() => supervisor.close());
+
+    supervisor.start('alpha');
+    supervisor.start('beta');
+    await clock.advance(200);
+
+    await supervisor.stop('beta');
+    await supervisor.stop('alpha');
+
+    sample = 0;
+    supervisor.start('gamma');
+    await clock.advance(200);
+    expect(supervisor.route('gamma')).toEqual({
+      state: 'running',
+      ports: { wall: 38_352, dashboard: 38_353 },
+    });
+
+    await supervisor.stop('gamma');
+    sample = 10_000;
+    supervisor.start('delta');
+    await clock.advance(200);
+    expect(supervisor.route('delta').state).toBe('running');
+  });
+
+  it('restarts cleanly when an injected clock throws twice consecutively as a running home exits', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const clock = new FakeClock();
+    const fake = createFakeLauncher({ autoExitOnStop: true });
+    let remainingThrows = 0;
+    const supervisor = createSupervisor({
+      root: join(rootDir, 'exit-double-clock-throw'),
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: fake.launcher,
+      ports: { first: 38_360, count: 4 },
+      probe: async () => true,
+      timers: clock.timers,
+      now: () => {
+        if (remainingThrows > 0) {
+          remainingThrows -= 1;
+          throw new Error('exit-double-clock-boom');
+        }
+        return clock.now();
+      },
+    });
+    onTestFinished(() => supervisor.close());
+
+    supervisor.start('alpha');
+    await clock.advance(200);
+    expect(supervisor.route('alpha').state).toBe('running');
+
+    remainingThrows = 2;
+    fake.processes[0]!.exit();
+    await flushMicrotasks();
+
+    expect(unhandled).toEqual([]);
+    expect(remainingThrows).toBe(0);
+    await clock.advance(1_000);
+    expect(fake.processes).toHaveLength(2);
+    await clock.advance(200);
+    expect(supervisor.route('alpha').state).toBe('running');
+  });
+
+  it('anchors an unknown release timestamp after a failed release-time read instead of reusing a stale timestamp', async () => {
+    const clock = new FakeClock();
+    const fake = createFakeLauncher({ autoExitOnStop: true });
+    let sample = 0;
+    let throwOnNextNow = false;
+    const supervisor = createSupervisor({
+      root: join(rootDir, 'stale-release-timestamp'),
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: fake.launcher,
+      ports: { first: 38_370, count: 4 },
+      probe: async () => true,
+      timers: clock.timers,
+      now: () => {
+        if (throwOnNextNow) {
+          throwOnNextNow = false;
+          throw new Error('release-clock-boom');
+        }
+        return sample;
+      },
+    });
+    onTestFinished(() => supervisor.close());
+
+    supervisor.start('alpha');
+    supervisor.start('beta');
+    await clock.advance(200);
+
+    await supervisor.stop('beta');
+
+    sample = 20_000;
+    throwOnNextNow = true;
+    await supervisor.stop('alpha');
+
+    sample = 20_001;
+    supervisor.start('beta');
+    await clock.advance(200);
+    expect(supervisor.route('beta')).toEqual({
+      state: 'running',
+      ports: { wall: 38_372, dashboard: 38_373 },
+    });
+
+    await supervisor.stop('beta');
+    sample = 30_001;
+    supervisor.start('gamma');
+    await clock.advance(200);
+    expect(supervisor.route('gamma')).toEqual({
+      state: 'running',
+      ports: { wall: 38_370, dashboard: 38_371 },
+    });
+  });
 });
 
 async function viWaitUntil(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {

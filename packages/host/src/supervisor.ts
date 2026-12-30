@@ -1,6 +1,7 @@
 import { chmodSync, mkdirSync } from 'node:fs';
 import { connect as tcpConnect } from 'node:net';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { types } from 'node:util';
 import { destroySocket, flattenCloseErrors, hasSocketDestroyFailed, toCloseError } from './sockets.ts';
 import type { HomePorts, Launched, Launcher, Lookup, Route } from './types.ts';
@@ -8,6 +9,7 @@ import type { HomePorts, Launched, Launcher, Lookup, Route } from './types.ts';
 const probeIntervalMs = 200;
 const probeTimeoutMs = 2_000;
 const defaultStartupTimeoutMs = 60_000;
+const defaultPortReuseCooldownMs = 10_000;
 const longestTimerMs = 2_147_483_647;
 const initialBackoffMs = 1_000;
 const maxBackoffMs = 30_000;
@@ -29,6 +31,7 @@ export interface SupervisorOptions {
   readonly ports: { readonly first: number; readonly count: number };
   readonly startupTimeoutMs?: number;
   readonly closeTimeoutMs?: number;
+  readonly portReuseCooldownMs?: number;
   readonly probe?: (port: number, host: string) => Promise<boolean>;
   readonly timers?: { set: (run: () => void, ms: number) => unknown; clear: (timer: unknown) => void };
   readonly now?: () => number;
@@ -256,11 +259,52 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     throw new Error('Invalid supervisor close timeout.');
   }
 
+  const portReuseCooldownMs = options.portReuseCooldownMs ?? defaultPortReuseCooldownMs;
+  if (
+    !Number.isFinite(portReuseCooldownMs) ||
+    portReuseCooldownMs < 0 ||
+    portReuseCooldownMs > longestTimerMs
+  ) {
+    throw new Error('Invalid supervisor port reuse cooldown.');
+  }
+
   const customProbe = options.probe;
   const timers = options.timers ?? defaultTimers;
   const now = options.now ?? (() => Date.now());
+  const rawCooldownNow = options.now ?? (() => performance.now());
+  let lastCooldownTime: number | undefined;
+  function readReleaseCooldownTime(): number | undefined {
+    let sample: number;
+    try {
+      sample = rawCooldownNow();
+    } catch {
+      return undefined;
+    }
+    if (!Number.isFinite(sample)) {
+      return undefined;
+    }
+    if (lastCooldownTime === undefined || sample > lastCooldownTime) {
+      lastCooldownTime = sample;
+    }
+    return lastCooldownTime;
+  }
+  function readTakeCooldownTime(): number | undefined {
+    const sample = rawCooldownNow();
+    if (!Number.isFinite(sample)) {
+      return undefined;
+    }
+    if (lastCooldownTime === undefined || sample > lastCooldownTime) {
+      lastCooldownTime = sample;
+    }
+    return lastCooldownTime;
+  }
   const maxPairs = Math.floor(count / 2);
   const usedPorts = new Set<number>();
+  const releasedPorts = new Map<
+    number,
+    { readonly home: string; readonly at: number | undefined; readonly seq: number }
+  >();
+  let releaseSeq = 0;
   const homes = new Map<string, HomeRecord>();
   const settlingRuns = new Set<ActiveRun>();
   const readyWaiters = new Set<ReadyWaiter>();
@@ -317,33 +361,67 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     }
   }
 
-  function takePort(): number {
+  function takePort(homeName: string): number {
+    const currentTime = readTakeCooldownTime();
+    let oldestCooling:
+      { readonly offset: number; readonly candidate: number; readonly seq: number } | undefined;
     for (let checked = 0; checked < count; checked += 1) {
       const offset = (cursor + checked) % count;
       const candidate = first + offset;
-      if (!usedPorts.has(candidate)) {
+      if (usedPorts.has(candidate)) continue;
+      const prev = releasedPorts.get(candidate);
+      let releasedAt = prev?.at;
+      if (prev !== undefined && releasedAt === undefined && currentTime !== undefined) {
+        releasedAt = currentTime;
+        releasedPorts.set(candidate, { home: prev.home, at: releasedAt, seq: prev.seq });
+      }
+      if (
+        prev === undefined ||
+        prev.home === homeName ||
+        portReuseCooldownMs === 0 ||
+        (currentTime !== undefined &&
+          releasedAt !== undefined &&
+          currentTime - releasedAt >= portReuseCooldownMs)
+      ) {
         usedPorts.add(candidate);
         cursor = (offset + 1) % count;
         return candidate;
       }
+      if (oldestCooling === undefined || prev.seq < oldestCooling.seq) {
+        oldestCooling = { offset, candidate, seq: prev.seq };
+      }
+    }
+    if (oldestCooling !== undefined) {
+      usedPorts.add(oldestCooling.candidate);
+      cursor = (oldestCooling.offset + 1) % count;
+      return oldestCooling.candidate;
     }
     throw new NoFreePortsError('No free ports in supervisor range.');
   }
 
-  function allocatePorts(): HomePorts {
-    const wall = takePort();
+  function allocatePorts(homeName: string): HomePorts {
+    const savedCursor = cursor;
+    const wall = takePort(homeName);
     try {
-      const dashboard = takePort();
+      const dashboard = takePort(homeName);
       return { wall, dashboard };
     } catch (cause) {
       usedPorts.delete(wall);
+      cursor = savedCursor;
       throw cause;
     }
   }
 
-  function releasePorts(ports: HomePorts): void {
+  function releasePorts(ports: HomePorts, homeName?: string): void {
     usedPorts.delete(ports.wall);
     usedPorts.delete(ports.dashboard);
+    if (homeName !== undefined) {
+      const at = readReleaseCooldownTime();
+      releaseSeq += 1;
+      const entry = { home: homeName, at, seq: releaseSeq };
+      releasedPorts.set(ports.wall, entry);
+      releasedPorts.set(ports.dashboard, entry);
+    }
   }
 
   function occupiedPairs(): number {
@@ -548,8 +626,14 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
   }
 
   function scheduleRestart(home: HomeRecord, runningAt: number | undefined): void {
-    if (runningAt !== undefined && now() - runningAt >= resetRunningMs) {
-      home.nextWaitMs = initialBackoffMs;
+    if (runningAt !== undefined) {
+      try {
+        if (now() - runningAt >= resetRunningMs) {
+          home.nextWaitMs = initialBackoffMs;
+        }
+      } catch {
+        void 0;
+      }
     }
     const waitMs = home.nextWaitMs;
     home.nextWaitMs = Math.min(home.nextWaitMs * 2, maxBackoffMs);
@@ -616,7 +700,11 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
         if (ok) {
           clearTimer(run.startupDeadlineTimer);
           home.ready = true;
-          run.runningAt = now();
+          try {
+            run.runningAt = now();
+          } catch {
+            run.runningAt = undefined;
+          }
           writeLog(home.name, `running on wall ${run.ports.wall}, dashboard ${run.ports.dashboard}`);
           settleWaiters(home.name, true);
           return;
@@ -660,7 +748,7 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
   }
 
   function launchNow(home: HomeRecord): void {
-    const ports = allocatePorts();
+    const ports = allocatePorts(home.name);
     const dataDir = join(root, 'homes', home.name);
     let launched: Launched;
     try {
@@ -678,6 +766,8 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       releasePorts(ports);
       throw cause;
     }
+    releasedPorts.delete(ports.wall);
+    releasedPorts.delete(ports.dashboard);
 
     const run: ActiveRun = {
       name: home.name,
@@ -706,7 +796,7 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       if (run.ended) return;
       run.ended = true;
       cancelProbes(run);
-      releasePorts(ports);
+      releasePorts(ports, home.name);
       if (home.active === run) {
         home.active = undefined;
       }

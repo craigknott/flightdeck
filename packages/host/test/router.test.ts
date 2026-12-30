@@ -670,7 +670,7 @@ describe('host TCP router', () => {
       expect(reply.toString('latin1').startsWith('HTTP/1.0 404 Not Found\r\n')).toBe(true);
     }
     expect(home.connections).toBe(connectionsBefore);
-    expect(lookedUp).toEqual([...acceptedHosts.map(() => 'k7m2q9xw4d'), 'constructor']);
+    expect(lookedUp).toEqual([...acceptedHosts.flatMap(() => ['k7m2q9xw4d', 'k7m2q9xw4d']), 'constructor']);
   });
 
   it('answers 404 for unknown and 503 for starting, stopped, or refused upstream with exact HTTP/1.0 bytes', async () => {
@@ -941,7 +941,7 @@ describe('host TCP router', () => {
       });
     });
 
-    expect(lookupCalls).toBe(1);
+    expect(lookupCalls).toBe(2);
     expect(home.connections).toBe(1);
 
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -2021,7 +2021,7 @@ describe('host TCP router', () => {
     }
 
     expect(home.connections).toBe(limit);
-    expect(lookupCalls).toBe(limit);
+    expect(lookupCalls).toBe(limit * 2);
     expect(await getServerConnectionCount(routerServer)).toBe(limit);
 
     const excessBytes = await new Promise<Buffer>((resolve, reject) => {
@@ -2045,7 +2045,7 @@ describe('host TCP router', () => {
 
     expect(excessBytes.length).toBe(0);
     expect(home.connections).toBe(limit);
-    expect(lookupCalls).toBe(limit);
+    expect(lookupCalls).toBe(limit * 2);
 
     const releasedClient = activeHolders.shift()!;
     const releasedHome = heldAtHome.shift()!;
@@ -2072,7 +2072,7 @@ describe('host TCP router', () => {
 
     expect(nextReply).toContain('HTTP/1.0 200 OK');
     expect(home.connections).toBe(limit + 1);
-    expect(lookupCalls).toBe(limit + 1);
+    expect(lookupCalls).toBe((limit + 1) * 2);
   });
 
   it('enables 60-second TCP keep-alive on accepted client sockets and leaves zero timers after varied traffic', async () => {
@@ -2697,7 +2697,7 @@ describe('host TCP router', () => {
       'homea-ok',
     );
     expect(homeA.connections).toBe(2);
-    expect(homeALookups).toBe(2);
+    expect(homeALookups).toBe(4);
 
     const refusedHomeABytes = await expectRefusedWithZeroBytes(
       port,
@@ -3377,5 +3377,96 @@ describe('host TCP router', () => {
         maxConnections: 9,
       }).maxConnections,
     ).toBe(9);
+  });
+
+  it('re-checks the home route on upstream connect and drops without forwarding bytes when the port, state, or home changed', async () => {
+    const receivedBytes: Buffer[] = [];
+    const impostor = await startStandIn((socket) => {
+      socket.on('data', (chunk) => {
+        receivedBytes.push(Buffer.from(chunk));
+      });
+    });
+
+    const other = await startStandIn((socket) => {
+      socket.on('data', () => {
+        socket.end('HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok');
+      });
+    });
+
+    const expected404 = Buffer.from(
+      'HTTP/1.0 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found',
+      'utf8',
+    );
+    const expected503 = Buffer.from(
+      'HTTP/1.0 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 19\r\nConnection: close\r\n\r\nservice unavailable',
+      'utf8',
+    );
+
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly request: string;
+      readonly second: () => Route;
+      readonly expected: Buffer;
+    }> = [
+      {
+        label: 'port-moved',
+        request:
+          'GET /api/state HTTP/1.0\r\nHost: alpha.example.com\r\nCookie: __Host-fd-session=secret-alpha-cookie\r\n\r\n',
+        second: () => ({ state: 'running', ports: { wall: other.port, dashboard: other.port } }),
+        expected: expected503,
+      },
+      {
+        label: 'home-stopped',
+        request:
+          'GET /api/state HTTP/1.0\r\nHost: alpha.example.com\r\nCookie: __Host-fd-session=secret-alpha-cookie\r\n\r\n',
+        second: () => ({ state: 'stopped' }),
+        expected: expected503,
+      },
+      {
+        label: 'home-removed',
+        request:
+          'GET /api/state HTTP/1.0\r\nHost: alpha.example.com\r\nCookie: __Host-fd-session=secret-alpha-cookie\r\n\r\n',
+        second: () => ({ state: 'unknown' }),
+        expected: expected404,
+      },
+      {
+        label: 'lookup-throws',
+        request:
+          'GET /api/state HTTP/1.0\r\nHost: alpha.example.com\r\nCookie: __Host-fd-session=secret-alpha-cookie\r\n\r\n',
+        second: () => {
+          throw new Error('connect-lookup-boom');
+        },
+        expected: expected503,
+      },
+      {
+        label: 'target-kind-mismatch',
+        request:
+          'GET /api/state HTTP/1.0\r\nHost: alpha.example.com\r\nCookie: __Host-fd-session=secret-alpha-cookie\r\n\r\n',
+        second: () => ({ state: 'running', ports: { wall: impostor.port, dashboard: other.port } }),
+        expected: expected503,
+      },
+    ];
+
+    let activeCase = cases[0]!;
+    let callCount = 0;
+    const { port } = await startTestRouter({
+      lookup: (name) => {
+        if (name !== 'alpha') return { state: 'unknown' };
+        callCount += 1;
+        if (callCount === 1) {
+          return { state: 'running', ports: { wall: impostor.port, dashboard: impostor.port } };
+        }
+        return activeCase.second();
+      },
+    });
+
+    for (const item of cases) {
+      activeCase = item;
+      callCount = 0;
+      const reply = await sendRawRequest(port, item.request);
+      expect(callCount, item.label).toBe(2);
+      expect(reply, item.label).toEqual(item.expected);
+      expect(Buffer.concat(receivedBytes).length, item.label).toBe(0);
+    }
   });
 });
