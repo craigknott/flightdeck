@@ -103,6 +103,8 @@ const signInValuePattern = /^[A-Za-z0-9_-]{43}$/;
 const signInMaxAge = 600;
 const sessionMaxAge = 90 * 86_400;
 const maxJsonBytes = 1024 * 1024;
+const maxLeaveBytes = 2048;
+const leaveDecoder = new TextDecoder('utf-8', { fatal: true });
 const maxWsClients = 20;
 const backpressureBytes = 32_768;
 const terminateBytes = 512 * 1024;
@@ -764,6 +766,35 @@ export function createApi({
       const secret = deck.access.createSession(c.req.header('user-agent') ?? 'Browser');
       setSessionCookie(c, secret);
       return c.html(ticketAcceptedHtml, 200);
+    });
+
+    app.post('/auth/leave', async (c) => {
+      c.header('Cache-Control', 'no-store');
+      c.header('Referrer-Policy', 'no-referrer');
+      const mediaType = (c.req.header('content-type') ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+      if (mediaType !== 'text/plain') {
+        throw new HttpError(400, 'Send the leave word as text/plain.');
+      }
+      const bytes = await readBodyBytes(c.req.raw, maxLeaveBytes, shutdownController.signal);
+      let word: string;
+      try {
+        word = leaveDecoder.decode(bytes);
+      } catch {
+        return c.json({ error: 'Leave word refused.' }, 403);
+      }
+      if (!ticketGate.acceptLeave(word)) {
+        return c.json({ error: 'Leave word refused.' }, 403);
+      }
+      const wallIds = deck.access.walls.map((wall) => wall.id);
+      for (const id of wallIds) {
+        await deck.removeWall(id);
+      }
+      await deck.hub.flush();
+      deck.access.signOutAll();
+      deck.note(
+        `Home leaving: removed ${wallIds.length} wall${wallIds.length === 1 ? '' : 's'} and ended all sessions.`,
+      );
+      return c.json({ walls: wallIds.length }, 200);
     });
 
     app.all('/auth/*', (c) => {

@@ -3,23 +3,29 @@ import { generateKeyPairSync, type KeyObject, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import type { AddressInfo, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import sharp from 'sharp';
-import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import WebSocket from 'ws';
 import {
   bindOf,
   type HostedOptions,
+  lastWordMs,
   parseHttpsOrigin,
   realDisk,
   type RunningServer,
+  sealLeave,
   sealTicket,
   startServer,
   type TicketClaims,
   ticketKeyText,
 } from '../src/index.ts';
+import type { PictureLink } from '../src/link.ts';
+import { NumberBook } from '../src/numbers.ts';
+import { pictureBytes } from '../src/wire.ts';
+import { rawGet, SimWall } from './support/sim-wall.ts';
 
 const homeHost = 'k7m2q9xw4d.example.com';
 const homeOrigin = `https://${homeHost}`;
@@ -1867,5 +1873,393 @@ describe('hosted origin, Host header, plugin reach, shipped plugins, and mDNS is
     if (!localWs.ok) throw new Error('Expected the local live socket to open');
     expect(localWs.firstMessage.length).toBeGreaterThan(0);
     expect(localWs.hsts).toBeUndefined();
+  });
+
+  it('removes every wall, tells connected walls to forget their keys before answering, ends every session on POST /auth/leave, and keeps unhosted servers at 404', async () => {
+    const unhostedDir = join(rootDir, 'unhosted-leave');
+    const unhosted = await startServer({
+      dataDir: unhostedDir,
+      pluginsDir,
+      dashboardDir,
+      apiPort: 0,
+      apiHost: '127.0.0.1',
+      wallPort: 0,
+      wallHost: '127.0.0.1',
+      passwordCost: 1024,
+    });
+    try {
+      const unhostedWord = sealLeave(
+        {
+          v: 1,
+          kind: 'leave',
+          home: '127.0.0.1',
+          id: randomBytes(16).toString('base64url'),
+          at: Date.now(),
+        },
+        keyPair.privateKey,
+      );
+      const unhostedRes = await sendHttp(
+        unhosted.apiPort,
+        'POST',
+        '/auth/leave',
+        { Host: '127.0.0.1', 'Content-Type': 'text/plain' },
+        unhostedWord,
+      );
+      expect(unhostedRes.status).toBe(404);
+      expect(unhostedRes.body.toString('utf8')).toBe('404 Not Found');
+      expect(unhostedRes.headers['strict-transport-security']).toBeUndefined();
+    } finally {
+      await unhosted.close();
+    }
+
+    const issueSpy = vi.spyOn(NumberBook.prototype, 'issue');
+    onTestFinished(() => issueSpy.mockRestore());
+
+    const server = await startHosted();
+    const sessionOne = await signInWithTicket(server);
+    const sessionTwo = await signInWithTicket(server);
+    expect(server.deck.access.sessions).toHaveLength(2);
+
+    const caps = 'rle,state,btn,hmac,card,fade';
+    const pairAndConnect = async (id: string, wallName: string) => {
+      const waiting = new SimWall(server.wallPort, id, '0.6.0');
+      waiting.host = homeHost;
+      waiting.single = true;
+      const waitingFeed = await waiting.open(caps);
+      await waitingFeed.until(() => waitingFeed.of('F').length + waitingFeed.of('R').length >= 1);
+      const number = issueSpy.mock.results.map((entry) => String(entry.value)).at(-1) ?? '';
+      expect(number).toMatch(/^\d{6}$/);
+      expect(server.deck.pairWall(number, wallName, false)).toEqual({ state: 'sent', id });
+      await waitingFeed.until(() => waitingFeed.ended);
+      const key = waitingFeed.of('K')[0];
+      expect(key).toHaveLength(32);
+
+      const connected = new SimWall(server.wallPort, id, '0.6.0');
+      connected.host = homeHost;
+      connected.single = true;
+      connected.key = key;
+      let connectedLink: PictureLink | undefined;
+      const realConnect = server.deck.hub.connect.bind(server.deck.hub);
+      const connectSpy = vi.spyOn(server.deck.hub, 'connect').mockImplementation((...args) => {
+        const created = realConnect(...args);
+        connectedLink = created;
+        return created;
+      });
+      let signedFeed: Awaited<ReturnType<SimWall['open']>>;
+      try {
+        signedFeed = await connected.open(caps);
+      } finally {
+        connectSpy.mockRestore();
+      }
+      await signedFeed.until(() => signedFeed.heard.length > 0);
+      expect(signedFeed.heard[0]?.body.equals(connected.proof ?? Buffer.alloc(0))).toBe(true);
+      return { wall: connected, feed: signedFeed, link: connectedLink };
+    };
+
+    const idConnected = '0a1b2c';
+    const idOffline = '0d1e2f';
+    const first = await pairAndConnect(idConnected, 'Living Room');
+    const second = await pairAndConnect(idOffline, 'Bedroom');
+    onTestFinished(() => {
+      first.wall.drop();
+      second.wall.drop();
+    });
+    await second.feed.close();
+    await vi.waitUntil(
+      () => server.deck.hub.list().find((entry) => entry.id === idOffline)?.connected === false,
+    );
+
+    expect(server.deck.access.walls.map((entry) => entry.id)).toEqual([idConnected, idOffline]);
+    expect(server.deck.vault.wallKey(idConnected)).toMatch(/^[0-9a-f]{64}$/);
+    expect(server.deck.vault.wallKey(idOffline)).toMatch(/^[0-9a-f]{64}$/);
+
+    const validLeaveWord = sealLeave(
+      {
+        v: 1,
+        kind: 'leave',
+        home: homeHost,
+        id: randomBytes(16).toString('base64url'),
+        at: currentNow,
+      },
+      keyPair.privateKey,
+    );
+
+    const signInStart = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost });
+    const signInCookie =
+      setCookiesOf(signInStart.headers)
+        .map(parseCookieLine)
+        .find((entry) => entry.name === '__Host-fd-signin')?.value ?? '';
+    const leaveAtTicketRoute = await sendHttp(
+      server.apiPort,
+      'GET',
+      `/auth/ticket?t=${encodeURIComponent(validLeaveWord)}`,
+      { Host: homeHost, Cookie: `__Host-fd-signin=${signInCookie}` },
+    );
+    expect(leaveAtTicketRoute.status).toBe(403);
+
+    const ticketAtLeaveRoute = await sendHttp(
+      server.apiPort,
+      'POST',
+      '/auth/leave',
+      { Host: homeHost, 'Content-Type': 'text/plain' },
+      makeTicket(signInCookie),
+    );
+    expect(ticketAtLeaveRoute.status).toBe(403);
+
+    const otherKey = generateKeyPairSync('ed25519');
+    const badSignatureLeave = sealLeave(
+      {
+        v: 1,
+        kind: 'leave',
+        home: homeHost,
+        id: randomBytes(16).toString('base64url'),
+        at: currentNow,
+      },
+      otherKey.privateKey,
+    );
+    const refusedRes = await sendHttp(
+      server.apiPort,
+      'POST',
+      '/auth/leave',
+      { Host: homeHost, 'Content-Type': 'text/plain' },
+      badSignatureLeave,
+    );
+    expect(refusedRes.status).toBe(403);
+    expect(refusedRes.headers['strict-transport-security']).toBe('max-age=31536000; includeSubDomains');
+
+    const wrongHostRes = await sendHttp(
+      server.apiPort,
+      'POST',
+      '/auth/leave',
+      { Host: 'other.example.com', 'Content-Type': 'text/plain' },
+      validLeaveWord,
+    );
+    expect(wrongHostRes.status).toBe(403);
+
+    const oversizeRes = await sendHttp(
+      server.apiPort,
+      'POST',
+      '/auth/leave',
+      { Host: homeHost, 'Content-Type': 'text/plain' },
+      'x'.repeat(2049),
+    );
+    expect(oversizeRes.status).toBe(413);
+
+    const wrongTypeRes = await sendHttp(
+      server.apiPort,
+      'POST',
+      '/auth/leave',
+      { Host: homeHost, 'Content-Type': 'application/json' },
+      validLeaveWord,
+    );
+    expect(wrongTypeRes.status).toBe(400);
+
+    expect(server.deck.access.walls).toHaveLength(2);
+    expect(server.deck.access.sessions).toHaveLength(2);
+    expect(server.deck.vault.wallKey(idConnected)).toBeDefined();
+    expect(server.deck.vault.wallKey(idOffline)).toBeDefined();
+    expect(first.feed.ended).toBe(false);
+
+    const logsBefore = server.deck.logs().length;
+    expect(first.link).toBeDefined();
+    const realLinkFinish = first.link!.finish.bind(first.link!);
+    let markPipeFinished!: () => void;
+    const pipeFinished = new Promise<void>((resolvePipe) => {
+      markPipeFinished = resolvePipe;
+    });
+    let releaseFinishGate!: () => void;
+    const finishGate = new Promise<void>((resolveGate) => {
+      releaseFinishGate = resolveGate;
+    });
+    const finishSpy = vi.spyOn(first.link!, 'finish').mockImplementation(async () => {
+      await realLinkFinish();
+      markPipeFinished();
+      await finishGate;
+    });
+    onTestFinished(() => {
+      releaseFinishGate();
+      finishSpy.mockRestore();
+    });
+
+    let leaveAnswered = false;
+    const pendingLeave = sendHttp(
+      server.apiPort,
+      'POST',
+      '/auth/leave',
+      { Host: homeHost, 'Content-Type': 'text/plain' },
+      validLeaveWord,
+    ).then((res) => {
+      leaveAnswered = true;
+      return res;
+    });
+
+    await pipeFinished;
+    await first.feed.until(() => first.feed.ended);
+    expect(first.wall.unsealed(first.feed).at(-1)).toEqual({ kind: 'K', body: Buffer.alloc(0) });
+    expect(first.feed.tags?.wrong).toBe(0);
+
+    const probeWhileHeld = await sendHttp(server.apiPort, 'GET', '/api/state', {
+      Host: homeHost,
+      Cookie: `__Host-fd-session=${sessionOne}`,
+    });
+    expect(leaveAnswered).toBe(false);
+    expect(probeWhileHeld.status).toBe(200);
+
+    releaseFinishGate();
+    const acceptedRes = await pendingLeave;
+    expect(acceptedRes.status).toBe(200);
+    expect(acceptedRes.headers['strict-transport-security']).toBe('max-age=31536000; includeSubDomains');
+    expect(JSON.parse(acceptedRes.body.toString('utf8'))).toEqual({ walls: 2 });
+
+    const accessOnDisk = JSON.parse(readFileSync(join(dataDir, 'access.json'), 'utf8')) as {
+      walls: unknown[];
+      sessions: unknown[];
+    };
+    expect(accessOnDisk.walls).toEqual([]);
+    expect(accessOnDisk.sessions).toEqual([]);
+    expect(server.deck.access.walls).toEqual([]);
+    expect(server.deck.access.sessions).toEqual([]);
+
+    const secretsOnDisk = JSON.parse(readFileSync(join(dataDir, 'secrets.json'), 'utf8')) as Record<
+      string,
+      unknown
+    >;
+    expect(secretsOnDisk['@walls']).toBeUndefined();
+    expect(server.deck.vault.wallKey(idConnected)).toBeUndefined();
+    expect(server.deck.vault.wallKey(idOffline)).toBeUndefined();
+
+    for (const session of [sessionOne, sessionTwo]) {
+      const checkRes = await sendHttp(server.apiPort, 'GET', '/api/state', {
+        Host: homeHost,
+        Cookie: `__Host-fd-session=${session}`,
+      });
+      expect(checkRes.status).toBe(401);
+    }
+
+    expect((await rawGet(server.wallPort, `/challenge?id=${idConnected}`, [], homeHost)).status).toBe(404);
+    expect((await rawGet(server.wallPort, `/challenge?id=${idOffline}`, [], homeHost)).status).toBe(404);
+
+    const replayRes = await sendHttp(
+      server.apiPort,
+      'POST',
+      '/auth/leave',
+      { Host: homeHost, 'Content-Type': 'text/plain' },
+      validLeaveWord,
+    );
+    expect(replayRes.status).toBe(403);
+
+    const newLogs = server.deck.logs().slice(logsBefore);
+    expect(newLogs).toHaveLength(1);
+    const logsText = JSON.stringify(server.deck.logs());
+    expect(logsText).not.toContain(validLeaveWord);
+    expect(logsText).not.toContain(validLeaveWord.split('.')[0] ?? '');
+  });
+
+  it('bounds POST /auth/leave at lastWordMs when a connected wall never reads', async () => {
+    const issueSpy = vi.spyOn(NumberBook.prototype, 'issue');
+    onTestFinished(() => issueSpy.mockRestore());
+
+    const server = await startHosted();
+    const caps = 'state,btn,hmac';
+    const idStuck = '0a1b2c';
+
+    const waiting = new SimWall(server.wallPort, idStuck, '0.6.0');
+    waiting.host = homeHost;
+    waiting.single = true;
+    const waitingFeed = await waiting.open(caps);
+    await waitingFeed.until(() => waitingFeed.of('F').length >= 1);
+    const number = issueSpy.mock.results.map((entry) => String(entry.value)).at(-1) ?? '';
+    expect(server.deck.pairWall(number, 'Stuck Wall', false)).toEqual({ state: 'sent', id: idStuck });
+    await waitingFeed.until(() => waitingFeed.ended);
+    const key = waitingFeed.of('K')[0];
+    expect(key).toHaveLength(32);
+
+    let servedSocket: Socket | undefined;
+    server.wallServer.once('upgrade', (req) => {
+      servedSocket = req.socket;
+    });
+    let stuckLink: PictureLink | undefined;
+    const realConnect = server.deck.hub.connect.bind(server.deck.hub);
+    const connectSpy = vi.spyOn(server.deck.hub, 'connect').mockImplementation((...args) => {
+      const created = realConnect(...args);
+      stuckLink = created;
+      return created;
+    });
+    const stuckWall = new SimWall(server.wallPort, idStuck, '0.6.0');
+    stuckWall.host = homeHost;
+    stuckWall.single = true;
+    stuckWall.key = key;
+    let signedFeed: Awaited<ReturnType<SimWall['open']>>;
+    try {
+      signedFeed = await stuckWall.open(caps);
+    } finally {
+      connectSpy.mockRestore();
+    }
+    onTestFinished(() => stuckWall.drop());
+    await signedFeed.until(() => signedFeed.heard.length > 0);
+    expect(servedSocket).toBeDefined();
+    expect(stuckLink).toBeDefined();
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+
+    const resume = stuckWall.pause();
+    onTestFinished(() => resume());
+    while (!servedSocket!.writableNeedDrain) {
+      server.deck.hub.show(randomBytes(pictureBytes));
+      await vi.advanceTimersByTimeAsync(80);
+      await new Promise<void>((resolveTick) => setImmediate(resolveTick));
+    }
+    expect(servedSocket?.writableNeedDrain).toBe(true);
+
+    const realLinkFinish = stuckLink!.finish.bind(stuckLink!);
+    let notifyFinishEntered!: () => void;
+    const finishEntered = new Promise<void>((resolveFinish) => {
+      notifyFinishEntered = resolveFinish;
+    });
+    const finishSpy = vi.spyOn(stuckLink!, 'finish').mockImplementation(() => {
+      notifyFinishEntered();
+      return realLinkFinish();
+    });
+    onTestFinished(() => finishSpy.mockRestore());
+
+    const validLeaveWord = sealLeave(
+      {
+        v: 1,
+        kind: 'leave',
+        home: homeHost,
+        id: randomBytes(16).toString('base64url'),
+        at: currentNow,
+      },
+      keyPair.privateKey,
+    );
+
+    let leaveAnswered = false;
+    const pendingLeave = sendHttp(
+      server.apiPort,
+      'POST',
+      '/auth/leave',
+      { Host: homeHost, 'Content-Type': 'text/plain' },
+      validLeaveWord,
+    ).then((res) => {
+      leaveAnswered = true;
+      return res;
+    });
+
+    await finishEntered;
+    await vi.advanceTimersByTimeAsync(lastWordMs - 1);
+    const probeBeforeDeadline = await sendHttp(server.apiPort, 'GET', '/auth/sign-in', { Host: homeHost });
+    expect(probeBeforeDeadline.status).toBe(302);
+    expect(leaveAnswered).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    const leaveRes = await pendingLeave;
+    expect(leaveAnswered).toBe(true);
+    expect(leaveRes.status).toBe(200);
+    expect(JSON.parse(leaveRes.body.toString('utf8'))).toEqual({ walls: 1 });
+    expect(server.deck.access.walls).toEqual([]);
+    expect(server.deck.vault.wallKey(idStuck)).toBeUndefined();
   });
 });

@@ -1,7 +1,8 @@
-import { createCipheriv, createHash } from 'node:crypto';
+import { createCipheriv, createHash, generateKeyPairSync } from 'node:crypto';
 import { type OutgoingHttpHeaders, request as httpRequest } from 'node:http';
+import { sealTicket, TicketGate } from '@flightdeck/server';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   createFrontDoor,
   doorCookieAad,
@@ -11,8 +12,9 @@ import {
 } from '../src/front-door.ts';
 import { openDirectory } from '../src/directory.ts';
 import { isName } from '../src/names.ts';
+import { isAllowedOidcUrl } from '../src/oidc.ts';
 import { escapeHtml, renderPage } from '../src/pages.ts';
-import type { Directory, Sealer, TicketClaims } from '../src/types.ts';
+import type { Account, Directory, Sealer, TicketClaims } from '../src/types.ts';
 import { type StandInIdp, startStandInIdp } from './support/idp.ts';
 import { MemoryDirectory } from './support/memory-directory.ts';
 import { sendRawRequest } from './support/stand-in.ts';
@@ -3086,5 +3088,1599 @@ describe('front door', () => {
       setTimeoutSpy.mockRestore();
       clearTimeoutSpy.mockRestore();
     }
+  });
+
+  describe('delete my home', () => {
+    function makeDeleteDoor(
+      directory: Directory,
+      seal: Sealer,
+      remove?: (home: string, account: Account) => Promise<boolean>,
+      cookieKey?: Uint8Array,
+    ) {
+      return createFrontDoor({
+        origin,
+        domain,
+        issuer: idp.issuer,
+        clientId: idp.clientId,
+        clientSecret: idp.clientSecret,
+        directory,
+        seal,
+        ...(remove !== undefined ? { remove } : {}),
+        ...(cookieKey !== undefined ? { cookieKey } : {}),
+        now: () => clock,
+        allowLoopbackHttp: true,
+      });
+    }
+
+    function extractCsrfFromHtml(html: string): string {
+      const match =
+        /<input\b[^>]*\bname="csrf"[^>]*\bvalue="([^"]*)"/i.exec(html) ??
+        /<input\b[^>]*\bvalue="([^"]*)"[^>]*\bname="csrf"/i.exec(html);
+      expect(match?.[1]).toBeTruthy();
+      return match?.[1] ?? '';
+    }
+
+    async function postDeleteConfirm(
+      door: FrontDoor,
+      browser: BrowserSession,
+      body: string | Uint8Array,
+      overrides: {
+        readonly originHeader?: string | null;
+        readonly secFetchSite?: string | null;
+        readonly contentType?: string | null;
+        readonly cookieHeader?: string | null;
+      } = {},
+    ): Promise<Response> {
+      const headers = new Headers();
+      if (overrides.originHeader !== null) {
+        headers.set('origin', overrides.originHeader ?? origin);
+      }
+      if (overrides.secFetchSite !== undefined) {
+        if (overrides.secFetchSite !== null) {
+          headers.set('sec-fetch-site', overrides.secFetchSite);
+        }
+      } else {
+        headers.set('sec-fetch-site', 'same-origin');
+      }
+      if (overrides.contentType !== null) {
+        headers.set('content-type', overrides.contentType ?? 'application/x-www-form-urlencoded');
+      }
+      if (overrides.cookieHeader !== undefined) {
+        if (overrides.cookieHeader !== null) {
+          headers.set('cookie', overrides.cookieHeader);
+        }
+      } else if (browser.cookieValue !== undefined) {
+        headers.set('cookie', `__Host-fd-door=${browser.cookieValue}`);
+      }
+      const payload = typeof body === 'string' ? body : Buffer.from(body);
+      const response = await door.handle(
+        new Request(`${origin}/delete/confirm`, {
+          method: 'POST',
+          headers,
+          body: payload,
+        }),
+      );
+      browser.recordResponse(response);
+      return response;
+    }
+
+    function expectDeleteFormHeaders(headers: Headers): void {
+      for (const [name, expected] of Object.entries(requiredSecurityHeaders)) {
+        expect(headers.get(name)).toBe(name === 'referrer-policy' ? 'same-origin' : expected);
+      }
+      const csp = headers.get('content-security-policy') ?? '';
+      expect(csp).toContain("default-src 'none'");
+      expect(csp).toContain("style-src 'unsafe-inline'");
+      expect(csp).toContain("form-action 'self'");
+      expect(csp).not.toContain('script-src');
+      expect(csp).not.toContain("'unsafe-eval'");
+    }
+
+    async function obtainDeletePermit(
+      door: FrontDoor,
+      browser = new BrowserSession(),
+    ): Promise<{
+      readonly browser: BrowserSession;
+      readonly permitCookie: string;
+      readonly csrf: string;
+      readonly html: string;
+    }> {
+      const start = await browser.get(door, '/delete/sign-in');
+      expect(start.status).toBe(302);
+      const authorizeUrl = start.headers.get('location') ?? '';
+      expect(new URL(authorizeUrl).searchParams.get('prompt')).toBe('select_account');
+      const cbUrl = await authorizeAtIdp(authorizeUrl);
+      const cbRes = await browser.get(door, callbackPathFromUrl(cbUrl));
+      expect(cbRes.status).toBe(303);
+      expect(cbRes.headers.get('location')).toBe('/delete/confirm');
+      const permitCookie = browser.cookieValue ?? '';
+      expect(permitCookie.length).toBeGreaterThan(20);
+
+      const confirmGet = await browser.get(door, '/delete/confirm');
+      expect(confirmGet.status).toBe(200);
+      expectDeleteFormHeaders(confirmGet.headers);
+      const html = await confirmGet.text();
+      const csrf = extractCsrfFromHtml(html);
+      return { browser, permitCookie, csrf, html };
+    }
+
+    it('answers 404 on every delete path when remove is omitted', async () => {
+      const directory = new MemoryDirectory({ homeNames: [fixtureHomes.primary] });
+      const { seal } = makeTestSealer();
+      const door = makeDeleteDoor(directory, seal);
+
+      for (const req of [
+        new Request(`${origin}/delete`),
+        new Request(`${origin}/delete/sign-in`),
+        new Request(`${origin}/delete/confirm`),
+        new Request(`${origin}/delete/confirm`, {
+          method: 'POST',
+          headers: {
+            origin,
+            'content-type': 'application/x-www-form-urlencoded',
+          },
+          body: 'name=k7m2q9xw4d&csrf=abc',
+        }),
+      ]) {
+        const res = await door.handle(req);
+        expect(res.status).toBe(404);
+        expectSecurityHeaders(res.headers);
+      }
+    });
+
+    it('completes the delete flow with prompt=select_account, calls remove once with the right home and account, clears the cookie, and enforces methods and headers', async () => {
+      const plannedHome = fixtureHomes.primary;
+      const directory = new MemoryDirectory({ homeNames: [plannedHome] });
+      directory.invite('someone@example.com', clock);
+      const admitted = directory.admit(
+        { issuer: idp.issuer, subject: 'subject-1', email: 'someone@example.com' },
+        clock,
+      );
+      expect(admitted).toBeDefined();
+      directory.admitCalls.length = 0;
+
+      const removeCalls: Array<{ readonly home: string; readonly account: Account }> = [];
+      const { seal, sealed } = makeTestSealer();
+      const door = makeDeleteDoor(directory, seal, async (home, account) => {
+        removeCalls.push({ home, account });
+        return true;
+      });
+
+      const browser = new BrowserSession();
+      const landing = await door.handle(
+        new Request(`${origin}/delete`, {
+          headers: { cookie: '__Host-fd-door=ignored-cookie-value' },
+        }),
+      );
+      expect(landing.status).toBe(200);
+      expectSecurityHeaders(landing.headers);
+      expect(landing.headers.get('content-security-policy')).toContain("form-action 'none'");
+      expect(landing.headers.get('set-cookie')).toBeNull();
+      const landingHtml = await landing.text();
+      expect(landingHtml).toMatch(/settings/i);
+      expect(landingHtml).toMatch(/key/i);
+      expect(landingHtml).toMatch(/account/i);
+      expect(landingHtml).toMatch(/never/i);
+      expect(landingHtml).toMatch(/undone/i);
+      const landingLinks = [...landingHtml.matchAll(/<a\s+href="([^"]+)">([^<]+)<\/a>/g)];
+      expect(landingLinks).toEqual([expect.arrayContaining(['/delete/sign-in', 'Sign in to continue'])]);
+
+      const queryRejected = await door.handle(new Request(`${origin}/delete/sign-in?extra=1`));
+      expect(queryRejected.status).toBe(400);
+      expectSecurityHeaders(queryRejected.headers);
+      expect(queryRejected.headers.get('set-cookie')).toBeNull();
+
+      const homeParamRejected = await door.handle(
+        new Request(`${origin}/delete/sign-in?home=${plannedHome}&bind=${sampleBind}`),
+      );
+      expect(homeParamRejected.status).toBe(400);
+      expect(homeParamRejected.headers.get('set-cookie')).toBeNull();
+
+      for (const [path, method, allow] of [
+        ['/delete', 'POST', 'GET'],
+        ['/delete/sign-in', 'POST', 'GET'],
+        ['/delete/confirm', 'PUT', 'GET, POST'],
+        ['/delete/confirm', 'DELETE', 'GET, POST'],
+      ] as const) {
+        const res = await door.handle(new Request(`${origin}${path}`, { method }));
+        expect(res.status).toBe(405);
+        expect(res.headers.get('allow')).toBe(allow);
+        expectSecurityHeaders(res.headers);
+      }
+
+      const withoutPermitGet = await door.handle(new Request(`${origin}/delete/confirm`));
+      expect(withoutPermitGet.status).toBe(303);
+      expect(withoutPermitGet.headers.get('location')).toBe('/delete');
+      expectSecurityHeaders(withoutPermitGet.headers);
+
+      const start = await browser.get(door, '/delete/sign-in');
+      expect(start.status).toBe(302);
+      expectSecurityHeaders(start.headers);
+      const signInCookieValue = browser.cookieValue ?? '';
+      const authorizeUrl = start.headers.get('location') ?? '';
+      expect(new URL(authorizeUrl).searchParams.get('prompt')).toBe('select_account');
+      const cbLocation = await authorizeAtIdp(authorizeUrl);
+      expect(idp.authorizeRequests.at(-1)?.prompt).toBe('select_account');
+
+      const cbRes = await browser.get(door, callbackPathFromUrl(cbLocation));
+      expect(cbRes.status).toBe(303);
+      expect(cbRes.headers.get('location')).toBe('/delete/confirm');
+      expectSecurityHeaders(cbRes.headers);
+      const permitSetCookie = cbRes.headers.get('set-cookie') ?? '';
+      expect(
+        permitSetCookie
+          .split(';')
+          .map((part) => part.trim())
+          .slice(1),
+      ).toEqual(['Path=/', 'Secure', 'HttpOnly', 'SameSite=Lax', 'Max-Age=300']);
+      const permitCookieValue = browser.cookieValue ?? '';
+      expect(permitCookieValue).not.toBe(signInCookieValue);
+      expect(directory.admitCalls).toEqual([]);
+      expect(sealed).toEqual([]);
+
+      const confirmGet = await browser.get(door, '/delete/confirm');
+      expect(confirmGet.status).toBe(200);
+      expectDeleteFormHeaders(confirmGet.headers);
+      const formHtml = await confirmGet.text();
+      expect(formHtml).toContain(`${plannedHome}.${domain}`);
+      expect(formHtml).toContain('method="post"');
+      expect(formHtml).toContain('action="/delete/confirm"');
+      expect(formHtml).toContain('Delete my home for good');
+      const csrf = extractCsrfFromHtml(formHtml);
+      const strippedForm = formHtml.replace(/<input\b[^>]*\btype="hidden"[^>]*>/gi, '');
+      expect(strippedForm).not.toContain(csrf);
+
+      const postBody = new URLSearchParams({ name: plannedHome, csrf }).toString();
+      const postRes = await postDeleteConfirm(door, browser, postBody);
+      expect(postRes.status).toBe(200);
+      expectSecurityHeaders(postRes.headers);
+      expect(browser.cookieValue).toBeUndefined();
+      expect(postRes.headers.get('set-cookie')).toBe(
+        '__Host-fd-door=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0',
+      );
+      const deletedHtml = await postRes.text();
+      expect(deletedHtml).toContain('Your home is deleted');
+      expect(deletedHtml).not.toContain(csrf);
+      expect(deletedHtml).not.toContain(permitCookieValue);
+      expect(removeCalls).toEqual([{ home: plannedHome, account: admitted!.account }]);
+      expect(directory.admitCalls).toEqual([]);
+      expect(sealed).toEqual([]);
+
+      const running = await serveFrontDoor(door, 0);
+      try {
+        const httpDeleteRes = await rawHttpGet({
+          port: running.port,
+          path: '/delete',
+          hostHeader: 'app.example.com',
+        });
+        expect(httpDeleteRes.status).toBe(200);
+        expect(httpDeleteRes.body).toContain('Sign in to continue');
+
+        const livePermit = await obtainDeletePermit(door);
+        const formPayload = new URLSearchParams({
+          name: plannedHome,
+          csrf: livePermit.csrf,
+        }).toString();
+        const rawPostReq = [
+          'POST /delete/confirm HTTP/1.1',
+          'Host: app.example.com',
+          `Origin: ${origin}`,
+          'Sec-Fetch-Site: same-origin',
+          'Content-Type: application/x-www-form-urlencoded',
+          `Cookie: __Host-fd-door=${livePermit.permitCookie}`,
+          `Content-Length: ${Buffer.byteLength(formPayload, 'utf8')}`,
+          'Connection: close',
+          '',
+          formPayload,
+        ].join('\r\n');
+        const rawPostRes = (await sendRawRequest(running.port, rawPostReq)).toString('utf8');
+        expect(rawPostRes.startsWith('HTTP/1.1 200 ')).toBe(true);
+        expect(rawPostRes).toContain('Your home is deleted');
+        expect(removeCalls).toHaveLength(2);
+      } finally {
+        await running.close();
+      }
+    });
+
+    it('refuses delete sign-in with 403 when the person has no account or no home without admitting, creating, or consuming an invitation', async () => {
+      const directory = new MemoryDirectory({ homeNames: [fixtureHomes.primary] });
+      directory.invite('someone@example.com', clock);
+      const removeCalls: string[] = [];
+      const { seal, sealed } = makeTestSealer();
+      const door = makeDeleteDoor(directory, seal, async (home) => {
+        removeCalls.push(home);
+        return true;
+      });
+
+      const browser = new BrowserSession();
+      const start = await browser.get(door, '/delete/sign-in');
+      const cbUrl = await authorizeAtIdp(start.headers.get('location') ?? '');
+      const finish = await browser.get(door, callbackPathFromUrl(cbUrl));
+
+      expect(finish.status).toBe(403);
+      expectSecurityHeaders(finish.headers);
+      expect(browser.cookieValue).toBeUndefined();
+      expect(await finish.text()).toContain('There is no home for this account');
+      expect(directory.admitCalls).toEqual([]);
+      expect(directory.account(idp.issuer, 'subject-1')).toBeUndefined();
+      expect(directory.homes()).toEqual([]);
+      expect(directory.invitations()).toEqual(['someone@example.com']);
+      expect(sealed).toEqual([]);
+      expect(removeCalls).toEqual([]);
+
+      const homelessDirectory: Directory = {
+        invite: () => false,
+        uninvite: () => false,
+        invitations: () => [],
+        admit: () => {
+          throw new Error('admit must not be called');
+        },
+        account: (iss, sub) => ({
+          id: 7,
+          issuer: iss,
+          subject: sub,
+          email: 'someone@example.com',
+          createdAt: clock,
+          lastUsedAt: clock,
+        }),
+        homeOf: () => undefined,
+        membersOf: () => [],
+        homes: () => [],
+        home: () => undefined,
+        retired: () => false,
+        removeHome: () => false,
+        close: () => undefined,
+      };
+      const homelessDoor = makeDeleteDoor(homelessDirectory, seal, async () => true);
+      const browser2 = new BrowserSession();
+      const start2 = await browser2.get(homelessDoor, '/delete/sign-in');
+      const cbUrl2 = await authorizeAtIdp(start2.headers.get('location') ?? '');
+      const finish2 = await browser2.get(homelessDoor, callbackPathFromUrl(cbUrl2));
+      expect(finish2.status).toBe(403);
+      expect(browser2.cookieValue).toBeUndefined();
+      expect(await finish2.text()).toContain('There is no home for this account');
+    });
+
+    it('accepts a permit of 299,999 ms age, refuses one of 300,000 ms age, and refuses a permit from the future', async () => {
+      const homeOne = fixtureHomes.first;
+      const homeTwo = fixtureHomes.second;
+      const homeThree = fixtureHomes.primary;
+      const directory = new MemoryDirectory({ homeNames: [homeOne, homeTwo, homeThree] });
+      directory.invite('one@example.com', clock);
+      directory.invite('two@example.com', clock);
+      directory.invite('three@example.com', clock);
+      directory.admit({ issuer: idp.issuer, subject: 'sub-1', email: 'one@example.com' }, clock);
+      directory.admit({ issuer: idp.issuer, subject: 'sub-2', email: 'two@example.com' }, clock);
+      directory.admit({ issuer: idp.issuer, subject: 'sub-3', email: 'three@example.com' }, clock);
+
+      const removed: string[] = [];
+      const { seal } = makeTestSealer();
+      const door = makeDeleteDoor(directory, seal, async (home) => {
+        removed.push(home);
+        return true;
+      });
+
+      idp.setAccount({ sub: 'sub-1', email: 'one@example.com', emailVerified: true });
+      const issuedAt1 = clock;
+      const permit1 = await obtainDeletePermit(door);
+      clock = issuedAt1 + 299_999;
+      const getAt299999 = await permit1.browser.get(door, '/delete/confirm');
+      expect(getAt299999.status).toBe(200);
+      const postAt299999 = await postDeleteConfirm(
+        door,
+        permit1.browser,
+        new URLSearchParams({ name: homeOne, csrf: permit1.csrf }).toString(),
+      );
+      expect(postAt299999.status).toBe(200);
+      expect(removed).toEqual([homeOne]);
+
+      idp.setAccount({ sub: 'sub-2', email: 'two@example.com', emailVerified: true });
+      const issuedAt2 = clock;
+      const permit2 = await obtainDeletePermit(door);
+      clock = issuedAt2 + 300_000;
+      const getAt300000 = await door.handle(
+        new Request(`${origin}/delete/confirm`, {
+          headers: { cookie: `__Host-fd-door=${permit2.permitCookie}` },
+        }),
+      );
+      expect(getAt300000.status).toBe(303);
+      expect(getAt300000.headers.get('location')).toBe('/delete');
+      const postAt300000 = await postDeleteConfirm(
+        door,
+        permit2.browser,
+        new URLSearchParams({ name: homeTwo, csrf: permit2.csrf }).toString(),
+        { cookieHeader: `__Host-fd-door=${permit2.permitCookie}` },
+      );
+      expect(postAt300000.status).toBe(400);
+      expect(removed).toEqual([homeOne]);
+
+      idp.setAccount({ sub: 'sub-3', email: 'three@example.com', emailVerified: true });
+      const issuedAt3 = clock;
+      const permit3 = await obtainDeletePermit(door);
+      clock = issuedAt3 - 1;
+      const getFuture = await door.handle(
+        new Request(`${origin}/delete/confirm`, {
+          headers: { cookie: `__Host-fd-door=${permit3.permitCookie}` },
+        }),
+      );
+      expect(getFuture.status).toBe(303);
+      expect(getFuture.headers.get('location')).toBe('/delete');
+      const postFuture = await postDeleteConfirm(
+        door,
+        permit3.browser,
+        new URLSearchParams({ name: homeThree, csrf: permit3.csrf }).toString(),
+        { cookieHeader: `__Host-fd-door=${permit3.permitCookie}` },
+      );
+      expect(postFuture.status).toBe(400);
+      expect(removed).toEqual([homeOne]);
+    });
+
+    it('refuses each invalid POST /delete/confirm request on its own without calling remove, including replay after true or false', async () => {
+      const homeName = fixtureHomes.primary;
+      const directory = new MemoryDirectory({ homeNames: [homeName, fixtureHomes.second] });
+      directory.invite('someone@example.com', clock);
+      directory.invite('second@example.com', clock);
+      directory.admit({ issuer: idp.issuer, subject: 'subject-1', email: 'someone@example.com' }, clock);
+      directory.admit({ issuer: idp.issuer, subject: 'subject-2', email: 'second@example.com' }, clock);
+
+      const keyA = Buffer.alloc(32, 0x21);
+      const keyB = Buffer.alloc(32, 0x22);
+      let removeOutcome: boolean | 'throw' = true;
+      let removeCalls = 0;
+      const { seal } = makeTestSealer();
+      const door = makeDeleteDoor(
+        directory,
+        seal,
+        async () => {
+          removeCalls += 1;
+          if (removeOutcome === 'throw') {
+            throw new Error('simulated remove failure');
+          }
+          return removeOutcome;
+        },
+        keyA,
+      );
+      const otherDoor = makeDeleteDoor(directory, seal, async () => true, keyB);
+
+      idp.setAccount({ sub: 'subject-1', email: 'someone@example.com', emailVerified: true });
+      const { browser, permitCookie, csrf } = await obtainDeletePermit(door);
+      const otherPermit = await obtainDeletePermit(otherDoor);
+
+      const signInBrowser = new BrowserSession();
+      await signInBrowser.get(door, `/sign-in?home=${homeName}&bind=${sampleBind}`);
+      const signInCookie = signInBrowser.cookieValue ?? '';
+
+      const deleteSignInBrowser = new BrowserSession();
+      await deleteSignInBrowser.get(door, '/delete/sign-in');
+      const deleteSignInCookie = deleteSignInBrowser.cookieValue ?? '';
+
+      const validBody = new URLSearchParams({ name: homeName, csrf }).toString();
+
+      const noCookieRes = await postDeleteConfirm(door, new BrowserSession(), validBody, {
+        cookieHeader: null,
+      });
+      expect(noCookieRes.status).toBe(400);
+
+      const twoCookiesRes = await postDeleteConfirm(door, new BrowserSession(), validBody, {
+        cookieHeader: `__Host-fd-door=${permitCookie}; __Host-fd-door=${permitCookie}`,
+      });
+      expect(twoCookiesRes.status).toBe(400);
+
+      const signInCookieRes = await postDeleteConfirm(door, new BrowserSession(), validBody, {
+        cookieHeader: `__Host-fd-door=${signInCookie}`,
+      });
+      expect(signInCookieRes.status).toBe(400);
+
+      const deleteSignInCookieRes = await postDeleteConfirm(door, new BrowserSession(), validBody, {
+        cookieHeader: `__Host-fd-door=${deleteSignInCookie}`,
+      });
+      expect(deleteSignInCookieRes.status).toBe(400);
+
+      const otherDoorPermitRes = await postDeleteConfirm(
+        door,
+        new BrowserSession(),
+        new URLSearchParams({ name: homeName, csrf: otherPermit.csrf }).toString(),
+        { cookieHeader: `__Host-fd-door=${otherPermit.permitCookie}` },
+      );
+      expect(otherDoorPermitRes.status).toBe(400);
+
+      const wrongCsrfRes = await postDeleteConfirm(
+        door,
+        new BrowserSession(),
+        new URLSearchParams({ name: homeName, csrf: 'x'.repeat(csrf.length) }).toString(),
+        { cookieHeader: `__Host-fd-door=${permitCookie}` },
+      );
+      expect(wrongCsrfRes.status).toBe(400);
+
+      const missingOriginRes = await postDeleteConfirm(door, new BrowserSession(), validBody, {
+        originHeader: null,
+        cookieHeader: `__Host-fd-door=${permitCookie}`,
+      });
+      expect(missingOriginRes.status).toBe(400);
+
+      const otherOriginRes = await postDeleteConfirm(door, new BrowserSession(), validBody, {
+        originHeader: `https://${homeName}.${domain}`,
+        cookieHeader: `__Host-fd-door=${permitCookie}`,
+      });
+      expect(otherOriginRes.status).toBe(400);
+
+      const crossSiteRes = await postDeleteConfirm(door, new BrowserSession(), validBody, {
+        secFetchSite: 'cross-site',
+        cookieHeader: `__Host-fd-door=${permitCookie}`,
+      });
+      expect(crossSiteRes.status).toBe(400);
+
+      const wrongContentTypeRes = await postDeleteConfirm(door, new BrowserSession(), validBody, {
+        contentType: 'application/json',
+        cookieHeader: `__Host-fd-door=${permitCookie}`,
+      });
+      expect(wrongContentTypeRes.status).toBe(400);
+
+      const missingContentTypeRes = await postDeleteConfirm(door, new BrowserSession(), validBody, {
+        contentType: null,
+        cookieHeader: `__Host-fd-door=${permitCookie}`,
+      });
+      expect(missingContentTypeRes.status).toBe(400);
+
+      const oversizePrefix = 'name=';
+      const oversizeSuffix = `${homeName}&csrf=${encodeURIComponent(csrf)}`;
+      const paddingLen = 1025 - Buffer.byteLength(`${oversizePrefix}${oversizeSuffix}`, 'utf8');
+      const oversizeBody = `${oversizePrefix}${'+'.repeat(paddingLen)}${oversizeSuffix}`;
+      expect(Buffer.byteLength(oversizeBody, 'utf8')).toBe(1025);
+      const oversizeRes = await postDeleteConfirm(door, new BrowserSession(), oversizeBody, {
+        cookieHeader: `__Host-fd-door=${permitCookie}`,
+      });
+      expect(oversizeRes.status).toBe(400);
+      const oversizeHtml = await oversizeRes.text();
+      expect(oversizeHtml).toContain('That did not work. Start again.');
+      expect(oversizeHtml).not.toContain('That is not the name of your home');
+
+      const oversizeDeclaredRes = await door.handle(
+        new Request(`${origin}/delete/confirm`, {
+          method: 'POST',
+          headers: {
+            origin,
+            'sec-fetch-site': 'same-origin',
+            'content-type': 'application/x-www-form-urlencoded',
+            'content-length': '1025',
+            cookie: `__Host-fd-door=${permitCookie}`,
+          },
+          body: oversizeBody,
+        }),
+      );
+      expect(oversizeDeclaredRes.status).toBe(400);
+      expect(await oversizeDeclaredRes.text()).toContain('That did not work. Start again.');
+
+      const dupNameRes = await postDeleteConfirm(
+        door,
+        new BrowserSession(),
+        `name=${homeName}&name=${homeName}&csrf=${encodeURIComponent(csrf)}`,
+        { cookieHeader: `__Host-fd-door=${permitCookie}` },
+      );
+      expect(dupNameRes.status).toBe(400);
+
+      const dupCsrfRes = await postDeleteConfirm(
+        door,
+        new BrowserSession(),
+        `name=${homeName}&csrf=${encodeURIComponent(csrf)}&csrf=${encodeURIComponent(csrf)}`,
+        { cookieHeader: `__Host-fd-door=${permitCookie}` },
+      );
+      expect(dupCsrfRes.status).toBe(400);
+
+      const extraFieldRes = await postDeleteConfirm(
+        door,
+        new BrowserSession(),
+        `name=${homeName}&csrf=${encodeURIComponent(csrf)}&extra=1`,
+        { cookieHeader: `__Host-fd-door=${permitCookie}` },
+      );
+      expect(extraFieldRes.status).toBe(400);
+
+      for (let wrongTry = 1; wrongTry <= 5; wrongTry += 1) {
+        const wrongAfterOversize = await postDeleteConfirm(
+          door,
+          browser,
+          new URLSearchParams({ name: `wrong-after-${wrongTry}`, csrf }).toString(),
+        );
+        expect(wrongAfterOversize.status).toBe(400);
+        expect(await wrongAfterOversize.text()).toContain('That is not the name of your home');
+      }
+
+      expect(removeCalls).toBe(0);
+
+      const okRes = await postDeleteConfirm(door, browser, validBody);
+      expect(okRes.status).toBe(200);
+      expect(removeCalls).toBe(1);
+
+      const replayAfterSuccess = await postDeleteConfirm(door, new BrowserSession(), validBody, {
+        cookieHeader: `__Host-fd-door=${permitCookie}`,
+      });
+      expect(replayAfterSuccess.status).toBe(400);
+      expect(removeCalls).toBe(1);
+
+      idp.setAccount({ sub: 'subject-2', email: 'second@example.com', emailVerified: true });
+      removeOutcome = false;
+      const secondPermit = await obtainDeletePermit(door);
+      const secondBody = new URLSearchParams({
+        name: fixtureHomes.second,
+        csrf: secondPermit.csrf,
+      }).toString();
+      const falseRes = await postDeleteConfirm(door, secondPermit.browser, secondBody);
+      expect(falseRes.status).toBe(503);
+      expectSecurityHeaders(falseRes.headers);
+      expect(secondPermit.browser.cookieValue).toBeUndefined();
+      expect(await falseRes.text()).toContain('Your home could not be deleted. Try again');
+      expect(removeCalls).toBe(2);
+
+      removeOutcome = true;
+      const replayAfterFalse = await postDeleteConfirm(door, new BrowserSession(), secondBody, {
+        cookieHeader: `__Host-fd-door=${secondPermit.permitCookie}`,
+      });
+      expect(replayAfterFalse.status).toBe(400);
+      expect(removeCalls).toBe(2);
+
+      removeOutcome = 'throw';
+      const thirdPermit = await obtainDeletePermit(door);
+      const thirdBody = new URLSearchParams({
+        name: fixtureHomes.second,
+        csrf: thirdPermit.csrf,
+      }).toString();
+      const throwRes = await postDeleteConfirm(door, thirdPermit.browser, thirdBody);
+      expect(throwRes.status).toBe(503);
+      expect(thirdPermit.browser.cookieValue).toBeUndefined();
+      expect(await throwRes.text()).toContain('Your home could not be deleted. Try again');
+      expect(removeCalls).toBe(3);
+
+      const fourthPermit = await obtainDeletePermit(door);
+      directory.removeHome(fixtureHomes.second, clock);
+      const afterGoneRes = await postDeleteConfirm(
+        door,
+        new BrowserSession(),
+        new URLSearchParams({ name: fixtureHomes.second, csrf: fourthPermit.csrf }).toString(),
+        { cookieHeader: `__Host-fd-door=${fourthPermit.permitCookie}` },
+      );
+      expect(afterGoneRes.status).toBe(400);
+      expect(removeCalls).toBe(3);
+    });
+
+    it('shows the form again on up to five wrong names, uses the permit up on the sixth, and accepts outer spaces/tabs, capitals, and the full address', async () => {
+      const homeOne = fixtureHomes.first;
+      const homeTwo = fixtureHomes.second;
+      const homeThree = fixtureHomes.primary;
+      const directory = new MemoryDirectory({ homeNames: [homeOne, homeTwo, homeThree] });
+      directory.invite('one@example.com', clock);
+      directory.invite('two@example.com', clock);
+      directory.invite('three@example.com', clock);
+      directory.admit({ issuer: idp.issuer, subject: 'sub-1', email: 'one@example.com' }, clock);
+      directory.admit({ issuer: idp.issuer, subject: 'sub-2', email: 'two@example.com' }, clock);
+      directory.admit({ issuer: idp.issuer, subject: 'sub-3', email: 'three@example.com' }, clock);
+
+      const removed: string[] = [];
+      const { seal } = makeTestSealer();
+      const door = makeDeleteDoor(directory, seal, async (home) => {
+        removed.push(home);
+        return true;
+      });
+
+      idp.setAccount({ sub: 'sub-1', email: 'one@example.com', emailVerified: true });
+      const permit1 = await obtainDeletePermit(door);
+      for (let attempt = 1; attempt <= 5; attempt += 1) {
+        const wrongRes = await postDeleteConfirm(
+          door,
+          permit1.browser,
+          new URLSearchParams({ name: `wrong-${attempt}`, csrf: permit1.csrf }).toString(),
+        );
+        expect(wrongRes.status).toBe(400);
+        expectDeleteFormHeaders(wrongRes.headers);
+        expect(permit1.browser.cookieValue).toBe(permit1.permitCookie);
+        const wrongHtml = await wrongRes.text();
+        expect(wrongHtml).toContain('That is not the name of your home');
+        expect(extractCsrfFromHtml(wrongHtml)).toBe(permit1.csrf);
+      }
+      expect(removed).toEqual([]);
+
+      const acceptedCapsSpaces = await postDeleteConfirm(
+        door,
+        permit1.browser,
+        new URLSearchParams({ name: ` \t${homeOne.toUpperCase()}\t `, csrf: permit1.csrf }).toString(),
+      );
+      expect(acceptedCapsSpaces.status).toBe(200);
+      expect(removed).toEqual([homeOne]);
+
+      idp.setAccount({ sub: 'sub-2', email: 'two@example.com', emailVerified: true });
+      const permit2 = await obtainDeletePermit(door);
+      for (let attempt = 1; attempt <= 5; attempt += 1) {
+        const wrongRes = await postDeleteConfirm(
+          door,
+          permit2.browser,
+          new URLSearchParams({ name: `bad-${attempt}`, csrf: permit2.csrf }).toString(),
+        );
+        expect(wrongRes.status).toBe(400);
+        expect(await wrongRes.text()).toContain('That is not the name of your home');
+      }
+      const sixthWrong = await postDeleteConfirm(
+        door,
+        permit2.browser,
+        new URLSearchParams({ name: 'bad-6', csrf: permit2.csrf }).toString(),
+      );
+      expect(sixthWrong.status).toBe(400);
+      expect(permit2.browser.cookieValue).toBeUndefined();
+
+      const seventhWithRightName = await postDeleteConfirm(
+        door,
+        new BrowserSession(),
+        new URLSearchParams({ name: homeTwo, csrf: permit2.csrf }).toString(),
+        { cookieHeader: `__Host-fd-door=${permit2.permitCookie}` },
+      );
+      expect(seventhWithRightName.status).toBe(400);
+      expect(removed).toEqual([homeOne]);
+
+      const getAfterSixth = await door.handle(
+        new Request(`${origin}/delete/confirm`, {
+          headers: { cookie: `__Host-fd-door=${permit2.permitCookie}` },
+        }),
+      );
+      expect(getAfterSixth.status).toBe(303);
+      expect(getAfterSixth.headers.get('location')).toBe('/delete');
+
+      idp.setAccount({ sub: 'sub-3', email: 'three@example.com', emailVerified: true });
+      const permit3 = await obtainDeletePermit(door);
+      const acceptedFullAddress = await postDeleteConfirm(
+        door,
+        permit3.browser,
+        new URLSearchParams({
+          name: `\t ${homeThree.toUpperCase()}.${domain.toUpperCase()} `,
+          csrf: permit3.csrf,
+        }).toString(),
+      );
+      expect(acceptedFullAddress.status).toBe(200);
+      expect(removed).toEqual([homeOne, homeThree]);
+    });
+
+    it('calls remove once when two POSTs arrive with the same permit at once', async () => {
+      const homeName = fixtureHomes.primary;
+      const directory = new MemoryDirectory({ homeNames: [homeName] });
+      directory.invite('someone@example.com', clock);
+      directory.admit({ issuer: idp.issuer, subject: 'subject-1', email: 'someone@example.com' }, clock);
+
+      let removeCalls = 0;
+      let notifyRemoveEntered!: () => void;
+      const removeEntered = new Promise<void>((resolve) => {
+        notifyRemoveEntered = resolve;
+      });
+      let releaseRemove!: (ok: boolean) => void;
+      const removeGate = new Promise<boolean>((resolve) => {
+        releaseRemove = resolve;
+      });
+
+      const { seal } = makeTestSealer();
+      const door = makeDeleteDoor(directory, seal, async () => {
+        removeCalls += 1;
+        if (removeCalls === 1) {
+          notifyRemoveEntered();
+          return await removeGate;
+        }
+        return true;
+      });
+
+      const { permitCookie, csrf } = await obtainDeletePermit(door);
+      const body = new URLSearchParams({ name: homeName, csrf }).toString();
+
+      const firstPost = postDeleteConfirm(door, new BrowserSession(), body, {
+        cookieHeader: `__Host-fd-door=${permitCookie}`,
+      });
+      await removeEntered;
+      expect(removeCalls).toBe(1);
+
+      const secondPost = await postDeleteConfirm(door, new BrowserSession(), body, {
+        cookieHeader: `__Host-fd-door=${permitCookie}`,
+      });
+      expect(secondPost.status).toBe(400);
+      expect(removeCalls).toBe(1);
+
+      releaseRemove(true);
+      const firstRes = await firstPost;
+      expect(firstRes.status).toBe(200);
+      expect(removeCalls).toBe(1);
+    });
+
+    it('accepts a legacy sign-in cookie without purpose, rejects unknown purposes, and never makes a permit on a normal sign-in callback', async () => {
+      const homeName = fixtureHomes.primary;
+      const directory = new MemoryDirectory({ homeNames: [homeName] });
+      directory.invite('someone@example.com', clock);
+      directory.admit({ issuer: idp.issuer, subject: 'subject-1', email: 'someone@example.com' }, clock);
+
+      const cookieKey = Buffer.alloc(32, 0x61);
+      const { seal, sealed } = makeTestSealer();
+      const door = makeDeleteDoor(directory, seal, async () => true, cookieKey);
+
+      const legacyState = 'l'.repeat(43);
+      const legacyNonce = 'm'.repeat(43);
+      const legacyVerifier = 'n'.repeat(43);
+      const legacyChallenge = createHash('sha256').update(legacyVerifier, 'ascii').digest('base64url');
+      const authUrl = new URL(`${idp.issuer}/authorize`);
+      authUrl.searchParams.set('response_type', 'code');
+      authUrl.searchParams.set('client_id', idp.clientId);
+      authUrl.searchParams.set('redirect_uri', `${origin}/callback`);
+      authUrl.searchParams.set('scope', 'openid email');
+      authUrl.searchParams.set('state', legacyState);
+      authUrl.searchParams.set('nonce', legacyNonce);
+      authUrl.searchParams.set('code_challenge', legacyChallenge);
+      authUrl.searchParams.set('code_challenge_method', 'S256');
+
+      const legacyCookie = sealDoorCookieForTest(
+        {
+          v: 1,
+          state: legacyState,
+          nonce: legacyNonce,
+          verifier: legacyVerifier,
+          home: homeName,
+          bind: sampleBind,
+          at: clock,
+        },
+        cookieKey,
+      );
+      const legacyCb = callbackPathFromUrl(await authorizeAtIdp(authUrl.toString()));
+      const legacyFinish = await door.handle(
+        new Request(`${origin}${legacyCb}`, {
+          headers: { cookie: `__Host-fd-door=${legacyCookie}` },
+        }),
+      );
+      expect(legacyFinish.status).toBe(302);
+      expect(legacyFinish.headers.get('location')).toContain(`https://${homeName}.${domain}/auth/ticket?t=`);
+      expect(sealed).toHaveLength(1);
+
+      const explicitState = 'e'.repeat(43);
+      const explicitAuthUrl = new URL(authUrl.toString());
+      explicitAuthUrl.searchParams.set('state', explicitState);
+      const explicitSignInCookie = sealDoorCookieForTest(
+        {
+          v: 1,
+          purpose: 'sign-in',
+          state: explicitState,
+          nonce: legacyNonce,
+          verifier: legacyVerifier,
+          home: homeName,
+          bind: sampleBind,
+          at: clock,
+        },
+        cookieKey,
+      );
+      const explicitCb = callbackPathFromUrl(await authorizeAtIdp(explicitAuthUrl.toString()));
+      const explicitFinish = await door.handle(
+        new Request(`${origin}${explicitCb}`, {
+          headers: { cookie: `__Host-fd-door=${explicitSignInCookie}` },
+        }),
+      );
+      expect(explicitFinish.status).toBe(302);
+      expect(sealed).toHaveLength(2);
+
+      for (const badCookiePayload of [
+        {
+          v: 1,
+          purpose: 'other',
+          state: 'a'.repeat(43),
+          nonce: legacyNonce,
+          verifier: legacyVerifier,
+          at: clock,
+        },
+        {
+          v: 1,
+          purpose: 'delete',
+          state: 'b'.repeat(43),
+          nonce: legacyNonce,
+          verifier: legacyVerifier,
+          home: homeName,
+          bind: sampleBind,
+          at: clock,
+        },
+      ]) {
+        const forged = sealDoorCookieForTest(badCookiePayload, cookieKey);
+        const res = await door.handle(
+          new Request(`${origin}/callback?state=${badCookiePayload.state}&code=abc`, {
+            headers: { cookie: `__Host-fd-door=${forged}` },
+          }),
+        );
+        expect(res.status).toBe(400);
+      }
+
+      const normalBrowser = new BrowserSession();
+      const normalStart = await normalBrowser.get(door, '/sign-in');
+      expect(new URL(normalStart.headers.get('location') ?? '').searchParams.get('prompt')).toBeNull();
+      const normalSignInCookie = normalBrowser.cookieValue ?? '';
+      const normalCb = callbackPathFromUrl(await authorizeAtIdp(normalStart.headers.get('location') ?? ''));
+      const normalFinish = await normalBrowser.get(door, normalCb);
+      expect(normalFinish.status).toBe(302);
+      expect(normalFinish.headers.get('location')).toBe(`https://${homeName}.${domain}/`);
+      expect(normalBrowser.cookieValue).toBeUndefined();
+
+      const confirmWithNormalCookie = await door.handle(
+        new Request(`${origin}/delete/confirm`, {
+          headers: { cookie: `__Host-fd-door=${normalSignInCookie}` },
+        }),
+      );
+      expect(confirmWithNormalCookie.status).toBe(303);
+      expect(confirmWithNormalCookie.headers.get('location')).toBe('/delete');
+    });
+
+    it('aborts held delete discovery, token, and JWKS requests on stop, and answers 503 on every delete route after stop without calling directory or remove', async () => {
+      const activeHostTimeouts = new Map<ReturnType<typeof setTimeout>, string>();
+      const realSetTimeout = globalThis.setTimeout;
+      const realClearTimeout = globalThis.clearTimeout;
+
+      const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+        callback: (...args: unknown[]) => void,
+        ms?: number,
+        ...args: unknown[]
+      ) => {
+        const stack = new Error().stack ?? '';
+        const handle: ReturnType<typeof realSetTimeout> = realSetTimeout(
+          (...cbArgs: unknown[]) => {
+            activeHostTimeouts.delete(handle);
+            callback(...cbArgs);
+          },
+          ms,
+          ...args,
+        );
+        if (!stack.includes('node:internal/deps/undici')) {
+          activeHostTimeouts.set(handle, stack);
+        }
+        return handle;
+      }) as typeof setTimeout);
+
+      const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout').mockImplementation(((
+        handle?: ReturnType<typeof setTimeout>,
+      ) => {
+        if (handle !== undefined) {
+          activeHostTimeouts.delete(handle);
+        }
+        realClearTimeout(handle);
+      }) as typeof clearTimeout);
+
+      try {
+        {
+          const directory = new MemoryDirectory({ homeNames: [fixtureHomes.first] });
+          let removeCalls = 0;
+          const { seal, sealed } = makeTestSealer();
+          const door = makeDeleteDoor(directory, seal, async () => {
+            removeCalls += 1;
+            return true;
+          });
+          const accountSpy = vi.spyOn(directory, 'account');
+          const homeOfSpy = vi.spyOn(directory, 'homeOf');
+          const browser = new BrowserSession();
+
+          const heldDiscPromise = idp.holdNextDiscovery();
+          let handlerEnded = false;
+          const deleteSignInPromise = browser.get(door, '/delete/sign-in').finally(() => {
+            handlerEnded = true;
+          });
+          const heldDisc = await heldDiscPromise;
+          expect(handlerEnded).toBe(false);
+          expect(activeHostTimeouts.size).toBe(1);
+
+          await door.stop().then(() => {
+            expect(handlerEnded).toBe(true);
+          });
+          const res = await deleteSignInPromise;
+          expect(res.status).toBe(503);
+          await heldDisc.aborted;
+          heldDisc.release();
+          await heldDisc.settled;
+          expect(accountSpy).not.toHaveBeenCalled();
+          expect(homeOfSpy).not.toHaveBeenCalled();
+          expect(directory.admitCalls).toEqual([]);
+          expect(removeCalls).toBe(0);
+          expect(sealed).toEqual([]);
+          expect([...activeHostTimeouts.values()]).toEqual([]);
+        }
+
+        {
+          const directory = new MemoryDirectory({ homeNames: [fixtureHomes.first] });
+          directory.invite('alice@example.test', clock);
+          directory.admit(
+            { issuer: idp.issuer, subject: 'sub-del-token', email: 'alice@example.test' },
+            clock,
+          );
+          directory.admitCalls.length = 0;
+          let removeCalls = 0;
+          const { seal, sealed } = makeTestSealer();
+          const door = makeDeleteDoor(directory, seal, async () => {
+            removeCalls += 1;
+            return true;
+          });
+          const accountSpy = vi.spyOn(directory, 'account');
+          const homeOfSpy = vi.spyOn(directory, 'homeOf');
+          const browser = new BrowserSession();
+
+          idp.setAccount({ sub: 'sub-del-token', email: 'alice@example.test', emailVerified: true });
+          const start = await browser.get(door, '/delete/sign-in');
+          const cbPath = callbackPathFromUrl(await authorizeAtIdp(start.headers.get('location') ?? ''));
+
+          const jwksBefore = idp.counts.jwks;
+          const heldTokenPromise = idp.holdNextToken();
+          let handlerEnded = false;
+          const cbPromise = browser.get(door, cbPath).finally(() => {
+            handlerEnded = true;
+          });
+          const heldToken = await heldTokenPromise;
+          expect(handlerEnded).toBe(false);
+          expect(activeHostTimeouts.size).toBe(1);
+
+          await door.stop().then(() => {
+            expect(handlerEnded).toBe(true);
+          });
+          const cbRes = await cbPromise;
+          expect(cbRes.status).toBe(503);
+          await heldToken.aborted;
+          heldToken.release();
+          await heldToken.settled;
+
+          await fetch(`${idp.issuer}/_flush`);
+          expect(idp.counts.jwks).toBe(jwksBefore);
+          expect(accountSpy).not.toHaveBeenCalled();
+          expect(homeOfSpy).not.toHaveBeenCalled();
+          expect(directory.admitCalls).toEqual([]);
+          expect(removeCalls).toBe(0);
+          expect(sealed).toEqual([]);
+          expect([...activeHostTimeouts.values()]).toEqual([]);
+        }
+
+        {
+          const directory = new MemoryDirectory({ homeNames: [fixtureHomes.second] });
+          directory.invite('bob@example.test', clock);
+          directory.admit({ issuer: idp.issuer, subject: 'sub-del-jwks', email: 'bob@example.test' }, clock);
+          directory.admitCalls.length = 0;
+          let removeCalls = 0;
+          const { seal, sealed } = makeTestSealer();
+          const door = makeDeleteDoor(directory, seal, async () => {
+            removeCalls += 1;
+            return true;
+          });
+          const accountSpy = vi.spyOn(directory, 'account');
+          const homeOfSpy = vi.spyOn(directory, 'homeOf');
+          const browser = new BrowserSession();
+
+          idp.setAccount({ sub: 'sub-del-jwks', email: 'bob@example.test', emailVerified: true });
+          const start = await browser.get(door, '/delete/sign-in');
+          const cbPath = callbackPathFromUrl(await authorizeAtIdp(start.headers.get('location') ?? ''));
+
+          const heldJwksPromise = idp.holdNextJwks();
+          let handlerEnded = false;
+          const cbPromise = browser.get(door, cbPath).finally(() => {
+            handlerEnded = true;
+          });
+          const heldJwks = await heldJwksPromise;
+          expect(handlerEnded).toBe(false);
+          expect(activeHostTimeouts.size).toBe(1);
+
+          await door.stop().then(() => {
+            expect(handlerEnded).toBe(true);
+          });
+          const cbRes = await cbPromise;
+          expect(cbRes.status).toBe(503);
+          await heldJwks.aborted;
+          heldJwks.release();
+          await heldJwks.settled;
+
+          await fetch(`${idp.issuer}/_flush`);
+          expect(accountSpy).not.toHaveBeenCalled();
+          expect(homeOfSpy).not.toHaveBeenCalled();
+          expect(directory.admitCalls).toEqual([]);
+          expect(removeCalls).toBe(0);
+          expect(sealed).toEqual([]);
+          expect([...activeHostTimeouts.values()]).toEqual([]);
+        }
+
+        {
+          const homeName = fixtureHomes.primary;
+          const directory = new MemoryDirectory({ homeNames: [homeName] });
+          directory.invite('carol@example.test', clock);
+          directory.admit(
+            { issuer: idp.issuer, subject: 'sub-del-after', email: 'carol@example.test' },
+            clock,
+          );
+          directory.admitCalls.length = 0;
+
+          let removeCalls = 0;
+          const { seal } = makeTestSealer();
+          const door = makeDeleteDoor(directory, seal, async () => {
+            removeCalls += 1;
+            return true;
+          });
+
+          idp.setAccount({ sub: 'sub-del-after', email: 'carol@example.test', emailVerified: true });
+          const permit = await obtainDeletePermit(door);
+          const pendingCbBrowser = new BrowserSession();
+          const pendingStart = await pendingCbBrowser.get(door, '/delete/sign-in');
+          const pendingCbPath = callbackPathFromUrl(
+            await authorizeAtIdp(pendingStart.headers.get('location') ?? ''),
+          );
+          const pendingDeleteCookie = pendingCbBrowser.cookieValue ?? '';
+
+          await door.stop();
+
+          let dirCallsAfterStop = 0;
+          vi.spyOn(directory, 'account').mockImplementation(() => {
+            dirCallsAfterStop += 1;
+            return undefined;
+          });
+          vi.spyOn(directory, 'homeOf').mockImplementation(() => {
+            dirCallsAfterStop += 1;
+            return undefined;
+          });
+          vi.spyOn(directory, 'admit').mockImplementation(() => {
+            dirCallsAfterStop += 1;
+            return undefined;
+          });
+          const countsAtStop = { ...idp.counts };
+
+          const getDeleteRes = await door.handle(new Request(`${origin}/delete`));
+          expect(getDeleteRes.status).toBe(503);
+
+          const getDeleteSignInRes = await door.handle(new Request(`${origin}/delete/sign-in`));
+          expect(getDeleteSignInRes.status).toBe(503);
+
+          const getDeleteCbRes = await door.handle(
+            new Request(`${origin}${pendingCbPath}`, {
+              headers: { cookie: `__Host-fd-door=${pendingDeleteCookie}` },
+            }),
+          );
+          expect(getDeleteCbRes.status).toBe(503);
+
+          const getConfirmRes = await door.handle(
+            new Request(`${origin}/delete/confirm`, {
+              headers: { cookie: `__Host-fd-door=${permit.permitCookie}` },
+            }),
+          );
+          expect(getConfirmRes.status).toBe(503);
+
+          const postConfirmRes = await postDeleteConfirm(
+            door,
+            new BrowserSession(),
+            new URLSearchParams({ name: homeName, csrf: permit.csrf }).toString(),
+            { cookieHeader: `__Host-fd-door=${permit.permitCookie}` },
+          );
+          expect(postConfirmRes.status).toBe(503);
+
+          expect(dirCallsAfterStop).toBe(0);
+          expect(removeCalls).toBe(0);
+          expect(idp.counts).toEqual(countsAtStop);
+          expect([...activeHostTimeouts.values()]).toEqual([]);
+        }
+      } finally {
+        setTimeoutSpy.mockRestore();
+        clearTimeoutSpy.mockRestore();
+      }
+    });
+
+    it('completes delete round trips for the longest accepted issuer with a 255-char ASCII subject and for a 255-char multi-byte subject, and refuses old-shape permits carrying issuer', async () => {
+      const asciiMaxSubject = 's'.repeat(255);
+      const multiByteMaxSubject = '語'.repeat(255);
+      expect(asciiMaxSubject).toHaveLength(255);
+      expect(multiByteMaxSubject).toHaveLength(255);
+      expect(Buffer.byteLength(multiByteMaxSubject, 'utf8')).toBe(765);
+
+      const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+      const realSeal: Sealer = (claims) => sealTicket(claims, privateKey);
+
+      const makeProbeTicket = (issuerLen: number) =>
+        sealTicket(
+          {
+            v: 1,
+            home: `${fixtureHomes.first}.${domain}`,
+            iss: `https://idp.example.com/${'r'.repeat(Math.max(1, issuerLen - 24))}`,
+            sub: asciiMaxSubject,
+            email: 'long@example.com',
+            bind: sampleBind,
+            id: 'i'.repeat(22),
+            at: clock,
+          },
+          privateKey,
+        );
+      let maxSignInIssuerLength = 312;
+      while (makeProbeTicket(maxSignInIssuerLength + 1).length <= 2048) {
+        maxSignInIssuerLength += 1;
+      }
+      expect(makeProbeTicket(maxSignInIssuerLength).length).toBeLessThanOrEqual(2048);
+      expect(makeProbeTicket(maxSignInIssuerLength + 1).length).toBeGreaterThan(2048);
+
+      const longIdp = await startStandInIdp({
+        now: () => clock,
+        issuerTargetLength: maxSignInIssuerLength,
+      });
+      onTestFinished(() => longIdp.close());
+      expect(longIdp.issuer).toHaveLength(maxSignInIssuerLength);
+      expect(
+        isAllowedOidcUrl(
+          longIdp.issuer.replace(/^http:\/\/127\.0\.0\.1:\d+/, 'https://idp.example.com'),
+          false,
+          {
+            allowQuery: false,
+          },
+        ),
+      ).toBe(true);
+
+      const veryLongIdp = await startStandInIdp({
+        now: () => clock,
+        issuerPath: `/realms/${'v'.repeat(8000)}`,
+      });
+      onTestFinished(() => veryLongIdp.close());
+      expect(veryLongIdp.issuer.length).toBeGreaterThan(8000);
+
+      for (const [caseIndex, activeIdp, checkTicketGate] of [
+        [0, longIdp, true],
+        [1, veryLongIdp, false],
+      ] as const) {
+        const homeName = caseIndex === 0 ? fixtureHomes.first : fixtureHomes.second;
+        const directory = new MemoryDirectory({ homeNames: [homeName] });
+        directory.invite('long@example.com', clock);
+
+        const removed: Array<{ readonly home: string; readonly subject: string }> = [];
+        const door = createFrontDoor({
+          origin,
+          domain,
+          issuer: activeIdp.issuer,
+          clientId: activeIdp.clientId,
+          clientSecret: activeIdp.clientSecret,
+          directory,
+          seal: realSeal,
+          remove: async (home, account) => {
+            removed.push({ home, subject: account.subject });
+            return true;
+          },
+          now: () => clock,
+          allowLoopbackHttp: true,
+        });
+
+        activeIdp.setAccount({
+          sub: asciiMaxSubject,
+          email: 'long@example.com',
+          emailVerified: true,
+        });
+
+        const signInBrowser = new BrowserSession();
+        const signInPath = checkTicketGate ? `/sign-in?home=${homeName}&bind=${sampleBind}` : '/sign-in';
+        const signInStart = await signInBrowser.get(door, signInPath);
+        expect(signInStart.status).toBe(302);
+        const signInCb = callbackPathFromUrl(await authorizeAtIdp(signInStart.headers.get('location') ?? ''));
+        const signInFinish = await signInBrowser.get(door, signInCb);
+        expect(signInFinish.status).toBe(302);
+
+        if (checkTicketGate) {
+          const ticketText = new URL(signInFinish.headers.get('location') ?? '').searchParams.get('t') ?? '';
+          expect(ticketText.length).toBeLessThanOrEqual(2048);
+          const gate = new TicketGate({
+            key: publicKey,
+            home: `${homeName}.${domain}`,
+            startedAt: clock - 1000,
+            now: () => clock,
+          });
+          expect(gate.accept(ticketText, sampleBind)?.sub).toBe(asciiMaxSubject);
+        }
+
+        const deleteBrowser = new BrowserSession();
+        const delStart = await deleteBrowser.get(door, '/delete/sign-in');
+        expect(delStart.status).toBe(302);
+        const delCb = callbackPathFromUrl(await authorizeAtIdp(delStart.headers.get('location') ?? ''));
+        const delCbRes = await deleteBrowser.get(door, delCb);
+        expect(delCbRes.status).toBe(303);
+        expect(delCbRes.headers.get('location')).toBe('/delete/confirm');
+
+        const confirmGet = await deleteBrowser.get(door, '/delete/confirm');
+        expect(confirmGet.status).toBe(200);
+        const formHtml = await confirmGet.text();
+        expect(formHtml).toContain(`${homeName}.${domain}`);
+        expect(formHtml).toContain('action="/delete/confirm"');
+        const csrf = extractCsrfFromHtml(formHtml);
+
+        const confirmPost = await postDeleteConfirm(
+          door,
+          deleteBrowser,
+          new URLSearchParams({ name: homeName, csrf }).toString(),
+        );
+        expect(confirmPost.status).toBe(200);
+        expect(await confirmPost.text()).toContain('Your home is deleted');
+        expect(removed).toEqual([{ home: homeName, subject: asciiMaxSubject }]);
+      }
+
+      const unicodeHome = fixtureHomes.primary;
+      const unicodeDirectory = new MemoryDirectory({ homeNames: [unicodeHome] });
+      unicodeDirectory.invite('unicode@example.com', clock);
+      unicodeDirectory.admit(
+        { issuer: idp.issuer, subject: multiByteMaxSubject, email: 'unicode@example.com' },
+        clock,
+      );
+
+      const cookieKey = Buffer.alloc(32, 0x73);
+      const unicodeRemoved: Array<{ readonly home: string; readonly subject: string }> = [];
+      const unicodeDoor = makeDeleteDoor(
+        unicodeDirectory,
+        realSeal,
+        async (home, account) => {
+          unicodeRemoved.push({ home, subject: account.subject });
+          return true;
+        },
+        cookieKey,
+      );
+
+      idp.setAccount({
+        sub: multiByteMaxSubject,
+        email: 'unicode@example.com',
+        emailVerified: true,
+      });
+
+      const unicodeBrowser = new BrowserSession();
+      const unicodeStart = await unicodeBrowser.get(unicodeDoor, '/delete/sign-in');
+      expect(unicodeStart.status).toBe(302);
+      const unicodeCb = callbackPathFromUrl(await authorizeAtIdp(unicodeStart.headers.get('location') ?? ''));
+      const unicodeCbRes = await unicodeBrowser.get(unicodeDoor, unicodeCb);
+      expect(unicodeCbRes.status).toBe(303);
+      expect(unicodeCbRes.headers.get('location')).toBe('/delete/confirm');
+      expect((unicodeBrowser.cookieValue ?? '').length).toBeGreaterThan(1024);
+
+      const unicodeConfirmGet = await unicodeBrowser.get(unicodeDoor, '/delete/confirm');
+      expect(unicodeConfirmGet.status).toBe(200);
+      const unicodeHtml = await unicodeConfirmGet.text();
+      expect(unicodeHtml).toContain(`${unicodeHome}.${domain}`);
+      const unicodeCsrf = extractCsrfFromHtml(unicodeHtml);
+
+      const oldShapeCsrf = 'c'.repeat(43);
+      const oldShapeCookie = sealDoorCookieForTest(
+        {
+          v: 1,
+          purpose: 'delete-permit',
+          issuer: idp.issuer,
+          subject: multiByteMaxSubject,
+          home: unicodeHome,
+          at: clock,
+          csrf: oldShapeCsrf,
+          id: 'd'.repeat(43),
+        },
+        cookieKey,
+      );
+      const oldShapeGet = await unicodeDoor.handle(
+        new Request(`${origin}/delete/confirm`, {
+          headers: { cookie: `__Host-fd-door=${oldShapeCookie}` },
+        }),
+      );
+      expect(oldShapeGet.status).toBe(303);
+      expect(oldShapeGet.headers.get('location')).toBe('/delete');
+
+      const oldShapePost = await postDeleteConfirm(
+        unicodeDoor,
+        new BrowserSession(),
+        new URLSearchParams({ name: unicodeHome, csrf: oldShapeCsrf }).toString(),
+        { cookieHeader: `__Host-fd-door=${oldShapeCookie}` },
+      );
+      expect(oldShapePost.status).toBe(400);
+      expect(unicodeRemoved).toEqual([]);
+
+      const unicodeConfirmPost = await postDeleteConfirm(
+        unicodeDoor,
+        unicodeBrowser,
+        new URLSearchParams({ name: unicodeHome, csrf: unicodeCsrf }).toString(),
+      );
+      expect(unicodeConfirmPost.status).toBe(200);
+      expect(await unicodeConfirmPost.text()).toContain('Your home is deleted');
+      expect(unicodeRemoved).toEqual([{ home: unicodeHome, subject: multiByteMaxSubject }]);
+    });
+
+    it('completes a delete round trip for a 255-char subject of control characters, the longest permit the front door can seal', async () => {
+      const controlSubject = '\u0001'.repeat(255);
+      expect(Buffer.byteLength(JSON.stringify(controlSubject), 'utf8')).toBe(1532);
+
+      const controlHome = fixtureHomes.primary;
+      const controlDirectory = new MemoryDirectory({ homeNames: [controlHome] });
+      controlDirectory.invite('control@example.com', clock);
+      controlDirectory.admit(
+        { issuer: idp.issuer, subject: controlSubject, email: 'control@example.com' },
+        clock,
+      );
+
+      const controlRemoved: string[] = [];
+      const controlSeal: Sealer = (claims) => sealTicket(claims, generateKeyPairSync('ed25519').privateKey);
+      const controlDoor = makeDeleteDoor(
+        controlDirectory,
+        controlSeal,
+        async (home) => {
+          controlRemoved.push(home);
+          return true;
+        },
+        Buffer.alloc(32, 0x74),
+      );
+
+      idp.setAccount({ sub: controlSubject, email: 'control@example.com', emailVerified: true });
+
+      const controlBrowser = new BrowserSession();
+      const controlStart = await controlBrowser.get(controlDoor, '/delete/sign-in');
+      expect(controlStart.status).toBe(302);
+      const controlCb = callbackPathFromUrl(await authorizeAtIdp(controlStart.headers.get('location') ?? ''));
+      const controlCbRes = await controlBrowser.get(controlDoor, controlCb);
+      expect(controlCbRes.status).toBe(303);
+      expect(controlCbRes.headers.get('location')).toBe('/delete/confirm');
+      const controlCookieLength = (controlBrowser.cookieValue ?? '').length;
+      expect(controlCookieLength).toBeGreaterThan(1664);
+      expect(controlCookieLength).toBeLessThan(3000);
+
+      const controlConfirmGet = await controlBrowser.get(controlDoor, '/delete/confirm');
+      expect(controlConfirmGet.status).toBe(200);
+      const controlCsrf = extractCsrfFromHtml(await controlConfirmGet.text());
+
+      const controlConfirmPost = await postDeleteConfirm(
+        controlDoor,
+        controlBrowser,
+        new URLSearchParams({ name: controlHome, csrf: controlCsrf }).toString(),
+      );
+      expect(controlConfirmPost.status).toBe(200);
+      expect(controlRemoved).toEqual([controlHome]);
+    });
+
+    it('keeps the whole Cookie header line of the longest delete permit under 2500 bytes against the router 4096-byte head limit', async () => {
+      const longestSubject = '\u0001'.repeat(255);
+      expect(Buffer.byteLength(JSON.stringify(longestSubject), 'utf8')).toBe(1532);
+
+      const permitHome = fixtureHomes.primary;
+      const directory = new MemoryDirectory({ homeNames: [permitHome] });
+      directory.invite('margin@example.com', clock);
+      directory.admit({ issuer: idp.issuer, subject: longestSubject, email: 'margin@example.com' }, clock);
+
+      const { seal } = makeTestSealer();
+      const door = makeDeleteDoor(directory, seal, async () => true, Buffer.alloc(32, 0x75));
+      idp.setAccount({ sub: longestSubject, email: 'margin@example.com', emailVerified: true });
+
+      const browser = new BrowserSession();
+      const startRes = await browser.get(door, '/delete/sign-in');
+      expect(startRes.status).toBe(302);
+      const cbPath = callbackPathFromUrl(await authorizeAtIdp(startRes.headers.get('location') ?? ''));
+      const cbRes = await browser.get(door, cbPath);
+      expect(cbRes.status).toBe(303);
+
+      const setCookieHeader = cbRes.headers.get('set-cookie') ?? '';
+      expect(setCookieHeader.startsWith('__Host-fd-door=')).toBe(true);
+      const permitValue = browser.cookieValue ?? '';
+      expect(permitValue.length).toBeGreaterThan(2300);
+
+      const cookieHeaderLine = `Cookie: __Host-fd-door=${permitValue}\r\n`;
+      expect(Buffer.byteLength(cookieHeaderLine, 'utf8')).toBeLessThan(2500);
+    });
+
+    it('ends an in-flight delete form body read with 503 when stop() fires while the body stream and its cancel stay held, leaving no timer', async () => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason);
+      };
+      process.on('unhandledRejection', onUnhandled);
+      onTestFinished(() => {
+        process.off('unhandledRejection', onUnhandled);
+      });
+
+      const activeHostTimeouts = new Map<ReturnType<typeof setTimeout>, string>();
+      const realSetTimeout = globalThis.setTimeout;
+      const realClearTimeout = globalThis.clearTimeout;
+      const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+        callback: (...args: unknown[]) => void,
+        ms?: number,
+        ...args: unknown[]
+      ) => {
+        const stack = new Error().stack ?? '';
+        const handle: ReturnType<typeof realSetTimeout> = realSetTimeout(
+          (...cbArgs: unknown[]) => {
+            activeHostTimeouts.delete(handle);
+            callback(...cbArgs);
+          },
+          ms,
+          ...args,
+        );
+        if (!stack.includes('node:internal/deps/undici')) {
+          activeHostTimeouts.set(handle, stack);
+        }
+        return handle;
+      }) as typeof setTimeout);
+      const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout').mockImplementation(((
+        handle?: ReturnType<typeof setTimeout>,
+      ) => {
+        if (handle !== undefined) {
+          activeHostTimeouts.delete(handle);
+        }
+        realClearTimeout(handle);
+      }) as typeof clearTimeout);
+
+      try {
+        const homeName = fixtureHomes.primary;
+        const directory = new MemoryDirectory({ homeNames: [homeName] });
+        directory.invite('stream@example.com', clock);
+        directory.admit({ issuer: idp.issuer, subject: 'sub-stream', email: 'stream@example.com' }, clock);
+
+        let removeCalls = 0;
+        const { seal } = makeTestSealer();
+        const door = makeDeleteDoor(directory, seal, async () => {
+          removeCalls += 1;
+          return true;
+        });
+
+        idp.setAccount({ sub: 'sub-stream', email: 'stream@example.com', emailVerified: true });
+        const permit = await obtainDeletePermit(door);
+        activeHostTimeouts.clear();
+
+        let notifyPullEntered!: () => void;
+        const pullEntered = new Promise<void>((resolve) => {
+          notifyPullEntered = resolve;
+        });
+        let releaseStreamHeld!: () => void;
+        const streamHeldGate = new Promise<void>((resolve) => {
+          releaseStreamHeld = resolve;
+        });
+        let streamStillHeld = true;
+
+        const heldStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(Buffer.from('name=', 'utf8'));
+          },
+          async pull() {
+            notifyPullEntered();
+            await streamHeldGate;
+          },
+          async cancel() {
+            await streamHeldGate;
+            throw new Error('caller stream cancel rejected');
+          },
+        });
+        onTestFinished(() => {
+          streamStillHeld = false;
+          releaseStreamHeld();
+        });
+
+        const init: RequestInit & { readonly duplex: 'half' } = {
+          method: 'POST',
+          headers: {
+            origin,
+            'sec-fetch-site': 'same-origin',
+            'content-type': 'application/x-www-form-urlencoded',
+            cookie: `__Host-fd-door=${permit.permitCookie}`,
+          },
+          body: heldStream,
+          duplex: 'half',
+        };
+        const postPromise = door.handle(new Request(`${origin}/delete/confirm`, init));
+        await pullEntered;
+
+        await door.stop();
+        expect(streamStillHeld).toBe(true);
+
+        const response = await postPromise;
+        expect(streamStillHeld).toBe(true);
+        expect(response.status).toBe(503);
+        expect(await response.text()).toContain('Sign in is busy.');
+        expect(removeCalls).toBe(0);
+        expect([...activeHostTimeouts.values()]).toEqual([]);
+
+        const afterStopHeldStream = new ReadableStream<Uint8Array>({
+          async pull() {
+            await streamHeldGate;
+          },
+          async cancel() {
+            await streamHeldGate;
+            throw new Error('after-stop cancel rejected');
+          },
+        });
+        const afterStopRes = await door.handle(
+          new Request(`${origin}/delete/confirm`, {
+            ...init,
+            body: afterStopHeldStream,
+          }),
+        );
+        expect(streamStillHeld).toBe(true);
+        expect(afterStopRes.status).toBe(503);
+        expect([...activeHostTimeouts.values()]).toEqual([]);
+
+        streamStillHeld = false;
+        releaseStreamHeld();
+        await new Promise<void>((resolveTick) => setImmediate(resolveTick));
+        expect(unhandled).toEqual([]);
+      } finally {
+        setTimeoutSpy.mockRestore();
+        clearTimeoutSpy.mockRestore();
+      }
+    });
   });
 });

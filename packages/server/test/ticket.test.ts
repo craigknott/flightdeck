@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import {
   bindOf,
+  type LeaveClaims,
+  sealLeave,
   sealTicket,
   type TicketClaims,
   TicketGate,
@@ -848,5 +850,134 @@ describe('tickets and TicketGate', () => {
     expect(() => ticketKeyFrom(`${text.slice(0, 42)}+`)).toThrow();
     expect(() => ticketKeyFrom(`${text.slice(0, 42)}/`)).toThrow();
     expect(() => ticketKeyFrom('not a valid key!')).toThrow();
+  });
+
+  function makeLeaveClaims(overrides: Partial<LeaveClaims> = {}, at = startedAt + 1000): LeaveClaims {
+    return {
+      v: 1,
+      kind: 'leave',
+      home,
+      id: randomBytes(16).toString('base64url'),
+      at,
+      ...overrides,
+    };
+  }
+
+  it('seals a leave word and accepts it with acceptLeave, while accept and acceptLeave each refuse the other', () => {
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const now = startedAt + 1000;
+    const gate = new TicketGate({ key: publicKey, home, startedAt, now: () => now });
+
+    const ticketClaims = makeClaims({}, now);
+    const ticket = sealTicket(ticketClaims, privateKey);
+    const leaveClaims = makeLeaveClaims({}, now);
+    const leaveWord = sealLeave(leaveClaims, privateKey);
+
+    expect(leaveWord).not.toContain('=');
+    expect(leaveWord.split('.')).toHaveLength(2);
+
+    expect(gate.acceptLeave(ticket)).toBeUndefined();
+    expect(gate.accept(leaveWord, bind)).toBeUndefined();
+    expect(gate.accept(leaveWord)).toBeUndefined();
+
+    expect(gate.accept(ticket, bind)).toEqual(ticketClaims);
+    expect(gate.acceptLeave(leaveWord)).toEqual(leaveClaims);
+
+    const extraKey = sealRawJson({ ...makeLeaveClaims({}, now), bind }, privateKey);
+    const { kind: _omitted, ...withoutKind } = makeLeaveClaims({}, now);
+    const missingKey = sealRawJson(withoutKind, privateKey);
+    const wrongKind = sealRawJson({ ...makeLeaveClaims({}, now), kind: 'ticket' }, privateKey);
+    const wrongVersion = sealRawJson({ ...makeLeaveClaims({}, now), v: 2 }, privateKey);
+
+    expect(gate.acceptLeave(extraKey)).toBeUndefined();
+    expect(gate.acceptLeave(missingKey)).toBeUndefined();
+    expect(gate.acceptLeave(wrongKind)).toBeUndefined();
+    expect(gate.acceptLeave(wrongVersion)).toBeUndefined();
+  });
+
+  it('checks signature, home, 60-second age, future skew, startedAt, floor, replay, and restart persistence in acceptLeave', () => {
+    const folder = mkdtempSync(join(tmpdir(), 'flightdeck-leave-gate-'));
+    onTestFinished(() => rmSync(folder, { recursive: true, force: true }));
+    const file = join(folder, 'tickets.json');
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const otherKey = generateKeyPairSync('ed25519');
+
+    let now = startedAt + 1000;
+    const gate = new TicketGate({ key: publicKey, home, startedAt, now: () => now, file });
+
+    const beforeStart = makeLeaveClaims({}, startedAt - 1);
+    expect(gate.acceptLeave(sealLeave(beforeStart, privateKey))).toBeUndefined();
+
+    const atStart = makeLeaveClaims({}, startedAt);
+    expect(gate.acceptLeave(sealLeave(atStart, privateKey))).toEqual(atStart);
+
+    now = startedAt + 70_000;
+
+    const goodClaims = makeLeaveClaims({}, now);
+    const goodWord = sealLeave(goodClaims, privateKey);
+    const [goodPayload = '', goodSig = ''] = goodWord.split('.');
+    const flippedSigBytes = Buffer.from(goodSig, 'base64url');
+    flippedSigBytes[0] = (flippedSigBytes[0] ?? 0) ^ 0xff;
+    const tamperedPayload = Buffer.from(
+      JSON.stringify(makeLeaveClaims({ home: 'tampered.example.com' }, now)),
+      'utf8',
+    ).toString('base64url');
+
+    expect(gate.acceptLeave(`${goodPayload}.${flippedSigBytes.toString('base64url')}`)).toBeUndefined();
+    expect(gate.acceptLeave(`${tamperedPayload}.${goodSig}`)).toBeUndefined();
+    expect(gate.acceptLeave(sealLeave(goodClaims, otherKey.privateKey))).toBeUndefined();
+    expect(
+      gate.acceptLeave(
+        sealLeave(makeLeaveClaims({ id: goodClaims.id, home: 'other.example.com' }, now), privateKey),
+      ),
+    ).toBeUndefined();
+
+    const atAgeLimit = makeLeaveClaims({}, now - 60_000);
+    expect(gate.acceptLeave(sealLeave(atAgeLimit, privateKey))).toEqual(atAgeLimit);
+
+    const pastAgeLimit = makeLeaveClaims({}, now - 60_001);
+    expect(gate.acceptLeave(sealLeave(pastAgeLimit, privateKey))).toBeUndefined();
+
+    const atFutureLimit = makeLeaveClaims({}, now + 5000);
+    expect(gate.acceptLeave(sealLeave(atFutureLimit, privateKey))).toEqual(atFutureLimit);
+
+    const pastFutureLimit = makeLeaveClaims({}, now + 5001);
+    expect(gate.acceptLeave(sealLeave(pastFutureLimit, privateKey))).toBeUndefined();
+
+    expect(gate.acceptLeave(goodWord)).toEqual(goodClaims);
+    expect(gate.acceptLeave(goodWord)).toBeUndefined();
+
+    const restarted = new TicketGate({
+      key: publicKey,
+      home,
+      startedAt,
+      now: () => now,
+      file,
+    });
+    expect(restarted.acceptLeave(goodWord)).toBeUndefined();
+    expect(restarted.acceptLeave(sealLeave(atFutureLimit, privateKey))).toBeUndefined();
+
+    const floorSeedAt = now;
+    const floorSeed = makeLeaveClaims({}, floorSeedAt);
+    expect(restarted.acceptLeave(sealLeave(floorSeed, privateKey))).toEqual(floorSeed);
+
+    now = floorSeedAt + 66_000;
+    const evictor = makeLeaveClaims({}, now);
+    expect(restarted.acceptLeave(sealLeave(evictor, privateKey))).toEqual(evictor);
+
+    now = floorSeedAt + 1000;
+    const afterStepBack = new TicketGate({
+      key: publicKey,
+      home,
+      startedAt,
+      now: () => now,
+      file,
+    });
+    const underFloor = makeLeaveClaims({}, floorSeedAt - 1);
+    const atFloor = makeLeaveClaims({}, floorSeedAt);
+    const aboveFloor = makeLeaveClaims({}, floorSeedAt + 1);
+    expect(afterStepBack.acceptLeave(sealLeave(underFloor, privateKey))).toBeUndefined();
+    expect(afterStepBack.acceptLeave(sealLeave(atFloor, privateKey))).toBeUndefined();
+    expect(afterStepBack.acceptLeave(sealLeave(aboveFloor, privateKey))).toEqual(aboveFloor);
   });
 });

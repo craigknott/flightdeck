@@ -18,7 +18,7 @@ import {
   normalizeAddress,
 } from './hosts.ts';
 import { type WallCap, wallCaps, type WallHello, type WallHub, type WallReport } from './hub.ts';
-import type { Pipe, PictureLink } from './link.ts';
+import { lastWordMs, type PictureLink, type Pipe } from './link.ts';
 import type { FirmwareOffer } from './wire.ts';
 
 export interface WallServerOptions {
@@ -32,10 +32,10 @@ interface Answer {
   readonly text: string;
 }
 
+export { lastWordMs };
 export const wallUpgrade = 'flightdeck-wall';
 const lineMost = 512;
 const lingerMs = 2000;
-const lastWordMs = 15_000;
 const ok: Answer = { status: 200, text: 'ok' };
 const badRequest: Answer = { status: 400, text: 'bad request' };
 const badId: Answer = { status: 400, text: 'invalid wall id' };
@@ -183,9 +183,29 @@ function handleStream(req: IncomingMessage, res: ServerResponse, hub: WallHub, t
       if (!res.destroyed) res.destroy();
     },
     finish: () => {
-      if (res.destroyed) return;
-      res.end();
-      setTimeout(() => res.destroy(), lastWordMs).unref();
+      if (res.destroyed || res.writableFinished) return;
+      return new Promise<void>((resolveFinish) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          res.off('finish', done);
+          res.off('error', done);
+          resolveFinish();
+        };
+        const timer = setTimeout(() => {
+          res.destroy();
+          done();
+        }, lastWordMs);
+        timer.unref();
+        res.once('close', () => {
+          clearTimeout(timer);
+          done();
+        });
+        res.once('finish', done);
+        res.once('error', done);
+        res.end();
+      });
     },
   };
 
@@ -332,8 +352,29 @@ function handleUpgrade(
       close: () => socket.destroy(),
       finish: () => {
         isEnding = true;
-        socket.end();
-        setTimeout(() => socket.destroy(), lastWordMs).unref();
+        if (socket.destroyed || socket.writableFinished) return;
+        return new Promise<void>((resolveFinish) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            socket.off('finish', done);
+            socket.off('error', done);
+            resolveFinish();
+          };
+          const timer = setTimeout(() => {
+            socket.destroy();
+            done();
+          }, lastWordMs);
+          timer.unref();
+          socket.once('close', () => {
+            clearTimeout(timer);
+            done();
+          });
+          socket.once('finish', done);
+          socket.once('error', done);
+          socket.end();
+        });
       },
     });
     if (!made) {

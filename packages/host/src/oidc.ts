@@ -35,6 +35,7 @@ export interface AuthorizationUrlInput {
   readonly state: string;
   readonly nonce: string;
   readonly codeChallenge: string;
+  readonly prompt?: string;
   readonly signal?: AbortSignal;
 }
 
@@ -710,6 +711,9 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
     url.searchParams.set('nonce', input.nonce);
     url.searchParams.set('code_challenge', input.codeChallenge);
     url.searchParams.set('code_challenge_method', 'S256');
+    if (input.prompt !== undefined) {
+      url.searchParams.set('prompt', input.prompt);
+    }
     return url.toString();
   };
 

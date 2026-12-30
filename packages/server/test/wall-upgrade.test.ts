@@ -4,12 +4,14 @@ import type { Server } from 'node:http';
 import { type AddressInfo, connect, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { Access } from '../src/access.ts';
 import { FirmwareStore } from '../src/firmware.ts';
 import { WallHub } from '../src/hub.ts';
 import { startServer } from '../src/index.ts';
-import { createWallServer } from '../src/wall-server.ts';
+import type { PictureLink } from '../src/link.ts';
+import { NumberBook } from '../src/numbers.ts';
+import { createWallServer, lastWordMs } from '../src/wall-server.ts';
 import { pictureBytes, pieceBytes } from '../src/wire.ts';
 import { CrashDisk } from './support/crash-disk.ts';
 import { rawGet, SimWall } from './support/sim-wall.ts';
@@ -373,5 +375,184 @@ describe('a wall that keeps to one connection', () => {
     await running.close();
     expect(performance.now() - began).toBeLessThan(3000);
     await feed.until(() => feed.ended);
+  });
+
+  it('destroys an upgraded socket at lastWordMs when a removed wall reads the last word and keeps its sending half open', async () => {
+    const countConnections = (srv: Server): Promise<number> =>
+      new Promise((resolveCount, rejectCount) => {
+        srv.getConnections((err, count) => {
+          if (err) rejectCount(err);
+          else resolveCount(count);
+        });
+      });
+
+    await enrol();
+    const target = await wall.target(caps);
+    let served: Socket | undefined;
+    server.once('upgrade', (req) => {
+      served = req.socket;
+    });
+
+    const received: Buffer[] = [];
+    let peerSawEnd = false;
+    const peer = connect({ port, host: '127.0.0.1', allowHalfOpen: true }, () => {
+      peer.write([`GET ${target} HTTP/1.1`, `Host: 127.0.0.1:${port}`, ...ask, '', ''].join('\r\n'));
+    });
+    peer.on('data', (chunk: Buffer) => received.push(Buffer.from(chunk)));
+    peer.on('end', () => {
+      peerSawEnd = true;
+    });
+    onTestFinished(() => {
+      peer.destroy();
+      vi.useRealTimers();
+    });
+
+    await vi.waitUntil(() => hub.list()[0]?.connected === true && served !== undefined);
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    access.removeWall(id);
+    await hub.flush();
+
+    while (!peerSawEnd) {
+      await new Promise<void>((resolveTick) => setImmediate(resolveTick));
+    }
+    expect(Buffer.concat(received).toString('latin1')).toContain('HTTP/1.1 101 ');
+
+    await vi.advanceTimersByTimeAsync(lastWordMs - 1);
+    await new Promise<void>((resolveTick) => setImmediate(resolveTick));
+    expect(served?.destroyed).toBe(false);
+    expect(await countConnections(server)).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    for (let turn = 0; turn < 5 && (await countConnections(server)) > 0; turn += 1) {
+      await new Promise<void>((resolveTick) => setImmediate(resolveTick));
+    }
+    expect(served?.destroyed).toBe(true);
+    expect(await countConnections(server)).toBe(0);
+  });
+
+  it('destroys a pairing upgraded socket at lastWordMs after K when the peer reads K and keeps its sending half open', async () => {
+    const countConnections = (srv: Server): Promise<number> =>
+      new Promise((resolveCount, rejectCount) => {
+        srv.getConnections((err, count) => {
+          if (err) rejectCount(err);
+          else resolveCount(count);
+        });
+      });
+
+    const pairAccess = new Access({
+      file: '/data/pair-access.json',
+      codeFile: '/data/pair-code.txt',
+      disk: new CrashDisk(),
+    });
+    const activeKeys = new Map<string, string>();
+    const waitingKeys = new Map<string, string>();
+    const numbers = new NumberBook({ now: () => Date.now() });
+    const issueSpy = vi.spyOn(numbers, 'issue');
+    const pairHub = new WallHub({
+      access: pairAccess,
+      timezone: () => 'America/Chicago',
+      pairByNumber: true,
+      numbers,
+      keys: {
+        get: (wallId) => activeKeys.get(wallId),
+        set: (wallId, key) => {
+          waitingKeys.delete(wallId);
+          if (key === undefined) activeKeys.delete(wallId);
+          else activeKeys.set(wallId, key);
+        },
+        waiting: (wallId) => waitingKeys.get(wallId),
+        hold: (wallId, key) => {
+          waitingKeys.set(wallId, key);
+        },
+      },
+    });
+    const pairHost = 'home.example.test';
+    const pairServer = createWallServer({
+      hub: pairHub,
+      firmware: new FirmwareStore(folder),
+      allowedHosts: [pairHost],
+    });
+    await new Promise<void>((resolveListen) => pairServer.listen(0, '127.0.0.1', resolveListen));
+    const pairPort = (pairServer.address() as AddressInfo).port;
+
+    let served: Socket | undefined;
+    pairServer.once('upgrade', (req) => {
+      served = req.socket;
+    });
+
+    let guestLink: PictureLink | undefined;
+    const realConnect = pairHub.connect.bind(pairHub);
+    const connectSpy = vi.spyOn(pairHub, 'connect').mockImplementation((...args) => {
+      const created = realConnect(...args);
+      guestLink = created;
+      return created;
+    });
+    onTestFinished(() => connectSpy.mockRestore());
+
+    const received: Buffer[] = [];
+    let peerSawEnd = false;
+    const peer = connect({ port: pairPort, host: '127.0.0.1', allowHalfOpen: true }, () => {
+      peer.write(
+        [
+          `GET /wall?id=${id}&v=0.6.0&rssi=-60&heap=40000&starts=&caps=${caps} HTTP/1.1`,
+          `Host: ${pairHost}`,
+          ...ask,
+          '',
+          '',
+        ].join('\r\n'),
+      );
+    });
+    peer.on('data', (chunk: Buffer) => received.push(Buffer.from(chunk)));
+    peer.on('end', () => {
+      peerSawEnd = true;
+    });
+    onTestFinished(async () => {
+      peer.destroy();
+      vi.useRealTimers();
+      pairHub.stop();
+      pairServer.closeAllConnections();
+      await new Promise<void>((resolveClose) => pairServer.close(() => resolveClose()));
+    });
+
+    await vi.waitUntil(() => pairHub.waiting.numbered === 1 && served !== undefined);
+    const issuedNumber = String(issueSpy.mock.results.at(-1)?.value ?? '');
+    expect(issuedNumber).toMatch(/^\d{6}$/);
+
+    expect(guestLink).toBeDefined();
+    const realLinkFinish = guestLink!.finish.bind(guestLink!);
+    let finishPromise: Promise<void> | undefined;
+    const finishSpy = vi.spyOn(guestLink!, 'finish').mockImplementation(() => {
+      const result = realLinkFinish();
+      finishPromise = result;
+      return result;
+    });
+    onTestFinished(() => finishSpy.mockRestore());
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    expect(pairHub.pair(issuedNumber, 'Hall', false)).toEqual({ state: 'sent', id });
+    expect(finishPromise).toBeDefined();
+    await finishPromise;
+
+    while (!peerSawEnd) {
+      await new Promise<void>((resolveTick) => setImmediate(resolveTick));
+    }
+    const rawStream = Buffer.concat(received);
+    expect(rawStream.toString('latin1')).toContain('HTTP/1.1 101 ');
+    const expectedKey = Buffer.from(waitingKeys.get(id) ?? '', 'hex');
+    expect(expectedKey).toHaveLength(32);
+    expect(rawStream.includes(expectedKey)).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(lastWordMs - 1);
+    await new Promise<void>((resolveTick) => setImmediate(resolveTick));
+    expect(served?.destroyed).toBe(false);
+    expect(await countConnections(pairServer)).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    for (let turn = 0; turn < 5 && (await countConnections(pairServer)) > 0; turn += 1) {
+      await new Promise<void>((resolveTick) => setImmediate(resolveTick));
+    }
+    expect(served?.destroyed).toBe(true);
+    expect(await countConnections(pairServer)).toBe(0);
   });
 });

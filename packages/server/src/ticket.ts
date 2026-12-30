@@ -12,6 +12,14 @@ export interface TicketClaims {
   readonly at: number;
 }
 
+export interface LeaveClaims {
+  readonly v: 1;
+  readonly kind: 'leave';
+  readonly home: string;
+  readonly id: string;
+  readonly at: number;
+}
+
 export interface TicketGateOptions {
   readonly key: KeyObject;
   readonly home: string;
@@ -34,6 +42,7 @@ const maxRememberedIds = 10_000;
 const base64UrlPattern = /^[A-Za-z0-9_-]+$/;
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 const claimKeys = ['v', 'home', 'iss', 'sub', 'email', 'bind', 'id', 'at'] as const;
+const leaveClaimKeys = ['v', 'kind', 'home', 'id', 'at'] as const;
 
 function constantTimeSame(left: string, right: string): boolean {
   const a = Buffer.from(left, 'utf8');
@@ -88,7 +97,38 @@ function parseClaims(raw: unknown): TicketClaims | undefined {
   return { v: 1, home, iss, sub, email, bind, id, at };
 }
 
+function parseLeaveClaims(raw: unknown): LeaveClaims | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const keys = Object.keys(raw);
+  if (keys.length !== leaveClaimKeys.length) return undefined;
+  for (const key of leaveClaimKeys) {
+    if (!Object.hasOwn(raw, key)) return undefined;
+  }
+  const record = raw as Record<string, unknown>;
+  if (record['v'] !== 1 || record['kind'] !== 'leave') return undefined;
+  const home = record['home'];
+  const id = record['id'];
+  const at = record['at'];
+  if (
+    typeof home !== 'string' ||
+    home.length === 0 ||
+    typeof id !== 'string' ||
+    !isCanonicalTicketId(id) ||
+    typeof at !== 'number' ||
+    !Number.isFinite(at)
+  ) {
+    return undefined;
+  }
+  return { v: 1, kind: 'leave', home, id, at };
+}
+
 export function sealTicket(claims: TicketClaims, privateKey: KeyObject): string {
+  const payload = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
+  const signature = sign(null, Buffer.from(payload, 'ascii'), privateKey).toString('base64url');
+  return `${payload}.${signature}`;
+}
+
+export function sealLeave(claims: LeaveClaims, privateKey: KeyObject): string {
   const payload = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
   const signature = sign(null, Buffer.from(payload, 'ascii'), privateKey).toString('base64url');
   return `${payload}.${signature}`;
@@ -255,14 +295,17 @@ export class TicketGate {
     return true;
   }
 
-  accept(ticket: string, bind?: string): TicketClaims | undefined {
-    if (typeof ticket !== 'string' || ticket.length === 0 || ticket.length > maxTicketLength) {
+  private verifyAndRecord<T extends { readonly home: string; readonly id: string; readonly at: number }>(
+    word: string,
+    parse: (raw: unknown) => T | undefined,
+  ): T | undefined {
+    if (typeof word !== 'string' || word.length === 0 || word.length > maxTicketLength) {
       return undefined;
     }
-    const dot = ticket.indexOf('.');
-    if (dot <= 0 || ticket.indexOf('.', dot + 1) !== -1) return undefined;
-    const payloadPart = ticket.slice(0, dot);
-    const signaturePart = ticket.slice(dot + 1);
+    const dot = word.indexOf('.');
+    if (dot <= 0 || word.indexOf('.', dot + 1) !== -1) return undefined;
+    const payloadPart = word.slice(0, dot);
+    const signaturePart = word.slice(dot + 1);
     if (!base64UrlPattern.test(payloadPart) || !base64UrlPattern.test(signaturePart)) {
       return undefined;
     }
@@ -287,7 +330,7 @@ export class TicketGate {
     } catch {
       return undefined;
     }
-    const claims = parseClaims(parsedJson);
+    const claims = parse(parsedJson);
     if (!claims) return undefined;
     if (claims.home !== this.home) return undefined;
     const currentNow = this.currentTime();
@@ -310,9 +353,19 @@ export class TicketGate {
     }
     this.seen.set(claims.id, claims.at);
     if (!this.save()) return undefined;
+    return claims;
+  }
+
+  accept(ticket: string, bind?: string): TicketClaims | undefined {
+    const claims = this.verifyAndRecord(ticket, parseClaims);
+    if (!claims) return undefined;
     if (typeof bind !== 'string' || bind.length === 0 || !constantTimeSame(claims.bind, bind)) {
       return undefined;
     }
     return claims;
+  }
+
+  acceptLeave(word: string): LeaveClaims | undefined {
+    return this.verifyAndRecord(word, parseLeaveClaims);
   }
 }

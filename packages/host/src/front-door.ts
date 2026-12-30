@@ -1,13 +1,20 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
+import { Readable } from 'node:stream';
 import { parseHostHeader } from '@flightdeck/server';
 import { isName } from './names.ts';
 import { createOidcClient, pkceChallenge, safeEqualText } from './oidc.ts';
 import {
   busyPage,
+  deleteConfirmPage,
+  deleteFailedPage,
+  deleteHomePage,
+  deleteStartAgainPage,
+  homeDeletedPage,
   homeStartingPage,
   methodNotAllowedPage,
+  noHomeForAccountPage,
   noInvitationPage,
   noRoomPage,
   notFoundPage,
@@ -22,7 +29,7 @@ import {
   hasSocketDestroyFailed,
   socketCloseFailure,
 } from './sockets.ts';
-import type { Directory, Sealer } from './types.ts';
+import type { Account, Directory, Sealer } from './types.ts';
 
 export interface FrontDoorOptions {
   readonly origin: string;
@@ -32,6 +39,7 @@ export interface FrontDoorOptions {
   readonly clientSecret: string;
   readonly directory: Directory;
   readonly seal: Sealer;
+  readonly remove?: (home: string, account: Account) => Promise<boolean>;
   readonly ready?: (home: string) => Promise<boolean>;
   readonly readyTimeoutMs?: number;
   readonly maxHomes?: number;
@@ -50,13 +58,17 @@ export interface CloseFrontDoorOptions {
   readonly timeoutMs?: number;
 }
 
+export interface StopFrontDoorOptions extends CloseFrontDoorOptions {
+  readonly signal?: AbortSignal;
+}
+
 export interface FrontDoor {
   readonly handle: (request: Request) => Promise<Response>;
-  readonly stop?: (options?: CloseFrontDoorOptions) => Promise<void>;
+  readonly stop?: (options?: StopFrontDoorOptions) => Promise<void>;
 }
 
 export interface RunningFrontDoor extends FrontDoor {
-  readonly stop: (options?: CloseFrontDoorOptions) => Promise<void>;
+  readonly stop: (options?: StopFrontDoorOptions) => Promise<void>;
 }
 
 export interface FrontDoorServer {
@@ -65,8 +77,11 @@ export interface FrontDoorServer {
   readonly close: (options?: CloseFrontDoorOptions) => Promise<void>;
 }
 
+type OidcPurpose = 'sign-in' | 'delete';
+
 interface SealedDoorCookie {
   readonly v: 1;
+  readonly purpose?: OidcPurpose;
   readonly state: string;
   readonly nonce: string;
   readonly verifier: string;
@@ -75,17 +90,47 @@ interface SealedDoorCookie {
   readonly at: number;
 }
 
+interface SealedDeletePermit {
+  readonly v: 1;
+  readonly purpose: 'delete-permit';
+  readonly subject: string;
+  readonly home: string;
+  readonly at: number;
+  readonly csrf: string;
+  readonly id: string;
+}
+
 export const doorCookieAad = 'flightdeck-door-1';
 const doorCookieAadBytes = Buffer.from(doorCookieAad, 'utf8');
 const doorCookieName = '__Host-fd-door';
 const signInLifetimeSeconds = 600;
 const signInLifetimeMs = signInLifetimeSeconds * 1000;
+const permitLifetimeSeconds = 300;
+const permitLifetimeMs = permitLifetimeSeconds * 1000;
+const maxDeleteFormBytes = 1024;
+const maxWrongDeleteNames = 5;
+const maxSubjectLength = 255;
 const cookieKeyLength = 32;
 const cookieIvLength = 12;
 const cookieTagLength = 16;
 const minSealedCookieBytes = cookieIvLength + cookieTagLength + 2;
 const minSealedCookieLength = 40;
 const maxSealedCookieLength = 1024;
+const maxPermitPlaintextBytes = Buffer.byteLength(
+  JSON.stringify({
+    v: 1,
+    purpose: 'delete-permit',
+    subject: '\u0000'.repeat(maxSubjectLength),
+    home: 'a'.repeat(10),
+    at: -1.7976931348623157e308,
+    csrf: 'a'.repeat(43),
+    id: 'a'.repeat(43),
+  } satisfies SealedDeletePermit),
+  'utf8',
+);
+const maxSealedPermitLength = Math.ceil(
+  ((cookieIvLength + maxPermitPlaintextBytes + cookieTagLength) * 4) / 3,
+);
 const maxCookieHeaderLength = 8192;
 const maxCodeLength = 4096;
 const defaultMaxExchanges = 16;
@@ -94,13 +139,23 @@ const longestTimerMs = 2_147_483_647;
 const defaultMaxRememberedStates = 10_000;
 const busyRetryAfterSeconds = '5';
 const owsTrimPattern = /^[ \t]+|[ \t]+$/g;
+const digitsPattern = /^\d+$/;
 const base64UrlPattern = /^[A-Za-z0-9_-]+$/;
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
 const bindPattern = /^[A-Za-z0-9_-]{43}$/;
 const domainPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
 
 const frontDoorCsp =
   "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+const deleteFormCsp =
+  "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+
+const deleteFormHeaders: Readonly<Record<string, string>> = {
+  'Content-Security-Policy': deleteFormCsp,
+  'Referrer-Policy': 'same-origin',
+};
 
 const baseSecurityHeaders: Readonly<Record<string, string>> = {
   'Cache-Control': 'no-store',
@@ -111,8 +166,8 @@ const baseSecurityHeaders: Readonly<Record<string, string>> = {
   'Strict-Transport-Security': 'max-age=63072000; includeSubDomains',
 };
 
-function buildSetDoorCookie(value: string): string {
-  return `${doorCookieName}=${value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${signInLifetimeSeconds}`;
+function buildSetDoorCookie(value: string, maxAgeSeconds = signInLifetimeSeconds): string {
+  return `${doorCookieName}=${value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}`;
 }
 
 const clearDoorCookieHeader = `${doorCookieName}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`;
@@ -151,13 +206,120 @@ function htmlResponse(
   return new Response(body, { status, headers });
 }
 
-function redirectResponse(location: string, setCookieValue?: string): Response {
+function redirectResponse(location: string, setCookieValue?: string, status = 302): Response {
   const headers = new Headers(baseSecurityHeaders);
   headers.set('Location', location);
   if (setCookieValue !== undefined) {
     headers.set('Set-Cookie', setCookieValue);
   }
-  return new Response(null, { status: 302, headers });
+  return new Response(null, { status, headers });
+}
+
+function isFormUrlEncoded(contentType: string | null): boolean {
+  if (!contentType) return false;
+  const parts = contentType.split(';');
+  const mediaType = trimOws(parts[0] ?? '').toLowerCase();
+  if (mediaType !== 'application/x-www-form-urlencoded') return false;
+  for (const param of parts.slice(1)) {
+    const cleaned = trimOws(param).toLowerCase();
+    if (cleaned.length === 0) return false;
+    if (cleaned !== 'charset=utf-8' && cleaned !== 'charset="utf-8"') return false;
+  }
+  return true;
+}
+
+function detachCancel(target: { cancel(): Promise<void> } | null | undefined): void {
+  if (!target) return;
+  try {
+    void Promise.resolve(target.cancel()).catch(() => undefined);
+  } catch {
+    void 0;
+  }
+}
+
+async function readDeleteConfirmForm(
+  request: Request,
+  signal: AbortSignal,
+): Promise<{ readonly name: string; readonly csrf: string } | undefined> {
+  const declaredLength = request.headers.get('content-length');
+  if (declaredLength !== null) {
+    const trimmedLength = trimOws(declaredLength);
+    if (!digitsPattern.test(trimmedLength) || Number(trimmedLength) > maxDeleteFormBytes) {
+      detachCancel(request.body);
+      return undefined;
+    }
+  }
+  if (signal.aborted) {
+    detachCancel(request.body);
+    return undefined;
+  }
+  const stream = request.body as ReadableStream<Uint8Array> | null;
+  if (!stream) return undefined;
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let resolveAborted!: (value: undefined) => void;
+  const abortPromise = new Promise<undefined>((resolve) => {
+    resolveAborted = resolve;
+  });
+  const onAbort = () => {
+    detachCancel(reader);
+    resolveAborted(undefined);
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
+  if (signal.aborted) {
+    onAbort();
+  }
+  try {
+    while (!signal.aborted) {
+      const readPromise = reader.read();
+      void readPromise.catch(() => undefined);
+      const next = await Promise.race([readPromise, abortPromise]);
+      if (next === undefined || signal.aborted) {
+        detachCancel(reader);
+        return undefined;
+      }
+      if (next.done) break;
+      total += next.value.byteLength;
+      if (total > maxDeleteFormBytes) {
+        detachCancel(reader);
+        return undefined;
+      }
+      chunks.push(next.value);
+    }
+    if (signal.aborted) {
+      detachCancel(reader);
+      return undefined;
+    }
+  } catch {
+    return undefined;
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      void 0;
+    }
+  }
+  if (total === 0) return undefined;
+  let text: string;
+  try {
+    text = utf8FatalDecoder.decode(Buffer.concat(chunks, total));
+  } catch {
+    return undefined;
+  }
+  const segments = text.split('&');
+  if (segments.length !== 2) return undefined;
+  for (const segment of segments) {
+    if (!segment.includes('=')) return undefined;
+  }
+  const params = new URLSearchParams(text);
+  const names = params.getAll('name');
+  const csrfs = params.getAll('csrf');
+  if (names.length !== 1 || csrfs.length !== 1 || names[0] === undefined || csrfs[0] === undefined) {
+    return undefined;
+  }
+  return { name: names[0], csrf: csrfs[0] };
 }
 
 function parseOriginSetting(raw: string, allowLoopbackHttp: boolean): URL {
@@ -307,7 +469,7 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
     rememberedStates.set(stateKey, recordedAt);
   };
 
-  const sealDoorCookie = (payload: SealedDoorCookie): string => {
+  const sealDoorCookie = (payload: SealedDoorCookie | SealedDeletePermit): string => {
     const iv = randomBuffer(cookieIvLength);
     const cipher = createCipheriv('aes-256-gcm', cookieKey, iv, { authTagLength: cookieTagLength });
     cipher.setAAD(doorCookieAadBytes);
@@ -317,10 +479,13 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
     return Buffer.concat([iv, ciphertext, tag]).toString('base64url');
   };
 
-  const openDoorCookie = (cookieValue: string, currentTime: number): SealedDoorCookie | undefined => {
+  const decryptCookieRecord = (
+    cookieValue: string,
+    maxLength: number,
+  ): Record<string, unknown> | undefined => {
     if (
       cookieValue.length < minSealedCookieLength ||
-      cookieValue.length > maxSealedCookieLength ||
+      cookieValue.length > maxLength ||
       cookieValue.length % 4 === 1 ||
       !base64UrlPattern.test(cookieValue)
     ) {
@@ -354,11 +519,20 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
       return undefined;
     }
+    return parsed as Record<string, unknown>;
+  };
 
-    const record = parsed as Record<string, unknown>;
+  const openDoorCookie = (
+    cookieValue: string,
+    currentTime: number,
+  ): (SealedDoorCookie & { readonly purpose: OidcPurpose }) | undefined => {
+    const record = decryptCookieRecord(cookieValue, maxSealedCookieLength);
+    if (!record) return undefined;
+
     for (const key of Object.keys(record)) {
       if (
         key !== 'v' &&
+        key !== 'purpose' &&
         key !== 'state' &&
         key !== 'nonce' &&
         key !== 'verifier' &&
@@ -371,6 +545,15 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
     }
 
     if (record.v !== 1) {
+      return undefined;
+    }
+
+    let purpose: OidcPurpose;
+    if (record.purpose === undefined || record.purpose === 'sign-in') {
+      purpose = 'sign-in';
+    } else if (record.purpose === 'delete' && options.remove !== undefined) {
+      purpose = 'delete';
+    } else {
       return undefined;
     }
 
@@ -395,13 +578,95 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
       return undefined;
     }
 
+    if (purpose === 'delete') {
+      if (home !== undefined || bind !== undefined) {
+        return undefined;
+      }
+      return { v: 1, purpose, state, nonce, verifier, at };
+    }
+
     if (home === undefined && bind === undefined) {
-      return { v: 1, state, nonce, verifier, at };
+      return { v: 1, purpose, state, nonce, verifier, at };
     }
     if (typeof home === 'string' && typeof bind === 'string' && isName(home) && bindPattern.test(bind)) {
-      return { v: 1, state, nonce, verifier, home, bind, at };
+      return { v: 1, purpose, state, nonce, verifier, home, bind, at };
     }
     return undefined;
+  };
+
+  const openDeletePermit = (cookieValue: string, currentTime: number): SealedDeletePermit | undefined => {
+    const record = decryptCookieRecord(cookieValue, maxSealedPermitLength);
+    if (!record) return undefined;
+    const keys = Object.keys(record);
+    if (keys.length !== 7) return undefined;
+    for (const key of keys) {
+      if (
+        key !== 'v' &&
+        key !== 'purpose' &&
+        key !== 'subject' &&
+        key !== 'home' &&
+        key !== 'at' &&
+        key !== 'csrf' &&
+        key !== 'id'
+      ) {
+        return undefined;
+      }
+    }
+    if (record.v !== 1 || record.purpose !== 'delete-permit') return undefined;
+    const { subject, home, at, csrf, id } = record;
+    if (
+      typeof subject !== 'string' ||
+      subject.length === 0 ||
+      subject.length > maxSubjectLength ||
+      typeof home !== 'string' ||
+      !isName(home) ||
+      typeof at !== 'number' ||
+      !Number.isFinite(at) ||
+      at > currentTime ||
+      currentTime - at >= permitLifetimeMs ||
+      typeof csrf !== 'string' ||
+      !tokenPattern.test(csrf) ||
+      typeof id !== 'string' ||
+      !tokenPattern.test(id)
+    ) {
+      return undefined;
+    }
+    return { v: 1, purpose: 'delete-permit', subject, home, at, csrf, id };
+  };
+
+  let lastPermitAt = Number.NEGATIVE_INFINITY;
+  const usedPermits = new Map<string, number>();
+  const wrongPermitTries = new Map<string, { readonly count: number; readonly recordedAt: number }>();
+
+  const prunePermits = (currentTime: number): void => {
+    const monotonic = currentTime >= lastPermitAt;
+    for (const [permitId, recordedAt] of usedPermits) {
+      if (currentTime - recordedAt >= permitLifetimeMs) {
+        usedPermits.delete(permitId);
+      } else if (monotonic) {
+        break;
+      }
+    }
+    for (const [permitId, entry] of wrongPermitTries) {
+      if (currentTime - entry.recordedAt >= permitLifetimeMs) {
+        wrongPermitTries.delete(permitId);
+      } else if (monotonic) {
+        break;
+      }
+    }
+  };
+
+  const markPermitUsed = (permitId: string, recordedAt: number): boolean => {
+    prunePermits(recordedAt);
+    if (!usedPermits.has(permitId) && usedPermits.size >= maxRememberedStates) {
+      return false;
+    }
+    if (recordedAt > lastPermitAt) {
+      lastPermitAt = recordedAt;
+    }
+    wrongPermitTries.delete(permitId);
+    usedPermits.set(permitId, recordedAt);
+    return true;
   };
 
   const handleSignIn = async (_request: Request, url: URL): Promise<Response> => {
@@ -449,6 +714,223 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
     });
 
     return redirectResponse(location, buildSetDoorCookie(cookieValue));
+  };
+
+  const handleDeleteSignIn = async (url: URL): Promise<Response> => {
+    if (url.search.length > 0) {
+      return htmlResponse(400, deleteStartAgainPage());
+    }
+    for (const _ of url.searchParams.keys()) {
+      return htmlResponse(400, deleteStartAgainPage());
+    }
+    if (stopped) {
+      return busyResponse();
+    }
+
+    const state = randomToken(32);
+    const nonce = randomToken(32);
+    const verifier = randomToken(32);
+    const codeChallenge = pkceChallenge(verifier);
+
+    let location: string;
+    try {
+      location = await oidc.authorizationUrl({
+        redirectUri,
+        state,
+        nonce,
+        codeChallenge,
+        prompt: 'select_account',
+        signal: stopController.signal,
+      });
+    } catch {
+      if (stopped) {
+        return busyResponse();
+      }
+      return htmlResponse(400, deleteStartAgainPage());
+    }
+    if (stopped) {
+      return busyResponse();
+    }
+
+    const cookieValue = sealDoorCookie({
+      v: 1,
+      purpose: 'delete',
+      state,
+      nonce,
+      verifier,
+      at: now(),
+    });
+
+    return redirectResponse(location, buildSetDoorCookie(cookieValue));
+  };
+
+  const finishDeleteCallback = (
+    verified: { readonly issuer: string; readonly subject: string },
+    completedAt: number,
+  ): Response => {
+    if (verified.issuer !== issuer) {
+      return failAfterStateMatch();
+    }
+    const account = directory.account(issuer, verified.subject);
+    const home = account === undefined ? undefined : directory.homeOf(account.id);
+    if (!account || !home) {
+      return htmlResponse(403, noHomeForAccountPage(), { 'Set-Cookie': clearDoorCookieHeader });
+    }
+    if (!isName(home.name)) {
+      return failAfterStateMatch();
+    }
+    const permitCookie = sealDoorCookie({
+      v: 1,
+      purpose: 'delete-permit',
+      subject: verified.subject,
+      home: home.name,
+      at: completedAt,
+      csrf: randomToken(32),
+      id: randomToken(32),
+    });
+    return redirectResponse('/delete/confirm', buildSetDoorCookie(permitCookie, permitLifetimeSeconds), 303);
+  };
+
+  const handleDeleteConfirmGet = (request: Request, url: URL): Response => {
+    if (stopped) {
+      return busyResponse();
+    }
+    if (url.search.length > 0) {
+      return redirectResponse('/delete', undefined, 303);
+    }
+    const cookies = readDoorCookies(request.headers.get('cookie'));
+    if (cookies === 'oversize' || cookies.length !== 1 || cookies[0] === undefined) {
+      return redirectResponse('/delete', undefined, 303);
+    }
+    const currentTime = now();
+    const permit = openDeletePermit(cookies[0], currentTime);
+    if (!permit) {
+      return redirectResponse('/delete', undefined, 303);
+    }
+    prunePermits(currentTime);
+    if (usedPermits.has(permit.id)) {
+      return redirectResponse('/delete', undefined, 303);
+    }
+    const account = directory.account(issuer, permit.subject);
+    const currentHome = account === undefined ? undefined : directory.homeOf(account.id);
+    if (!account || !currentHome || currentHome.name !== permit.home) {
+      return redirectResponse('/delete', undefined, 303);
+    }
+    return htmlResponse(
+      200,
+      deleteConfirmPage({
+        home: permit.home,
+        homeAddress: `${permit.home}.${domain}`,
+        csrf: permit.csrf,
+      }),
+      deleteFormHeaders,
+    );
+  };
+
+  const handleDeleteConfirmPost = async (request: Request, url: URL): Promise<Response> => {
+    const removeHome = options.remove;
+    if (!removeHome) {
+      detachCancel(request.body);
+      return htmlResponse(404, notFoundPage());
+    }
+    if (stopped) {
+      detachCancel(request.body);
+      return busyResponse();
+    }
+    if (url.search.length > 0) {
+      detachCancel(request.body);
+      return htmlResponse(400, deleteStartAgainPage());
+    }
+    if (request.headers.get('origin') !== originUrl.origin) {
+      detachCancel(request.body);
+      return htmlResponse(400, deleteStartAgainPage());
+    }
+    const secFetchSite = request.headers.get('sec-fetch-site');
+    if (secFetchSite !== null && secFetchSite !== 'same-origin') {
+      detachCancel(request.body);
+      return htmlResponse(400, deleteStartAgainPage());
+    }
+    if (!isFormUrlEncoded(request.headers.get('content-type'))) {
+      detachCancel(request.body);
+      return htmlResponse(400, deleteStartAgainPage());
+    }
+    const cookies = readDoorCookies(request.headers.get('cookie'));
+    if (cookies === 'oversize' || cookies.length !== 1 || cookies[0] === undefined) {
+      detachCancel(request.body);
+      return htmlResponse(400, deleteStartAgainPage());
+    }
+    const form = await readDeleteConfirmForm(request, stopController.signal);
+    if (stopped) {
+      return busyResponse();
+    }
+    if (!form) {
+      return htmlResponse(400, deleteStartAgainPage());
+    }
+    const currentTime = now();
+    const permit = openDeletePermit(cookies[0], currentTime);
+    if (!permit) {
+      return htmlResponse(400, deleteStartAgainPage());
+    }
+    if (!safeEqualText(form.csrf, permit.csrf)) {
+      return htmlResponse(400, deleteStartAgainPage());
+    }
+    prunePermits(currentTime);
+    if (usedPermits.has(permit.id)) {
+      return htmlResponse(400, deleteStartAgainPage());
+    }
+    const account = directory.account(issuer, permit.subject);
+    const currentHome = account === undefined ? undefined : directory.homeOf(account.id);
+    if (!account || !currentHome || currentHome.name !== permit.home) {
+      return htmlResponse(400, deleteStartAgainPage());
+    }
+
+    const typed = trimOws(form.name).replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+    const homeAddress = `${permit.home}.${domain}`;
+    if (typed !== permit.home && typed !== homeAddress) {
+      const existing = wrongPermitTries.get(permit.id);
+      const nextWrong = (existing?.count ?? 0) + 1;
+      if (nextWrong > maxWrongDeleteNames) {
+        if (!markPermitUsed(permit.id, currentTime)) {
+          return busyResponse();
+        }
+        return htmlResponse(400, deleteStartAgainPage(), { 'Set-Cookie': clearDoorCookieHeader });
+      }
+      if (!existing && wrongPermitTries.size >= maxRememberedStates) {
+        return busyResponse();
+      }
+      if (currentTime > lastPermitAt) {
+        lastPermitAt = currentTime;
+      }
+      wrongPermitTries.set(permit.id, {
+        count: nextWrong,
+        recordedAt: existing?.recordedAt ?? currentTime,
+      });
+      return htmlResponse(
+        400,
+        deleteConfirmPage({
+          home: permit.home,
+          homeAddress,
+          csrf: permit.csrf,
+          error: 'That is not the name of your home',
+        }),
+        deleteFormHeaders,
+      );
+    }
+
+    if (!markPermitUsed(permit.id, currentTime)) {
+      return busyResponse();
+    }
+
+    let removed: boolean;
+    try {
+      removed = (await removeHome(permit.home, account)) === true;
+    } catch {
+      removed = false;
+    }
+    if (removed) {
+      return htmlResponse(200, homeDeletedPage(), { 'Set-Cookie': clearDoorCookieHeader });
+    }
+    return htmlResponse(503, deleteFailedPage(), { 'Set-Cookie': clearDoorCookieHeader });
   };
 
   const failBeforeStateMatch = (): Response => htmlResponse(400, startAgainPage());
@@ -572,6 +1054,9 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
       if (stopped) {
         return busyResponse();
       }
+      if (entry.purpose === 'delete') {
+        return finishDeleteCallback(verified, admittedAt);
+      }
 
       const person = {
         issuer: verified.issuer,
@@ -660,10 +1145,17 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
     }
 
     const { pathname } = url;
-    if (pathname !== '/' && pathname !== '/sign-in' && pathname !== '/callback') {
+    const isDeleteRoute =
+      options.remove !== undefined &&
+      (pathname === '/delete' || pathname === '/delete/sign-in' || pathname === '/delete/confirm');
+    if (pathname !== '/' && pathname !== '/sign-in' && pathname !== '/callback' && !isDeleteRoute) {
       return htmlResponse(404, notFoundPage());
     }
-    if (request.method !== 'GET') {
+    if (pathname === '/delete/confirm') {
+      if (request.method !== 'GET' && request.method !== 'POST') {
+        return htmlResponse(405, methodNotAllowedPage(), { Allow: 'GET, POST' });
+      }
+    } else if (request.method !== 'GET') {
       return htmlResponse(405, methodNotAllowedPage(), { Allow: 'GET' });
     }
 
@@ -673,6 +1165,20 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
       }
       if (pathname === '/sign-in') {
         return await handleSignIn(request, url);
+      }
+      if (pathname === '/delete') {
+        if (stopped) {
+          return busyResponse();
+        }
+        return htmlResponse(200, deleteHomePage());
+      }
+      if (pathname === '/delete/sign-in') {
+        return await handleDeleteSignIn(url);
+      }
+      if (pathname === '/delete/confirm') {
+        return request.method === 'POST'
+          ? await handleDeleteConfirmPost(request, url)
+          : handleDeleteConfirmGet(request, url);
       }
       return await handleCallback(request, url);
     } catch {
@@ -693,9 +1199,11 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
     return responsePromise;
   };
 
-  const stop = async (stopOptions?: CloseFrontDoorOptions): Promise<void> => {
+  const stop = async (stopOptions?: StopFrontDoorOptions): Promise<void> => {
+    const cancelSignal = stopOptions?.signal;
+    const hasTimeout = stopOptions?.timeoutMs !== undefined || cancelSignal === undefined;
     const timeoutMs = stopOptions?.timeoutMs ?? defaultFrontDoorCloseTimeoutMs;
-    if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > longestTimerMs) {
+    if (hasTimeout && (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > longestTimerMs)) {
       throw new Error('Invalid front door close timeout.');
     }
     if (stopPromise === undefined) {
@@ -715,21 +1223,52 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
       await stopPromise;
       return;
     }
+    if (cancelSignal?.aborted) {
+      throw makeStopAbortError();
+    }
     let timedOut = false;
+    let aborted = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<void>((resolveDeadline) => {
-      timer = setTimeout(() => {
-        timer = undefined;
-        timedOut = true;
-        resolveDeadline();
-      }, timeoutMs);
-    });
+    let onAbort: (() => void) | undefined;
+    const waiters: Promise<void>[] = [stopPromise];
+    if (hasTimeout) {
+      waiters.push(
+        new Promise<void>((resolveDeadline) => {
+          timer = setTimeout(() => {
+            timer = undefined;
+            timedOut = true;
+            resolveDeadline();
+          }, timeoutMs);
+        }),
+      );
+    }
+    if (cancelSignal !== undefined) {
+      waiters.push(
+        new Promise<void>((resolveAbort) => {
+          onAbort = () => {
+            aborted = true;
+            if (timer !== undefined) {
+              clearTimeout(timer);
+              timer = undefined;
+            }
+            resolveAbort();
+          };
+          cancelSignal.addEventListener('abort', onAbort, { once: true });
+        }),
+      );
+    }
     try {
-      await Promise.race([stopPromise, deadline]);
+      await Promise.race(waiters);
     } finally {
       if (timer !== undefined) {
         clearTimeout(timer);
       }
+      if (onAbort !== undefined && cancelSignal !== undefined) {
+        cancelSignal.removeEventListener('abort', onAbort);
+      }
+    }
+    if (aborted && activeHandlers.size > 0) {
+      throw makeStopAbortError();
     }
     if (timedOut && activeHandlers.size > 0) {
       throw new Error(`Front door stop timed out after ${timeoutMs}ms.`);
@@ -786,13 +1325,30 @@ function buildIncomingRequest(req: IncomingMessage): Request {
   }
   const queryStart = rawUrl.indexOf('?');
   const rawPath = queryStart >= 0 ? rawUrl.slice(0, queryStart) : rawUrl;
-  if (rawPath !== '/' && rawPath !== '/sign-in' && rawPath !== '/callback') {
+  if (
+    rawPath !== '/' &&
+    rawPath !== '/sign-in' &&
+    rawPath !== '/callback' &&
+    rawPath !== '/delete' &&
+    rawPath !== '/delete/sign-in' &&
+    rawPath !== '/delete/confirm'
+  ) {
     return new Request(`https://${authority}/_invalid`, { method, headers });
   }
   try {
     const fullUrl = new URL(rawUrl, `https://${authority}`);
     if (fullUrl.host.toLowerCase() !== authority.toLowerCase() || fullUrl.pathname !== rawPath) {
       return new Request(`https://${authority}/_invalid`, { method, headers });
+    }
+    if (rawPath === '/delete/confirm' && method === 'POST') {
+      const webBody = Readable.toWeb(req) as unknown as ReadableStream<Uint8Array>;
+      const init: RequestInit & { readonly duplex: 'half' } = {
+        method,
+        headers,
+        body: webBody,
+        duplex: 'half',
+      };
+      return new Request(fullUrl, init);
     }
     return new Request(fullUrl, { method, headers });
   } catch {
@@ -839,6 +1395,12 @@ export function createFrontDoorServer(frontDoor: FrontDoor): Server {
       }
     })();
   });
+}
+
+function makeStopAbortError(): Error {
+  const error = new Error('Front door stop was aborted.');
+  error.name = 'AbortError';
+  return error;
 }
 
 function makeAbortError(): Error {

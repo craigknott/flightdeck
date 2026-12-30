@@ -1,8 +1,9 @@
 # Hosted Flightdeck: pairing and accounts
 
-**Status: a proposal. Nothing in this document is built.** It covers two of the three things that a hosted Flightdeck
-still needs: a safe way to pair a wall over the internet (part 1), and accounts with sign-in (part 2). The machines,
-names, and certificates of the host itself (part 3) come later, and this document only says what it assumes about them.
+**Status: parts 1 and 2 are built; part 3 is not started.** Parts 1 and 2 follow this document, with the differences
+listed in [What differs from the first design](#what-differs-from-the-first-design). Part 1 pairs a wall over the
+internet. Part 2 adds accounts, sign-in, and the host. The machines, names, certificates, and per-home users of the
+host itself (part 3) come later, and this document only says what it assumes about them.
 
 `example.com` stands for a domain that is not chosen yet.
 
@@ -104,12 +105,14 @@ container behind a TLS front end can use it too. Without the switch, nothing cha
 
 With the switch on, these rules hold:
 
-1. **No trust by address.** A connection without a right signature gets the time, the brightness, and one page that
-   the server draws for waiting walls. It never gets a page of the show, a card, a theme, an offer of firmware, or
-   firmware. Its reports and button presses are dropped.
+1. **No trust by address.** A connection with a wrong signature gets `401` at once. An unsigned connection gets only
+   the time (`T`), a fixed brightness of 40 (`L`), its clock style with the waiting mark (`C`, when it asks for
+   `state`), and one page (`F` or `R`) that the server draws for waiting walls. It never gets a page of the show, a
+   card, a theme, an offer of firmware, or firmware. Its reports and button presses are refused or dropped.
 2. **A number belongs to one connection.** The server draws six random digits for each waiting connection that can take
-   a key. A number names nothing once its connection ended or once it was used, and the server gives it to no other
-   connection for ten minutes after that.
+   a key (if 32 random draws all meet numbers that are shown or held back, it counts up from the last draw until it
+   finds a free one). A number names nothing once its connection ended or once it was used, and the server gives it to
+   no other connection for ten minutes after that.
 3. **A waiting connection is never replaced.** Two connections under one id wait side by side, each with its own number.
    At most eight wait at once, and the ninth gets `503`. A connection that waited for 15 minutes is closed; the wall
    comes back by itself and gets a new number.
@@ -119,17 +122,22 @@ With the switch on, these rules hold:
 5. **Only a typed number pairs.** The dashboard has no list of waiting walls and no **Approve**. It says how many walls
    wait, and takes a number and a name. A wrong number counts against the same brake as a wrong password.
 6. **The key goes down that connection and no other.** The server handles one typed number at a time. It saves the new
-   key as _waiting_, makes the wall's record when there is none, sends `K`, and closes that connection once `K` has
-   left, so that the wall connects again by itself, within seconds, whether it could keep the key or not. Only then is the number used up.
-   The key and its state are one entry in one file, written in one step. When that cannot be written, nothing has
-   changed. When the record of a new wall cannot be written, the server takes the waiting key out again; there was no
-   older key to lose. In both cases it says so, sends nothing, and the number stays good. A server that stops between
-   the two writes leaves a waiting key without a record, which opens nothing and goes with the next pairing.
+   key as _waiting_, makes the wall's record when there is none, retires the number and queues `K` in that same
+   synchronous call once those writes and their folder sync succeeded, and closes that connection once `K` has left, so
+   that the wall connects again by itself, within seconds, whether it could keep the key or not.
+   The key and its state are one entry in one file, written in one step. When that write fails before reaching the
+   file, the saved key and its state have not changed; a write of the key or record that reached the file without a folder sync keeps what
+   landed and still ends the pairing without `K`. When the record of a new wall fails to write, the server reads
+   `access.json` and takes the waiting key out again only when `access.json` can be read and holds no record of that
+   wall; there was no older key to lose. When a write fails, the server says so, sends nothing, and the number stays
+   good. A server that stops between the two writes leaves a waiting key without a record, which opens nothing and goes
+   with the next pairing.
 7. **Paired means that the wall signed.** After `K` the dashboard says "waiting for the wall". When a connection signed
    with the waiting key arrives, the server marks the key as _in use_, and only then does the dashboard say "paired".
    That state is in the file, so a restart does not turn "waiting" into "paired". A wall that got `K` and could not
    keep it (the connection broke, or its flash refused the write) still has no key: it waits again under a new number,
-   and you type that one. A key that still waits after two minutes shows as "did not finish" with what to do.
+   and you type that one. A key that still waits after two minutes—or at once after a server restart, because the time
+   `K` was sent lives only in memory—shows as "did not finish" with what to do.
 8. **From `K` on, the wall is known by its signature only.** Nothing waits for "the first signed request".
 9. **A wall that cannot take a key gets no number.** A wall without a key says `hmac` only when its firmware is settled.
    One that does not say it gets a page that asks you to wait, and connects again by itself when its trial is over. The
@@ -141,7 +149,8 @@ With the switch on, these rules hold:
     sends `K`. The record is not written, so the name, the place, and the version you asked for stay, and no failure can
     leave a record with half a change. The old key is worth nothing from that step on. The server offers the version
     again after the wall signed with the new key.
-11. **The server accepts only its own name** in the `Host` line, not every private address as at home.
+11. **The wall server accepts only its own name** in the `Host` line (`--allow-host`), not every private address or
+    local name as at home; with `--hosted`, the dashboard accepts only the home's own name too.
 
 **What these rules promise, and what they do not.** The key reaches exactly the connection whose number was typed, and
 nobody else. They cannot promise that you typed the number of your own panel. A number that is one digit off meets one
@@ -243,26 +252,41 @@ The **host** is a new package and a new command. It has four jobs:
   - A home that is starting or stopped: `503`. A wall says "Server busy", or "Server refused" when it has a key and was
     asking for its challenge, and tries again by itself.
   - A name that no home has, or the name of a deleted home: `404`. A wall that still holds a key for a deleted home then
-    says "Not paired" and its setup page offers to pair it again.
+    says "Not paired" (or "Not paired: hold button" once it knows the time) and its setup page offers to pair it again.
+  - A complete head that is not valid HTTP/1.0 or HTTP/1.1 or lacks a single `Host` line: `400`.
   - A head that is not whole after five seconds or 4 KB: the connection is closed.
-- **Front door.** A small site at `app.example.com` with three pages: sign in, "you have no invitation", and "delete my
-  home". Nobody stays signed in at the front door: a sign-in in progress is all it remembers about a browser.
+  - On top of its total limit of 4,096 connections, the router gives at most 1,024 connections to the front door, 256 to
+    each home, and an optional limit to connections that have not yet named their target. Over a limit, it closes the
+    connection.
+- **Front door.** A small site at `app.example.com` with sign-in (`/`), "You have no invitation" (`403`), "Delete my
+  home" (`/delete`), and wait, retry, or full pages when an attempt failed (`400`), sign-in is busy (`503`), a home is
+  still starting (`503`), or the host has no room for a new home (`503`). Nobody stays signed in at the front door: a
+  sign-in in progress or a five-minute delete permit lives in a sealed cookie in the browser, and the front door keeps
+  only in-flight and used state ids, used permit ids, and wrong-name counts per permit in memory.
 - **Directory.** One SQLite file: accounts (issuer, subject, e-mail address, dates), homes (name, date), who belongs to
   which home, invitations, and the names of deleted homes, which are never given out again.
 - **Supervisor.** Starts one Flightdeck server for each home, on ports that only this machine can reach, with its own
-  data folder. It gives a home nothing of the host's own secrets. It starts a home again when it stops. The router
-  sends a home nothing before its wall port answers `/healthz`.
+  data folder. It passes `--stop-with-stdin` and holds a standard-input pipe to each home so that when the host stops
+  or dies, each home notices that standard input closed and shuts down shortly afterward (which is why offline
+  `remove-home` checks the home's `lock.db`), gives a home nothing of the host's own secrets, starts a running home
+  again when its process exits, and leaves any home beyond the `--port-count` pairs (`Math.floor(count / 2)`) parked as
+  `stopped`. The router sends a home nothing before its wall port answers `/healthz`.
 
-A **home** is the server of today with a second switch, `--hosted`, which turns on `--pair-by-number` and this:
+A **home** is the server of today with `--hosted` (`FLIGHTDECK_HOSTED=1`), which requires `--origin`
+(`FLIGHTDECK_ORIGIN`), `--front-door` (`FLIGHTDECK_FRONT_DOOR`), and `--ticket-key` (`FLIGHTDECK_TICKET_KEY`), and
+accepts `--stop-with-stdin` on `start`. It turns on `--pair-by-number` and this:
 
 - **Sign-in by ticket only.** No setup code, no password, and no route that takes one.
 - **A session cookie that belongs to this one name** (`__Host-`, `Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/`, no
   `Domain`), so that no other name under the same domain can set it. The home is told its own `https://` origin and
   compares against that.
-- **Only its own name** in the `Host` line of the dashboard.
+- **Only its own name** in the `Host` line of the dashboard. Every dashboard answer, including the `101` of the
+  `/api/live` WebSocket, carries `Strict-Transport-Security`. In a container with `FLIGHTDECK_HOSTED=1`, the health
+  check (`scripts/healthcheck.ts`) reads the home's `Host` name from `FLIGHTDECK_ORIGIN` for `/healthz`.
 - **Plugins reach public addresses only,** whatever a plugin declares. At home, a plugin may name the home network or
   one address in it (Sonos, tiles, status). In a hosted home that would be the machine itself and its neighbours, so
-  every request is held to public addresses, at the name lookup and after each redirect.
+  the fetcher holds every request to public addresses at the name lookup and after each redirect, and plugin workers
+  refuse all outgoing UDP datagrams and connections.
 - **Only the plugins that ship with Flightdeck.** The folder for your own plugins is not read.
 - **No announcement on the network.**
 
@@ -289,18 +313,25 @@ sequenceDiagram
   H-->>B: Session cookie, then the dashboard
 ```
 
-- **A sign-in in progress** belongs to one browser. The front door sets a cookie of its own (`__Host-`, ten minutes)
-  with a random value, and keeps the state, the nonce, the PKCE secret, the home, and the purpose (sign in, or delete)
-  under that value. The answer from the sign-in service counts only with that cookie, once, and within the ten minutes.
-  A front door that restarts forgets these, and the person starts again.
-- **A sign-in starts at the home.** The home sets a cookie of its own (`__Host-`, ten minutes) with a random value and
-  sends the browser to the front door with the hash of that value. The front door keeps the hash with the sign-in in
-  progress and writes it into the ticket.
+- **A sign-in in progress** belongs to one browser. The front door sets a sealed cookie (`__Host-fd-door`, ten minutes,
+  AES-256-GCM with a key that the front door makes in memory at its start). The cookie holds the state, the nonce, the
+  PKCE secret, the optional home and binding hash, the optional purpose (sign in, or delete), and the start time. In
+  memory the front door keeps only the states currently in flight and the list of states whose answer it already took
+  for ten minutes (up to 10,000, so that an answer counts once), together with used delete-permit ids and per-permit
+  wrong-name counts (five minutes). At most sixteen code exchanges run at once. When all
+  sixteen (or the state list) are busy, the front door leaves the cookie valid and answers `503` with a page that tries
+  again by itself after five seconds. A front door that restarts cannot open old cookies, and the person starts again.
+- **A sign-in starts at the home.** The home sets a cookie of its own (`__Host-fd-signin`, ten minutes) with a random
+  value and sends the browser to the front door with the SHA-256 hash of that value. The front door seals that hash into
+  its cookie. After admission, it waits up to 20 seconds for a starting home to answer `/healthz`, and answers `503`
+  with a retry page when the home does not come up. Once the home is ready, the front door stamps the ticket's time and
+  writes the hash into the ticket.
 - **The ticket** names one home and one account, carries that hash, a random id, and the time it was made, lives 60
-  seconds, and works once. The front door signs it with a private key (Ed25519). Each home has only the public key, so a
-  home that was broken into cannot make a ticket for another home. A home remembers the ids it has seen for those 60
-  seconds, and refuses a ticket that was made before the home started, so a restart does not make a used ticket good
-  again.
+  seconds, and works once. The front door signs it with a private key (Ed25519). Each home has only the public key, so
+  a home that was broken into cannot make a ticket for another home. The home saves the ids of the tickets it took in
+  `tickets.json` in its data folder, together with a lower bound for the time of a ticket and a monotonic clock within
+  the process. It refuses any ticket at or under that bound or older than the home's start, so a ticket stays used
+  across a restart and a clock that went back.
 - **The hand-over** is one request, `GET /auth/ticket?t=...` at the home. The home takes the ticket only from the
   browser that holds the cookie with the matching value, and clears that cookie. So a ticket that somebody sends to
   another person does nothing in that person's browser, and nobody is signed in to a home that they did not ask for.
@@ -319,7 +350,7 @@ sequenceDiagram
 |---|---|
 | Sign-in service | The password, a second factor, the e-mail address, and how to get back into an account |
 | Directory of the host | For each account: issuer, subject, the verified e-mail address, when it was made and last used. For each home: its name and its members. Invitations: e-mail addresses. No password |
-| Data folder of a home | What a server at home keeps: settings, the tokens and links of plugins, sessions and tokens as hashes, and for each wall its id, its name, when it was paired, the update you asked for, an optional place, and its key |
+| Data folder of a home | What a server at home keeps: settings, the tokens and links of plugins, sessions and tokens as hashes, used ticket ids and their time bound (`tickets.json`), and for each wall its id, its name, when it was paired, the update you asked for, an optional place, and its key |
 
 The person who runs the service can read every data folder. That is the price of a server that draws your calendar, and
 the documents for users must say so.
@@ -352,18 +383,67 @@ files. The supervisor starts a home through one small step that part 3 replaces.
 ### Who may sign up
 
 By invitation: the person who runs the service adds an e-mail address, and only then does a first sign-in make a home.
-Each home costs 120 to 155 MB of memory, so open sign-up would let anybody fill the machine.
+Each home costs 120 to 155 MB of memory (an estimate that this work did not measure), so open sign-up would let anybody
+fill the machine. `--port-count` bounds how many homes run at once and how many homes new invited sign-ins can create
+(`Math.floor(count / 2)`): when the directory already has at least that many homes, a new invited person gets `503`
+("This Flightdeck service has no room for a new home right now. Your invitation is kept. Try again later.") while
+keeping the invitation, and an existing home owner is still admitted. An existing directory can hold more than
+`Math.floor(count / 2)` homes (with the excess parked as `stopped`), so deleting a home frees a place for a new person
+only once fewer than `Math.floor(count / 2)` homes remain (deleting one parked home need not free a place).
 
 ### Leaving
 
-**Delete my home** at the front door asks for a new sign-in for this purpose, finished less than five minutes ago, and
-the name of the home, typed. Whether the sign-in service asks for the password again is its decision. The host then
-tells the home to remove its walls: a wall that is connected is told to forget its key, on its signed connection. It
-stops the home, deletes its folder and the account, and retires the name for good.
+`/delete` at the front door explains what deletion removes and links to `/delete/sign-in`, which starts a new sign-in
+with purpose `delete` and `prompt=select_account`. When the sign-in service returns, the front door checks that the
+account exists and owns a home without creating anything (answering `403` "There is no home for this account" if it
+does not). It sets a sealed five-minute delete permit in the door cookie (with a random `csrf` value and a one-use
+`id`) and redirects (`303`) to `/delete/confirm`. There the person types the name of the home (or
+`<name>.example.com`). Up to five wrong tries leave the permit good, and the sixth uses it up.
 
-From that moment no key of that home is worth anything, whether a wall heard the word or not. A wall that was switched
+Once the form passes its same-origin (`Origin` and `Sec-Fetch-Site`), form-encoding, `csrf`, time, first-use, and
+ownership checks, the front door marks the permit's `id` used first and calls the host. The host marks the home as
+being deleted and runs these steps in order:
+
+1. If the home is `running`, the host signs a 60-second one-use leave word (`sealLeave`) with the private ticket key
+   and tries to notify the home via `POST /auth/leave` (`text/plain`) on `127.0.0.1` at the home's dashboard port
+   (10-second deadline, enforced across any `sendLeave` transport). When the home receives it, `TicketGate` verifies
+   the word (`acceptLeave`, 60 seconds), records its id in `tickets.json`, removes every wall so each connected wall is
+   sent the sealed word to forget its key, waits up to 15 seconds (`lastWordMs`, after which the wall server destroys
+   an upgraded socket even if the wall keeps its sending half open; the host's own 10-second wait can time out earlier)
+   for those words to leave, and ends every session. If the leave request fails or times out, the host logs only a
+   fixed sentence plus any HTTP status or error `code` (never exception text or the leave word) and removal goes on. A
+   parked, stopped, or starting home skips the leave word.
+2. The host stops the home in the supervisor and waits until its process exits and its ports are free.
+3. The host removes the home, its memberships, and any account without another home from `directory.sqlite`, and
+   records the home's name in `retired_homes` so the directory never gives it out again. If this step fails, deletion
+   fails (`503` at the front door) and the home's record and folder stay.
+4. The host tries to delete `<data>/homes/<name>` after checking with `realpath` that neither `<data>/homes` nor
+   `<data>/homes/<name>` is a link, that the resolved folder sits directly inside `<data>/homes`, and that
+   `<data>/homes/<name>/lock.db` (when present; `lock.db-journal` exists while held) is a plain writable lock file that
+   is not held (`home still runs`). If deleting the folder fails, the host logs the failure, logs one completion line
+   naming the home and whether its folder was removed, and still counts the home as deleted.
+5. At every start of the host, it refuses to start when `<data>/homes` exists and is a link or not a folder, and before
+   it starts any home, it tries again to delete any folder in `<data>/homes` whose name the directory marks as retired,
+   with the same `realpath`, non-link, and writable `lock.db` checks (and can fail again if the obstacle remains).
+
+If the host closes (`close()`) while a deletion is already running, it closes the router, stops the front door, and
+carries that deletion to its end before stopping the remaining homes, closing `directory.sqlite`, and releasing
+`host.lock`.
+
+The person who runs the service can also run `flightdeck-host remove-home <name>` while the host is stopped (guarded by
+mode `0600` `host.lock`, with `host.lock-journal` while held; a zero-byte `host.lock` is initialized into the lock
+database, and any unwritable lock file is refused; refused command lines write errors to standard error with exit status
+`1` and nothing on standard output, though looking up an unknown valid name in a new data folder creates `host.lock` and
+`directory.sqlite`). Before changing `directory.sqlite`, `remove-home` proceeds only when the home's folder is absent
+for certain (`ENOENT` on `<data>/homes` or `<data>/homes/<name>`) or is a plain folder whose `lock.db` was taken (or
+that has no `lock.db`): any unreadable path, non-plain or unwritable `lock.db`, held `lock.db`, or link/non-folder home
+path is refused with exit `1` leaving `directory.sqlite` untouched. When allowed, it runs steps 3 and 4 on the data
+folder, releasing `lock.db` before trying to delete `<data>/homes/<name>`.
+
+From step 3 on, no key of that home is worth anything, whether a wall heard the word or not. A wall that was switched
 off still holds its old key. When it comes back, the router answers its challenge with `404`, and the wall says "Not
-paired: hold button". Its setup page then offers to pair it again, with any server.
+paired" (or "Not paired: hold button" once it knows the time). Its setup page then offers to pair it again, with any
+server.
 
 ## What this is not
 
@@ -390,33 +470,110 @@ customer while one home can read anything of another.
   write that fails, the ration used up and filled again. Without the switch every test of today passes unchanged.
 - **The bench**, where the wall's unchanged main loop runs against the real server behind the stand-in for TLS: a wall
   pairs by number while an intruder under the same id connects, drops, and fills the places.
-- **Two homes behind the host**, each with a wall and a browser. The wall's unchanged main loop does its whole setup
-  through the router: the first question, the challenge, the stream, a firmware download. The bytes arrive unchanged, the
-  session of one home is refused by the other, a ticket works once and only at its home, a stopped home comes back with
-  its walls, and a deleted home leaves one connected wall without a key and one switched-off wall that says "Not paired"
-  when it returns.
+- **Two homes behind the host**, each with a wall and a browser (`firmware/test/hosted.test.ts`,
+  `packages/host/test/host.test.ts`, `packages/host/test/router.test.ts`). The wall's unchanged main loop pairs and
+  runs through the router (`/healthz`, `/challenge`, and the upgraded `/wall` stream; `/firmware.bin` streaming is
+  checked in `router.test.ts`, and full OTA download with `--pair-by-number` runs in `firmware/test/device.test.ts`).
+  The bytes arrive unchanged, the session of one home is refused by the other, a ticket works once and only at its
+  home, a crashed home comes back with its saved session and walls, and a deleted home leaves one connected wall
+  without a key and one switched-off wall that says "Not paired" when it returns.
 - **Sign-in against a stand-in for the sign-in service** that signs real tokens. Refused: a wrong signature, issuer,
   audience, nonce, or state, an old token, an answer in another browser or a second time, and an e-mail address that is
   not verified. Also run: two sign-ins at once, and a front door or a home that restarts in the middle.
-- **A browser test** of a hosted home: sign in, add a wall by its number, sign out.
+- **Browser tests** (`e2e/hosted.spec.ts`, `e2e/host.spec.ts`, `e2e/dashboard.spec.ts`): ticket sign-in and hidden
+  password settings on a hosted home, front-door sign-in into two isolated homes and `/delete`, and pairing a wall by
+  its number (plus sign-out on a local server).
 - Each change is reviewed by a model of another family before it merges.
 
 **What this cannot show before part 3:** a real sign-in at Google (the client id needs a Google Cloud project), a real
 wall behind the real load balancer, whether the wall accepts a certificate for `*.example.com` (its TLS library
-documents that it does; the bench does not prove it), and that one home cannot read another's files on the real machine.
+documents that it does; the bench does not prove it), and that one home cannot read another's files on the real
+machine. No container image exists for the host (`Dockerfile` packages the single-home server only). The supervisor
+runs the homes as plain child processes of one user, so the host serves one customer only.
+
+## What differs from the first design
+
+- **Sealed front-door cookie.** The front door keeps no sign-in state in memory under a random cookie id. The
+  `__Host-fd-door` cookie holds the state, nonce, PKCE secret, optional home, binding hash, purpose, and time (or, for
+  a five-minute delete permit, the subject, home, time, `csrf`, and permit `id`, for a subject of at most 255 UTF-16
+  code units, sized up to 255 six-byte JSON-escaped control characters), sealed with AES-256-GCM under a key that the
+  front door makes new in memory at each start. The delete permit carries no `issuer`: a front door has one configured
+  `issuer` and makes its cookie key new at each start, so a permit cannot move between two configurations, and a caller
+  of `createFrontDoor` that supplies its own `cookieKey` must not share it between two issuers. Memory holds only
+  in-flight and used state ids (ten minutes, up to 10,000) together with used delete-permit ids and per-permit
+  wrong-name counts (five minutes).
+- **Busy front door.** At most sixteen code exchanges run at once. When all sixteen (or the state list) are full,
+  `/callback` keeps the cookie valid and answers `503` with `Retry-After: 5` and `Refresh: 5`, so the browser tries
+  again by itself.
+- **Home readiness and ticket time.** The front door waits up to 20 seconds for a starting home to answer `/healthz`,
+  and answers `503` with a retry page when it does not come up. It stamps the ticket's time after the home is ready,
+  not when the directory admitted the person.
+- **Saved ticket ids and time bound.** A hosted home saves used ticket ids and a timestamp lower bound (`floor`) in
+  `tickets.json` and keeps a monotonic clock within the process. It saves an eligible ticket id before checking the
+  browser-binding cookie, so a ticket stays used across a restart and a clock that went back.
+- **Router connection shares and `400`.** On top of its total limit of 4,096 connections, the router caps the front
+  door at 1,024 connections, each home at 256, and undecided connections at an optional limit. It answers `400` to a
+  malformed HTTP request head.
+- **Hosted settings, HSTS, UDP guard, and container health check.** `--hosted` (`FLIGHTDECK_HOSTED=1`) requires
+  `--origin` (`FLIGHTDECK_ORIGIN`), `--front-door` (`FLIGHTDECK_FRONT_DOOR`), and `--ticket-key`
+  (`FLIGHTDECK_TICKET_KEY`). Every hosted dashboard answer, including the `101` of `/api/live`, carries
+  `Strict-Transport-Security`. Hosted plugin workers refuse all outgoing UDP datagrams and connections as well as
+  non-public name lookups. `scripts/healthcheck.ts` reads `FLIGHTDECK_HOSTED` and `FLIGHTDECK_ORIGIN` so `/healthz`
+  sends the home's `Host` name.
+- **Port bound, issuer URL, and secret file mode.** `--port-count` bounds how many homes run at once and how many homes
+  new invited sign-ins can create (`Math.floor(count / 2)`): `Directory.admit` answers `'full'` and the front door
+  answers `503` without consuming the invitation while still admitting existing homes; an existing directory can hold
+  more than `Math.floor(count / 2)` homes (with excess homes parked as `stopped`, `503` at the router), so deleting one
+  parked home need not free a place. `--oidc-issuer` must be an `https://` URL without query, fragment, or credentials
+  (`isAllowedOidcUrl`), and `--oidc-client-secret-file` requires exact mode `0600` under `0o7777` (set-user-id,
+  set-group-id, and sticky bits are refused).
+- **Home lifetime, startup signals, stderr CLI errors, and closing order.** The launcher passes `--stop-with-stdin`
+  (accepted only on `start` with `--hosted`) and holds a standard-input pipe to each home so homes notice that standard
+  input closed and stop and unlock their data folders (`lock.db`, with `lock.db-journal` while held) shortly after the
+  host dies. `host.lock` (mode `0600`, with `host.lock-journal` while held) is an SQLite `lockFolder` database lock
+  kept on disk (initializing a zero-byte `host.lock` and refusing any unwritable lock file) and released by closing the
+  handle (or by the OS when the process ends). `flightdeck-host start` installs `SIGTERM` and `SIGINT` handlers before
+  `startHost` (`signal`), exiting `0` without `Flightdeck host is running.` if interrupted during start (`1` with an
+  error line when the cleanup of that start fails); refused
+  `flightdeck-host` commands (and `start` failures before running) write errors to standard error with exit status `1`
+  and nothing on standard output (after `start` has already announced running, any stop failure writes its error line to
+  standard error after the lines already printed). `close()` closes the router, stops the front door (aborting sign-in
+  fetches, ending readiness waits and in-flight delete form reads, and answering `503`), finishes any running home
+  removal, then stops the homes, closes `directory.sqlite`, and releases `host.lock`. Every wait in these steps ends
+  within a fixed time (the writes to disk are synchronous and have no time limit of their own); the time that a
+  running removal takes is not counted against the two seconds for closing the connections; a removal that ended with
+  an error, such as a home that did not report its end, makes `close()` fail with that error; and a step that failed,
+  the release of `host.lock` included, never hides the failure of another step.
+- **Leaving order and offline removal.** `/delete` issues a five-minute sealed delete permit after a `delete` sign-in;
+  `/delete/confirm` relaxes `Content-Security-Policy` from `form-action 'none'` to `form-action 'self'`, sets
+  `Referrer-Policy: same-origin` (because Chromium sends `Origin: null` for the form's `POST` under `no-referrer`),
+  allows up to five wrong typed names, and marks the permit id used first. If the home is `running`, the host tries to
+  send a 60-second signed leave word (`POST /auth/leave`, `sealLeave`/`acceptLeave`, bounded to 10 seconds across any
+  `sendLeave` transport) so the home removes its walls, waits up to 15 seconds (`lastWordMs`, after which upgraded wall
+  sockets are destroyed even if half-open) for the forget-key word to leave on each signed stream, and ends its
+  sessions (if the leave request fails or times out after 10 seconds, the host logs only a fixed sentence plus HTTP
+  status or error `code` and goes on); a parked, stopped, or starting home skips the leave word. The host then stops
+  the home, removes and retires the home in `directory.sqlite` _before_ trying to delete `<data>/homes/<name>` (checking
+  `realpath`, refusing links and held or unwritable `lock.db`, and logging one completion line), refuses `<data>/homes`
+  if it is a link or not a folder, and tries again to clean up retired folders at each later host start.
+  `flightdeck-host remove-home <name>` removes a home while the host is stopped (`host.lock`), refusing before changing
+  `directory.sqlite` unless the home's folder is absent (`ENOENT`) or is a plain folder whose `lock.db` was taken (or
+  absent).
 
 ## Order of the work
 
 Each line is one pull request.
 
-1. Hub: waiting connections, numbers, the steps of a pairing, signature only. With the model. _High risk._
-2. API and **Walls** page for pairing by number. _Medium._
-3. Bench test with an intruder, and the documents for one home behind a front end. _Medium._
-4. Home: `--hosted` (ticket, cookie, own name, public addresses, shipped plugins only). _High._
-5. Host: directory and command line. _Medium._
-6. Host: supervisor and router. _High._
-7. Host: front door with OpenID Connect, invitations, the first home. _High._
-8. Delete my home, and the documents. _Medium._
+1. Hub: waiting connections, numbers, the steps of a pairing, signature only. With the model. _High risk._ — Model: #21;
+   hub: #26.
+2. API and **Walls** page for pairing by number. _Medium._ — Pull request: none.
+3. Bench test with an intruder, and the documents for one home behind a front end. _Medium._ — Pull request: none.
+4. Home: `--hosted` (ticket, cookie, own name, public addresses, shipped plugins only). _High._ — Pull request: none.
+5. Host: directory and command line. _Medium._ — #22.
+6. Host: supervisor and router. _High._ — #23.
+7. Host: front door with OpenID Connect, invitations, the first home. _High._ — Front door: #25; `startHost` and
+   `flightdeck-host start`: pull request: none.
+8. Delete my home, and the documents. _Medium._ — Pull request: none.
 
 ## Choices for the owner
 

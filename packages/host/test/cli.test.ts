@@ -1,10 +1,11 @@
-import { EventEmitter } from 'node:events';
-import { ChildProcess, execFileSync, spawn } from 'node:child_process';
+import { ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
 import {
   chmodSync,
   closeSync,
   constants,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -17,6 +18,7 @@ import {
 import { type AddressInfo, createServer, Server as NetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
@@ -29,6 +31,9 @@ import {
   stopWatchdogMs,
 } from '../src/cli.ts';
 import { openDirectory } from '../src/directory.ts';
+import { acquireHostLock, leaveTimeoutMs } from '../src/host.ts';
+import { defaultGraceMs, defaultPostKillTimeoutMs } from '../src/launcher.ts';
+import { defaultRouterCloseTimeoutMs } from '../src/router.ts';
 import { assertPortFree, rawHttp10Get, reserveFreePortRange } from './support/harness.ts';
 
 const cliPath = resolve(import.meta.dirname, '..', 'src', 'cli.ts');
@@ -56,6 +61,21 @@ function invoke(
 }
 
 describe('the host command line', () => {
+  it('gives the stop watchdog the time of a running removal, the stop of the homes, both closes, and the last flush', () => {
+    const childStopMs = defaultGraceMs + defaultPostKillTimeoutMs;
+    const removalMs = leaveTimeoutMs + childStopMs;
+    expect(stopWatchdogMs()).toBe(removalMs + childStopMs + 2 * defaultRouterCloseTimeoutMs + 2_000 + 1_000);
+    expect(stopWatchdogMs()).toBe(41_000);
+    expect(
+      stopWatchdogMs({
+        childStopGraceMs: 100,
+        childPostKillTimeoutMs: 50,
+        closeTimeoutMs: 30,
+        flushTimeoutMs: 20,
+      }),
+    ).toBe(leaveTimeoutMs + 150 + 150 + 60 + 20 + 1_000);
+  });
+
   it('invites, lists, and uninvites e-mail addresses with --data and creates the folder with mode 0700', () => {
     const dataDir = join(temporaryFolder(), 'host-data');
 
@@ -2343,6 +2363,735 @@ describe('the host command line', () => {
     expect(code).toBe(1);
     expect(errText).toBe('Failed to stop Flightdeck host cleanly.\n');
   });
+
+  it('removes a home, retires its name, deletes its folder without following links, and refuses while a host runs', async () => {
+    const root = temporaryFolder();
+    const dataDir = join(root, 'host-data');
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+
+    const homeA = 'k7m2q9xw4d';
+    const homeB = 'm3n4p5q6r7';
+    const homeLink = 'p3n8r5tv6y';
+    const names = [homeA, homeB, homeLink];
+    let nameIdx = 0;
+    const directory = openDirectory(join(dataDir, 'directory.sqlite'), {
+      draw: () => names[nameIdx++] ?? 'zzzzzzzzzz',
+    });
+    try {
+      directory.invite('alice@example.test', 1_000);
+      directory.invite('bob@example.test', 1_000);
+      directory.invite('carol@example.test', 1_000);
+      directory.admit(
+        { issuer: 'https://accounts.example.test', subject: 'sub-a', email: 'alice@example.test' },
+        1_000,
+      );
+      directory.admit(
+        { issuer: 'https://accounts.example.test', subject: 'sub-b', email: 'bob@example.test' },
+        1_000,
+      );
+      directory.admit(
+        { issuer: 'https://accounts.example.test', subject: 'sub-c', email: 'carol@example.test' },
+        1_000,
+      );
+    } finally {
+      directory.close();
+    }
+
+    const folderA = join(dataDir, 'homes', homeA);
+    const folderB = join(dataDir, 'homes', homeB);
+    mkdirSync(folderA, { recursive: true, mode: 0o700 });
+    mkdirSync(folderB, { recursive: true, mode: 0o700 });
+    writeFileSync(join(folderA, 'settings.json'), '{}');
+    writeFileSync(join(folderB, 'settings.json'), '{}');
+
+    const outsideDir = join(root, 'outside');
+    mkdirSync(outsideDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(outsideDir, 'keep.txt'), 'safe');
+    symlinkSync(outsideDir, join(dataDir, 'homes', homeLink));
+
+    const missingArg = invoke(['remove-home', '--data', dataDir]);
+    expect(missingArg.code).toBe(1);
+    expect(missingArg.output).toContain('remove-home <name>');
+
+    const startFlagWithRemove = invoke(['remove-home', homeA, '--data', dataDir, '--domain', 'example.test']);
+    expect(startFlagWithRemove.code).toBe(1);
+
+    const unknownName = invoke(['remove-home', 't5v9y3df6g', '--data', dataDir]);
+    expect(unknownName.code).toBe(1);
+    expect(unknownName.output.trim().split('\n')).toHaveLength(1);
+    expect(existsSync(join(dataDir, 'host.lock'))).toBe(true);
+    acquireHostLock(dataDir)();
+
+    const traversalName = invoke(['remove-home', '../outside', '--data', dataDir]);
+    expect(traversalName.code).toBe(1);
+    expect(existsSync(join(outsideDir, 'keep.txt'))).toBe(true);
+
+    const releaseHeldLock = acquireHostLock(dataDir);
+    try {
+      const whileLocked = invoke(['remove-home', homeA, '--data', dataDir]);
+      expect(whileLocked.code).toBe(1);
+      expect(whileLocked.output).toMatch(/stop.*host.*first|already running/i);
+      expect(existsSync(folderA)).toBe(true);
+      expect(existsSync(join(dataDir, 'host.lock'))).toBe(true);
+    } finally {
+      releaseHeldLock();
+    }
+
+    const removedA = invoke(['remove-home', homeA, '--data', dataDir], {}, 5_000);
+    expect(removedA.code).toBe(0);
+    expect(removedA.output.trim().split('\n')).toHaveLength(1);
+    expect(removedA.output).toContain(homeA);
+    expect(existsSync(folderA)).toBe(false);
+    expect(existsSync(folderB)).toBe(true);
+    expect(existsSync(join(dataDir, 'host.lock'))).toBe(true);
+    acquireHostLock(dataDir)();
+
+    const secondRemoveA = invoke(['remove-home', homeA, '--data', dataDir], {}, 6_000);
+    expect(secondRemoveA.code).toBe(1);
+
+    const refusedLink = invoke(['remove-home', homeLink, '--data', dataDir], {}, 7_000);
+    expect(refusedLink.code).toBe(1);
+    expect(refusedLink.output).toContain(join(dataDir, 'homes', homeLink));
+    expect(refusedLink.output).toMatch(/remove the link by hand.*run remove-home again/i);
+    expect(existsSync(join(outsideDir, 'keep.txt'))).toBe(true);
+
+    const checkDirBeforeUnlink = openDirectory(join(dataDir, 'directory.sqlite'));
+    try {
+      expect(checkDirBeforeUnlink.home(homeLink)?.name).toBe(homeLink);
+      expect(checkDirBeforeUnlink.retired(homeLink)).toBe(false);
+    } finally {
+      checkDirBeforeUnlink.close();
+    }
+
+    rmSync(join(dataDir, 'homes', homeLink));
+    const removedAfterUnlink = invoke(['remove-home', homeLink, '--data', dataDir], {}, 7_000);
+    expect(removedAfterUnlink.code).toBe(0);
+    expect(removedAfterUnlink.output.trim().split('\n')).toHaveLength(1);
+    expect(existsSync(join(outsideDir, 'keep.txt'))).toBe(true);
+
+    const checkDir = openDirectory(join(dataDir, 'directory.sqlite'));
+    try {
+      expect(checkDir.home(homeA)).toBeUndefined();
+      expect(checkDir.retired(homeA)).toBe(true);
+      expect(checkDir.account('https://accounts.example.test', 'sub-a')).toBeUndefined();
+      expect(checkDir.retired(homeLink)).toBe(true);
+      expect(checkDir.home(homeB)?.name).toBe(homeB);
+    } finally {
+      checkDir.close();
+    }
+  });
+
+  it('writes remove-home errors to stderr with exit 1 and empty stdout as a child process, refuses while a host runs, and releases host.lock on failure', async () => {
+    const root = temporaryFolder();
+    const dataDir = join(root, 'host-data');
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    const secretFile = join(root, 'secret.txt');
+    writeFileSync(secretFile, 'remove-home-cli-secret\n', { mode: 0o600 });
+    chmodSync(secretFile, 0o600);
+
+    const homeA = 'k7m2q9xw4d';
+    const homeB = 'm3n4p5q6r7';
+    const names = [homeA, homeB];
+    let idx = 0;
+    const directory = openDirectory(join(dataDir, 'directory.sqlite'), {
+      draw: () => names[idx++] ?? 'w4x7z2bc8f',
+    });
+    try {
+      directory.invite('alice@example.test', 1_000);
+      directory.invite('bob@example.test', 1_100);
+      directory.admit(
+        { issuer: 'https://accounts.example.test', subject: 'sub-a', email: 'alice@example.test' },
+        1_000,
+      );
+      directory.admit(
+        { issuer: 'https://accounts.example.test', subject: 'sub-b', email: 'bob@example.test' },
+        1_100,
+      );
+    } finally {
+      directory.close();
+    }
+
+    const folderA = join(dataDir, 'homes', homeA);
+    const folderB = join(dataDir, 'homes', homeB);
+    mkdirSync(folderA, { recursive: true, mode: 0o700 });
+    mkdirSync(folderB, { recursive: true, mode: 0o700 });
+
+    const runCliChild = (args: readonly string[]) =>
+      spawnSync(process.execPath, [cliPath, ...args], {
+        env: { PATH: process.env['PATH'] ?? '', HOME: root },
+        encoding: 'utf8',
+      });
+
+    const missingName = runCliChild(['remove-home', '--data', dataDir]);
+    expect(missingName.status).toBe(1);
+    expect(missingName.stdout).toBe('');
+    expect(missingName.stderr).toBe('Usage: flightdeck-host remove-home <name>\n');
+
+    const extraArg = runCliChild(['remove-home', homeA, 'extra', '--data', dataDir]);
+    expect(extraArg.status).toBe(1);
+    expect(extraArg.stdout).toBe('');
+    expect(extraArg.stderr).toBe('Usage: flightdeck-host remove-home <name>\n');
+
+    const unknownValid = runCliChild(['remove-home', 't5v9y3df6g', '--data', dataDir]);
+    expect(unknownValid.status).toBe(1);
+    expect(unknownValid.stdout).toBe('');
+    expect(unknownValid.stderr).toBe('Unknown home "t5v9y3df6g".\n');
+    expect(existsSync(join(dataDir, 'host.lock'))).toBe(true);
+    acquireHostLock(dataDir)();
+
+    const unknownInvalid = runCliChild(['remove-home', '../outside', '--data', dataDir]);
+    expect(unknownInvalid.status).toBe(1);
+    expect(unknownInvalid.stdout).toBe('');
+    expect(unknownInvalid.stderr).toBe('Unknown home "../outside".\n');
+    expect(existsSync(join(dataDir, 'host.lock'))).toBe(true);
+    acquireHostLock(dataDir)();
+
+    const range = await reserveFreePortRange(5);
+    const hostChild = spawn(
+      process.execPath,
+      [
+        cliPath,
+        'start',
+        '--data',
+        dataDir,
+        '--domain',
+        'example.test',
+        '--listen',
+        String(range.first),
+        '--port-first',
+        String(range.first + 1),
+        '--port-count',
+        '4',
+        '--oidc-issuer',
+        'https://accounts.example.test',
+        '--oidc-client-id',
+        'client-1',
+        '--oidc-client-secret-file',
+        secretFile,
+      ],
+      {
+        env: { PATH: process.env['PATH'] ?? '', HOME: root },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    onTestFinished(async () => {
+      if (hostChild.exitCode === null && hostChild.signalCode === null) {
+        hostChild.kill('SIGKILL');
+        await new Promise<void>((resolveExit) => hostChild.once('exit', () => resolveExit()));
+      }
+    });
+
+    let hostOut = '';
+    await new Promise<void>((resolveRunning, rejectRunning) => {
+      const timer = setTimeout(() => rejectRunning(new Error('Host CLI did not reach running')), 15_000);
+      hostChild.stdout.on('data', (chunk: Buffer) => {
+        hostOut += chunk.toString('utf8');
+        if (hostOut.includes('Flightdeck host is running.\n')) {
+          clearTimeout(timer);
+          resolveRunning();
+        }
+      });
+      hostChild.once('exit', (code) => {
+        clearTimeout(timer);
+        rejectRunning(new Error(`Host CLI exited early: ${String(code)}`));
+      });
+    });
+
+    const whileRunning = runCliChild(['remove-home', homeA, '--data', dataDir]);
+    expect(whileRunning.status).toBe(1);
+    expect(whileRunning.stdout).toBe('');
+    expect(whileRunning.stderr).toMatch(/stop the host first/i);
+    expect(existsSync(join(dataDir, 'host.lock'))).toBe(true);
+    expect(existsSync(folderA)).toBe(true);
+
+    const stopCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+      const timer = setTimeout(() => rejectExit(new Error('Host CLI did not stop')), 20_000);
+      hostChild.once('exit', (code) => {
+        clearTimeout(timer);
+        resolveExit(code);
+      });
+      hostChild.kill('SIGTERM');
+    });
+    expect(stopCode).toBe(0);
+    expect(existsSync(join(dataDir, 'host.lock'))).toBe(true);
+    acquireHostLock(dataDir)();
+
+    const rawDb = new DatabaseSync(join(dataDir, 'directory.sqlite'));
+    rawDb.exec(
+      "CREATE TRIGGER planted_cli_retire_fail BEFORE INSERT ON retired_homes BEGIN SELECT RAISE(ABORT, 'planted failure'); END;",
+    );
+    rawDb.close();
+
+    const failedAfterLock = runCliChild(['remove-home', homeA, '--data', dataDir]);
+    expect(failedAfterLock.status).toBe(1);
+    expect(failedAfterLock.stdout).toBe('');
+    expect(failedAfterLock.stderr.trim().length).toBeGreaterThan(0);
+    expect(existsSync(join(dataDir, 'host.lock'))).toBe(true);
+    acquireHostLock(dataDir)();
+    expect(existsSync(folderA)).toBe(true);
+
+    const rawDbFix = new DatabaseSync(join(dataDir, 'directory.sqlite'));
+    rawDbFix.exec('DROP TRIGGER planted_cli_retire_fail;');
+    rawDbFix.close();
+
+    const succeeded = runCliChild(['remove-home', homeA, '--data', dataDir]);
+    expect(succeeded.status).toBe(0);
+    expect(succeeded.stderr).toBe('');
+    expect(succeeded.stdout).toBe(`Removed home ${homeA}.\n`);
+    expect(existsSync(join(dataDir, 'host.lock'))).toBe(true);
+    acquireHostLock(dataDir)();
+    expect(existsSync(folderA)).toBe(false);
+    expect(existsSync(folderB)).toBe(true);
+  });
+
+  it('refuses remove-home while a home lock.db is held, removes it once the home process stops, and refuses when <data>/homes is a link or file', async () => {
+    const root = temporaryFolder();
+    const dataDir = join(root, 'host-data');
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+
+    const homeA = 'k7m2q9xw4d';
+    const homeB = 'm3n4p5q6r7';
+    const names = [homeA, homeB];
+    let idx = 0;
+    const directory = openDirectory(join(dataDir, 'directory.sqlite'), {
+      draw: () => names[idx++] ?? 'w4x7z2bc8f',
+    });
+    try {
+      directory.invite('alice@example.test', 1_000);
+      directory.invite('bob@example.test', 1_100);
+      directory.admit(
+        { issuer: 'https://accounts.example.test', subject: 'sub-a', email: 'alice@example.test' },
+        1_000,
+      );
+      directory.admit(
+        { issuer: 'https://accounts.example.test', subject: 'sub-b', email: 'bob@example.test' },
+        1_100,
+      );
+    } finally {
+      directory.close();
+    }
+
+    const homesDir = join(dataDir, 'homes');
+    const folderA = join(homesDir, homeA);
+    const markerA = join(folderA, 'marker.txt');
+    mkdirSync(folderA, { recursive: true, mode: 0o700 });
+    writeFileSync(markerA, 'still-running-marker', { mode: 0o600 });
+
+    acquireHostLock(dataDir)();
+    expect(existsSync(join(dataDir, 'host.lock'))).toBe(true);
+
+    const serverLockModule = new URL('../../server/src/lock.ts', import.meta.url).href;
+    const holdHomeLockScript = `
+      const { lockFolder } = await import(${JSON.stringify(serverLockModule)});
+      lockFolder(${JSON.stringify(folderA)}, ${JSON.stringify(join(folderA, 'lock.db'))});
+      process.stdout.write('home-locked\\n');
+      setInterval(() => undefined, 1000);
+    `;
+    const homeHolder = spawn(process.execPath, ['--input-type=module', '-e', holdHomeLockScript], {
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    onTestFinished(() => {
+      if (homeHolder.exitCode === null && homeHolder.signalCode === null) {
+        homeHolder.kill('SIGKILL');
+      }
+    });
+    await once(homeHolder.stdout, 'data');
+
+    const runCliChild = (args: readonly string[]) =>
+      spawnSync(process.execPath, [cliPath, ...args], {
+        env: { PATH: process.env['PATH'] ?? '', HOME: root },
+        encoding: 'utf8',
+      });
+
+    const whileHomeRuns = runCliChild(['remove-home', homeA, '--data', dataDir]);
+    expect(whileHomeRuns.status).toBe(1);
+    expect(whileHomeRuns.stdout).toBe('');
+    expect(whileHomeRuns.stderr).toMatch(/still runs.*try again.*stopped/i);
+    expect(existsSync(folderA)).toBe(true);
+    expect(readFileSync(markerA, 'utf8')).toBe('still-running-marker');
+    acquireHostLock(dataDir)();
+
+    const dirWhileRunning = openDirectory(join(dataDir, 'directory.sqlite'));
+    try {
+      expect(dirWhileRunning.home(homeA)?.name).toBe(homeA);
+      expect(dirWhileRunning.retired(homeA)).toBe(false);
+      expect(dirWhileRunning.account('https://accounts.example.test', 'sub-a')).toBeDefined();
+    } finally {
+      dirWhileRunning.close();
+    }
+
+    homeHolder.kill('SIGKILL');
+    await once(homeHolder, 'exit');
+
+    const afterHomeKilled = runCliChild(['remove-home', homeA, '--data', dataDir]);
+    expect(afterHomeKilled.status).toBe(0);
+    expect(afterHomeKilled.stderr).toBe('');
+    expect(afterHomeKilled.stdout).toBe(`Removed home ${homeA}.\n`);
+    expect(existsSync(folderA)).toBe(false);
+
+    const dirAfterRemoved = openDirectory(join(dataDir, 'directory.sqlite'));
+    try {
+      expect(dirAfterRemoved.home(homeA)).toBeUndefined();
+      expect(dirAfterRemoved.retired(homeA)).toBe(true);
+      expect(dirAfterRemoved.home(homeB)?.name).toBe(homeB);
+    } finally {
+      dirAfterRemoved.close();
+    }
+
+    rmSync(homesDir, { recursive: true, force: true });
+    const outsideHomes = join(root, 'outside-homes');
+    mkdirSync(join(outsideHomes, homeB), { recursive: true, mode: 0o700 });
+    writeFileSync(join(outsideHomes, homeB, 'keep.txt'), 'untouched');
+    symlinkSync(outsideHomes, homesDir);
+
+    const refusedLinkHomes = runCliChild(['remove-home', homeB, '--data', dataDir]);
+    expect(refusedLinkHomes.status).toBe(1);
+    expect(refusedLinkHomes.stdout).toBe('');
+    expect(refusedLinkHomes.stderr).toContain(homesDir);
+    expect(lstatSync(homesDir).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(outsideHomes, homeB, 'keep.txt'), 'utf8')).toBe('untouched');
+    acquireHostLock(dataDir)();
+
+    rmSync(homesDir, { force: true });
+    writeFileSync(homesDir, 'not-a-folder', { mode: 0o600 });
+
+    const refusedFileHomes = runCliChild(['remove-home', homeB, '--data', dataDir]);
+    expect(refusedFileHomes.status).toBe(1);
+    expect(refusedFileHomes.stdout).toBe('');
+    expect(refusedFileHomes.stderr).toContain(homesDir);
+    expect(readFileSync(homesDir, 'utf8')).toBe('not-a-folder');
+
+    const dirUnchanged = openDirectory(join(dataDir, 'directory.sqlite'));
+    try {
+      expect(dirUnchanged.home(homeB)?.name).toBe(homeB);
+      expect(dirUnchanged.retired(homeB)).toBe(false);
+    } finally {
+      dirUnchanged.close();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'refuses remove-home on a read-only 0400 home lock.db and lets neither a home lock holder nor remove-home win on a left-behind 0400 lock.db',
+    async () => {
+      const root = temporaryFolder();
+      const dataDir = join(root, 'host-data');
+      mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+
+      const homeA = 'k7m2q9xw4d';
+      const directory = openDirectory(join(dataDir, 'directory.sqlite'), {
+        draw: () => homeA,
+      });
+      try {
+        directory.invite('alice@example.test', 1_000);
+        directory.admit(
+          { issuer: 'https://accounts.example.test', subject: 'sub-a', email: 'alice@example.test' },
+          1_000,
+        );
+      } finally {
+        directory.close();
+      }
+
+      const folderA = join(dataDir, 'homes', homeA);
+      const markerA = join(folderA, 'marker.txt');
+      const lockDbA = join(folderA, 'lock.db');
+      mkdirSync(folderA, { recursive: true, mode: 0o700 });
+      writeFileSync(markerA, 'ro-home-marker', { mode: 0o600 });
+      acquireHostLock(dataDir)();
+
+      const serverLockModule = new URL('../../server/src/lock.ts', import.meta.url).href;
+      const seedLock = spawnSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `const { lockFolder } = await import(${JSON.stringify(serverLockModule)}); lockFolder(${JSON.stringify(folderA)}, ${JSON.stringify(lockDbA)})();`,
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(seedLock.status).toBe(0);
+      chmodSync(lockDbA, 0o400);
+      onTestFinished(() => {
+        if (existsSync(lockDbA)) {
+          chmodSync(lockDbA, 0o600);
+        }
+      });
+
+      const runCliChild = (args: readonly string[]) =>
+        spawnSync(process.execPath, [cliPath, ...args], {
+          env: { PATH: process.env['PATH'] ?? '', HOME: root },
+          encoding: 'utf8',
+        });
+
+      const singleTry = runCliChild(['remove-home', homeA, '--data', dataDir]);
+      expect(singleTry.status).toBe(1);
+      expect(singleTry.stdout).toBe('');
+      expect(singleTry.stderr).toMatch(/cannot take the lock of home/i);
+      expect(singleTry.stderr).toContain(lockDbA);
+      expect(singleTry.stderr).toMatch(/cannot write.*lock file/i);
+      expect(existsSync(folderA)).toBe(true);
+      expect(readFileSync(markerA, 'utf8')).toBe('ro-home-marker');
+
+      const homeRacerScript = `
+        const { lockFolder } = await import(${JSON.stringify(serverLockModule)});
+        process.stdout.write('ready\\n');
+        await new Promise((resolveGo) => process.stdin.once('data', resolveGo));
+        try {
+          lockFolder(${JSON.stringify(folderA)}, ${JSON.stringify(lockDbA)});
+          process.stdout.write('acquired\\n');
+          setInterval(() => undefined, 1000);
+        } catch (cause) {
+          process.stderr.write(String(cause instanceof Error ? cause.message : cause) + '\\n');
+          process.exit(1);
+        }
+      `;
+      const cliRacerScript = `
+        const { spawnSync } = await import('node:child_process');
+        process.stdout.write('ready\\n');
+        await new Promise((resolveGo) => process.stdin.once('data', resolveGo));
+        const res = spawnSync(process.execPath, [${JSON.stringify(cliPath)}, 'remove-home', ${JSON.stringify(homeA)}, '--data', ${JSON.stringify(dataDir)}], {
+          env: { PATH: process.env['PATH'] ?? '', HOME: ${JSON.stringify(root)} },
+          encoding: 'utf8',
+        });
+        if (res.stdout) process.stdout.write(res.stdout);
+        if (res.stderr) process.stderr.write(res.stderr);
+        process.exit(res.status ?? 1);
+      `;
+
+      const homeRacer = spawn(process.execPath, ['--input-type=module', '-e', homeRacerScript], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      const cliRacer = spawn(process.execPath, ['--input-type=module', '-e', cliRacerScript], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      for (const proc of [homeRacer, cliRacer]) {
+        onTestFinished(() => {
+          if (proc.exitCode === null && proc.signalCode === null) {
+            proc.kill('SIGKILL');
+          }
+        });
+      }
+
+      const waitReady = (stream: NodeJS.ReadableStream): Promise<void> =>
+        new Promise((resolveReady, rejectReady) => {
+          let buf = '';
+          const timer = setTimeout(() => rejectReady(new Error('Racer did not reach ready')), 10_000);
+          const onData = (chunk: Buffer) => {
+            buf += chunk.toString('utf8');
+            if (buf.includes('ready\n')) {
+              clearTimeout(timer);
+              stream.off('data', onData);
+              resolveReady();
+            }
+          };
+          stream.on('data', onData);
+        });
+      await Promise.all([waitReady(homeRacer.stdout), waitReady(cliRacer.stdout)]);
+
+      const collectRacer = (proc: ReturnType<typeof spawn>, winToken: string) =>
+        new Promise<{ readonly won: boolean; readonly code: number | null; readonly err: string }>(
+          (resolveProc, rejectProc) => {
+            let out = '';
+            let err = '';
+            const timer = setTimeout(() => rejectProc(new Error('Racer timed out')), 10_000);
+            proc.stdout!.on('data', (chunk: Buffer) => {
+              out += chunk.toString('utf8');
+              if (out.includes(winToken)) {
+                clearTimeout(timer);
+                resolveProc({ won: true, code: 0, err });
+              }
+            });
+            proc.stderr!.on('data', (chunk: Buffer) => {
+              err += chunk.toString('utf8');
+            });
+            proc.once('exit', (code) => {
+              clearTimeout(timer);
+              if (!out.includes(winToken)) {
+                resolveProc({ won: false, code, err });
+              }
+            });
+          },
+        );
+
+      const outcomesPromise = Promise.all([
+        collectRacer(homeRacer, 'acquired\n'),
+        collectRacer(cliRacer, 'Removed home'),
+      ]);
+      homeRacer.stdin.write('go\n');
+      cliRacer.stdin.write('go\n');
+
+      const [homeOutcome, cliOutcome] = await outcomesPromise;
+      expect(homeOutcome.won).toBe(false);
+      expect(homeOutcome.code).toBe(1);
+      expect(homeOutcome.err).toContain(lockDbA);
+      expect(cliOutcome.won).toBe(false);
+      expect(cliOutcome.code).toBe(1);
+      expect(cliOutcome.err).toContain(lockDbA);
+
+      const dirAfter = openDirectory(join(dataDir, 'directory.sqlite'));
+      try {
+        expect(dirAfter.home(homeA)?.name).toBe(homeA);
+        expect(dirAfter.retired(homeA)).toBe(false);
+        expect(dirAfter.account('https://accounts.example.test', 'sub-a')).toBeDefined();
+      } finally {
+        dirAfter.close();
+      }
+      expect(existsSync(folderA)).toBe(true);
+      expect(readFileSync(markerA, 'utf8')).toBe('ro-home-marker');
+    },
+  );
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'refuses remove-home before touching directory.sqlite when homes or the home folder has mode 000, when lock.db is a folder, or when the home folder is a link to a locked folder',
+    async () => {
+      const root = temporaryFolder();
+      const dataDir = join(root, 'host-data');
+      mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+
+      const homeA = 'k7m2q9xw4d';
+      const homeB = 'm3n4p5q6r7';
+      const homeC = 'p3n8r5tv6y';
+      const homeD = 'w4x7z2bc8f';
+      const names = [homeA, homeB, homeC, homeD];
+      let idx = 0;
+      const directory = openDirectory(join(dataDir, 'directory.sqlite'), {
+        draw: () => names[idx++] ?? 'y5z8b3cd9g',
+      });
+      try {
+        for (const [n, email, sub] of [
+          [0, 'a@example.test', 'sub-a'],
+          [1, 'b@example.test', 'sub-b'],
+          [2, 'c@example.test', 'sub-c'],
+          [3, 'd@example.test', 'sub-d'],
+        ] as const) {
+          directory.invite(email, 1_000 + n);
+          directory.admit({ issuer: 'https://accounts.example.test', subject: sub, email }, 1_000 + n);
+        }
+      } finally {
+        directory.close();
+      }
+
+      const homesDir = join(dataDir, 'homes');
+      const folderA = join(homesDir, homeA);
+      const folderB = join(homesDir, homeB);
+      const folderC = join(homesDir, homeC);
+      const linkD = join(homesDir, homeD);
+      const targetD = join(root, 'linked-live-home');
+
+      mkdirSync(folderA, { recursive: true, mode: 0o700 });
+      mkdirSync(folderB, { recursive: true, mode: 0o700 });
+      mkdirSync(join(folderC, 'lock.db'), { recursive: true, mode: 0o700 });
+      mkdirSync(targetD, { recursive: true, mode: 0o700 });
+      symlinkSync(targetD, linkD);
+
+      writeFileSync(join(folderA, 'marker.txt'), 'keep-a', { mode: 0o600 });
+      writeFileSync(join(folderB, 'marker.txt'), 'keep-b', { mode: 0o600 });
+      writeFileSync(join(folderC, 'marker.txt'), 'keep-c', { mode: 0o600 });
+      writeFileSync(join(targetD, 'marker.txt'), 'keep-d', { mode: 0o600 });
+
+      acquireHostLock(dataDir)();
+
+      onTestFinished(() => {
+        try {
+          chmodSync(homesDir, 0o700);
+        } catch {
+          void 0;
+        }
+        try {
+          chmodSync(folderB, 0o700);
+        } catch {
+          void 0;
+        }
+      });
+
+      const serverLockModule = new URL('../../server/src/lock.ts', import.meta.url).href;
+      const spawnLockHolder = async (targetFolder: string) => {
+        const script = `
+          const { lockFolder } = await import(${JSON.stringify(serverLockModule)});
+          lockFolder(${JSON.stringify(targetFolder)}, ${JSON.stringify(join(targetFolder, 'lock.db'))});
+          process.stdout.write('locked\\n');
+          setInterval(() => undefined, 1000);
+        `;
+        const proc = spawn(process.execPath, ['--input-type=module', '-e', script], {
+          stdio: ['ignore', 'pipe', 'inherit'],
+        });
+        onTestFinished(() => {
+          if (proc.exitCode === null && proc.signalCode === null) {
+            proc.kill('SIGKILL');
+          }
+        });
+        await once(proc.stdout, 'data');
+        return proc;
+      };
+
+      const runCliChild = (args: readonly string[]) =>
+        spawnSync(process.execPath, [cliPath, ...args], {
+          env: { PATH: process.env['PATH'] ?? '', HOME: root },
+          encoding: 'utf8',
+        });
+
+      const assertHomeStillPresent = (name: string) => {
+        const check = openDirectory(join(dataDir, 'directory.sqlite'));
+        try {
+          expect(check.home(name)?.name).toBe(name);
+          expect(check.retired(name)).toBe(false);
+        } finally {
+          check.close();
+        }
+      };
+
+      const holderA = await spawnLockHolder(folderA);
+      chmodSync(homesDir, 0o000);
+      try {
+        const resHomes000 = runCliChild(['remove-home', homeA, '--data', dataDir]);
+        expect(resHomes000.status).toBe(1);
+        expect(resHomes000.stdout).toBe('');
+        expect(resHomes000.stderr).toContain(folderA);
+        expect(resHomes000.stderr).toMatch(/EACCES|permission denied|cannot inspect/i);
+        assertHomeStillPresent(homeA);
+      } finally {
+        chmodSync(homesDir, 0o700);
+        holderA.kill('SIGKILL');
+        await once(holderA, 'exit');
+      }
+      expect(readFileSync(join(folderA, 'marker.txt'), 'utf8')).toBe('keep-a');
+
+      chmodSync(folderB, 0o000);
+      try {
+        const resHomeFolder000 = runCliChild(['remove-home', homeB, '--data', dataDir]);
+        expect(resHomeFolder000.status).toBe(1);
+        expect(resHomeFolder000.stdout).toBe('');
+        expect(resHomeFolder000.stderr).toContain(folderB);
+        expect(resHomeFolder000.stderr).toMatch(/EACCES|permission denied|cannot inspect|cannot resolve/i);
+        assertHomeStillPresent(homeB);
+      } finally {
+        chmodSync(folderB, 0o700);
+      }
+      expect(readFileSync(join(folderB, 'marker.txt'), 'utf8')).toBe('keep-b');
+
+      const resLockIsFolder = runCliChild(['remove-home', homeC, '--data', dataDir]);
+      expect(resLockIsFolder.status).toBe(1);
+      expect(resLockIsFolder.stdout).toBe('');
+      expect(resLockIsFolder.stderr).toContain(join(folderC, 'lock.db'));
+      expect(resLockIsFolder.stderr).toMatch(/plain file/i);
+      assertHomeStillPresent(homeC);
+      expect(readFileSync(join(folderC, 'marker.txt'), 'utf8')).toBe('keep-c');
+
+      const holderD = await spawnLockHolder(targetD);
+      try {
+        const resLinkToLocked = runCliChild(['remove-home', homeD, '--data', dataDir]);
+        expect(resLinkToLocked.status).toBe(1);
+        expect(resLinkToLocked.stdout).toBe('');
+        expect(resLinkToLocked.stderr).toContain(linkD);
+        expect(resLinkToLocked.stderr).toMatch(/remove the link by hand.*run remove-home again/i);
+        assertHomeStillPresent(homeD);
+        expect(lstatSync(linkD).isSymbolicLink()).toBe(true);
+        expect(readFileSync(join(targetD, 'marker.txt'), 'utf8')).toBe('keep-d');
+      } finally {
+        holderD.kill('SIGKILL');
+        await once(holderD, 'exit');
+      }
+    },
+  );
 
   it('awaits async killUnreaped and async hasUnconfirmed before exiting across watchdog, postExitIdle fatal, forced exit, and clean stop', async () => {
     class FakeAsyncStream extends EventEmitter implements ExitStreamLike {

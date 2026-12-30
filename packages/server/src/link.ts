@@ -5,11 +5,12 @@ import { fadeMessage, pictureMessage, smallestPictureMessage, tagMessage } from 
 export interface Pipe {
   write(data: Uint8Array): boolean;
   close(): void;
-  finish?(): void;
+  finish?: (() => Promise<void>) | (() => void);
   size?(data: Uint8Array): number;
 }
 
 const tagLength = tagMessage(new Uint8Array(streamTagBytes)).length;
+export const lastWordMs = 15_000;
 
 export function taggedPipe(pipe: Pipe, session: Uint8Array, plainFirst = 0): Pipe {
   let number = 0;
@@ -56,6 +57,7 @@ export class PictureLink {
   private sentAt = Number.NEGATIVE_INFINITY;
   private stuckSince: number | undefined;
   private timer: NodeJS.Timeout | undefined;
+  private finished: Promise<void> = Promise.resolve();
   private closed = false;
   pictures = 0;
   cards = 0;
@@ -114,13 +116,30 @@ export class PictureLink {
     this.pipe.close();
   }
 
-  finish(): void {
-    if (this.closed) return;
+  finish(): Promise<void> {
+    if (this.closed) return this.finished;
     for (const note of this.notes.values()) this.write(note);
     this.notes.clear();
     this.end();
-    if (this.pipe.finish) this.pipe.finish();
-    else this.pipe.close();
+    if (this.pipe.finish) {
+      const pending = this.pipe.finish();
+      if (pending !== undefined) {
+        let timer: NodeJS.Timeout | undefined;
+        const bounded = new Promise<void>((resolveBound) => {
+          timer = setTimeout(() => {
+            this.pipe.close();
+            resolveBound();
+          }, lastWordMs);
+          timer.unref();
+        });
+        this.finished = Promise.race([Promise.resolve(pending).catch(() => undefined), bounded]).finally(
+          () => {
+            clearTimeout(timer);
+          },
+        );
+      }
+    } else this.pipe.close();
+    return this.finished;
   }
 
   end(): void {

@@ -268,7 +268,8 @@ What these rules promise, and what they do not:
   used and ended numbers (at most 600 in a million, while a wall can briefly keep showing its old number until it
   reconnects).
 
-Without `--pair-by-number`, a server at home behaves exactly as before.
+Without `--pair-by-number`, a server at home behaves exactly as before. For a service with accounts and invitations
+behind one router, see [docs/host.md](host.md).
 
 ## Data folder, backups, and upgrades
 
