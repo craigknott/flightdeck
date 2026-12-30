@@ -1,6 +1,7 @@
 import { chmodSync, mkdirSync } from 'node:fs';
 import { connect as tcpConnect } from 'node:net';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { types } from 'node:util';
 import { destroySocket, flattenCloseErrors, hasSocketDestroyFailed, toCloseError } from './sockets.ts';
 import type { HomePorts, Launched, Launcher, Lookup, Route } from './types.ts';
@@ -270,9 +271,22 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
   const customProbe = options.probe;
   const timers = options.timers ?? defaultTimers;
   const now = options.now ?? (() => Date.now());
+  const rawCooldownNow = options.now ?? (() => performance.now());
+  let lastCooldownTime = Number.NEGATIVE_INFINITY;
+  function cooldownNow(): number {
+    const sample = rawCooldownNow();
+    if (Number.isFinite(sample) && sample > lastCooldownTime) {
+      lastCooldownTime = sample;
+    }
+    return lastCooldownTime;
+  }
   const maxPairs = Math.floor(count / 2);
   const usedPorts = new Set<number>();
-  const releasedPorts = new Map<number, { readonly home: string; readonly at: number }>();
+  const releasedPorts = new Map<
+    number,
+    { readonly home: string; readonly at: number; readonly seq: number }
+  >();
+  let releaseSeq = 0;
   const homes = new Map<string, HomeRecord>();
   const settlingRuns = new Set<ActiveRun>();
   const readyWaiters = new Set<ReadyWaiter>();
@@ -330,9 +344,9 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
   }
 
   function takePort(homeName: string): number {
-    const currentTime = now();
+    const currentTime = cooldownNow();
     let oldestCooling:
-      { readonly offset: number; readonly candidate: number; readonly at: number } | undefined;
+      { readonly offset: number; readonly candidate: number; readonly seq: number } | undefined;
     for (let checked = 0; checked < count; checked += 1) {
       const offset = (cursor + checked) % count;
       const candidate = first + offset;
@@ -345,17 +359,15 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
         currentTime - prev.at >= portReuseCooldownMs
       ) {
         usedPorts.add(candidate);
-        releasedPorts.delete(candidate);
         cursor = (offset + 1) % count;
         return candidate;
       }
-      if (oldestCooling === undefined || prev.at < oldestCooling.at) {
-        oldestCooling = { offset, candidate, at: prev.at };
+      if (oldestCooling === undefined || prev.seq < oldestCooling.seq) {
+        oldestCooling = { offset, candidate, seq: prev.seq };
       }
     }
     if (oldestCooling !== undefined) {
       usedPorts.add(oldestCooling.candidate);
-      releasedPorts.delete(oldestCooling.candidate);
       cursor = (oldestCooling.offset + 1) % count;
       return oldestCooling.candidate;
     }
@@ -363,12 +375,14 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
   }
 
   function allocatePorts(homeName: string): HomePorts {
+    const savedCursor = cursor;
     const wall = takePort(homeName);
     try {
       const dashboard = takePort(homeName);
       return { wall, dashboard };
     } catch (cause) {
       usedPorts.delete(wall);
+      cursor = savedCursor;
       throw cause;
     }
   }
@@ -377,9 +391,11 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     usedPorts.delete(ports.wall);
     usedPorts.delete(ports.dashboard);
     if (homeName !== undefined) {
-      const at = now();
-      releasedPorts.set(ports.wall, { home: homeName, at });
-      releasedPorts.set(ports.dashboard, { home: homeName, at });
+      const at = cooldownNow();
+      releaseSeq += 1;
+      const entry = { home: homeName, at, seq: releaseSeq };
+      releasedPorts.set(ports.wall, entry);
+      releasedPorts.set(ports.dashboard, entry);
     }
   }
 
@@ -715,6 +731,8 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       releasePorts(ports);
       throw cause;
     }
+    releasedPorts.delete(ports.wall);
+    releasedPorts.delete(ports.dashboard);
 
     const run: ActiveRun = {
       name: home.name,

@@ -446,6 +446,7 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
   let lastRememberedAt = Number.NEGATIVE_INFINITY;
   const rememberedStates = new Map<string, number>();
   let lastFailedAt = Number.NEGATIVE_INFINITY;
+  let failedStatesOrdered = true;
   const failedStates = new Map<string, number>();
   const inFlightStates = new Set<string>();
 
@@ -472,16 +473,31 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
   };
 
   const pruneFailedStates = (currentTime: number, scanAll = false): void => {
-    const monotonic = !scanAll && currentTime >= lastFailedAt;
+    const canBreakEarly = !scanAll && failedStatesOrdered && currentTime >= lastFailedAt;
+    let ordered = true;
+    let prevAt = Number.NEGATIVE_INFINITY;
+    let maxAt = Number.NEGATIVE_INFINITY;
     for (const [stateKey, recordedAt] of failedStates) {
       if (currentTime - recordedAt >= signInLifetimeMs) {
         failedStates.delete(stateKey);
-      } else if (monotonic) {
+      } else if (canBreakEarly) {
         break;
+      } else {
+        if (recordedAt < prevAt) {
+          ordered = false;
+        }
+        prevAt = recordedAt;
+        if (recordedAt > maxAt) {
+          maxAt = recordedAt;
+        }
       }
     }
     if (failedStates.size === 0) {
       lastFailedAt = Number.NEGATIVE_INFINITY;
+      failedStatesOrdered = true;
+    } else if (!canBreakEarly) {
+      failedStatesOrdered = ordered;
+      lastFailedAt = maxAt;
     }
   };
 
@@ -494,6 +510,9 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
         if (oldest.done) break;
         failedStates.delete(oldest.value);
       }
+    }
+    if (failedStates.size > 0 && recordedAt < lastFailedAt) {
+      failedStatesOrdered = false;
     }
     if (recordedAt > lastFailedAt) {
       lastFailedAt = recordedAt;

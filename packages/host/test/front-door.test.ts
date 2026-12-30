@@ -2395,6 +2395,67 @@ describe('front door', () => {
     expect(sealed).toHaveLength(1);
   });
 
+  it('prunes out-of-order expired failed states on clock recovery before later eviction', async () => {
+    const directory = new MemoryDirectory({ homeNames: [fixtureHomes.primary] });
+    directory.invite('recovery@example.com', clock);
+    const { seal, sealed } = makeTestSealer();
+    clock = 10 * 60_000;
+    const door = createFrontDoor({
+      origin,
+      domain,
+      issuer: idp.issuer,
+      clientId: idp.clientId,
+      clientSecret: idp.clientSecret,
+      directory,
+      seal,
+      maxRememberedStates: 2,
+      now: () => clock,
+      allowLoopbackHttp: true,
+    });
+
+    idp.setMisbehavior({ tokenStatus: 500 });
+    const fail1 = new BrowserSession();
+    const fail1Start = await fail1.get(door, '/sign-in');
+    const fail1Cookie = fail1.cookieValue ?? '';
+    const fail1Cb = callbackPathFromUrl(await authorizeAtIdp(fail1Start.headers.get('location') ?? ''));
+    expect((await fail1.get(door, fail1Cb)).status).toBe(400);
+    expect(idp.counts.token).toBe(1);
+
+    clock = 5 * 60_000;
+    const fail2 = new BrowserSession();
+    const fail2Start = await fail2.get(door, '/sign-in');
+    const fail2Cb = callbackPathFromUrl(await authorizeAtIdp(fail2Start.headers.get('location') ?? ''));
+    expect((await fail2.get(door, fail2Cb)).status).toBe(400);
+    expect(idp.counts.token).toBe(2);
+
+    clock = 15 * 60_000;
+    idp.clearMisbehavior();
+    idp.enqueueAccount({ sub: 'sub-recovery', email: 'recovery@example.com', emailVerified: true });
+    const honest = new BrowserSession();
+    const honestStart = await honest.get(door, `/sign-in?home=${fixtureHomes.primary}&bind=${sampleBind}`);
+    const honestCb = callbackPathFromUrl(await authorizeAtIdp(honestStart.headers.get('location') ?? ''));
+    expect((await honest.get(door, honestCb)).status).toBe(302);
+    expect(idp.counts.token).toBe(3);
+    expect(sealed).toHaveLength(1);
+
+    clock = 14 * 60_000;
+    idp.setMisbehavior({ tokenStatus: 500 });
+    const fail3 = new BrowserSession();
+    const fail3Start = await fail3.get(door, '/sign-in');
+    const fail3Cb = callbackPathFromUrl(await authorizeAtIdp(fail3Start.headers.get('location') ?? ''));
+    expect((await fail3.get(door, fail3Cb)).status).toBe(400);
+    expect(idp.counts.token).toBe(4);
+
+    const replayFail1 = await door.handle(
+      new Request(`${origin}${fail1Cb}`, {
+        method: 'GET',
+        headers: { cookie: `__Host-fd-door=${fail1Cookie}` },
+      }),
+    );
+    expect(replayFail1.status).toBe(400);
+    expect(idp.counts.token).toBe(4);
+  });
+
   it('bounds remembered states at 10,000 live entries, refuses excess exchanges with 503 without forgetting live entries, and drops entries after ten minutes', async () => {
     const directory = new MemoryDirectory();
     const { seal, sealed } = makeTestSealer();

@@ -2131,6 +2131,133 @@ describe('createSupervisor', () => {
     });
     await zeroCooldownSupervisor.close();
   });
+
+  it('preserves port cooldown history when launcher throws or second port allocation fails', async () => {
+    const clock = new FakeClock();
+    const fake = createFakeLauncher({ autoExitOnStop: true });
+    let failLaunchOnce = false;
+    const supervisor = createSupervisor({
+      root: join(rootDir, 'cooldown-launch-rollback'),
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: (launch) => {
+        if (failLaunchOnce) {
+          failLaunchOnce = false;
+          throw new Error('launch-boom');
+        }
+        return fake.launcher(launch);
+      },
+      ports: { first: 38_300, count: 4 },
+      probe: async () => true,
+      timers: clock.timers,
+      now: clock.now,
+    });
+
+    supervisor.start('alpha');
+    supervisor.start('beta');
+    await clock.advance(200);
+    await clock.advance(800);
+    await supervisor.stop('beta');
+    await clock.advance(1_000);
+    await supervisor.stop('alpha');
+
+    failLaunchOnce = true;
+    expect(() => supervisor.start('alpha')).toThrow('launch-boom');
+
+    supervisor.start('gamma');
+    await clock.advance(200);
+    expect(supervisor.route('gamma')).toEqual({
+      state: 'running',
+      ports: { wall: 38_302, dashboard: 38_303 },
+    });
+    await supervisor.close();
+
+    const clockB = new FakeClock();
+    const fakeB = createFakeLauncher({ autoExitOnStop: true });
+    let throwOnSecondNow = false;
+    let nowCalls = 0;
+    const supervisorB = createSupervisor({
+      root: join(rootDir, 'cooldown-second-port-rollback'),
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: fakeB.launcher,
+      ports: { first: 38_310, count: 4 },
+      probe: async () => true,
+      timers: clockB.timers,
+      now: () => {
+        if (throwOnSecondNow) {
+          nowCalls += 1;
+          if (nowCalls === 2) {
+            throwOnSecondNow = false;
+            throw new Error('clock-boom');
+          }
+        }
+        return clockB.now();
+      },
+    });
+
+    supervisorB.start('alpha');
+    supervisorB.start('beta');
+    await clockB.advance(200);
+    await clockB.advance(800);
+    await supervisorB.stop('beta');
+    await clockB.advance(1_000);
+    await supervisorB.stop('alpha');
+
+    nowCalls = 0;
+    throwOnSecondNow = true;
+    expect(() => supervisorB.start('alpha')).toThrow('clock-boom');
+
+    supervisorB.start('gamma');
+    await clockB.advance(200);
+    expect(supervisorB.route('gamma')).toEqual({
+      state: 'running',
+      ports: { wall: 38_312, dashboard: 38_313 },
+    });
+    await supervisorB.close();
+  });
+
+  it('keeps oldest-released port preference and cooldown monotonicity across backward clock jumps', async () => {
+    const runSubcase = async (label: string, firstPort: number, jumpTarget: number) => {
+      const clock = new FakeClock();
+      let currentTime = 1_000;
+      const fake = createFakeLauncher({ autoExitOnStop: true });
+      const supervisor = createSupervisor({
+        root: join(rootDir, label),
+        domain: 'example.com',
+        frontDoor: 'https://app.example.com',
+        ticketKey: 'ed25519-public-key',
+        launcher: fake.launcher,
+        ports: { first: firstPort, count: 4 },
+        probe: async () => true,
+        timers: clock.timers,
+        now: () => currentTime,
+      });
+
+      supervisor.start('alpha');
+      supervisor.start('beta');
+      await clock.advance(200);
+
+      currentTime = 1_000;
+      await supervisor.stop('beta');
+      currentTime = 500;
+      await supervisor.stop('alpha');
+
+      currentTime = jumpTarget;
+      supervisor.start('gamma');
+      await clock.advance(200);
+      expect(supervisor.route('gamma'), label).toEqual({
+        state: 'running',
+        ports: { wall: firstPort + 2, dashboard: firstPort + 3 },
+      });
+      await supervisor.close();
+    };
+
+    await runSubcase('cooldown-rollback-immediate', 38_320, 500);
+    await runSubcase('cooldown-rollback-forward', 38_330, 10_600);
+  });
 });
 
 async function viWaitUntil(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
