@@ -252,6 +252,9 @@ const host = await startHost({
     clientSecret: ${JSON.stringify(idp.clientSecret)},
   },
   allowLoopbackHttp: true,
+  log: (home, line) => {
+    process.stderr.write('[' + home + '] ' + line + '\\n');
+  },
 });
 process.stdout.write('READY ' + JSON.stringify({ port: host.port, pid: process.pid }) + '\\n');
 const stop = async () => {
@@ -314,6 +317,18 @@ process.once('SIGINT', () => void stop());
           `${cbUrl.pathname}${cbUrl.search}`,
           { Cookie: startCookie },
         );
+        if (cbRes.status !== 302) {
+          let journalText: string;
+          try {
+            journalText = sudo(['journalctl', '-u', 'flightdeck-home-*', '--no-pager', '-n', '50']);
+          } catch (cause) {
+            journalText = cause instanceof Error ? cause.message : String(cause);
+          }
+          expect(
+            cbRes.status,
+            `sandbox=${sandbox} body=${cbRes.body}\nstderr:\n${stderrText}\njournal:\n${journalText}`,
+          ).toBe(302);
+        }
         expect(cbRes.status).toBe(302);
         const homeHost = new URL(String(cbRes.headers['location'] ?? '')).hostname;
         const home = homeHost.split('.')[0] ?? '';
