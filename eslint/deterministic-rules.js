@@ -1146,7 +1146,7 @@ const requireWaitforTimeout = {
 
     function domainFromStatic(evaluated) {
       if (evaluated.cyclic) return cyclicDomain;
-      if (evaluated.invalid) return truthyInvalidDomain;
+      if (evaluated.invalid) return boolDomain;
       return domainFromValues([evaluated.value]);
     }
 
@@ -1308,6 +1308,15 @@ const requireWaitforTimeout = {
       return range !== null && range.min === 0 && range.max === 0;
     }
 
+    function isGuaranteedNaN(domain) {
+      return (
+        domain.values !== null &&
+        domain.values.length === 1 &&
+        typeof domain.values[0] === 'number' &&
+        Number.isNaN(domain.values[0])
+      );
+    }
+
     function intervalBinaryDomain(operator, left, right) {
       if (
         operator === '===' ||
@@ -1398,6 +1407,12 @@ const requireWaitforTimeout = {
       }
       if (!left.dynamic && !right.dynamic) return unprovenStaticDomain;
       if (
+        (operator === '+' || operator === '-' || operator === '*' || operator === '/' || operator === '%') &&
+        (isGuaranteedNaN(left) || isGuaranteedNaN(right))
+      ) {
+        return domainFromValues([Number.NaN]);
+      }
+      if (
         (operator === '+' || operator === '-' || operator === '*' || operator === '/') &&
         (left.maybeNonFinite || right.maybeNonFinite)
       ) {
@@ -1463,14 +1478,6 @@ const requireWaitforTimeout = {
             ? analyzeTimeoutDomain(target.consequent, visited, env)
             : analyzeTimeoutDomain(target.alternate, visited, env);
         }
-        const testDomain = analyzeTimeoutDomain(target.test, visited, env);
-        if (testDomain.cyclic) return cyclicDomain;
-        const canBeTruthy =
-          testDomain.valid || testDomain.truthyInvalid || testDomain.maybeNullish || testDomain.maybeFalsy;
-        const canBeFalsy =
-          testDomain.nullish || testDomain.falsyOther || testDomain.maybeNullish || testDomain.maybeFalsy;
-        if (canBeTruthy && !canBeFalsy) return analyzeTimeoutDomain(target.consequent, visited, env);
-        if (canBeFalsy && !canBeTruthy) return analyzeTimeoutDomain(target.alternate, visited, env);
         const sharedVars = findSharedSplitVars(target.test, [target.consequent, target.alternate], env);
         const split = trySplitSharedVars(target, sharedVars, visited, env);
         if (split) return split;
@@ -1611,7 +1618,7 @@ const requireWaitforTimeout = {
             falsyOther: arg.nullish || arg.falsyOther || arg.truthyInvalid,
             truthyInvalid: arg.truthyInvalid,
             maybeNullish: false,
-            maybeFalsy: arg.maybeNullish || arg.maybeFalsy,
+            maybeFalsy: arg.maybeNullish || arg.maybeFalsy || arg.dynamic,
             cyclic: false,
             dynamic: arg.dynamic,
             maybeNonFinite: arg.maybeNonFinite,

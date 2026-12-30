@@ -475,6 +475,22 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'dynamic division by zero addition timeout',
       'export function f(ms: number) { return vi.waitFor(() => true, { timeout: ms + (ms / 0) }); }',
     ],
+    [
+      'conditional unary plus env fallback zero timeout',
+      'await vi.waitFor(() => true, { timeout: +(process.env.TEST_TIMEOUT || 5_000) ? 5_000 : 0 });',
+    ],
+    [
+      'unary plus env fallback logical-and timeout',
+      'await vi.waitFor(() => true, { timeout: +(process.env.TEST_TIMEOUT || 5_000) && 5_000 });',
+    ],
+    [
+      'conditional zero bigint timeout',
+      'const x = 0n; await vi.waitFor(() => true, { timeout: x ? 5_000 : 0 });',
+    ],
+    [
+      'zero bigint logical-and timeout',
+      'const x = 0n; await vi.waitFor(() => true, { timeout: x && 5_000 });',
+    ],
   ])('refuses %s in test and spec files', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).toContain(
       'local/require-waitfor-timeout',
@@ -585,6 +601,10 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
     [
       'derived binding subtraction with four single-valued const deps',
       'const a = 1; const b = 2; const c = 3; const d = 4; const x = process.env.CI ? a + b : c + d; const y = x / 2; await vi.waitFor(() => true, { timeout: (y + 1) - (x - y) });',
+    ],
+    [
+      'dynamic addition with remainder by zero fallback timeout',
+      'export function f(ms: number) { return vi.waitFor(() => true, { timeout: (ms + (ms % 0)) || 5_000 }); }',
     ],
   ])('does not refuse %s', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).not.toContain(
