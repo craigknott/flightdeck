@@ -11,6 +11,7 @@ import { WallHub } from '../src/hub.ts';
 import { buttonStep } from '../src/deck.ts';
 import { type RunningServer, startServer } from '../src/index.ts';
 import { newWallKey, sessionKeys, signTarget } from '../src/wall-auth.ts';
+import { Vault } from '../src/vault.ts';
 import { createWallServer } from '../src/wall-server.ts';
 import {
   applyDisplayUpdate,
@@ -1133,6 +1134,84 @@ describe('canceled firmware offers under backpressure', () => {
       hub.stop();
       rmSync(folder, { recursive: true, force: true });
     }
+  });
+
+  it('sends no enrolment key on a home server when secrets folder sync and read-back both fail', async () => {
+    const vaultFiles = {
+      settings: '/data/settings.json',
+      secrets: '/data/secrets.json',
+      access: '/data/access.json',
+      code: '/data/code.txt',
+    };
+    const disk = new CrashDisk();
+    const vault = new Vault(vaultFiles, disk);
+    const homeAccess = new Access({ file: vaultFiles.access, codeFile: vaultFiles.code, disk });
+    const notes: string[] = [];
+    const homeFolder = mkdtempSync(join(tmpdir(), 'flightdeck-wall-enrol-'));
+    const homeFirmware = new FirmwareStore(homeFolder);
+    const homeHub = new WallHub({
+      access: homeAccess,
+      timezone: () => 'America/Chicago',
+      firmware: () => homeFirmware.current(),
+      note: (message) => notes.push(message),
+      keys: {
+        get: (wallId) => vault.wallKey(wallId),
+        set: (wallId, key) => vault.setWallKey(wallId, key),
+      },
+    });
+    homeHub.start();
+    const homeServer = createWallServer({ hub: homeHub, firmware: homeFirmware });
+    await new Promise<void>((resolve) => homeServer.listen(0, '127.0.0.1', resolve));
+    const homePort = (homeServer.address() as AddressInfo).port;
+    const homeWall = new SimWall(homePort, id, '0.2.0');
+
+    const rename = disk.rename.bind(disk);
+    const syncFolder = disk.syncFolder.bind(disk);
+    const read = disk.read.bind(disk);
+    let armed = false;
+    let blind = false;
+    disk.rename = (from, to) => {
+      rename(from, to);
+      if (to === vaultFiles.secrets) armed = true;
+    };
+    disk.syncFolder = (path) => {
+      syncFolder(path);
+      if (armed) {
+        armed = false;
+        blind = true;
+        throw new Error('The folder could not be synced.');
+      }
+    };
+    disk.read = (path) => {
+      if (blind && path === vaultFiles.secrets) throw new Error('The file could not be read.');
+      return read(path);
+    };
+
+    try {
+      homeAccess.approveWall(id, 'Office', '127.0.0.1');
+      const feed = await homeWall.open(caps);
+      const expectedNote = 'The wall "Office" keeps its old way to connect: its key could not be saved.';
+      await vi.waitFor(() => expect(notes).toContain(expectedNote), { timeout: 5_000 });
+      homeHub.setLight({ on: true, brightness: 37, alert: false });
+      await feed.until(() => feed.of('L').some((body) => body[0] === 37));
+      expect(notes.filter((line) => line.includes('keeps its old way'))).toEqual([expectedNote]);
+      expect(feed.of('K')).toEqual([]);
+      expect(vault.wallKey(id)).toBeUndefined();
+      expect(homeAccess.wall(id)?.secured).toBe(false);
+      await feed.close();
+    } finally {
+      disk.rename = rename;
+      disk.syncFolder = syncFolder;
+      disk.read = read;
+      homeWall.drop();
+      homeHub.stop();
+      homeServer.closeAllConnections();
+      await new Promise<void>((resolve) => homeServer.close(() => resolve()));
+      rmSync(homeFolder, { recursive: true, force: true });
+    }
+
+    const restarted = new Vault(vaultFiles, disk.restart('nothing'));
+    expect(restarted.wallKey(id)).toMatch(/^[0-9a-f]{64}$/);
   });
 });
 
