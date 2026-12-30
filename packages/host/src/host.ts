@@ -625,7 +625,8 @@ export function validateHostDomain(domain: string): void {
     isIP(domain) !== 0 ||
     !domainPattern.test(domain)
   ) {
-    const safeDomain = typeof domain === 'string' ? domain.replace(/[\r\n]+/g, ' ') : 'invalid';
+    const safeDomain =
+      typeof domain === 'string' ? domain.replace(/[\r\n\v\f\u0085\u2028\u2029]+/g, ' ') : 'invalid';
     throw new Error(`Invalid host domain "${safeDomain}".`);
   }
   parseHttpsOrigin(`https://app.${domain}`, 'domain');

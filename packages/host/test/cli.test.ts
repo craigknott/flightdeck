@@ -229,6 +229,28 @@ describe('the host command line', () => {
       output: 'Invalid host domain "alpha beta gamma".\n',
     });
 
+    const unicodeBreakDomain = invoke([
+      'start',
+      '--domain',
+      'alpha\vbeta\fgamma\u0085delta\u2028epsilon\u2029zeta',
+    ]);
+    expect(unicodeBreakDomain).toEqual({
+      code: 1,
+      output: 'Invalid host domain "alpha beta gamma delta epsilon zeta".\n',
+    });
+
+    const unicodeBreakCommand = invoke(['bad\vcmd\f1\u00852\u20283\u2029end']);
+    expect(unicodeBreakCommand).toEqual({
+      code: 1,
+      output: 'Unknown command "bad cmd 1 2 3 end". Run with --help for usage.\n',
+    });
+
+    const unicodeBreakHome = invoke(['remove-home', 'bad\u0085home\u2028name\u2029x', '--data', dataDir]);
+    expect(unicodeBreakHome).toEqual({
+      code: 1,
+      output: 'Unknown home "bad home name x".\n',
+    });
+
     const longDomain = `UPPER-${'a'.repeat(1_200)}.example.test`;
     const longValidation = invoke(['start', '--domain', longDomain]);
     expect(longValidation).toEqual({
@@ -1949,6 +1971,27 @@ describe('the host command line', () => {
       'listen EADDRINUSE: address already in use 127.0.0.1:9999\n',
     ]);
     expect(cmdThenWatchdog.exitedCodes).toEqual([1]);
+
+    const unicodeFatalMsg = makeHarness();
+    const runUnicodeMsg = unicodeFatalMsg.exit.run(() => new Promise<never>(() => undefined));
+    void runUnicodeMsg;
+    unicodeFatalMsg.procEmitter.emit(
+      'uncaughtException',
+      new Error('one\vtwo\fthree\u0085four\u2028five\u2029six'),
+    );
+    expect(unicodeFatalMsg.stderr.written).toEqual([
+      'Flightdeck host stopped after an unexpected error: one two three four five six\n',
+    ]);
+
+    const unicodeFatalName = makeHarness();
+    const runUnicodeName = unicodeFatalName.exit.run(() => new Promise<never>(() => undefined));
+    void runUnicodeName;
+    const namedErr = new Error('');
+    namedErr.name = 'Err\vA\fB\u0085C\u2028D\u2029E';
+    unicodeFatalName.procEmitter.emit('uncaughtException', namedErr);
+    expect(unicodeFatalName.stderr.written).toEqual([
+      'Flightdeck host stopped after an unexpected error: Err A B C D E\n',
+    ]);
 
     const cleanStopThenFatalDuringFlush = makeHarness();
     cleanStopThenFatalDuringFlush.stdout.holdFlush = true;
