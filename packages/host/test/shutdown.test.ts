@@ -7337,6 +7337,8 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       const childPidsPath = join(root, `reap-pids-${scenario}.jsonl`);
       const triggerPath = join(root, `reap-trigger-${scenario}.flag`);
       const stalledPath = join(root, `reap-stalled-${scenario}.flag`);
+      const releasePath = join(root, `reap-release-${scenario}.flag`);
+      const gateResultPath = join(root, `reap-gate-${scenario}.txt`);
       const preloadPath = join(root, `reap-preload-${scenario}.mjs`);
       writeFileSync(
         preloadPath,
@@ -7347,6 +7349,8 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
           `const pidsLog = ${JSON.stringify(childPidsPath)};`,
           `const triggerPath = ${JSON.stringify(triggerPath)};`,
           `const stalledPath = ${JSON.stringify(stalledPath)};`,
+          `const releasePath = ${JSON.stringify(releasePath)};`,
+          `const gateResultPath = ${JSON.stringify(gateResultPath)};`,
           `const scenario = ${JSON.stringify(scenario)};`,
           'const origSpawn = ChildProcess.prototype.spawn;',
           'const origChildKill = ChildProcess.prototype.kill;',
@@ -7393,8 +7397,14 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
           '  if (!existsSync(triggerPath)) return;',
           '  clearInterval(stallTimer);',
           "  writeFileSync(stalledPath, '1');",
-          '  const until = Date.now() + 400;',
-          '  while (Date.now() < until) {}',
+          '  const gateDeadline = Date.now() + 5_000;',
+          '  while (!existsSync(releasePath) && Date.now() < gateDeadline) {}',
+          '  const released = existsSync(releasePath);',
+          "  writeFileSync(gateResultPath, released ? 'released' : 'expired');",
+          '  if (released) {',
+          '    const settleUntil = Date.now() + 250;',
+          '    while (Date.now() < settleUntil) {}',
+          '  }',
           '}, 5);',
           'stallTimer.unref();',
         ].join('\n'),
@@ -7474,6 +7484,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       for (const pid of homePids) {
         process.kill(pid, 'SIGKILL');
       }
+      writeFileSync(releasePath, '1');
 
       const exitOutcome = await new Promise<{
         readonly code: number | null;
@@ -7488,6 +7499,9 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
           resolveClose({ code, signal });
         });
       });
+
+      expect(existsSync(gateResultPath), scenario).toBe(true);
+      expect(readFileSync(gateResultPath, 'utf8'), scenario).toBe('released');
 
       const staleLines = existsSync(staleLogPath)
         ? readFileSync(staleLogPath, 'utf8')
