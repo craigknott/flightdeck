@@ -6,6 +6,16 @@ const unwrapTypes = new Set([
   'TSTypeAssertion',
 ]);
 
+const functionTypes = new Set(['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression']);
+const loopTypes = new Set([
+  'ForStatement',
+  'ForInStatement',
+  'ForOfStatement',
+  'WhileStatement',
+  'DoWhileStatement',
+]);
+const containerTypes = new Set(['BlockStatement', 'Program', 'SwitchCase']);
+
 function unwrapExpr(node) {
   let current = node;
   while (current && unwrapTypes.has(current.type)) {
@@ -59,21 +69,208 @@ function resolveVariable(context, idNode) {
   return null;
 }
 
-function resolveDeclaredOrScope(context, idNode, declaredVars) {
-  if (declaredVars) {
-    for (const variable of declaredVars) {
-      if (variable.defs.some((def) => def.name === idNode)) {
-        return variable;
-      }
-    }
-  }
-  return resolveVariable(context, idNode);
-}
-
 function isUnshadowedGlobal(context, idNode, name) {
   if (!idNode || idNode.type !== 'Identifier' || idNode.name !== name) return false;
   const variable = resolveVariable(context, idNode);
   return variable === null || variable.defs.length === 0;
+}
+
+function extractWriteSource(idNode) {
+  const path = [];
+  let current = idNode;
+  while (current?.parent) {
+    const parent = current.parent;
+    if (parent.type === 'AssignmentPattern' && parent.left === current) {
+      current = parent;
+      continue;
+    }
+    if (parent.type === 'Property' && parent.value === current && parent.parent?.type === 'ObjectPattern') {
+      const keyName = staticKeyName(parent);
+      if (keyName === null) return null;
+      path.unshift(keyName);
+      current = parent.parent;
+      continue;
+    }
+    if (parent.type === 'VariableDeclarator' && parent.id === current) {
+      if (!parent.init) return null;
+      return {
+        rootExpr: parent.init,
+        path,
+        anchor: parent.parent,
+        isUnconditionalInBlock: true,
+      };
+    }
+    if (parent.type === 'AssignmentExpression' && parent.left === current) {
+      return {
+        rootExpr: parent.right,
+        path,
+        anchor: parent,
+        isUnconditionalInBlock: parent.parent?.type === 'ExpressionStatement',
+      };
+    }
+    return null;
+  }
+  return null;
+}
+
+function collectWriteIds(variable) {
+  const seen = new Set();
+  for (const def of variable.defs) {
+    if (
+      def.type === 'Variable' &&
+      def.node?.type === 'VariableDeclarator' &&
+      def.node.init &&
+      def.name?.type === 'Identifier'
+    ) {
+      seen.add(def.name);
+    }
+  }
+  for (const ref of variable.references) {
+    if (ref.isWrite() && ref.identifier?.type === 'Identifier') {
+      seen.add(ref.identifier);
+    }
+  }
+  return [...seen];
+}
+
+function getContainerBody(container) {
+  if (!container) return [];
+  return container.type === 'SwitchCase' ? container.consequent : container.body;
+}
+
+function enclosingFunction(node) {
+  let current = node?.parent;
+  while (current) {
+    if (functionTypes.has(current.type)) return current;
+    current = current.parent;
+  }
+  return null;
+}
+
+function isInsideLoop(node) {
+  let current = node;
+  while (current && !functionTypes.has(current.type)) {
+    if (loopTypes.has(current.type)) return true;
+    current = current.parent;
+  }
+  return false;
+}
+
+function isAncestor(ancestor, node) {
+  let current = node;
+  while (current) {
+    if (current === ancestor) return true;
+    current = current.parent;
+  }
+  return false;
+}
+
+function statementIndexIn(container, node) {
+  const body = getContainerBody(container);
+  let current = node;
+  while (current && current.parent !== container) {
+    current = current.parent;
+  }
+  if (!current) return -1;
+  return body.indexOf(current);
+}
+
+function findContainerChain(node) {
+  const chain = [];
+  let current = node;
+  while (current?.parent) {
+    const parent = current.parent;
+    if (containerTypes.has(parent.type)) {
+      const index = getContainerBody(parent).indexOf(current);
+      if (index !== -1) {
+        chain.push({ container: parent, statement: current, index });
+      }
+    }
+    if (functionTypes.has(parent.type)) break;
+    current = parent;
+  }
+  return chain;
+}
+
+function resolveClassifiedVariable(variable, readNode, classifyWrite, classifyImport, visited) {
+  if (!variable || visited.has(variable)) return null;
+  const nextVisited = new Set(visited);
+  nextVisited.add(variable);
+
+  for (const def of variable.defs) {
+    if (def.type === 'ImportBinding') {
+      const importedKind = classifyImport(def);
+      if (importedKind !== null) return importedKind;
+    }
+  }
+
+  const writeIds = collectWriteIds(variable);
+  const writes = [];
+  const nonNullKinds = new Set();
+  let firstNonNull = null;
+  for (const writeId of writeIds) {
+    const source = extractWriteSource(writeId);
+    const kind = source ? classifyWrite(source, writeId, nextVisited) : null;
+    writes.push({ writeId, source, kind });
+    if (kind !== null) {
+      nonNullKinds.add(kind);
+      if (firstNonNull === null) firstNonNull = kind;
+    }
+  }
+
+  if (nonNullKinds.size === 0) return null;
+  if (nonNullKinds.size === 1 && writes.every((write) => write.kind !== null)) {
+    return firstNonNull;
+  }
+
+  const readFn = enclosingFunction(readNode);
+  for (const write of writes) {
+    const writeFn = enclosingFunction(write.writeId);
+    if (writeFn !== null && writeFn !== readFn) {
+      return firstNonNull;
+    }
+  }
+
+  const declNode = variable.defs[0]?.node ?? null;
+  const chain = findContainerChain(readNode);
+  for (const { container, index: readStmtIdx } of chain) {
+    if (isInsideLoop(container) && declNode && !isAncestor(container, declNode)) {
+      continue;
+    }
+    const body = getContainerBody(container);
+    const mapped = [];
+    for (const write of writes) {
+      const targetNode = write.source?.anchor ?? write.writeId;
+      if (!isAncestor(container, targetNode)) continue;
+      const wStmtIdx = statementIndexIn(container, targetNode);
+      if (wStmtIdx === -1) continue;
+      const stmtNode = body[wStmtIdx];
+      const isDirectUnconditional =
+        write.source !== null &&
+        (write.source.anchor === stmtNode ||
+          (write.source.isUnconditionalInBlock && write.source.anchor?.parent === stmtNode));
+      mapped.push({ wStmtIdx, isDirectUnconditional, kind: write.kind });
+    }
+
+    let lastUncond = null;
+    for (const entry of mapped) {
+      if (entry.isDirectUnconditional && entry.wStmtIdx < readStmtIdx) {
+        if (!lastUncond || entry.wStmtIdx > lastUncond.wStmtIdx) {
+          lastUncond = entry;
+        }
+      }
+    }
+    if (!lastUncond) continue;
+
+    const hasInterveningWrite = mapped.some(
+      (entry) => entry.wStmtIdx > lastUncond.wStmtIdx && entry.wStmtIdx <= readStmtIdx,
+    );
+    if (!hasInterveningWrite) {
+      return lastUncond.kind;
+    }
+  }
+
+  return firstNonNull;
 }
 
 const forbiddenProcessMethods = new Set([
@@ -92,6 +289,27 @@ const processModules = new Set(['node:process', 'process']);
 const hostProcessMessage =
   'Do not call process.exit, mutate process.exitCode, or register process-wide handlers outside packages/host/src/cli.ts.';
 
+function stepProcessKind(kind, propName) {
+  if (kind === 'global' && propName === 'process') return 'process';
+  return null;
+}
+
+function classifyProcessImport(def) {
+  const decl = def.parent;
+  if (!decl || decl.type !== 'ImportDeclaration' || !processModules.has(decl.source.value)) {
+    return null;
+  }
+  const spec = def.node;
+  if (spec.type === 'ImportDefaultSpecifier' || spec.type === 'ImportNamespaceSpecifier') {
+    return 'process';
+  }
+  if (spec.type === 'ImportSpecifier') {
+    const imported = spec.imported.type === 'Identifier' ? spec.imported.name : spec.imported.value;
+    if (imported === 'default') return 'process';
+  }
+  return null;
+}
+
 const noHostProcessControl = {
   meta: {
     type: 'problem',
@@ -102,54 +320,57 @@ const noHostProcessControl = {
     messages: { forbidden: hostProcessMessage },
   },
   create(context) {
-    const processVars = new Set();
-    const globalVars = new Set();
-
-    function isGlobalObj(expr) {
-      const target = unwrapExpr(expr);
-      if (!target || target.type !== 'Identifier') return false;
-      const variable = resolveVariable(context, target);
-      if (variable && globalVars.has(variable)) return true;
-      return (
-        isUnshadowedGlobal(context, target, 'globalThis') || isUnshadowedGlobal(context, target, 'global')
-      );
-    }
-
-    function isProcessExpr(expr) {
-      const target = unwrapExpr(expr);
-      if (!target) return false;
-      if (target.type === 'Identifier') {
-        const variable = resolveVariable(context, target);
-        if (variable && processVars.has(variable)) return true;
-        return isUnshadowedGlobal(context, target, 'process');
+    function classifyProcessWrite(source, writeId, visited) {
+      let kind = classifyProcessExpr(source.rootExpr, writeId, visited);
+      for (const segment of source.path) {
+        kind = stepProcessKind(kind, segment);
+        if (kind === null) return null;
       }
-      return (
-        target.type === 'MemberExpression' &&
-        staticPropertyName(target) === 'process' &&
-        isGlobalObj(target.object)
-      );
+      return kind;
     }
 
-    function isExitCodeTarget(expr) {
+    function classifyProcessExpr(expr, readNode, visited = new Set()) {
+      const target = unwrapExpr(expr);
+      if (!target) return null;
+      if (target.type === 'Identifier') {
+        if (isUnshadowedGlobal(context, target, 'process')) return 'process';
+        if (
+          isUnshadowedGlobal(context, target, 'globalThis') ||
+          isUnshadowedGlobal(context, target, 'global')
+        ) {
+          return 'global';
+        }
+        const variable = resolveVariable(context, target);
+        return resolveClassifiedVariable(
+          variable,
+          readNode,
+          classifyProcessWrite,
+          classifyProcessImport,
+          visited,
+        );
+      }
+      if (target.type === 'MemberExpression') {
+        const prop = staticPropertyName(target);
+        if (prop === 'process' && classifyProcessExpr(target.object, readNode, visited) === 'global') {
+          return 'process';
+        }
+      }
+      return null;
+    }
+
+    function isExitCodeTarget(expr, reportNode) {
       const target = unwrapExpr(expr);
       return (
         target?.type === 'MemberExpression' &&
-        isProcessExpr(target.object) &&
-        staticPropertyName(target) === 'exitCode'
+        staticPropertyName(target) === 'exitCode' &&
+        classifyProcessExpr(target.object, reportNode) === 'process'
       );
     }
 
-    function bindProcessPattern(pattern, kind, declaredVars) {
-      if (!pattern) return;
+    function checkPatternDestructure(pattern, kind) {
+      if (!pattern || kind === null) return;
       if (pattern.type === 'AssignmentPattern') {
-        bindProcessPattern(pattern.left, kind, declaredVars);
-        return;
-      }
-      if (pattern.type === 'Identifier') {
-        const variable = resolveDeclaredOrScope(context, pattern, declaredVars);
-        if (!variable) return;
-        if (kind === 'global') globalVars.add(variable);
-        else processVars.add(variable);
+        checkPatternDestructure(pattern.left, kind);
         return;
       }
       if (pattern.type === 'ObjectPattern') {
@@ -157,7 +378,7 @@ const noHostProcessControl = {
           if (prop.type !== 'Property') continue;
           const name = staticKeyName(prop);
           if (kind === 'global' && name === 'process') {
-            bindProcessPattern(prop.value, 'process', declaredVars);
+            checkPatternDestructure(prop.value, 'process');
           } else if (kind === 'process' && name !== null && forbiddenProcessMethods.has(name)) {
             context.report({ node: prop, messageId: 'forbidden' });
           }
@@ -167,7 +388,7 @@ const noHostProcessControl = {
 
     function checkExitCodeTarget(pattern, reportNode) {
       if (!pattern) return;
-      if (isExitCodeTarget(pattern)) {
+      if (isExitCodeTarget(pattern, reportNode)) {
         context.report({ node: reportNode, messageId: 'forbidden' });
         return;
       }
@@ -194,17 +415,9 @@ const noHostProcessControl = {
       ImportDeclaration(node) {
         if (!processModules.has(node.source.value)) return;
         for (const spec of node.specifiers) {
-          if (spec.type === 'ImportDefaultSpecifier' || spec.type === 'ImportNamespaceSpecifier') {
-            for (const variable of context.sourceCode.getDeclaredVariables(spec)) {
-              processVars.add(variable);
-            }
-          } else if (spec.type === 'ImportSpecifier') {
+          if (spec.type === 'ImportSpecifier') {
             const imported = spec.imported.type === 'Identifier' ? spec.imported.name : spec.imported.value;
-            if (imported === 'default') {
-              for (const variable of context.sourceCode.getDeclaredVariables(spec)) {
-                processVars.add(variable);
-              }
-            } else if (typeof imported === 'string' && forbiddenProcessMethods.has(imported)) {
+            if (typeof imported === 'string' && forbiddenProcessMethods.has(imported)) {
               context.report({ node: spec, messageId: 'forbidden' });
             }
           }
@@ -212,26 +425,21 @@ const noHostProcessControl = {
       },
       VariableDeclarator(node) {
         if (!node.init) return;
-        const declared = context.sourceCode.getDeclaredVariables(node);
-        if (isProcessExpr(node.init)) {
-          bindProcessPattern(node.id, 'process', declared);
-        } else if (isGlobalObj(node.init)) {
-          bindProcessPattern(node.id, 'global', declared);
-        }
+        checkPatternDestructure(node.id, classifyProcessExpr(node.init, node));
       },
       MemberExpression(node) {
         const name = staticPropertyName(node);
-        if (name !== null && forbiddenProcessMethods.has(name) && isProcessExpr(node.object)) {
+        if (
+          name !== null &&
+          forbiddenProcessMethods.has(name) &&
+          classifyProcessExpr(node.object, node) === 'process'
+        ) {
           context.report({ node, messageId: 'forbidden' });
         }
       },
       AssignmentExpression(node) {
         checkExitCodeTarget(node.left, node);
-        if (isProcessExpr(node.right)) {
-          bindProcessPattern(node.left, 'process', null);
-        } else if (isGlobalObj(node.right)) {
-          bindProcessPattern(node.left, 'global', null);
-        }
+        checkPatternDestructure(node.left, classifyProcessExpr(node.right, node));
       },
       UpdateExpression(node) {
         checkExitCodeTarget(node.argument, node);
@@ -280,6 +488,7 @@ const knownNumberProps = new Map([
   ['MAX_VALUE', Number.MAX_VALUE],
   ['MIN_VALUE', Number.MIN_VALUE],
   ['MAX_SAFE_INTEGER', Number.MAX_SAFE_INTEGER],
+  ['MIN_SAFE_INTEGER', Number.MIN_SAFE_INTEGER],
   ['EPSILON', Number.EPSILON],
 ]);
 
@@ -293,6 +502,28 @@ function isPositiveFiniteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
 
+function stepVitestKind(kind, propName) {
+  if (kind === 'vitestNamespace' && propName === 'vi') return 'vi';
+  if (kind === 'vi' && propName === 'waitFor') return 'waitFor';
+  return null;
+}
+
+function classifyVitestImport(def) {
+  const decl = def.parent;
+  if (!decl || decl.type !== 'ImportDeclaration' || decl.source.value !== 'vitest') {
+    return null;
+  }
+  const spec = def.node;
+  if (spec.type === 'ImportNamespaceSpecifier') return 'vitestNamespace';
+  if (spec.type === 'ImportSpecifier') {
+    const imported = spec.imported.type === 'Identifier' ? spec.imported.name : spec.imported.value;
+    if (imported === 'vi') return 'vi';
+  }
+  return null;
+}
+
+const invalidStaticValue = { known: true, value: Number.NaN, invalid: true };
+
 const requireWaitforTimeout = {
   meta: {
     type: 'problem',
@@ -304,77 +535,47 @@ const requireWaitforTimeout = {
     },
   },
   create(context) {
-    const viVars = new Set();
-    const vitestNamespaceVars = new Set();
-    const waitForVars = new Set();
-
-    function isVitestNamespaceExpr(expr) {
-      const target = unwrapExpr(expr);
-      if (!target || target.type !== 'Identifier') return false;
-      const variable = resolveVariable(context, target);
-      return variable !== null && vitestNamespaceVars.has(variable);
+    function classifyVitestWrite(source, writeId, visited) {
+      let kind = classifyVitestExpr(source.rootExpr, writeId, visited);
+      for (const segment of source.path) {
+        kind = stepVitestKind(kind, segment);
+        if (kind === null) return null;
+      }
+      return kind;
     }
 
-    function isViExpr(expr) {
+    function classifyVitestExpr(expr, readNode, visited = new Set()) {
       const target = unwrapExpr(expr);
-      if (!target) return false;
+      if (!target) return null;
       if (target.type === 'Identifier') {
+        if (isUnshadowedGlobal(context, target, 'vi')) return 'vi';
         const variable = resolveVariable(context, target);
-        if (variable && viVars.has(variable)) return true;
-        return isUnshadowedGlobal(context, target, 'vi');
+        return resolveClassifiedVariable(
+          variable,
+          readNode,
+          classifyVitestWrite,
+          classifyVitestImport,
+          visited,
+        );
       }
-      return (
-        target.type === 'MemberExpression' &&
-        staticPropertyName(target) === 'vi' &&
-        isVitestNamespaceExpr(target.object)
-      );
-    }
-
-    function isWaitForExpr(expr) {
-      const target = unwrapExpr(expr);
-      if (!target) return false;
-      if (target.type === 'Identifier') {
-        const variable = resolveVariable(context, target);
-        return variable !== null && waitForVars.has(variable);
+      if (target.type === 'MemberExpression') {
+        const prop = staticPropertyName(target);
+        if (prop === null) return null;
+        return stepVitestKind(classifyVitestExpr(target.object, readNode, visited), prop);
       }
-      return (
-        target.type === 'MemberExpression' &&
-        staticPropertyName(target) === 'waitFor' &&
-        isViExpr(target.object)
-      );
-    }
-
-    function bindVitestPattern(pattern, kind, declaredVars) {
-      if (!pattern) return;
-      if (pattern.type === 'AssignmentPattern') {
-        bindVitestPattern(pattern.left, kind, declaredVars);
-        return;
-      }
-      if (pattern.type === 'Identifier') {
-        const variable = resolveDeclaredOrScope(context, pattern, declaredVars);
-        if (!variable) return;
-        if (kind === 'vitestNamespace') vitestNamespaceVars.add(variable);
-        else if (kind === 'vi') viVars.add(variable);
-        else waitForVars.add(variable);
-        return;
-      }
-      if (pattern.type === 'ObjectPattern') {
-        for (const prop of pattern.properties) {
-          if (prop.type !== 'Property') continue;
-          const name = staticKeyName(prop);
-          if (kind === 'vitestNamespace' && name === 'vi') {
-            bindVitestPattern(prop.value, 'vi', declaredVars);
-          } else if (kind === 'vi' && name === 'waitFor') {
-            bindVitestPattern(prop.value, 'waitFor', declaredVars);
-          }
-        }
-      }
+      return null;
     }
 
     function evaluateStaticValue(expr, visited = new Set()) {
       const target = unwrapExpr(expr);
       if (!target) return { known: false };
       if (target.type === 'Literal') {
+        if (target.bigint !== undefined || typeof target.value === 'bigint') {
+          return invalidStaticValue;
+        }
+        if (target.regex !== undefined) {
+          return invalidStaticValue;
+        }
         return { known: true, value: target.value };
       }
       if (target.type === 'Identifier') {
@@ -422,15 +623,20 @@ const requireWaitforTimeout = {
         ) {
           const inner = evaluateStaticValue(target.argument, visited);
           if (!inner.known) return { known: false };
-          switch (target.operator) {
-            case '+':
-              return { known: true, value: +inner.value };
-            case '-':
-              return { known: true, value: -inner.value };
-            case '~':
-              return { known: true, value: ~inner.value };
-            case '!':
-              return { known: true, value: !inner.value };
+          if (inner.invalid) return invalidStaticValue;
+          try {
+            switch (target.operator) {
+              case '+':
+                return { known: true, value: +inner.value };
+              case '-':
+                return { known: true, value: -inner.value };
+              case '~':
+                return { known: true, value: ~inner.value };
+              case '!':
+                return { known: true, value: !inner.value };
+            }
+          } catch {
+            return invalidStaticValue;
           }
         }
         return { known: false };
@@ -438,34 +644,39 @@ const requireWaitforTimeout = {
       if (target.type === 'BinaryExpression') {
         const left = evaluateStaticValue(target.left, visited);
         const right = evaluateStaticValue(target.right, visited);
+        if (left.invalid || right.invalid) return invalidStaticValue;
         if (!left.known || !right.known) return { known: false };
-        switch (target.operator) {
-          case '+':
-            return { known: true, value: left.value + right.value };
-          case '-':
-            return { known: true, value: left.value - right.value };
-          case '*':
-            return { known: true, value: left.value * right.value };
-          case '/':
-            return { known: true, value: left.value / right.value };
-          case '%':
-            return { known: true, value: left.value % right.value };
-          case '**':
-            return { known: true, value: left.value ** right.value };
-          case '|':
-            return { known: true, value: left.value | right.value };
-          case '&':
-            return { known: true, value: left.value & right.value };
-          case '^':
-            return { known: true, value: left.value ^ right.value };
-          case '<<':
-            return { known: true, value: left.value << right.value };
-          case '>>':
-            return { known: true, value: left.value >> right.value };
-          case '>>>':
-            return { known: true, value: left.value >>> right.value };
-          default:
-            return { known: false };
+        try {
+          switch (target.operator) {
+            case '+':
+              return { known: true, value: left.value + right.value };
+            case '-':
+              return { known: true, value: left.value - right.value };
+            case '*':
+              return { known: true, value: left.value * right.value };
+            case '/':
+              return { known: true, value: left.value / right.value };
+            case '%':
+              return { known: true, value: left.value % right.value };
+            case '**':
+              return { known: true, value: left.value ** right.value };
+            case '|':
+              return { known: true, value: left.value | right.value };
+            case '&':
+              return { known: true, value: left.value & right.value };
+            case '^':
+              return { known: true, value: left.value ^ right.value };
+            case '<<':
+              return { known: true, value: left.value << right.value };
+            case '>>':
+              return { known: true, value: left.value >> right.value };
+            case '>>>':
+              return { known: true, value: left.value >>> right.value };
+            default:
+              return { known: false };
+          }
+        } catch {
+          return invalidStaticValue;
         }
       }
       if (target.type === 'SequenceExpression') {
@@ -474,19 +685,44 @@ const requireWaitforTimeout = {
       return { known: false };
     }
 
-    function isValidTimeoutValue(expr) {
+    function isValidTimeoutValue(expr, visited = new Set()) {
       const target = unwrapExpr(expr);
       if (!target) return false;
-      const evaluated = evaluateStaticValue(target);
-      if (evaluated.known) return isPositiveFiniteNumber(evaluated.value);
+      const evaluated = evaluateStaticValue(target, visited);
+      if (evaluated.known) return !evaluated.invalid && isPositiveFiniteNumber(evaluated.value);
+      if (target.type === 'Identifier') {
+        const variable = resolveVariable(context, target);
+        if (!variable || variable.defs.length !== 1) return true;
+        const def = variable.defs[0];
+        if (
+          def?.type === 'Variable' &&
+          def.parent?.kind === 'const' &&
+          def.node?.type === 'VariableDeclarator' &&
+          def.node.id.type === 'Identifier' &&
+          def.node.init
+        ) {
+          if (visited.has(variable)) return false;
+          const nextVisited = new Set(visited);
+          nextVisited.add(variable);
+          return isValidTimeoutValue(def.node.init, nextVisited);
+        }
+        return true;
+      }
       if (target.type === 'ConditionalExpression') {
-        return isValidTimeoutValue(target.consequent) && isValidTimeoutValue(target.alternate);
+        return (
+          isValidTimeoutValue(target.consequent, visited) && isValidTimeoutValue(target.alternate, visited)
+        );
+      }
+      if (target.type === 'LogicalExpression') {
+        if (target.operator === '??' || target.operator === '||' || target.operator === '&&') {
+          return isValidTimeoutValue(target.right, visited);
+        }
       }
       if (target.type === 'UnaryExpression') {
-        return target.operator === '+' ? isValidTimeoutValue(target.argument) : false;
+        return target.operator === '+' ? isValidTimeoutValue(target.argument, visited) : false;
       }
       if (target.type === 'SequenceExpression') {
-        return isValidTimeoutValue(target.expressions.at(-1));
+        return isValidTimeoutValue(target.expressions.at(-1), visited);
       }
       return true;
     }
@@ -507,49 +743,15 @@ const requireWaitforTimeout = {
         return valid;
       }
       const evaluated = evaluateStaticValue(target);
-      return evaluated.known && isPositiveFiniteNumber(evaluated.value);
+      return evaluated.known && !evaluated.invalid && isPositiveFiniteNumber(evaluated.value);
     }
 
     return {
-      ImportDeclaration(node) {
-        if (node.source.value !== 'vitest') return;
-        for (const spec of node.specifiers) {
-          if (spec.type === 'ImportNamespaceSpecifier') {
-            for (const variable of context.sourceCode.getDeclaredVariables(spec)) {
-              vitestNamespaceVars.add(variable);
-            }
-          } else if (spec.type === 'ImportSpecifier') {
-            const imported = spec.imported.type === 'Identifier' ? spec.imported.name : spec.imported.value;
-            if (imported === 'vi') {
-              for (const variable of context.sourceCode.getDeclaredVariables(spec)) {
-                viVars.add(variable);
-              }
-            }
-          }
-        }
-      },
-      VariableDeclarator(node) {
-        if (!node.init) return;
-        const declared = context.sourceCode.getDeclaredVariables(node);
-        if (isWaitForExpr(node.init)) {
-          bindVitestPattern(node.id, 'waitFor', declared);
-        } else if (isViExpr(node.init)) {
-          bindVitestPattern(node.id, 'vi', declared);
-        } else if (isVitestNamespaceExpr(node.init)) {
-          bindVitestPattern(node.id, 'vitestNamespace', declared);
-        }
-      },
-      AssignmentExpression(node) {
-        if (isWaitForExpr(node.right)) {
-          bindVitestPattern(node.left, 'waitFor', null);
-        } else if (isViExpr(node.right)) {
-          bindVitestPattern(node.left, 'vi', null);
-        } else if (isVitestNamespaceExpr(node.right)) {
-          bindVitestPattern(node.left, 'vitestNamespace', null);
-        }
-      },
       CallExpression(node) {
-        if (isWaitForExpr(node.callee) && !hasExplicitTimeoutArg(node.arguments[1])) {
+        if (
+          classifyVitestExpr(node.callee, node) === 'waitFor' &&
+          !hasExplicitTimeoutArg(node.arguments[1])
+        ) {
           context.report({ node, messageId: 'missing' });
         }
       },
