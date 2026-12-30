@@ -989,7 +989,9 @@ const requireWaitforTimeout = {
         dynamic: false,
         maybeNonFinite,
         maybeNaN,
-        numeric: valueList.length > 0 && valueList.every((value) => typeof value === 'number'),
+        numeric:
+          valueList.length > 0 &&
+          valueList.every((value) => typeof value === 'number' || value === null || value === undefined),
         values: valueList.length <= maxDomainValues ? valueList : null,
         range: computeNumericRange(valueList),
       };
@@ -1055,7 +1057,7 @@ const requireWaitforTimeout = {
       dynamic: false,
       maybeNonFinite: false,
       maybeNaN: false,
-      numeric: false,
+      numeric: true,
       values: null,
       range: null,
     };
@@ -1161,11 +1163,16 @@ const requireWaitforTimeout = {
       range: null,
     };
 
-    const tsNumericFlags = ts.TypeFlags.Number | ts.TypeFlags.NumberLiteral | ts.TypeFlags.Undefined;
+    const tsNumericFlags =
+      ts.TypeFlags.Number | ts.TypeFlags.NumberLiteral | ts.TypeFlags.Undefined | ts.TypeFlags.Null;
 
     function isNumericTypeNode(typeNode) {
       if (!typeNode) return false;
-      if (typeNode.type === 'TSNumberKeyword' || typeNode.type === 'TSUndefinedKeyword') {
+      if (
+        typeNode.type === 'TSNumberKeyword' ||
+        typeNode.type === 'TSUndefinedKeyword' ||
+        typeNode.type === 'TSNullKeyword'
+      ) {
         return true;
       }
       if (typeNode.type === 'TSParenthesizedType') {
@@ -1198,19 +1205,7 @@ const requireWaitforTimeout = {
       return (type.flags & tsNumericFlags) !== 0;
     }
 
-    function isGuaranteedNumericExpr(rawExpr, target) {
-      let current = rawExpr;
-      while (current && unwrapTypes.has(current.type)) {
-        if (
-          (current.type === 'TSAsExpression' ||
-            current.type === 'TSTypeAssertion' ||
-            current.type === 'TSSatisfiesExpression') &&
-          isNumericTypeNode(current.typeAnnotation)
-        ) {
-          return true;
-        }
-        current = current.expression;
-      }
+    function isGuaranteedNumericExpr(target) {
       if (target.type === 'Identifier') {
         const variable = resolveVariable(context, target);
         if (variable && variable.defs.length === 1) {
@@ -1708,7 +1703,7 @@ const requireWaitforTimeout = {
             range:
               left.falsyOther || left.nullish || left.maybeNullish || left.maybeFalsy ? null : left.range,
           };
-          const canKeep = left.valid || left.truthyInvalid || left.maybeNullish || left.maybeFalsy;
+          const canKeep = left.valid || left.truthyInvalid;
           const canFallback = left.nullish || left.falsyOther || left.maybeNullish || left.maybeFalsy;
           if (!canFallback) return kept;
           if (!canKeep) return analyzeTimeoutDomain(target.right, visited, env);
@@ -1720,7 +1715,7 @@ const requireWaitforTimeout = {
             nullish: left.nullish,
             falsyOther: left.falsyOther || left.maybeNullish || left.maybeFalsy,
             truthyInvalid: false,
-            maybeNullish: false,
+            maybeNullish: left.maybeNullish,
             maybeFalsy: false,
             cyclic: false,
             dynamic: false,
@@ -1731,7 +1726,7 @@ const requireWaitforTimeout = {
             range: null,
           };
           const canShortCircuit = left.nullish || left.falsyOther || left.maybeNullish || left.maybeFalsy;
-          const canContinue = left.valid || left.truthyInvalid || left.maybeNullish || left.maybeFalsy;
+          const canContinue = left.valid || left.truthyInvalid;
           if (!canContinue) return shortCircuit;
           if (!canShortCircuit) return analyzeTimeoutDomain(target.right, visited, env);
           return unionDomain(shortCircuit, analyzeTimeoutDomain(target.right, visited, env));
@@ -1855,7 +1850,7 @@ const requireWaitforTimeout = {
       if (target.type === 'SequenceExpression') {
         return analyzeTimeoutDomain(target.expressions.at(-1), visited, env);
       }
-      return isGuaranteedNumericExpr(expr, target) ? unknownNumericDomain : unknownDomain;
+      return isGuaranteedNumericExpr(target) ? unknownNumericDomain : unknownDomain;
     }
 
     function isValidTimeoutValue(expr) {

@@ -503,6 +503,18 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'conditional remainder by zero truthy branch zero timeout',
       'export function f(ms: number) { return vi.waitFor(() => true, { timeout: (ms % 0) ? 5_000 : 0 }); }',
     ],
+    [
+      'type-asserted union addition with remainder by zero conditional timeout',
+      'export function f(raw: number | string, ms: number) { return vi.waitFor(() => true, { timeout: ((raw as number) + (ms % 0)) ? 0 : 5_000 }); }',
+    ],
+    [
+      'optional number logical-and remainder by zero nullish fallback conditional timeout',
+      'export function f(x?: number) { return vi.waitFor(() => true, { timeout: ((x && (x % 0)) ?? 5_000) ? 0 : 5_000 }); }',
+    ],
+    [
+      'conditional string or undefined nullish fallback with remainder by zero coerced timeout',
+      'export function f(raw: string, ms: number, enabled: boolean) { return vi.waitFor(() => true, { timeout: +((((enabled ? raw : undefined) ?? 1_000) + (ms % 0)) || 5_000) }); }',
+    ],
   ])('refuses %s in test and spec files', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).toContain(
       'local/require-waitfor-timeout',
@@ -625,6 +637,10 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
     [
       'conditional numeric addition with remainder by zero falsy branch valid timeout',
       'export function f(ms: number) { return vi.waitFor(() => true, { timeout: (ms + (ms % 0)) ? 0 : 5_000 }); }',
+    ],
+    [
+      'conditional number or undefined nullish fallback with remainder by zero fallback timeout',
+      'export function f(ms: number, enabled: boolean) { return vi.waitFor(() => true, { timeout: (((enabled ? ms : undefined) ?? 1_000) + (ms % 0)) || 5_000 }); }',
     ],
   ])('does not refuse %s', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).not.toContain(
