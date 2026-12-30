@@ -1,5 +1,3 @@
-import ts from 'typescript';
-
 const unwrapTypes = new Set([
   'ChainExpression',
   'TSAsExpression',
@@ -1163,8 +1161,25 @@ const requireWaitforTimeout = {
       range: null,
     };
 
-    const tsNumericFlags =
-      ts.TypeFlags.Number | ts.TypeFlags.NumberLiteral | ts.TypeFlags.Undefined | ts.TypeFlags.Null;
+    function containsTypeAssertion(expr) {
+      if (!expr || typeof expr !== 'object') return false;
+      if (expr.type === 'TSAsExpression' || expr.type === 'TSTypeAssertion') return true;
+      if (functionTypes.has(expr.type)) return false;
+      for (const key of Object.keys(expr)) {
+        if (key === 'parent' || key === 'loc' || key === 'range' || key === 'tokens' || key === 'comments') {
+          continue;
+        }
+        const child = expr[key];
+        if (Array.isArray(child)) {
+          for (const item of child) {
+            if (containsTypeAssertion(item)) return true;
+          }
+        } else if (child && typeof child === 'object' && typeof child.type === 'string') {
+          if (containsTypeAssertion(child)) return true;
+        }
+      }
+      return false;
+    }
 
     function isNumericTypeNode(typeNode) {
       if (!typeNode) return false;
@@ -1197,36 +1212,30 @@ const requireWaitforTimeout = {
       return false;
     }
 
-    function isTSNumericType(type) {
-      if (!type) return false;
-      if (typeof type.isUnion === 'function' && type.isUnion()) {
-        return type.types.length > 0 && type.types.every((member) => isTSNumericType(member));
-      }
-      return (type.flags & tsNumericFlags) !== 0;
-    }
-
     function isGuaranteedNumericExpr(target) {
-      if (target.type === 'Identifier') {
-        const variable = resolveVariable(context, target);
-        if (variable && variable.defs.length === 1) {
-          const def = variable.defs[0];
-          if (
-            (def?.type === 'Parameter' || def?.type === 'Variable') &&
-            def.name?.type === 'Identifier' &&
-            isNumericTypeNode(def.name.typeAnnotation?.typeAnnotation)
-          ) {
-            return true;
-          }
-        }
+      if (target.type !== 'Identifier') return false;
+      const variable = resolveVariable(context, target);
+      if (!variable || variable.defs.length !== 1) return false;
+      const def = variable.defs[0];
+      if (
+        (def?.type !== 'Parameter' && def?.type !== 'Variable') ||
+        def.name?.type !== 'Identifier' ||
+        !isNumericTypeNode(def.name.typeAnnotation?.typeAnnotation)
+      ) {
+        return false;
       }
-      const services = context.sourceCode.parserServices;
-      if (services?.program && services?.esTreeNodeToTSNodeMap) {
-        const tsNode = services.esTreeNodeToTSNodeMap.get(target);
-        if (tsNode) {
-          return isTSNumericType(services.program.getTypeChecker().getTypeAtLocation(tsNode));
-        }
+      if (def.node?.type === 'VariableDeclarator' && def.node.init && containsTypeAssertion(def.node.init)) {
+        return false;
       }
-      return false;
+      if (def.name.parent?.type === 'AssignmentPattern' && containsTypeAssertion(def.name.parent.right)) {
+        return false;
+      }
+      for (const ref of variable.references) {
+        if (!ref.isWrite()) continue;
+        const source = extractWriteSource(ref.identifier);
+        if (!source || containsTypeAssertion(source.rootExpr)) return false;
+      }
+      return true;
     }
 
     function domainFromStatic(evaluated) {
@@ -1611,9 +1620,7 @@ const requireWaitforTimeout = {
           } else if (
             !testDomain.valid &&
             !testDomain.truthyInvalid &&
-            !testDomain.maybeNullish &&
-            !testDomain.maybeFalsy &&
-            (testDomain.nullish || testDomain.falsyOther)
+            (testDomain.nullish || testDomain.falsyOther || testDomain.maybeNullish || testDomain.maybeFalsy)
           ) {
             return analyzeTimeoutDomain(target.alternate, visited, env);
           }

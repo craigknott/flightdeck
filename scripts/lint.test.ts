@@ -515,6 +515,10 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'conditional string or undefined nullish fallback with remainder by zero coerced timeout',
       'export function f(raw: string, ms: number, enabled: boolean) { return vi.waitFor(() => true, { timeout: +((((enabled ? raw : undefined) ?? 1_000) + (ms % 0)) || 5_000) }); }',
     ],
+    [
+      'type-asserted member receiver nullish fallback with remainder by zero conditional timeout',
+      'export function f(raw: { ms: number | string | null }, ms: number) { return vi.waitFor(() => true, { timeout: (((raw as { ms: number | null }).ms ?? 1_000) + (ms % 0)) ? 0 : 5_000 }); }',
+    ],
   ])('refuses %s in test and spec files', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).toContain(
       'local/require-waitfor-timeout',
@@ -642,9 +646,30 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'conditional number or undefined nullish fallback with remainder by zero fallback timeout',
       'export function f(ms: number, enabled: boolean) { return vi.waitFor(() => true, { timeout: (((enabled ? ms : undefined) ?? 1_000) + (ms % 0)) || 5_000 }); }',
     ],
+    [
+      'optional number logical-and remainder by zero conditional falsy branch timeout',
+      'export function f(x?: number) { return vi.waitFor(() => true, { timeout: (x && (x % 0)) ? 0 : 5_000 }); }',
+    ],
   ])('does not refuse %s', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).not.toContain(
       'local/require-waitfor-timeout',
     );
   });
+
+  it('rejects cast-receiver additions and allows strictly-falsy conditionals under type-aware lint', async () => {
+    const typeAwareEslint = new ESLint({ cwd: root });
+    const [refused] = await typeAwareEslint.lintText(
+      "import { vi } from 'vitest';\nexport function f(raw: { ms: number | string | null }, ms: number) { return vi.waitFor(() => true, { timeout: (((raw as { ms: number | null }).ms ?? 1_000) + (ms % 0)) ? 0 : 5_000 }); }\n",
+      { filePath: 'packages/host/test/host.test.ts' },
+    );
+    expect(refused?.messages.map(({ ruleId }) => ruleId) ?? []).toContain('local/require-waitfor-timeout');
+
+    const [accepted] = await typeAwareEslint.lintText(
+      "import { vi } from 'vitest';\nexport function f(x?: number) { return vi.waitFor(() => true, { timeout: (x && (x % 0)) ? 0 : 5_000 }); }\n",
+      { filePath: 'packages/host/test/host.test.ts' },
+    );
+    expect(accepted?.messages.map(({ ruleId }) => ruleId) ?? []).not.toContain(
+      'local/require-waitfor-timeout',
+    );
+  }, 15_000);
 });
