@@ -236,7 +236,7 @@ function resolveClassifiedVariable(variable, readNode, classifyWrite, classifyIm
     for (const cycled of writeCycles) {
       if (cycled !== variable) cycleVars?.add(cycled);
     }
-    writes.push({ writeId, source, kind, selfRef: writeCycles.has(variable) });
+    writes.push({ writeId, source, kind, selfRef: writeCycles.has(variable), unclassified: source === null });
     if (kind !== null) {
       nonNullKinds.add(kind);
       if (firstNonNull === null) firstNonNull = kind;
@@ -274,7 +274,13 @@ function resolveClassifiedVariable(variable, readNode, classifyWrite, classifyIm
         write.source.isPlainAssignment &&
         !(write.selfRef && write.kind === null) &&
         isUnconditionalAssignChain(write.source.anchor, unwrapExpr(sequence.expressions[eIdx]));
-      mapped.push({ eIdx, isDirectUnconditional, kind: write.kind, selfRef: write.selfRef });
+      mapped.push({
+        eIdx,
+        isDirectUnconditional,
+        kind: write.kind,
+        selfRef: write.selfRef,
+        unclassified: write.unclassified,
+      });
     }
 
     let lastUncond = null;
@@ -289,7 +295,9 @@ function resolveClassifiedVariable(variable, readNode, classifyWrite, classifyIm
 
     const hasDangerousInterveningWrite = mapped.some(
       (entry) =>
-        entry.eIdx > lastUncond.eIdx && entry.eIdx <= readIdx && (entry.kind !== null || entry.selfRef),
+        entry.eIdx > lastUncond.eIdx &&
+        entry.eIdx <= readIdx &&
+        (entry.kind !== null || entry.selfRef || entry.unclassified),
     );
     if (!hasDangerousInterveningWrite) {
       return lastUncond.kind;
@@ -313,7 +321,13 @@ function resolveClassifiedVariable(variable, readNode, classifyWrite, classifyIm
         (write.source.anchor === stmtNode ||
           (stmtNode?.type === 'ExpressionStatement' &&
             isUnconditionalAssignChain(write.source.anchor, unwrapExpr(stmtNode.expression))));
-      mapped.push({ wStmtIdx, isDirectUnconditional, kind: write.kind, selfRef: write.selfRef });
+      mapped.push({
+        wStmtIdx,
+        isDirectUnconditional,
+        kind: write.kind,
+        selfRef: write.selfRef,
+        unclassified: write.unclassified,
+      });
     }
 
     let lastUncond = null;
@@ -330,7 +344,7 @@ function resolveClassifiedVariable(variable, readNode, classifyWrite, classifyIm
       (entry) =>
         entry.wStmtIdx > lastUncond.wStmtIdx &&
         entry.wStmtIdx <= readStmtIdx &&
-        (entry.kind !== null || entry.selfRef),
+        (entry.kind !== null || entry.selfRef || entry.unclassified),
     );
     if (!hasDangerousInterveningWrite) {
       return lastUncond.kind;
@@ -857,7 +871,8 @@ const requireWaitforTimeout = {
         nullish: a.nullish || b.nullish,
         falsyOther: a.falsyOther || b.falsyOther,
         truthyInvalid: a.truthyInvalid || b.truthyInvalid,
-        unknown: a.unknown || b.unknown,
+        maybeNullish: a.maybeNullish || b.maybeNullish,
+        maybeFalsy: a.maybeFalsy || b.maybeFalsy,
         cyclic: a.cyclic || b.cyclic,
       };
     }
@@ -867,7 +882,8 @@ const requireWaitforTimeout = {
       nullish: false,
       falsyOther: false,
       truthyInvalid: false,
-      unknown: false,
+      maybeNullish: false,
+      maybeFalsy: false,
       cyclic: true,
     };
 
@@ -876,7 +892,8 @@ const requireWaitforTimeout = {
       nullish: true,
       falsyOther: false,
       truthyInvalid: false,
-      unknown: false,
+      maybeNullish: false,
+      maybeFalsy: false,
       cyclic: false,
     };
 
@@ -885,7 +902,8 @@ const requireWaitforTimeout = {
       nullish: false,
       falsyOther: false,
       truthyInvalid: true,
-      unknown: false,
+      maybeNullish: false,
+      maybeFalsy: false,
       cyclic: false,
     };
 
@@ -894,7 +912,8 @@ const requireWaitforTimeout = {
       nullish: false,
       falsyOther: false,
       truthyInvalid: false,
-      unknown: false,
+      maybeNullish: false,
+      maybeFalsy: false,
       cyclic: false,
     };
 
@@ -903,7 +922,8 @@ const requireWaitforTimeout = {
       nullish: false,
       falsyOther: true,
       truthyInvalid: false,
-      unknown: false,
+      maybeNullish: false,
+      maybeFalsy: false,
       cyclic: false,
     };
 
@@ -912,7 +932,18 @@ const requireWaitforTimeout = {
       nullish: false,
       falsyOther: false,
       truthyInvalid: false,
-      unknown: true,
+      maybeNullish: true,
+      maybeFalsy: true,
+      cyclic: false,
+    };
+
+    const boolDomain = {
+      valid: false,
+      nullish: false,
+      falsyOther: true,
+      truthyInvalid: true,
+      maybeNullish: false,
+      maybeFalsy: false,
       cyclic: false,
     };
 
@@ -959,10 +990,11 @@ const requireWaitforTimeout = {
             nullish: false,
             falsyOther: left.falsyOther,
             truthyInvalid: left.truthyInvalid,
-            unknown: false,
+            maybeNullish: false,
+            maybeFalsy: left.maybeFalsy,
             cyclic: false,
           };
-          if (left.nullish || left.unknown) {
+          if (left.nullish || left.maybeNullish) {
             return unionDomain(kept, analyzeTimeoutDomain(target.right, visited));
           }
           return kept;
@@ -973,10 +1005,11 @@ const requireWaitforTimeout = {
             nullish: false,
             falsyOther: false,
             truthyInvalid: left.truthyInvalid,
-            unknown: false,
+            maybeNullish: false,
+            maybeFalsy: false,
             cyclic: false,
           };
-          if (left.nullish || left.falsyOther || left.unknown) {
+          if (left.nullish || left.falsyOther || left.maybeNullish || left.maybeFalsy) {
             return unionDomain(kept, analyzeTimeoutDomain(target.right, visited));
           }
           return kept;
@@ -985,19 +1018,57 @@ const requireWaitforTimeout = {
           const shortCircuit = {
             valid: false,
             nullish: left.nullish,
-            falsyOther: left.falsyOther || left.unknown,
+            falsyOther: left.falsyOther || left.maybeNullish || left.maybeFalsy,
             truthyInvalid: false,
-            unknown: false,
+            maybeNullish: false,
+            maybeFalsy: false,
             cyclic: false,
           };
-          if (left.valid || left.truthyInvalid || left.unknown) {
+          if (left.valid || left.truthyInvalid || left.maybeNullish || left.maybeFalsy) {
             return unionDomain(shortCircuit, analyzeTimeoutDomain(target.right, visited));
           }
           return shortCircuit;
         }
       }
       if (target.type === 'UnaryExpression') {
-        if (target.operator === '+') return analyzeTimeoutDomain(target.argument, visited);
+        const arg = analyzeTimeoutDomain(target.argument, visited);
+        if (arg.cyclic) return cyclicDomain;
+        if (target.operator === '+') {
+          return {
+            valid: arg.valid,
+            nullish: false,
+            falsyOther: arg.nullish || arg.falsyOther,
+            truthyInvalid: arg.truthyInvalid,
+            maybeNullish: false,
+            maybeFalsy: arg.maybeNullish || arg.maybeFalsy,
+            cyclic: false,
+          };
+        }
+        if (target.operator === '-') {
+          return {
+            valid: false,
+            nullish: false,
+            falsyOther: arg.nullish || arg.falsyOther || arg.maybeNullish || arg.maybeFalsy,
+            truthyInvalid: arg.valid || arg.truthyInvalid || arg.maybeNullish || arg.maybeFalsy,
+            maybeNullish: false,
+            maybeFalsy: false,
+            cyclic: false,
+          };
+        }
+        if (target.operator === '~' || target.operator === 'delete') {
+          return boolDomain;
+        }
+        if (target.operator === '!') {
+          return {
+            valid: false,
+            nullish: false,
+            falsyOther: arg.valid || arg.truthyInvalid || arg.maybeNullish || arg.maybeFalsy,
+            truthyInvalid: arg.nullish || arg.falsyOther || arg.maybeNullish || arg.maybeFalsy,
+            maybeNullish: false,
+            maybeFalsy: false,
+            cyclic: false,
+          };
+        }
         return truthyInvalidDomain;
       }
       if (target.type === 'SequenceExpression') {

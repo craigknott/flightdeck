@@ -158,6 +158,14 @@ describe('the lint rule for host process control', () => {
       'fake overwrite followed by nullish process assignment',
       'let p: { exit(code?: number): void } = process; void p; p = { exit() {} }; p ??= process; p.exit(1);',
     ],
+    [
+      'fake overwrite followed by for-of process assignment',
+      'let p: { exit(code?: number): void } = process; void p; p = { exit() {} }; for (p of [process]) { p.exit(1); }',
+    ],
+    [
+      'fake overwrite followed by array destructured process assignment',
+      'let p: { exit(code?: number): void } = process; void p; p = { exit() {} }; [p] = [process]; p.exit(1);',
+    ],
     ['aliased process exit', 'const p = process; p.exit(1);'],
   ])('refuses %s outside cli.ts', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/src/host.ts')).toContain('local/no-host-process-control');
@@ -333,6 +341,30 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'conditional zero left operand in logical-and timeout',
       'const base = process.env.CI ? 5_000 : 0; await vi.waitFor(() => true, { timeout: base && 5_000 });',
     ],
+    [
+      'fake overwrite followed by for-of waitFor assignment',
+      'let w: (cb: () => boolean) => Promise<boolean> = vi.waitFor as unknown as (cb: () => boolean) => Promise<boolean>; void w; w = async (cb) => cb(); for (w of [vi.waitFor as unknown as typeof w]) { await w(() => true); }',
+    ],
+    [
+      'fake overwrite followed by array destructured waitFor assignment',
+      'let w: (cb: () => boolean) => Promise<boolean> = vi.waitFor as unknown as (cb: () => boolean) => Promise<boolean>; void w; w = async (cb) => cb(); [w] = [vi.waitFor as unknown as typeof w]; await w(() => true);',
+    ],
+    [
+      'nullish then logical-or negative timeout',
+      'export function nullishThenOrNeg(ms?: number) { return vi.waitFor(() => true, { timeout: (ms ?? 5_000) || -1 }); }',
+    ],
+    [
+      'nullish then logical-and timeout',
+      'export function nullishThenAnd(ms?: number) { return vi.waitFor(() => true, { timeout: (ms ?? 5_000) && 10_000 }); }',
+    ],
+    [
+      'negated conditional zero in logical-and timeout',
+      'const base = process.env.CI ? 5_000 : 0; await vi.waitFor(() => true, { timeout: -base && 5_000 });',
+    ],
+    [
+      'negated parameter in logical-and timeout',
+      'export function negatedParamAnd(ms: number) { return vi.waitFor(() => true, { timeout: -ms && 5_000 }); }',
+    ],
   ])('refuses %s in test and spec files', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).toContain(
       'local/require-waitfor-timeout',
@@ -376,6 +408,14 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'await vi.waitFor(() => true, { timeout: undefined ?? 5_000 });',
     ],
     ['zero logical-or timeout', 'await vi.waitFor(() => true, { timeout: 0 || 5_000 });'],
+    [
+      'double nullish fallback timeout',
+      'export function doubleNullishFallback(ms?: number) { return vi.waitFor(() => true, { timeout: (ms ?? 5_000) ?? 0 }); }',
+    ],
+    [
+      'negated guaranteed positive in logical-and timeout',
+      'const pos = process.env.CI ? 5_000 : 10_000; await vi.waitFor(() => true, { timeout: -pos && 5_000 });',
+    ],
   ])('does not refuse %s', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).not.toContain(
       'local/require-waitfor-timeout',
