@@ -2370,7 +2370,7 @@ describe('the host command line', () => {
       const stdout = new FakeAsyncStream();
       const stderr = new FakeAsyncStream();
       const timers: Array<{ readonly ms: number; readonly run: () => void; cleared: boolean }> = [];
-      let resolveKill!: () => void;
+      const pendingKills: Array<() => void> = [];
       let resolveCheck!: (value: boolean) => void;
       const exit = createExit({
         proc: fakeProc,
@@ -2389,10 +2389,10 @@ describe('the host command line', () => {
         killUnreaped: () => {
           events.push('kill-start');
           return new Promise<void>((resolve) => {
-            resolveKill = () => {
+            pendingKills.push(() => {
               events.push('kill-done');
               resolve();
-            };
+            });
           });
         },
         hasUnconfirmed: () => {
@@ -2415,7 +2415,12 @@ describe('the host command line', () => {
         events,
         exitedCodes,
         exit,
-        finishKill: () => resolveKill(),
+        pendingKillCount: () => pendingKills.length,
+        finishKill: () => {
+          const next = pendingKills.shift();
+          expect(next).toBeDefined();
+          next!();
+        },
         finishCheck: (value: boolean) => resolveCheck(value),
       };
     };
@@ -2492,5 +2497,61 @@ describe('the host command line', () => {
     expect(hClean.fakeProc.exitCode).toBe(0);
     expect(hClean.exitedCodes).toEqual([]);
     expect(hClean.stderr.written).toEqual([]);
+
+    const hForcedOverlap = makeAsyncHarness();
+    const forcedOverlapRun = hForcedOverlap.exit.run(async () => ({ code: 1, forceExit: true }));
+    await vi.waitFor(() => expect(hForcedOverlap.events).toEqual(['check-start']), { timeout: 5_000 });
+    hForcedOverlap.finishCheck(false);
+    await vi.waitFor(
+      () => expect(hForcedOverlap.events).toEqual(['check-start', 'check-done:false', 'check-start']),
+      { timeout: 5_000 },
+    );
+    hForcedOverlap.finishCheck(false);
+    await vi.waitFor(() => expect(hForcedOverlap.pendingKillCount()).toBe(1), { timeout: 5_000 });
+    const forcedWd = hForcedOverlap.timers.find((t) => t.ms === stopWatchdogMs());
+    expect(forcedWd).toBeDefined();
+    forcedWd!.run();
+    expect(hForcedOverlap.pendingKillCount()).toBe(2);
+    hForcedOverlap.finishKill();
+    await new Promise<void>((resolveImmediate) => setImmediate(resolveImmediate));
+    expect(hForcedOverlap.exitedCodes).toEqual([]);
+    hForcedOverlap.finishKill();
+    await vi.waitFor(() => expect(hForcedOverlap.pendingKillCount()).toBe(1), { timeout: 5_000 });
+    expect(hForcedOverlap.exitedCodes).toEqual([]);
+    hForcedOverlap.finishKill();
+    await forcedOverlapRun;
+    expect(hForcedOverlap.exitedCodes).toEqual([1]);
+    expect(hForcedOverlap.stderr.written).toEqual([
+      `Flightdeck host did not stop within ${stopWatchdogMs()} ms.\n`,
+    ]);
+
+    const hIdleOverlap = makeAsyncHarness();
+    const idleOverlapRun = hIdleOverlap.exit.run(async () => ({ code: 0, forceExit: false }));
+    await vi.waitFor(() => expect(hIdleOverlap.events).toEqual(['check-start']), { timeout: 5_000 });
+    hIdleOverlap.finishCheck(false);
+    await vi.waitFor(
+      () => expect(hIdleOverlap.events).toEqual(['check-start', 'check-done:false', 'check-start']),
+      { timeout: 5_000 },
+    );
+    hIdleOverlap.finishCheck(false);
+    await idleOverlapRun;
+    expect(hIdleOverlap.exitedCodes).toEqual([]);
+    hIdleOverlap.procEmitter.emit('uncaughtException', new Error('idle-overlap-fatal'));
+    await vi.waitFor(() => expect(hIdleOverlap.pendingKillCount()).toBe(1), { timeout: 5_000 });
+    const idleWd = hIdleOverlap.timers.find((t) => t.ms === stopWatchdogMs());
+    expect(idleWd).toBeDefined();
+    idleWd!.run();
+    expect(hIdleOverlap.pendingKillCount()).toBe(2);
+    hIdleOverlap.finishKill();
+    await new Promise<void>((resolveImmediate) => setImmediate(resolveImmediate));
+    expect(hIdleOverlap.exitedCodes).toEqual([]);
+    hIdleOverlap.finishKill();
+    await vi.waitFor(() => expect(hIdleOverlap.pendingKillCount()).toBe(1), { timeout: 5_000 });
+    expect(hIdleOverlap.exitedCodes).toEqual([]);
+    hIdleOverlap.finishKill();
+    await vi.waitFor(() => expect(hIdleOverlap.exitedCodes).toEqual([1]), { timeout: 5_000 });
+    expect(hIdleOverlap.stderr.written).toEqual([
+      'Flightdeck host stopped after an unexpected error: idle-overlap-fatal\n',
+    ]);
   });
 });

@@ -63,45 +63,50 @@ export function toCloseError(cause: unknown): Error {
   }
 }
 
-function flattenInto(cause: unknown, out: Error[], visited: Set<unknown>): void {
-  let isAggregate: boolean;
-  try {
-    isAggregate = cause instanceof AggregateError;
-  } catch {
-    out.push(toCloseError(cause));
-    return;
-  }
-  if (isAggregate) {
-    if (visited.has(cause)) {
-      return;
+export function flattenCloseErrors(cause: unknown, out: Error[]): void {
+  const initialLength = out.length;
+  const visited = new Set<unknown>();
+  const stack: unknown[] = [cause];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let isAggregate: boolean;
+    try {
+      isAggregate = current instanceof AggregateError;
+    } catch {
+      out.push(toCloseError(current));
+      continue;
     }
-    visited.add(cause);
+    if (!isAggregate) {
+      out.push(toCloseError(current));
+      continue;
+    }
+    if (visited.has(current)) {
+      continue;
+    }
+    visited.add(current);
     let items: unknown[];
     try {
-      const rawErrors: unknown = (cause as AggregateError).errors;
+      const rawErrors: unknown = (current as AggregateError).errors;
       if (!Array.isArray(rawErrors)) {
-        out.push(toCloseError(cause));
-        return;
+        out.push(toCloseError(current));
+        continue;
       }
       items = Array.from(rawErrors);
     } catch {
-      out.push(new Error('Socket close threw an unreadable AggregateError.', { cause }));
-      return;
+      out.push(new Error('Socket close threw an unreadable AggregateError.', { cause: current }));
+      continue;
     }
     if (items.length === 0) {
-      out.push(toCloseError(cause));
-      return;
+      out.push(toCloseError(current));
+      continue;
     }
-    for (const item of items) {
-      flattenInto(item, out, visited);
+    for (let index = items.length - 1; index >= 0; index -= 1) {
+      stack.push(items[index]);
     }
-    return;
   }
-  out.push(toCloseError(cause));
-}
-
-export function flattenCloseErrors(cause: unknown, out: Error[]): void {
-  flattenInto(cause, out, new Set<unknown>());
+  if (out.length === initialLength) {
+    out.push(new Error('Socket close threw a cyclic AggregateError.', { cause }));
+  }
 }
 
 export function hasSocketDestroyFailed(target: DestroyableSocket): boolean {

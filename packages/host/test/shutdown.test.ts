@@ -6704,6 +6704,14 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     });
     const cyclicAggregate = new AggregateError([], 'cyclic-aggregate');
     (cyclicAggregate.errors as unknown[]).push(cyclicAggregate);
+    const cycleA = new AggregateError([], 'cycle-a');
+    const cycleB = new AggregateError([cycleA], 'cycle-b');
+    (cycleA.errors as unknown[]).push(cycleB);
+    const deepLeaf = new Error('deep-leaf');
+    let deepChain: Error = deepLeaf;
+    for (let depth = 0; depth < 10_000; depth += 1) {
+      deepChain = new AggregateError([deepChain], `depth-${depth}`);
+    }
 
     for (const cause of [throwingProxy, errorProtoProxy, throwingError]) {
       const normalized = toCloseError(cause);
@@ -6712,17 +6720,25 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       expect(normalized.cause).toBe(cause);
     }
 
-    for (const cause of [throwingProxy, errorProtoProxy, throwingError, throwingAggregate, cyclicAggregate]) {
+    for (const cause of [
+      throwingProxy,
+      errorProtoProxy,
+      throwingError,
+      throwingAggregate,
+      cyclicAggregate,
+      cycleA,
+    ]) {
       const out: Error[] = [];
       flattenCloseErrors(cause, out);
-      if (cause === cyclicAggregate) {
-        expect(out).toEqual([]);
-      } else {
-        expect(out).toHaveLength(1);
-        expect(out[0]).toBeInstanceOf(Error);
-        expect(out[0]!.cause).toBe(cause);
-      }
+      expect(out).toHaveLength(1);
+      expect(out[0]).toBeInstanceOf(Error);
+      expect(out[0]).not.toBeInstanceOf(AggregateError);
+      expect(out[0]!.cause).toBe(cause);
     }
+
+    const deepOut: Error[] = [];
+    flattenCloseErrors(deepChain, deepOut);
+    expect(deepOut).toEqual([deepLeaf]);
 
     const destroyTarget = {
       destroyed: false,
@@ -6831,6 +6847,156 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     }
     expect(routerCloseErr).toBeInstanceOf(Error);
     expect((routerCloseErr as Error).cause).toBe(throwingProxy);
+
+    const cyclicRouter = createRouter({
+      domain: 'example.test',
+      frontDoor: { name: 'app.example.test', port: 1 },
+      lookup: () => ({ state: 'unknown' }),
+      headTimeoutMs: 2_000,
+    });
+    cyclicRouter.on('connection', (socket) => {
+      socket.end = () => {
+        throw cyclicAggregate;
+      };
+    });
+    await new Promise<void>((resolveListen, rejectListen) => {
+      cyclicRouter.once('error', rejectListen);
+      cyclicRouter.listen(0, '127.0.0.1', () => {
+        cyclicRouter.off('error', rejectListen);
+        resolveListen();
+      });
+    });
+    const cyclicPort = (cyclicRouter.address() as AddressInfo).port;
+    const cyclicSocket = tcpConnect(cyclicPort, '127.0.0.1');
+    await new Promise<void>((resolveConnect) => cyclicSocket.once('connect', resolveConnect));
+    cyclicSocket.write('GET / HTTP/1.1\r\nHost: missing.example.test\r\n\r\n');
+    await new Promise<void>((resolveClose) => cyclicSocket.once('close', resolveClose));
+    expect(uncaught).toEqual([]);
+    let cyclicCloseErr: unknown;
+    try {
+      await closeRouter(cyclicRouter, { timeoutMs: 1_000 });
+    } catch (cause) {
+      cyclicCloseErr = cause;
+    }
+    expect(cyclicCloseErr).toBeInstanceOf(Error);
+    expect(cyclicCloseErr).not.toBeInstanceOf(AggregateError);
+    expect((cyclicCloseErr as Error).cause).toBe(cyclicAggregate);
+  });
+
+  it('retains cyclic AggregateError failures from accepted socket end and listener close callback in the real CLI', async () => {
+    const root = makeTempDir();
+    for (const mode of ['socket-end', 'listener-close'] as const) {
+      const range = await reserveFreePortRange(3);
+      const listenPort = range.first;
+      const wallPort = range.first + 1;
+      const dashPort = range.first + 2;
+      const dataDir = join(root, `cyclic-cli-${mode}`);
+      mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+      const secretFile = join(root, `cyclic-secret-${mode}.txt`);
+      writeFileSync(secretFile, 'cyclic-secret\n', { mode: 0o600 });
+      chmodSync(secretFile, 0o600);
+      const preloadPath = join(root, `cyclic-preload-${mode}.mjs`);
+      writeFileSync(
+        preloadPath,
+        [
+          "import { Server as NetServer } from 'node:net';",
+          `const mode = ${JSON.stringify(mode)};`,
+          `const targetPort = ${String(listenPort)};`,
+          "const cyclic = new AggregateError([], 'cyclic-close');",
+          'cyclic.errors.push(cyclic);',
+          'const origListen = NetServer.prototype.listen;',
+          'NetServer.prototype.listen = function (...args) {',
+          '  if (args[0] === targetPort) {',
+          "    if (mode === 'socket-end') {",
+          "      this.on('connection', (socket) => {",
+          '        socket.end = () => { throw cyclic; };',
+          '      });',
+          '    } else {',
+          '      const origClose = this.close.bind(this);',
+          '      this.close = function (cb) {',
+          '        return origClose(() => { cb?.(cyclic); });',
+          '      };',
+          '    }',
+          '  }',
+          '  return origListen.apply(this, args);',
+          '};',
+        ].join('\n'),
+      );
+
+      const child = spawn(
+        process.execPath,
+        [
+          '--import',
+          pathToFileURL(preloadPath).href,
+          hostCliPath,
+          'start',
+          '--data',
+          dataDir,
+          '--domain',
+          'example.test',
+          '--listen',
+          String(listenPort),
+          '--port-first',
+          String(wallPort),
+          '--port-count',
+          '2',
+          '--oidc-issuer',
+          'https://accounts.example.test',
+          '--oidc-client-id',
+          'client-1',
+          '--oidc-client-secret-file',
+          secretFile,
+        ],
+        {
+          env: { PATH: process.env['PATH'] ?? '', HOME: root },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+      onTestFinished(async () => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+          await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+        }
+      });
+
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+
+      await vi.waitFor(() => expect(stdout).toContain('Flightdeck host is running.\n'), { timeout: 15_000 });
+      if (mode === 'socket-end') {
+        const reqSocket = tcpConnect(listenPort, '127.0.0.1');
+        await new Promise<void>((resolveConnect) => reqSocket.once('connect', resolveConnect));
+        reqSocket.write('GET / HTTP/1.1\r\nHost: missing.example.test\r\n\r\n');
+        await new Promise<void>((resolveClose) => reqSocket.once('close', resolveClose));
+        expect(stderr, mode).toBe('');
+      }
+
+      const stopStartedAt = Date.now();
+      const exitOutcome = await new Promise<{
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+      }>((resolveClose, rejectClose) => {
+        const timer = setTimeout(() => rejectClose(new Error(`cyclic CLI ${mode} hung`)), 10_000);
+        child.once('close', (code, signal) => {
+          clearTimeout(timer);
+          resolveClose({ code, signal });
+        });
+        child.kill('SIGTERM');
+      });
+
+      expect(Date.now() - stopStartedAt, mode).toBeLessThan(5_000);
+      expect(exitOutcome, mode).toEqual({ code: 1, signal: null });
+      expect(stderr, mode).toBe('Failed to stop Flightdeck host cleanly.\n');
+      await expectPortRefused(listenPort);
+      await expectPortRefused(wallPort);
+      await expectPortRefused(dashPort);
+    }
   });
 
   it('contains throwing proxies from accepted socket end and listener close callback in the real CLI', async () => {
@@ -7170,15 +7336,17 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       const staleLogPath = join(root, `reap-stale-${scenario}.jsonl`);
       const childPidsPath = join(root, `reap-pids-${scenario}.jsonl`);
       const triggerPath = join(root, `reap-trigger-${scenario}.flag`);
+      const stalledPath = join(root, `reap-stalled-${scenario}.flag`);
       const preloadPath = join(root, `reap-preload-${scenario}.mjs`);
       writeFileSync(
         preloadPath,
         [
           "import { ChildProcess } from 'node:child_process';",
-          "import { appendFileSync, existsSync } from 'node:fs';",
+          "import { appendFileSync, existsSync, writeFileSync } from 'node:fs';",
           `const staleLog = ${JSON.stringify(staleLogPath)};`,
           `const pidsLog = ${JSON.stringify(childPidsPath)};`,
           `const triggerPath = ${JSON.stringify(triggerPath)};`,
+          `const stalledPath = ${JSON.stringify(stalledPath)};`,
           `const scenario = ${JSON.stringify(scenario)};`,
           'const origSpawn = ChildProcess.prototype.spawn;',
           'const origChildKill = ChildProcess.prototype.kill;',
@@ -7224,6 +7392,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
           'const stallTimer = setInterval(() => {',
           '  if (!existsSync(triggerPath)) return;',
           '  clearInterval(stallTimer);',
+          "  writeFileSync(stalledPath, '1');",
           '  const until = Date.now() + 400;',
           '  while (Date.now() < until) {}',
           '}, 5);',
@@ -7301,6 +7470,7 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       const homePids = homeDirs.flatMap((dir) => findHomePids(dir));
       expect(homePids).toHaveLength(2);
       writeFileSync(triggerPath, '1');
+      await vi.waitFor(() => expect(existsSync(stalledPath)).toBe(true), { timeout: 5_000 });
       for (const pid of homePids) {
         process.kill(pid, 'SIGKILL');
       }
