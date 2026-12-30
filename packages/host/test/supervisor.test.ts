@@ -2345,6 +2345,106 @@ describe('createSupervisor', () => {
     await clock.advance(200);
     expect(supervisor.route('delta').state).toBe('running');
   });
+
+  it('restarts cleanly when an injected clock throws twice consecutively as a running home exits', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const clock = new FakeClock();
+    const fake = createFakeLauncher({ autoExitOnStop: true });
+    let remainingThrows = 0;
+    const supervisor = createSupervisor({
+      root: join(rootDir, 'exit-double-clock-throw'),
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: fake.launcher,
+      ports: { first: 38_360, count: 4 },
+      probe: async () => true,
+      timers: clock.timers,
+      now: () => {
+        if (remainingThrows > 0) {
+          remainingThrows -= 1;
+          throw new Error('exit-double-clock-boom');
+        }
+        return clock.now();
+      },
+    });
+    onTestFinished(() => supervisor.close());
+
+    supervisor.start('alpha');
+    await clock.advance(200);
+    expect(supervisor.route('alpha').state).toBe('running');
+
+    remainingThrows = 2;
+    fake.processes[0]!.exit();
+    await flushMicrotasks();
+
+    expect(unhandled).toEqual([]);
+    expect(remainingThrows).toBe(0);
+    await clock.advance(1_000);
+    expect(fake.processes).toHaveLength(2);
+    await clock.advance(200);
+    expect(supervisor.route('alpha').state).toBe('running');
+  });
+
+  it('anchors an unknown release timestamp after a failed release-time read instead of reusing a stale timestamp', async () => {
+    const clock = new FakeClock();
+    const fake = createFakeLauncher({ autoExitOnStop: true });
+    let sample = 0;
+    let throwOnNextNow = false;
+    const supervisor = createSupervisor({
+      root: join(rootDir, 'stale-release-timestamp'),
+      domain: 'example.com',
+      frontDoor: 'https://app.example.com',
+      ticketKey: 'ed25519-public-key',
+      launcher: fake.launcher,
+      ports: { first: 38_370, count: 4 },
+      probe: async () => true,
+      timers: clock.timers,
+      now: () => {
+        if (throwOnNextNow) {
+          throwOnNextNow = false;
+          throw new Error('release-clock-boom');
+        }
+        return sample;
+      },
+    });
+    onTestFinished(() => supervisor.close());
+
+    supervisor.start('alpha');
+    supervisor.start('beta');
+    await clock.advance(200);
+
+    await supervisor.stop('beta');
+
+    sample = 20_000;
+    throwOnNextNow = true;
+    await supervisor.stop('alpha');
+
+    sample = 20_001;
+    supervisor.start('beta');
+    await clock.advance(200);
+    expect(supervisor.route('beta')).toEqual({
+      state: 'running',
+      ports: { wall: 38_372, dashboard: 38_373 },
+    });
+
+    await supervisor.stop('beta');
+    sample = 30_001;
+    supervisor.start('gamma');
+    await clock.advance(200);
+    expect(supervisor.route('gamma')).toEqual({
+      state: 'running',
+      ports: { wall: 38_370, dashboard: 38_371 },
+    });
+  });
 });
 
 async function viWaitUntil(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
