@@ -1037,7 +1037,7 @@ const requireWaitforTimeout = {
           return {
             valid: arg.valid,
             nullish: false,
-            falsyOther: arg.nullish || arg.falsyOther,
+            falsyOther: arg.nullish || arg.falsyOther || arg.truthyInvalid,
             truthyInvalid: arg.truthyInvalid,
             maybeNullish: false,
             maybeFalsy: arg.maybeNullish || arg.maybeFalsy,
@@ -1048,7 +1048,8 @@ const requireWaitforTimeout = {
           return {
             valid: false,
             nullish: false,
-            falsyOther: arg.nullish || arg.falsyOther || arg.maybeNullish || arg.maybeFalsy,
+            falsyOther:
+              arg.nullish || arg.falsyOther || arg.truthyInvalid || arg.maybeNullish || arg.maybeFalsy,
             truthyInvalid: arg.valid || arg.truthyInvalid || arg.maybeNullish || arg.maybeFalsy,
             maybeNullish: false,
             maybeFalsy: false,

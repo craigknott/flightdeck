@@ -365,6 +365,18 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'negated parameter in logical-and timeout',
       'export function negatedParamAnd(ms: number) { return vi.waitFor(() => true, { timeout: -ms && 5_000 }); }',
     ],
+    [
+      'unary plus string coercion disabled timeout',
+      "const raw = process.env.CI ? '0' : '5000'; const disabled = !+raw; const timeout = (disabled && -1) || 5_000; await vi.waitFor(() => true, { timeout });",
+    ],
+    [
+      'unary minus string coercion disabled timeout',
+      "const raw = process.env.CI ? '0' : '5000'; const disabled = !-raw; const timeout = (disabled && -1) || 5_000; await vi.waitFor(() => true, { timeout });",
+    ],
+    [
+      'unary plus string coercion in logical-and timeout',
+      "const raw = process.env.CI ? '0' : '5000'; await vi.waitFor(() => true, { timeout: +raw && 5_000 });",
+    ],
   ])('refuses %s in test and spec files', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).toContain(
       'local/require-waitfor-timeout',
