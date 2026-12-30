@@ -451,6 +451,30 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       '65-value overflowed multiplication addition timeout',
       `const x = ${rangeExpr(1, 65)}; await vi.waitFor(() => true, { timeout: (x * 1e308) + 1 });`,
     ],
+    [
+      '64-value overflowed multiplication plus dynamic operand timeout',
+      `export function f(ms: number) { const x = ${rangeExpr(2, 65)}; return vi.waitFor(() => true, { timeout: (x * 1e308) + ms }); }`,
+    ],
+    [
+      '65-value overflowed multiplication plus dynamic operand timeout',
+      `export function f(ms: number) { const x = ${rangeExpr(2, 66)}; return vi.waitFor(() => true, { timeout: (x * 1e308) + ms }); }`,
+    ],
+    [
+      '64-value partially overflowed multiplication plus dynamic operand timeout',
+      `export function f(ms: number) { const x = ${rangeExpr(1, 64)}; return vi.waitFor(() => true, { timeout: (x * 1e308) + ms }); }`,
+    ],
+    [
+      '65-value partially overflowed multiplication plus dynamic operand timeout',
+      `export function f(ms: number) { const x = ${rangeExpr(1, 65)}; return vi.waitFor(() => true, { timeout: (x * 1e308) + ms }); }`,
+    ],
+    [
+      'dynamic remainder by zero addition timeout',
+      'export function f(ms: number) { return vi.waitFor(() => true, { timeout: ms + (ms % 0) }); }',
+    ],
+    [
+      'dynamic division by zero addition timeout',
+      'export function f(ms: number) { return vi.waitFor(() => true, { timeout: ms + (ms / 0) }); }',
+    ],
   ])('refuses %s in test and spec files', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).toContain(
       'local/require-waitfor-timeout',
@@ -549,6 +573,18 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
     [
       '65-value signed zero fallback timeout',
       `const x = ${rangeExpr(1, 65)}; await vi.waitFor(() => true, { timeout: (x * -0) || 5_000 });`,
+    ],
+    [
+      'dynamic remainder by zero fallback timeout',
+      'export function f(ms: number) { return vi.waitFor(() => true, { timeout: (ms % 0) || 5_000 }); }',
+    ],
+    [
+      'correlated subtraction with four single-valued const deps',
+      'const a = 1; const b = 2; const c = 3; const d = 4; const x = process.env.CI ? a + b : c + d; await vi.waitFor(() => true, { timeout: x - x / 2 });',
+    ],
+    [
+      'derived binding subtraction with four single-valued const deps',
+      'const a = 1; const b = 2; const c = 3; const d = 4; const x = process.env.CI ? a + b : c + d; const y = x / 2; await vi.waitFor(() => true, { timeout: (y + 1) - (x - y) });',
     ],
   ])('does not refuse %s', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).not.toContain(

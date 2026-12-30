@@ -959,6 +959,8 @@ const requireWaitforTimeout = {
       let nullish = false;
       let falsyOther = false;
       let truthyInvalid = false;
+      let maybeNonFinite = false;
+      let maybeNaN = false;
       for (const value of valueList) {
         if (value === null || value === undefined) {
           nullish = true;
@@ -968,6 +970,10 @@ const requireWaitforTimeout = {
           falsyOther = true;
         } else {
           truthyInvalid = true;
+        }
+        if (typeof value === 'number' && !Number.isFinite(value)) {
+          maybeNonFinite = true;
+          if (Number.isNaN(value)) maybeNaN = true;
         }
       }
       return {
@@ -979,6 +985,8 @@ const requireWaitforTimeout = {
         maybeFalsy: false,
         cyclic: false,
         dynamic: false,
+        maybeNonFinite,
+        maybeNaN,
         values: valueList.length <= maxDomainValues ? valueList : null,
         range: computeNumericRange(valueList),
       };
@@ -1009,6 +1017,8 @@ const requireWaitforTimeout = {
         maybeFalsy: a.maybeFalsy || b.maybeFalsy,
         cyclic: a.cyclic || b.cyclic,
         dynamic: a.dynamic || b.dynamic,
+        maybeNonFinite: a.maybeNonFinite || b.maybeNonFinite,
+        maybeNaN: a.maybeNaN || b.maybeNaN,
         values,
         range,
       };
@@ -1023,6 +1033,8 @@ const requireWaitforTimeout = {
       maybeFalsy: false,
       cyclic: true,
       dynamic: false,
+      maybeNonFinite: false,
+      maybeNaN: false,
       values: null,
       range: null,
     };
@@ -1036,6 +1048,8 @@ const requireWaitforTimeout = {
       maybeFalsy: false,
       cyclic: false,
       dynamic: false,
+      maybeNonFinite: false,
+      maybeNaN: false,
       values: null,
       range: null,
     };
@@ -1049,6 +1063,8 @@ const requireWaitforTimeout = {
       maybeFalsy: false,
       cyclic: false,
       dynamic: false,
+      maybeNonFinite: false,
+      maybeNaN: false,
       values: null,
       range: null,
     };
@@ -1062,6 +1078,8 @@ const requireWaitforTimeout = {
       maybeFalsy: true,
       cyclic: false,
       dynamic: true,
+      maybeNonFinite: false,
+      maybeNaN: false,
       values: null,
       range: null,
     };
@@ -1075,6 +1093,23 @@ const requireWaitforTimeout = {
       maybeFalsy: true,
       cyclic: false,
       dynamic: false,
+      maybeNonFinite: true,
+      maybeNaN: true,
+      values: null,
+      range: null,
+    };
+
+    const nonFiniteInvalidDomain = {
+      valid: false,
+      nullish: false,
+      falsyOther: true,
+      truthyInvalid: true,
+      maybeNullish: false,
+      maybeFalsy: false,
+      cyclic: false,
+      dynamic: false,
+      maybeNonFinite: true,
+      maybeNaN: true,
       values: null,
       range: null,
     };
@@ -1088,6 +1123,8 @@ const requireWaitforTimeout = {
       maybeFalsy: false,
       cyclic: false,
       dynamic: false,
+      maybeNonFinite: false,
+      maybeNaN: false,
       values: null,
       range: null,
     };
@@ -1101,6 +1138,8 @@ const requireWaitforTimeout = {
       maybeFalsy: false,
       cyclic: false,
       dynamic: false,
+      maybeNonFinite: false,
+      maybeNaN: false,
       values: null,
       range: null,
     };
@@ -1149,6 +1188,8 @@ const requireWaitforTimeout = {
       let nullish = false;
       let falsyOther = false;
       let truthyInvalid = false;
+      let maybeNonFinite = false;
+      let maybeNaN = false;
       let min = Number.POSITIVE_INFINITY;
       let max = Number.NEGATIVE_INFINITY;
       let allFiniteNumbers = true;
@@ -1225,6 +1266,10 @@ const requireWaitforTimeout = {
             } else {
               truthyInvalid = true;
             }
+            if (typeof result === 'number' && !Number.isFinite(result)) {
+              maybeNonFinite = true;
+              if (Number.isNaN(result)) maybeNaN = true;
+            }
             if (allFiniteNumbers && typeof result === 'number' && Number.isFinite(result)) {
               if (result < min) min = result;
               if (result > max) max = result;
@@ -1252,6 +1297,8 @@ const requireWaitforTimeout = {
         maybeFalsy: false,
         cyclic: false,
         dynamic: false,
+        maybeNonFinite,
+        maybeNaN,
         values: overflowed ? null : mapped,
         range: allFiniteNumbers && min <= max ? { min, max } : null,
       };
@@ -1259,22 +1306,6 @@ const requireWaitforTimeout = {
 
     function isZeroRange(range) {
       return range !== null && range.min === 0 && range.max === 0;
-    }
-
-    function hasOnlyNonFiniteNumbers(domain) {
-      return (
-        domain.values !== null &&
-        domain.values.length > 0 &&
-        domain.values.every((value) => typeof value === 'number' && !Number.isFinite(value))
-      );
-    }
-
-    function hasOnlyNaN(domain) {
-      return (
-        domain.values !== null &&
-        domain.values.length > 0 &&
-        domain.values.every((value) => typeof value === 'number' && Number.isNaN(value))
-      );
     }
 
     function intervalBinaryDomain(operator, left, right) {
@@ -1290,8 +1321,11 @@ const requireWaitforTimeout = {
       ) {
         return boolDomain;
       }
-      if ((operator === '/' || operator === '%') && isZeroRange(right.range)) {
-        return boolDomain;
+      if (operator === '/' && isZeroRange(right.range)) {
+        return nonFiniteInvalidDomain;
+      }
+      if (operator === '%' && isZeroRange(right.range)) {
+        return domainFromValues([Number.NaN]);
       }
       if (operator === '*' && (isZeroRange(left.range) || isZeroRange(right.range))) {
         if (!left.range || !right.range) {
@@ -1332,7 +1366,7 @@ const requireWaitforTimeout = {
         if (supported) {
           if (!Number.isFinite(min) || !Number.isFinite(max)) {
             return {
-              valid: max > 0,
+              valid: max > 0 && min < Number.POSITIVE_INFINITY,
               nullish: false,
               falsyOther: min <= 0 && max >= 0,
               truthyInvalid: true,
@@ -1340,6 +1374,8 @@ const requireWaitforTimeout = {
               maybeFalsy: false,
               cyclic: false,
               dynamic: false,
+              maybeNonFinite: true,
+              maybeNaN: false,
               values: null,
               range: null,
             };
@@ -1353,6 +1389,8 @@ const requireWaitforTimeout = {
             maybeFalsy: false,
             cyclic: false,
             dynamic: false,
+            maybeNonFinite: false,
+            maybeNaN: false,
             values: null,
             range: { min, max },
           };
@@ -1361,11 +1399,11 @@ const requireWaitforTimeout = {
       if (!left.dynamic && !right.dynamic) return unprovenStaticDomain;
       if (
         (operator === '+' || operator === '-' || operator === '*' || operator === '/') &&
-        (hasOnlyNonFiniteNumbers(left) || hasOnlyNonFiniteNumbers(right))
+        (left.maybeNonFinite || right.maybeNonFinite)
       ) {
         return unprovenStaticDomain;
       }
-      if (operator === '%' && (hasOnlyNaN(left) || hasOnlyNaN(right))) {
+      if (operator === '%' && (left.maybeNonFinite || right.maybeNaN)) {
         return unprovenStaticDomain;
       }
       return unknownDomain;
@@ -1382,7 +1420,7 @@ const requireWaitforTimeout = {
       if (varDomain.cyclic) return cyclicDomain;
       if (
         varDomain.values === null ||
-        varDomain.values.length === 0 ||
+        varDomain.values.length <= 1 ||
         varDomain.values.length > maxDomainValues
       ) {
         return null;
@@ -1425,6 +1463,14 @@ const requireWaitforTimeout = {
             ? analyzeTimeoutDomain(target.consequent, visited, env)
             : analyzeTimeoutDomain(target.alternate, visited, env);
         }
+        const testDomain = analyzeTimeoutDomain(target.test, visited, env);
+        if (testDomain.cyclic) return cyclicDomain;
+        const canBeTruthy =
+          testDomain.valid || testDomain.truthyInvalid || testDomain.maybeNullish || testDomain.maybeFalsy;
+        const canBeFalsy =
+          testDomain.nullish || testDomain.falsyOther || testDomain.maybeNullish || testDomain.maybeFalsy;
+        if (canBeTruthy && !canBeFalsy) return analyzeTimeoutDomain(target.consequent, visited, env);
+        if (canBeFalsy && !canBeTruthy) return analyzeTimeoutDomain(target.alternate, visited, env);
         const sharedVars = findSharedSplitVars(target.test, [target.consequent, target.alternate], env);
         const split = trySplitSharedVars(target, sharedVars, visited, env);
         if (split) return split;
@@ -1481,6 +1527,8 @@ const requireWaitforTimeout = {
             maybeFalsy: left.maybeFalsy,
             cyclic: false,
             dynamic: left.dynamic,
+            maybeNonFinite: left.maybeNonFinite,
+            maybeNaN: left.maybeNaN,
             values: null,
             range: left.range,
           };
@@ -1500,6 +1548,8 @@ const requireWaitforTimeout = {
             maybeFalsy: false,
             cyclic: false,
             dynamic: left.dynamic,
+            maybeNonFinite: left.maybeNonFinite && left.truthyInvalid,
+            maybeNaN: false,
             values: null,
             range:
               left.falsyOther || left.nullish || left.maybeNullish || left.maybeFalsy ? null : left.range,
@@ -1520,6 +1570,8 @@ const requireWaitforTimeout = {
             maybeFalsy: false,
             cyclic: false,
             dynamic: false,
+            maybeNonFinite: left.maybeNaN,
+            maybeNaN: left.maybeNaN,
             values: null,
             range: null,
           };
@@ -1547,6 +1599,8 @@ const requireWaitforTimeout = {
               maybeFalsy: false,
               cyclic: false,
               dynamic: false,
+              maybeNonFinite: false,
+              maybeNaN: false,
               values: null,
               range: arg.range,
             };
@@ -1560,6 +1614,8 @@ const requireWaitforTimeout = {
             maybeFalsy: arg.maybeNullish || arg.maybeFalsy,
             cyclic: false,
             dynamic: arg.dynamic,
+            maybeNonFinite: arg.maybeNonFinite,
+            maybeNaN: arg.maybeNaN,
             values: null,
             range: null,
           };
@@ -1577,6 +1633,8 @@ const requireWaitforTimeout = {
               maybeFalsy: false,
               cyclic: false,
               dynamic: false,
+              maybeNonFinite: false,
+              maybeNaN: false,
               values: null,
               range: { min, max },
             };
@@ -1591,6 +1649,8 @@ const requireWaitforTimeout = {
             maybeFalsy: false,
             cyclic: false,
             dynamic: false,
+            maybeNonFinite: arg.maybeNonFinite,
+            maybeNaN: arg.maybeNaN,
             values: null,
             range: null,
           };
@@ -1608,6 +1668,8 @@ const requireWaitforTimeout = {
             maybeFalsy: false,
             cyclic: false,
             dynamic: false,
+            maybeNonFinite: false,
+            maybeNaN: false,
             values: null,
             range: null,
           };
