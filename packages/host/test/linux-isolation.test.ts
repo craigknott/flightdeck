@@ -113,7 +113,7 @@ function parseSetCookie(raw: string | string[] | undefined): string {
 }
 
 function hasSystemd(): boolean {
-  if (!existsSync('/run/systemd/system')) return false;
+  if (!existsSync('/run/systemd/system') || !existsSync('/usr/bin/setpriv')) return false;
   try {
     execFileSync('systemd-run', ['--version'], { stdio: 'ignore' });
     return true;
@@ -448,7 +448,7 @@ process.stdout.write('PROBE_OK\\n');
           'show',
           `flightdeck-home-${user1.home}.service`,
           '-p',
-          'User,Group,NoNewPrivileges,PrivateTmp,ProtectSystem,ProtectHome,ProtectProc,ProcSubset,RestrictNamespaces,RestrictSUIDSGID,LockPersonality,MemoryMax,TasksMax,IPAddressDeny,ReadWritePaths',
+          'ExecStart,NoNewPrivileges,PrivateTmp,ProtectSystem,ProtectHome,ProtectProc,ProcSubset,RestrictNamespaces,RestrictSUIDSGID,LockPersonality,MemoryMax,TasksMax,IPAddressDeny,ReadWritePaths',
         ]);
         const unitProps = new Map<string, string>();
         for (const line of unitShow.split(/\r?\n/)) {
@@ -457,8 +457,13 @@ process.stdout.write('PROBE_OK\\n');
             unitProps.set(line.slice(0, eq), line.slice(eq + 1));
           }
         }
-        expect(unitProps.get('User')).toBe(String(uid1));
-        expect(unitProps.get('Group')).toBe(String(uid1));
+        const execStart = unitProps.get('ExecStart') ?? '';
+        expect(execStart).toContain('/usr/bin/setpriv');
+        expect(execStart).toContain(`--reuid=${uid1}`);
+        expect(execStart).toContain(`--regid=${uid1}`);
+        expect(execStart).toContain('--clear-groups');
+        expect(execStart).toContain('--inh-caps=-all');
+        expect(execStart).toContain('--no-new-privs');
         expect(unitProps.get('NoNewPrivileges')).toBe('yes');
         expect(unitProps.get('PrivateTmp')).toBe('yes');
         expect(unitProps.get('ProtectSystem')).toBe('strict');
@@ -476,7 +481,13 @@ process.stdout.write('PROBE_OK\\n');
         expect(unitProps.get('ReadWritePaths') ?? '').toContain(join(scenarioSock, user1.home));
 
         const home1Status = sudo(['cat', `/proc/${home1Pid}/status`]);
+        expect(home1Status).toContain(`Uid:\t${uid1}\t${uid1}\t${uid1}\t${uid1}`);
+        expect(home1Status).toContain(`Gid:\t${uid1}\t${uid1}\t${uid1}\t${uid1}`);
         expect(home1Status).toContain('NoNewPrivs:\t1');
+        expect(home1Status).toContain('CapInh:\t0000000000000000');
+        expect(home1Status).toContain('CapPrm:\t0000000000000000');
+        expect(home1Status).toContain('CapEff:\t0000000000000000');
+        expect(home1Status).toContain('CapAmb:\t0000000000000000');
 
         const sdProbeOut = sudo([
           'systemd-run',
@@ -485,15 +496,18 @@ process.stdout.write('PROBE_OK\\n');
           '--collect',
           '--quiet',
           '-p',
-          `User=${uid1}`,
-          '-p',
-          `Group=${uid1}`,
-          '-p',
           'ProtectProc=invisible',
           '-p',
           'ProcSubset=pid',
           '-p',
           'IPAddressDeny=127.0.0.0/8',
+          '--',
+          '/usr/bin/setpriv',
+          `--reuid=${uid1}`,
+          `--regid=${uid1}`,
+          '--clear-groups',
+          '--inh-caps=-all',
+          '--no-new-privs',
           '--',
           nodeBin,
           '--input-type=module',

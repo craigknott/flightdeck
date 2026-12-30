@@ -158,7 +158,7 @@ function ensureHomeSocketDir(homeSocketDir: string, uid: number, hostGid: number
 }
 
 function hasSystemd(): boolean {
-  if (!existsSync('/run/systemd/system')) return false;
+  if (!existsSync('/run/systemd/system') || !existsSync('/usr/bin/setpriv')) return false;
   const check = spawnSync('systemd-run', ['--version'], { stdio: 'ignore', shell: false });
   return check.status === 0;
 }

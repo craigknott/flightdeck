@@ -249,7 +249,9 @@ describe('isolation config and argument builders', () => {
         return {
           ...actual,
           existsSync: (target: unknown) =>
-            target === '/run/systemd/system' ? systemdAvailable : actual.existsSync(target as string),
+            target === '/run/systemd/system' || target === '/usr/bin/setpriv'
+              ? systemdAvailable
+              : actual.existsSync(target as string),
           lstatSync: (target: unknown) => {
             if (target === '/etc/fd') return dirStat;
             if (target === cfgPath) return fileStat;
@@ -398,8 +400,14 @@ describe('isolation config and argument builders', () => {
       TZ: 'UTC',
     });
     expect(sdArgs).toContain('--pipe');
-    expect(sdArgs).toContain('User=61000');
-    expect(sdArgs).toContain('Group=61000');
+    expect(sdArgs).toContain('/usr/bin/setpriv');
+    expect(sdArgs).toContain('--reuid=61000');
+    expect(sdArgs).toContain('--regid=61000');
+    expect(sdArgs).toContain('--clear-groups');
+    expect(sdArgs).toContain('--inh-caps=-all');
+    expect(sdArgs).toContain('--no-new-privs');
+    expect(sdArgs).toContain(`ReadWritePaths=${join(baseConfig.dataDir, 'homes', 'k7m2q9xw4d')}`);
+    expect(sdArgs).toContain(`ReadWritePaths=${join(baseConfig.socketDir, 'k7m2q9xw4d')}`);
     expect(sdArgs).toContain('ProtectHome=yes');
     expect(sdArgs).toContain('ProtectProc=invisible');
     expect(sdArgs).toContain('IPAddressDeny=127.0.0.0/8');

@@ -540,14 +540,6 @@ export function buildSystemdRunArgs(
     '-p',
     'Type=exec',
     '-p',
-    `User=${String(uid)}`,
-    '-p',
-    `Group=${String(uid)}`,
-    '-p',
-    'DynamicUser=no',
-    '-p',
-    'SupplementaryGroups=',
-    '-p',
     `WorkingDirectory=${homeDir}`,
     '-p',
     'NoNewPrivileges=yes',
@@ -561,7 +553,9 @@ export function buildSystemdRunArgs(
   }
   args.push(
     '-p',
-    `ReadWritePaths=${homeDir} ${homeSocketDir}`,
+    `ReadWritePaths=${homeDir}`,
+    '-p',
+    `ReadWritePaths=${homeSocketDir}`,
     '-p',
     'ProtectKernelTunables=yes',
     '-p',
@@ -599,7 +593,18 @@ export function buildSystemdRunArgs(
       args.push('-E', `${key}=${value}`);
     }
   }
-  args.push('--', config.nodeBin, ...buildHomeServerArgs(config, name, ticketKey));
+  args.push(
+    '--',
+    '/usr/bin/setpriv',
+    `--reuid=${String(uid)}`,
+    `--regid=${String(uid)}`,
+    '--clear-groups',
+    '--inh-caps=-all',
+    '--no-new-privs',
+    '--',
+    config.nodeBin,
+    ...buildHomeServerArgs(config, name, ticketKey),
+  );
   return args;
 }
 

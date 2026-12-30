@@ -151,9 +151,9 @@ others (no symlinks, hard links, or special bits):
 }
 ```
 
-- `sandbox`: `"auto"` uses `systemd-run` when `/run/systemd/system` and `systemd-run` are available, otherwise permanent
-  in-process `setgroups([])`/`setgid`/`setuid` dropping (`"systemd"` fails closed when systemd is unavailable; `"uid"`
-  always uses direct UID/GID dropping).
+- `sandbox`: `"auto"` uses `systemd-run` with `/usr/bin/setpriv` when `/run/systemd/system`, `systemd-run`, and
+  `/usr/bin/setpriv` are available, otherwise permanent in-process `setgroups([])`/`setgid`/`setuid` dropping
+  (`"systemd"` fails closed when systemd is unavailable; `"uid"` always uses direct UID/GID dropping).
 - Under `systemd-run`, each home runs with `ProtectSystem=strict`, `PrivateTmp=yes`, `NoNewPrivileges=yes`,
   `ProtectProc=invisible`, `ProcSubset=pid`, `RestrictNamespaces=yes`, `RestrictSUIDSGID=yes`, `LockPersonality=yes`,
   `MemoryMax`, `TasksMax`, `ReadWritePaths` scoped to its own data and socket folders, `ProtectHome=yes` when paths live
