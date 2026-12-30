@@ -81,6 +81,94 @@ describe('the host command line', () => {
         flushTimeoutMs: 20,
       }),
     ).toBe(leaveTimeoutMs + 150 + 150 + 60 + 20 + 1_000);
+    expect(
+      stopWatchdogMs({
+        drainMs: 5_000,
+        childStopGraceMs: 100,
+        childPostKillTimeoutMs: 50,
+        closeTimeoutMs: 30,
+        flushTimeoutMs: 20,
+      }),
+    ).toBe(5_000 + leaveTimeoutMs + 150 + 150 + 60 + 20 + 1_000);
+  });
+
+  it('validates --proxy-protocol, --health-listen, --health-listen-host, and --drain-ms options', () => {
+    const dataDir = join(temporaryFolder(), 'host-data');
+    const secretFile = join(temporaryFolder(), 'oidc-secret');
+    writeFileSync(secretFile, 'cli-test-secret\n', { mode: 0o600 });
+    chmodSync(secretFile, 0o600);
+    const baseStart = [
+      'start',
+      '--data',
+      dataDir,
+      '--domain',
+      'example.test',
+      '--listen',
+      '8780',
+      '--port-first',
+      '19000',
+      '--port-count',
+      '4',
+      '--oidc-issuer',
+      'https://login.example.test',
+      '--oidc-client-id',
+      'client-id',
+      '--oidc-client-secret-file',
+      secretFile,
+    ];
+
+    expect(
+      invoke([
+        ...baseStart,
+        '--proxy-protocol',
+        '--health-listen',
+        '8781',
+        '--health-listen-host',
+        '127.0.0.1',
+        '--drain-ms',
+        '5000',
+      ]),
+    ).toEqual({
+      code: 1,
+      output: 'Run flightdeck-host start as a process or call startHost().\n',
+    });
+
+    expect(invoke([...baseStart, '--health-listen-host', '127.0.0.1'])).toEqual({
+      code: 1,
+      output: '--health-listen-host requires --health-listen <port>.\n',
+    });
+    expect(invoke([...baseStart, '--drain-ms', '5000'])).toEqual({
+      code: 1,
+      output: '--drain-ms greater than 0 requires --health-listen <port>.\n',
+    });
+    expect(invoke([...baseStart, '--health-listen', '19000'])).toEqual({
+      code: 1,
+      output: 'The --health-listen port must not fall inside the home port range.\n',
+    });
+    expect(invoke([...baseStart, '--health-listen', '8780'])).toEqual({
+      code: 1,
+      output: 'The --health-listen port and the --listen port must not be the same.\n',
+    });
+    expect(invoke([...baseStart, '--health-listen', '8781', '--drain-ms', '60001'])).toEqual({
+      code: 1,
+      output: 'Invalid --drain-ms: expected an integer between 0 and 60000.\n',
+    });
+    expect(invoke(['invitations', '--data', dataDir, '--proxy-protocol'])).toEqual({
+      code: 1,
+      output: 'Start options cannot be used with "invitations".\n',
+    });
+    expect(invoke(['invitations', '--data', dataDir, '--health-listen', '8781'])).toEqual({
+      code: 1,
+      output: 'Start options cannot be used with "invitations".\n',
+    });
+    expect(invoke(['invitations', '--data', dataDir, '--health-listen-host', '127.0.0.1'])).toEqual({
+      code: 1,
+      output: 'Start options cannot be used with "invitations".\n',
+    });
+    expect(invoke(['invitations', '--data', dataDir, '--drain-ms', '100'])).toEqual({
+      code: 1,
+      output: 'Start options cannot be used with "invitations".\n',
+    });
   });
 
   it('invites, lists, and uninvites e-mail addresses with --data and creates the folder with mode 0700', () => {
