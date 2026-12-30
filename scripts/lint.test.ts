@@ -19,6 +19,12 @@ async function rulesFor(code: string, filePath: string): Promise<(string | null)
   return result?.messages.map(({ ruleId }) => ruleId) ?? [];
 }
 
+function rangeExpr(min: number, max: number, id = 0): string {
+  if (min === max) return String(min);
+  const mid = Math.floor((min + max) / 2);
+  return `(process.env.V${id} ? ${rangeExpr(min, mid, id * 2 + 1)} : ${rangeExpr(mid + 1, max, id * 2 + 2)})`;
+}
+
 const planted: [string, string, string][] = [
   ['the clock of the machine', 'export const a = Date.now();', 'no-restricted-properties'],
   ['a date without a value', 'export const a = new Date();', 'no-restricted-syntax'],
@@ -377,6 +383,34 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'unary plus string coercion in logical-and timeout',
       "const raw = process.env.CI ? '0' : '5000'; await vi.waitFor(() => true, { timeout: +raw && 5_000 });",
     ],
+    [
+      '17-value overflow multiplied by zero timeout',
+      `const x = ${rangeExpr(1, 17)}; await vi.waitFor(() => true, { timeout: x * 0 });`,
+    ],
+    [
+      '65-value overflow multiplied by zero timeout',
+      `const x = ${rangeExpr(1, 65)}; await vi.waitFor(() => true, { timeout: x * 0 });`,
+    ],
+    [
+      '65-value interval negative subtraction timeout',
+      `const a = ${rangeExpr(1, 65)}; const b = ${rangeExpr(100, 164)}; await vi.waitFor(() => true, { timeout: (a + 0) - (b + 0) });`,
+    ],
+    [
+      '5x4 negative subtraction timeout',
+      `const a = ${rangeExpr(1, 5)}; const b = ${rangeExpr(10, 13)}; await vi.waitFor(() => true, { timeout: a - b });`,
+    ],
+    [
+      'signed zero reciprocal comparison timeout',
+      'const x = process.env.CI ? -0 : 1; await vi.waitFor(() => true, { timeout: +(1 / x > 0) && 5_000 });',
+    ],
+    [
+      'signed zero versus plus zero reciprocal comparison timeout',
+      'const x = process.env.CI ? -0 : 0; await vi.waitFor(() => true, { timeout: +(1 / x > 0) && 5_000 });',
+    ],
+    [
+      'correlated zero difference timeout',
+      'const x = process.env.CI ? 10_000 : 5_000; await vi.waitFor(() => true, { timeout: x - x });',
+    ],
   ])('refuses %s in test and spec files', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).toContain(
       'local/require-waitfor-timeout',
@@ -443,6 +477,22 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
     [
       'negated guaranteed positive in logical-and timeout',
       'const pos = process.env.CI ? 5_000 : 10_000; await vi.waitFor(() => true, { timeout: -pos && 5_000 });',
+    ],
+    [
+      'correlated subtraction timeout',
+      'const x = process.env.CI ? 10_000 : 5_000; await vi.waitFor(() => true, { timeout: x - x / 2 });',
+    ],
+    [
+      'transitive correlated subtraction timeout',
+      'const x = process.env.CI ? 10_000 : 5_000; const half = x / 2; await vi.waitFor(() => true, { timeout: x - half });',
+    ],
+    [
+      '65-value positive overflow addition timeout',
+      `const x = ${rangeExpr(1, 65)}; await vi.waitFor(() => true, { timeout: x + 0 });`,
+    ],
+    [
+      '65-value positive interval addition timeout',
+      `const a = ${rangeExpr(1, 65)}; const b = ${rangeExpr(1, 65)}; await vi.waitFor(() => true, { timeout: (a + 0) + (b + 0) });`,
     ],
   ])('does not refuse %s', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).not.toContain(

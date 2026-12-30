@@ -719,7 +719,57 @@ const requireWaitforTimeout = {
       return null;
     }
 
-    function evaluateStaticValue(expr, visited = new Set()) {
+    function collectConstDeps(expr, deps, visited = new Set()) {
+      if (!expr || typeof expr !== 'object') return;
+      if (functionTypes.has(expr.type)) return;
+      if (expr.type === 'Identifier') {
+        const constBinding = resolveConstInit(expr);
+        if (constBinding && !visited.has(constBinding.variable)) {
+          visited.add(constBinding.variable);
+          deps.add(constBinding.variable);
+          collectConstDeps(constBinding.init, deps, visited);
+        }
+        return;
+      }
+      if (expr.type === 'MemberExpression') {
+        collectConstDeps(expr.object, deps, visited);
+        if (expr.computed) collectConstDeps(expr.property, deps, visited);
+        return;
+      }
+      if (expr.type === 'Property') {
+        if (expr.computed) collectConstDeps(expr.key, deps, visited);
+        collectConstDeps(expr.value, deps, visited);
+        return;
+      }
+      for (const key of Object.keys(expr)) {
+        if (key === 'parent' || key === 'loc' || key === 'range' || key === 'tokens' || key === 'comments') {
+          continue;
+        }
+        const child = expr[key];
+        if (Array.isArray(child)) {
+          for (const item of child) {
+            if (item && typeof item === 'object' && typeof item.type === 'string') {
+              collectConstDeps(item, deps, visited);
+            }
+          }
+        } else if (child && typeof child === 'object' && typeof child.type === 'string') {
+          collectConstDeps(child, deps, visited);
+        }
+      }
+    }
+
+    function findSharedSplitVar(exprA, exprB, env) {
+      const depsA = new Set();
+      const depsB = new Set();
+      collectConstDeps(exprA, depsA);
+      collectConstDeps(exprB, depsB);
+      for (const variable of depsA) {
+        if (depsB.has(variable) && !env?.has(variable)) return variable;
+      }
+      return null;
+    }
+
+    function evaluateStaticValue(expr, visited = new Set(), env = null) {
       const target = unwrapExpr(expr);
       if (!target) return { known: false };
       if (target.type === 'Literal') {
@@ -737,10 +787,13 @@ const requireWaitforTimeout = {
         }
         const constBinding = resolveConstInit(target);
         if (!constBinding) return { known: false };
+        if (env?.has(constBinding.variable)) {
+          return { known: true, value: env.get(constBinding.variable) };
+        }
         if (visited.has(constBinding.variable)) return cyclicStaticValue;
         const nextVisited = new Set(visited);
         nextVisited.add(constBinding.variable);
-        return evaluateStaticValue(constBinding.init, nextVisited);
+        return evaluateStaticValue(constBinding.init, nextVisited, env);
       }
       if (target.type === 'MemberExpression') {
         const name = staticPropertyName(target);
@@ -765,7 +818,7 @@ const requireWaitforTimeout = {
           target.operator === '~' ||
           target.operator === '!'
         ) {
-          const inner = evaluateStaticValue(target.argument, visited);
+          const inner = evaluateStaticValue(target.argument, visited, env);
           if (inner.cyclic) return cyclicStaticValue;
           if (!inner.known) return { known: false };
           if (inner.invalid) return invalidStaticValue;
@@ -787,8 +840,8 @@ const requireWaitforTimeout = {
         return { known: false };
       }
       if (target.type === 'BinaryExpression') {
-        const left = evaluateStaticValue(target.left, visited);
-        const right = evaluateStaticValue(target.right, visited);
+        const left = evaluateStaticValue(target.left, visited, env);
+        const right = evaluateStaticValue(target.right, visited, env);
         if (left.cyclic || right.cyclic) return cyclicStaticValue;
         if (left.invalid || right.invalid) return invalidStaticValue;
         if (!left.known || !right.known) return { known: false };
@@ -826,53 +879,72 @@ const requireWaitforTimeout = {
         }
       }
       if (target.type === 'ConditionalExpression') {
-        const test = evaluateStaticValue(target.test, visited);
+        const test = evaluateStaticValue(target.test, visited, env);
         if (test.cyclic) return cyclicStaticValue;
         if (test.known && !test.invalid) {
           return test.value
-            ? evaluateStaticValue(target.consequent, visited)
-            : evaluateStaticValue(target.alternate, visited);
+            ? evaluateStaticValue(target.consequent, visited, env)
+            : evaluateStaticValue(target.alternate, visited, env);
         }
-        const consequent = evaluateStaticValue(target.consequent, visited);
-        const alternate = evaluateStaticValue(target.alternate, visited);
+        const consequent = evaluateStaticValue(target.consequent, visited, env);
+        const alternate = evaluateStaticValue(target.alternate, visited, env);
         if (consequent.cyclic || alternate.cyclic) return cyclicStaticValue;
         return { known: false };
       }
       if (target.type === 'LogicalExpression') {
-        const left = evaluateStaticValue(target.left, visited);
+        const left = evaluateStaticValue(target.left, visited, env);
         if (left.cyclic) return cyclicStaticValue;
         if (left.invalid) return invalidStaticValue;
         if (left.known) {
           if (target.operator === '??') {
             return left.value !== null && left.value !== undefined
               ? left
-              : evaluateStaticValue(target.right, visited);
+              : evaluateStaticValue(target.right, visited, env);
           }
           if (target.operator === '||') {
-            return left.value ? left : evaluateStaticValue(target.right, visited);
+            return left.value ? left : evaluateStaticValue(target.right, visited, env);
           }
           if (target.operator === '&&') {
-            return !left.value ? left : evaluateStaticValue(target.right, visited);
+            return !left.value ? left : evaluateStaticValue(target.right, visited, env);
           }
         }
-        const right = evaluateStaticValue(target.right, visited);
+        const right = evaluateStaticValue(target.right, visited, env);
         if (right.cyclic) return cyclicStaticValue;
         return { known: false };
       }
       if (target.type === 'SequenceExpression') {
-        return evaluateStaticValue(target.expressions.at(-1), visited);
+        return evaluateStaticValue(target.expressions.at(-1), visited, env);
       }
       return { known: false };
     }
 
-    const maxDomainValues = 16;
+    const maxDomainValues = 64;
+    const maxBinaryPairs = 4096;
 
-    function domainFromValues(valueSet) {
+    function addDistinctValue(list, value) {
+      if (!list.some((existing) => Object.is(existing, value))) {
+        list.push(value);
+      }
+    }
+
+    function computeNumericRange(valueList) {
+      if (valueList.length === 0) return null;
+      let min = Number.POSITIVE_INFINITY;
+      let max = Number.NEGATIVE_INFINITY;
+      for (const value of valueList) {
+        if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+        if (value < min) min = value;
+        if (value > max) max = value;
+      }
+      return { min, max };
+    }
+
+    function domainFromValues(valueList) {
       let valid = false;
       let nullish = false;
       let falsyOther = false;
       let truthyInvalid = false;
-      for (const value of valueSet) {
+      for (const value of valueList) {
         if (value === null || value === undefined) {
           nullish = true;
         } else if (isPositiveFiniteNumber(value)) {
@@ -891,18 +963,27 @@ const requireWaitforTimeout = {
         maybeNullish: false,
         maybeFalsy: false,
         cyclic: false,
-        values: valueSet.size <= maxDomainValues ? valueSet : null,
+        values: valueList.length <= maxDomainValues ? valueList : null,
+        range: computeNumericRange(valueList),
       };
     }
 
     function unionDomain(a, b) {
       let values = null;
       if (a.values && b.values && !a.cyclic && !b.cyclic) {
-        const merged = new Set([...a.values, ...b.values]);
-        if (merged.size <= maxDomainValues) {
+        const merged = [...a.values];
+        for (const value of b.values) {
+          addDistinctValue(merged, value);
+          if (merged.length > maxDomainValues) break;
+        }
+        if (merged.length <= maxDomainValues) {
           values = merged;
         }
       }
+      const range =
+        a.range && b.range && !a.cyclic && !b.cyclic
+          ? { min: Math.min(a.range.min, b.range.min), max: Math.max(a.range.max, b.range.max) }
+          : null;
       return {
         valid: a.valid || b.valid,
         nullish: a.nullish || b.nullish,
@@ -912,6 +993,7 @@ const requireWaitforTimeout = {
         maybeFalsy: a.maybeFalsy || b.maybeFalsy,
         cyclic: a.cyclic || b.cyclic,
         values,
+        range,
       };
     }
 
@@ -924,6 +1006,7 @@ const requireWaitforTimeout = {
       maybeFalsy: false,
       cyclic: true,
       values: null,
+      range: null,
     };
 
     const nullishDomain = {
@@ -935,6 +1018,7 @@ const requireWaitforTimeout = {
       maybeFalsy: false,
       cyclic: false,
       values: null,
+      range: null,
     };
 
     const truthyInvalidDomain = {
@@ -946,6 +1030,7 @@ const requireWaitforTimeout = {
       maybeFalsy: false,
       cyclic: false,
       values: null,
+      range: null,
     };
 
     const unknownDomain = {
@@ -957,6 +1042,7 @@ const requireWaitforTimeout = {
       maybeFalsy: true,
       cyclic: false,
       values: null,
+      range: null,
     };
 
     const boolDomain = {
@@ -968,36 +1054,49 @@ const requireWaitforTimeout = {
       maybeFalsy: false,
       cyclic: false,
       values: null,
+      range: null,
+    };
+
+    const falsyZeroUnknownDomain = {
+      valid: false,
+      nullish: false,
+      falsyOther: true,
+      truthyInvalid: false,
+      maybeNullish: false,
+      maybeFalsy: false,
+      cyclic: false,
+      values: null,
+      range: null,
     };
 
     function domainFromStatic(evaluated) {
       if (evaluated.cyclic) return cyclicDomain;
       if (evaluated.invalid) return truthyInvalidDomain;
-      return domainFromValues(new Set([evaluated.value]));
+      return domainFromValues([evaluated.value]);
     }
 
-    function applyUnaryToValues(operator, valueSet) {
-      const mapped = new Set();
+    function applyUnaryToValues(operator, valueList) {
+      const mapped = [];
       try {
-        for (const value of valueSet) {
+        for (const value of valueList) {
           switch (operator) {
             case '+':
-              mapped.add(+value);
+              addDistinctValue(mapped, +value);
               break;
             case '-':
-              mapped.add(-value);
+              addDistinctValue(mapped, -value);
               break;
             case '~':
-              mapped.add(~value);
+              addDistinctValue(mapped, ~value);
               break;
             case '!':
-              mapped.add(!value);
+              addDistinctValue(mapped, !value);
               break;
             case 'void':
-              mapped.add(undefined);
+              addDistinctValue(mapped, undefined);
               break;
             case 'typeof':
-              mapped.add(typeof value);
+              addDistinctValue(mapped, typeof value);
               break;
             default:
               return truthyInvalidDomain;
@@ -1009,135 +1108,285 @@ const requireWaitforTimeout = {
       return domainFromValues(mapped);
     }
 
-    function applyBinaryToValues(operator, leftSet, rightSet) {
-      const mapped = new Set();
+    function applyBinaryToValues(operator, leftList, rightList) {
+      let valid = false;
+      let nullish = false;
+      let falsyOther = false;
+      let truthyInvalid = false;
+      let min = Number.POSITIVE_INFINITY;
+      let max = Number.NEGATIVE_INFINITY;
+      let allFiniteNumbers = true;
+      let overflowed = false;
+      const mapped = [];
       try {
-        for (const lv of leftSet) {
-          for (const rv of rightSet) {
+        for (const lv of leftList) {
+          for (const rv of rightList) {
+            let result;
             switch (operator) {
               case '+':
-                mapped.add(lv + rv);
+                result = lv + rv;
                 break;
               case '-':
-                mapped.add(lv - rv);
+                result = lv - rv;
                 break;
               case '*':
-                mapped.add(lv * rv);
+                result = lv * rv;
                 break;
               case '/':
-                mapped.add(lv / rv);
+                result = lv / rv;
                 break;
               case '%':
-                mapped.add(lv % rv);
+                result = lv % rv;
                 break;
               case '**':
-                mapped.add(lv ** rv);
+                result = lv ** rv;
                 break;
               case '|':
-                mapped.add(lv | rv);
+                result = lv | rv;
                 break;
               case '&':
-                mapped.add(lv & rv);
+                result = lv & rv;
                 break;
               case '^':
-                mapped.add(lv ^ rv);
+                result = lv ^ rv;
                 break;
               case '<<':
-                mapped.add(lv << rv);
+                result = lv << rv;
                 break;
               case '>>':
-                mapped.add(lv >> rv);
+                result = lv >> rv;
                 break;
               case '>>>':
-                mapped.add(lv >>> rv);
+                result = lv >>> rv;
                 break;
               case '===':
-                mapped.add(lv === rv);
+                result = lv === rv;
                 break;
               case '!==':
-                mapped.add(lv !== rv);
+                result = lv !== rv;
                 break;
               case '<':
-                mapped.add(lv < rv);
+                result = lv < rv;
                 break;
               case '<=':
-                mapped.add(lv <= rv);
+                result = lv <= rv;
                 break;
               case '>':
-                mapped.add(lv > rv);
+                result = lv > rv;
                 break;
               case '>=':
-                mapped.add(lv >= rv);
+                result = lv >= rv;
                 break;
               default:
                 return unknownDomain;
+            }
+            if (result === null || result === undefined) {
+              nullish = true;
+            } else if (isPositiveFiniteNumber(result)) {
+              valid = true;
+            } else if (!result) {
+              falsyOther = true;
+            } else {
+              truthyInvalid = true;
+            }
+            if (allFiniteNumbers && typeof result === 'number' && Number.isFinite(result)) {
+              if (result < min) min = result;
+              if (result > max) max = result;
+            } else {
+              allFiniteNumbers = false;
+            }
+            if (!overflowed) {
+              addDistinctValue(mapped, result);
+              if (mapped.length > maxDomainValues) {
+                overflowed = true;
+                mapped.length = 0;
+              }
             }
           }
         }
       } catch {
         return truthyInvalidDomain;
       }
-      return domainFromValues(mapped);
+      return {
+        valid,
+        nullish,
+        falsyOther,
+        truthyInvalid,
+        maybeNullish: false,
+        maybeFalsy: false,
+        cyclic: false,
+        values: overflowed ? null : mapped,
+        range: allFiniteNumbers && min <= max ? { min, max } : null,
+      };
     }
 
-    function analyzeTimeoutDomain(expr, visited = new Set()) {
+    function isZeroRange(range) {
+      return range !== null && range.min === 0 && range.max === 0;
+    }
+
+    function intervalBinaryDomain(operator, left, right) {
+      if (
+        operator === '===' ||
+        operator === '!==' ||
+        operator === '<' ||
+        operator === '<=' ||
+        operator === '>' ||
+        operator === '>=' ||
+        operator === 'instanceof' ||
+        operator === 'in'
+      ) {
+        return boolDomain;
+      }
+      if (operator === '/' && isZeroRange(right.range)) {
+        return boolDomain;
+      }
+      if (operator === '*' && (isZeroRange(left.range) || isZeroRange(right.range))) {
+        if (left.range && right.range) return domainFromValues([0]);
+        return falsyZeroUnknownDomain;
+      }
+      if (!left.range || !right.range) return unknownDomain;
+      let min;
+      let max;
+      if (operator === '+') {
+        min = left.range.min + right.range.min;
+        max = left.range.max + right.range.max;
+      } else if (operator === '-') {
+        min = left.range.min - right.range.max;
+        max = left.range.max - right.range.min;
+      } else if (operator === '*') {
+        const products = [
+          left.range.min * right.range.min,
+          left.range.min * right.range.max,
+          left.range.max * right.range.min,
+          left.range.max * right.range.max,
+        ];
+        min = Math.min(...products);
+        max = Math.max(...products);
+      } else {
+        return unknownDomain;
+      }
+      if (!Number.isFinite(min) || !Number.isFinite(max)) {
+        return {
+          valid: max > 0,
+          nullish: false,
+          falsyOther: min <= 0 && max >= 0,
+          truthyInvalid: true,
+          maybeNullish: false,
+          maybeFalsy: false,
+          cyclic: false,
+          values: null,
+          range: null,
+        };
+      }
+      return {
+        valid: max > 0,
+        nullish: false,
+        falsyOther: min <= 0 && max >= 0,
+        truthyInvalid: min < 0,
+        maybeNullish: false,
+        maybeFalsy: false,
+        cyclic: false,
+        values: null,
+        range: { min, max },
+      };
+    }
+
+    function splitOnSharedVar(target, sharedVar, visited, env) {
+      if ((env?.size ?? 0) >= 4) return null;
+      if (visited.has(sharedVar)) return cyclicDomain;
+      const def = sharedVar.defs[0];
+      if (def?.node?.type !== 'VariableDeclarator' || !def.node.init) return null;
+      const nextVisited = new Set(visited);
+      nextVisited.add(sharedVar);
+      const varDomain = analyzeTimeoutDomain(def.node.init, nextVisited, env);
+      if (varDomain.cyclic) return cyclicDomain;
+      if (
+        varDomain.values === null ||
+        varDomain.values.length === 0 ||
+        varDomain.values.length > maxDomainValues
+      ) {
+        return null;
+      }
+      let combined = null;
+      for (const val of varDomain.values) {
+        const nextEnv = new Map(env ?? undefined);
+        nextEnv.set(sharedVar, val);
+        const branch = analyzeTimeoutDomain(target, visited, nextEnv);
+        combined = combined ? unionDomain(combined, branch) : branch;
+      }
+      return combined;
+    }
+
+    function analyzeTimeoutDomain(expr, visited = new Set(), env = null) {
       const target = unwrapExpr(expr);
       if (!target) return nullishDomain;
-      const evaluated = evaluateStaticValue(target, visited);
+      const evaluated = evaluateStaticValue(target, visited, env);
       if (evaluated.cyclic || evaluated.known) return domainFromStatic(evaluated);
       const constBinding = resolveConstInit(target);
       if (constBinding) {
         if (visited.has(constBinding.variable)) return cyclicDomain;
         const nextVisited = new Set(visited);
         nextVisited.add(constBinding.variable);
-        return analyzeTimeoutDomain(constBinding.init, nextVisited);
+        return analyzeTimeoutDomain(constBinding.init, nextVisited, env);
       }
       if (target.type === 'ConditionalExpression') {
-        const testEval = evaluateStaticValue(target.test, visited);
+        const testEval = evaluateStaticValue(target.test, visited, env);
         if (testEval.cyclic) return cyclicDomain;
         if (testEval.known && !testEval.invalid) {
           return testEval.value
-            ? analyzeTimeoutDomain(target.consequent, visited)
-            : analyzeTimeoutDomain(target.alternate, visited);
+            ? analyzeTimeoutDomain(target.consequent, visited, env)
+            : analyzeTimeoutDomain(target.alternate, visited, env);
+        }
+        const sharedVar =
+          findSharedSplitVar(target.test, target.consequent, env) ??
+          findSharedSplitVar(target.test, target.alternate, env);
+        if (sharedVar) {
+          const split = splitOnSharedVar(target, sharedVar, visited, env);
+          if (split) return split;
         }
         return unionDomain(
-          analyzeTimeoutDomain(target.consequent, visited),
-          analyzeTimeoutDomain(target.alternate, visited),
+          analyzeTimeoutDomain(target.consequent, visited, env),
+          analyzeTimeoutDomain(target.alternate, visited, env),
         );
       }
       if (target.type === 'LogicalExpression') {
-        const left = analyzeTimeoutDomain(target.left, visited);
+        const sharedVar = findSharedSplitVar(target.left, target.right, env);
+        if (sharedVar) {
+          const split = splitOnSharedVar(target, sharedVar, visited, env);
+          if (split) return split;
+        }
+        const left = analyzeTimeoutDomain(target.left, visited, env);
         if (left.cyclic) return cyclicDomain;
         if (left.values !== null) {
           if (target.operator === '??') {
-            const kept = new Set();
+            const kept = [];
             for (const value of left.values) {
-              if (value !== null && value !== undefined) kept.add(value);
+              if (value !== null && value !== undefined) kept.push(value);
             }
-            const hasNullish = kept.size < left.values.size;
+            const hasNullish = kept.length < left.values.length;
             if (!hasNullish) return domainFromValues(kept);
-            if (kept.size === 0) return analyzeTimeoutDomain(target.right, visited);
-            return unionDomain(domainFromValues(kept), analyzeTimeoutDomain(target.right, visited));
+            if (kept.length === 0) return analyzeTimeoutDomain(target.right, visited, env);
+            return unionDomain(domainFromValues(kept), analyzeTimeoutDomain(target.right, visited, env));
           }
           if (target.operator === '||') {
-            const kept = new Set();
+            const kept = [];
             for (const value of left.values) {
-              if (value) kept.add(value);
+              if (value) kept.push(value);
             }
-            const hasFalsy = kept.size < left.values.size;
+            const hasFalsy = kept.length < left.values.length;
             if (!hasFalsy) return domainFromValues(kept);
-            if (kept.size === 0) return analyzeTimeoutDomain(target.right, visited);
-            return unionDomain(domainFromValues(kept), analyzeTimeoutDomain(target.right, visited));
+            if (kept.length === 0) return analyzeTimeoutDomain(target.right, visited, env);
+            return unionDomain(domainFromValues(kept), analyzeTimeoutDomain(target.right, visited, env));
           }
           if (target.operator === '&&') {
-            const shortSet = new Set();
+            const shortList = [];
             for (const value of left.values) {
-              if (!value) shortSet.add(value);
+              if (!value) shortList.push(value);
             }
-            const hasTruthy = shortSet.size < left.values.size;
-            if (!hasTruthy) return domainFromValues(shortSet);
-            if (shortSet.size === 0) return analyzeTimeoutDomain(target.right, visited);
-            return unionDomain(domainFromValues(shortSet), analyzeTimeoutDomain(target.right, visited));
+            const hasTruthy = shortList.length < left.values.length;
+            if (!hasTruthy) return domainFromValues(shortList);
+            if (shortList.length === 0) return analyzeTimeoutDomain(target.right, visited, env);
+            return unionDomain(domainFromValues(shortList), analyzeTimeoutDomain(target.right, visited, env));
           }
         }
         if (target.operator === '??') {
@@ -1150,9 +1399,10 @@ const requireWaitforTimeout = {
             maybeFalsy: left.maybeFalsy,
             cyclic: false,
             values: null,
+            range: left.range,
           };
           if (left.nullish || left.maybeNullish) {
-            return unionDomain(kept, analyzeTimeoutDomain(target.right, visited));
+            return unionDomain(kept, analyzeTimeoutDomain(target.right, visited, env));
           }
           return kept;
         }
@@ -1166,9 +1416,10 @@ const requireWaitforTimeout = {
             maybeFalsy: false,
             cyclic: false,
             values: null,
+            range: left.range,
           };
           if (left.nullish || left.falsyOther || left.maybeNullish || left.maybeFalsy) {
-            return unionDomain(kept, analyzeTimeoutDomain(target.right, visited));
+            return unionDomain(kept, analyzeTimeoutDomain(target.right, visited, env));
           }
           return kept;
         }
@@ -1182,15 +1433,16 @@ const requireWaitforTimeout = {
             maybeFalsy: false,
             cyclic: false,
             values: null,
+            range: null,
           };
           if (left.valid || left.truthyInvalid || left.maybeNullish || left.maybeFalsy) {
-            return unionDomain(shortCircuit, analyzeTimeoutDomain(target.right, visited));
+            return unionDomain(shortCircuit, analyzeTimeoutDomain(target.right, visited, env));
           }
           return shortCircuit;
         }
       }
       if (target.type === 'UnaryExpression') {
-        const arg = analyzeTimeoutDomain(target.argument, visited);
+        const arg = analyzeTimeoutDomain(target.argument, visited, env);
         if (arg.cyclic) return cyclicDomain;
         if (arg.values !== null && target.operator !== 'delete') {
           return applyUnaryToValues(target.operator, arg.values);
@@ -1205,6 +1457,7 @@ const requireWaitforTimeout = {
             maybeFalsy: arg.maybeNullish || arg.maybeFalsy,
             cyclic: false,
             values: null,
+            range: arg.range,
           };
         }
         if (target.operator === '-') {
@@ -1218,6 +1471,7 @@ const requireWaitforTimeout = {
             maybeFalsy: false,
             cyclic: false,
             values: null,
+            range: arg.range ? { min: -arg.range.max, max: -arg.range.min } : null,
           };
         }
         if (target.operator === '~' || target.operator === 'delete') {
@@ -1233,25 +1487,31 @@ const requireWaitforTimeout = {
             maybeFalsy: false,
             cyclic: false,
             values: null,
+            range: null,
           };
         }
         return truthyInvalidDomain;
       }
       if (target.type === 'BinaryExpression') {
-        const left = analyzeTimeoutDomain(target.left, visited);
-        const right = analyzeTimeoutDomain(target.right, visited);
+        const sharedVar = findSharedSplitVar(target.left, target.right, env);
+        if (sharedVar) {
+          const split = splitOnSharedVar(target, sharedVar, visited, env);
+          if (split) return split;
+        }
+        const left = analyzeTimeoutDomain(target.left, visited, env);
+        const right = analyzeTimeoutDomain(target.right, visited, env);
         if (left.cyclic || right.cyclic) return cyclicDomain;
         if (
           left.values !== null &&
           right.values !== null &&
-          left.values.size * right.values.size <= maxDomainValues
+          left.values.length * right.values.length <= maxBinaryPairs
         ) {
           return applyBinaryToValues(target.operator, left.values, right.values);
         }
-        return unknownDomain;
+        return intervalBinaryDomain(target.operator, left, right);
       }
       if (target.type === 'SequenceExpression') {
-        return analyzeTimeoutDomain(target.expressions.at(-1), visited);
+        return analyzeTimeoutDomain(target.expressions.at(-1), visited, env);
       }
       return unknownDomain;
     }
