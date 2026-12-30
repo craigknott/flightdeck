@@ -3788,18 +3788,15 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
       { timeout: 25_000 },
     );
 
-    const homeOnePids = findHomePids(homeOneFolder);
-    const homeTwoPids = findHomePids(homeTwoFolder);
+    let homeOnePids = findHomePids(homeOneFolder);
+    let homeTwoPids = findHomePids(homeTwoFolder);
     expect(homeOnePids.length).toBeGreaterThan(0);
     expect(homeTwoPids.length).toBeGreaterThan(0);
     onTestFinished(() => {
-      for (const pid of [...homeOnePids, ...homeTwoPids]) {
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {
-          void 0;
-        }
-      }
+      killConfirmedHomePids(homeOnePids, homeOneFolder);
+      killConfirmedHomePids(homeTwoPids, homeTwoFolder);
+      homeOnePids = [];
+      homeTwoPids = [];
     });
 
     const origChildKill: (this: ChildProcess, signal?: NodeJS.Signals | number) => boolean = Reflect.get(
@@ -3902,6 +3899,8 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     }
     await vi.waitFor(() => expect(findHomePids(homeOneFolder)).toEqual([]), { timeout: 10_000 });
     await vi.waitFor(() => expect(findHomePids(homeTwoFolder)).toEqual([]), { timeout: 10_000 });
+    homeOnePids = [];
+    homeTwoPids = [];
     acquireHostLock(dataDir)();
   });
 

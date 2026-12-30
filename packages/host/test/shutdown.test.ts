@@ -3170,18 +3170,34 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       for (let attempt = 0; attempt < 5; attempt += 1) {
         const candRange = await reserveFreePortRange(3);
         const forcedHomePort = candRange.first;
+        const faultStateFile = join(root, `candidate-state-${target}-${attempt}.txt`);
         const candPreloadPath = join(root, `fail-candidate-${target}-${attempt}.mjs`);
         writeFileSync(
           candPreloadPath,
           [
+            "import { renameSync, writeFileSync } from 'node:fs';",
             "import { Server as NetServer } from 'node:net';",
             `const target = ${JSON.stringify(target)};`,
             `const forcedPort = ${forcedHomePort};`,
+            `const faultStateFile = ${JSON.stringify(faultStateFile)};`,
+            'let stateSeq = 0;',
+            'const writeState = (value) => {',
+            '  stateSeq += 1;',
+            '  const temp = `${faultStateFile}.tmp.${process.pid}.${stateSeq}`;',
+            '  writeFileSync(temp, value);',
+            '  renameSync(temp, faultStateFile);',
+            '};',
             'const origListen = NetServer.prototype.listen;',
             'const origClose = NetServer.prototype.close;',
             'let zeroListenCalls = 0;',
             'let poisonedServer;',
+            'let faultInjected = false;',
             'NetServer.prototype.listen = function (...args) {',
+            "  this.prependOnceListener('error', (err) => {",
+            "    if (!faultInjected && err && err.code === 'EADDRINUSE') {",
+            "      writeState('pre-fault-eaddrinuse');",
+            '    }',
+            '  });',
             '  if (args[0] === 0) {',
             '    zeroListenCalls += 1;',
             "    const match = (target === 'front-door' && zeroListenCalls === 1) || (target === 'router' && zeroListenCalls === 2);",
@@ -3196,6 +3212,8 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
             '};',
             'NetServer.prototype.close = function (...args) {',
             '  if (this === poisonedServer) {',
+            '    faultInjected = true;',
+            "    writeState('fault-injected');",
             `    throw new Error(${JSON.stringify(`${target}-candidate-close-boom`)});`,
             '  }',
             '  return origClose.apply(this, args);',
@@ -3266,7 +3284,15 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         });
 
         lastOutcome = { candExit, candOut, candErr };
-        if (candExit.code === 1 && candOut === '' && /EADDRINUSE/.test(candErr) && attempt < 4) {
+        const confirmedPreFaultCollision =
+          existsSync(faultStateFile) && readFileSync(faultStateFile, 'utf8') === 'pre-fault-eaddrinuse';
+        if (
+          candExit.code === 1 &&
+          candOut === '' &&
+          confirmedPreFaultCollision &&
+          !candErr.includes(`${target}-candidate-close-boom`) &&
+          attempt < 4
+        ) {
           continue;
         }
         break;
