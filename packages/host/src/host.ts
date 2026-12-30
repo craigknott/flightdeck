@@ -10,6 +10,7 @@ import {
   openSync,
   readdirSync,
   realpathSync,
+  rmdirSync,
   rmSync,
   type Stats,
 } from 'node:fs';
@@ -22,6 +23,7 @@ import {
   LockFileError,
   lockFolder,
   parseHttpsOrigin,
+  removeStaleUnixSocket,
   sealLeave,
   sealTicket,
   ticketKeyText,
@@ -46,7 +48,7 @@ import {
   hasSocketDestroyFailed,
   socketDestroyFailure,
 } from './sockets.ts';
-import { createSupervisor, type HomeSupervisor, NoFreePortsError } from './supervisor.ts';
+import { createSupervisor, type HomeSupervisor, NoFreePortsError, pathsOverlap } from './supervisor.ts';
 import type { Account, Directory, Sealer } from './types.ts';
 
 export interface HostOidcOptions {
@@ -56,7 +58,8 @@ export interface HostOidcOptions {
 }
 
 export interface LeaveRequestInput {
-  readonly port: number;
+  readonly port?: number;
+  readonly socketPath?: string;
   readonly host: string;
   readonly word: string;
   readonly timeoutMs: number;
@@ -81,7 +84,8 @@ export class ListenerPortRangeError extends Error {
 export interface HostOptions {
   readonly dataDir: string;
   readonly domain: string;
-  readonly ports: { readonly first: number; readonly count: number };
+  readonly ports?: { readonly first: number; readonly count: number };
+  readonly sockets?: { readonly dir: string; readonly maxHomes: number };
   readonly oidc: HostOidcOptions;
   readonly listen?: number;
   readonly listenHost?: string;
@@ -137,6 +141,8 @@ const defaultProxyFrontDoorRateLimit: FrontDoorRateLimitOptions = {
 };
 const maxPortAttempts = 8;
 const maxDomainLength = 242;
+const maxUnixSocketPathBytes = 103;
+const sampleSocketHomeName = 'a'.repeat(10);
 const domainPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
 const lockFileName = 'host.lock';
 const lockWaitBuffer = new Int32Array(new SharedArrayBuffer(4));
@@ -289,6 +295,142 @@ export function assertPlainHomesFolder(resolvedDataDir: string): boolean {
     throw new Error(`Homes folder ${homesDir} must be a plain folder.`);
   }
   return true;
+}
+
+function assertPlainSocketFolder(resolvedSocketDir: string): boolean {
+  let socketStat: Stats;
+  try {
+    socketStat = lstatSync(resolvedSocketDir);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+      mkdirSync(resolvedSocketDir, { recursive: true, mode: 0o700 });
+      chmodSync(resolvedSocketDir, 0o700);
+      return false;
+    }
+    throw cause;
+  }
+  if (socketStat.isSymbolicLink() || !socketStat.isDirectory()) {
+    throw new Error(`Socket folder ${resolvedSocketDir} must be a plain folder.`);
+  }
+  return true;
+}
+
+const privateSocketFilePattern = /^\.[sp]-[0-9a-f]{8}$/;
+
+async function deleteHomeSocketFolder(
+  resolvedSocketDir: string,
+  name: string,
+  log?: (home: string, line: string) => void,
+): Promise<boolean> {
+  let rootStat: Stats;
+  try {
+    rootStat = lstatSync(resolvedSocketDir);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+      return true;
+    }
+    writeHostLog(
+      log,
+      name,
+      `failed to inspect socket folder: ${cause instanceof Error ? cause.message : String(cause)}`,
+    );
+    return false;
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    writeHostLog(log, name, 'refused to delete socket folder: root path is not a plain folder');
+    return false;
+  }
+  let rootReal: string;
+  try {
+    rootReal = realpathSync(resolvedSocketDir);
+  } catch (cause) {
+    writeHostLog(
+      log,
+      name,
+      `failed to resolve socket folder: ${cause instanceof Error ? cause.message : String(cause)}`,
+    );
+    return false;
+  }
+  const candidate = join(resolvedSocketDir, name);
+  let candidateStat: Stats;
+  try {
+    candidateStat = lstatSync(candidate);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+      return true;
+    }
+    writeHostLog(
+      log,
+      name,
+      `failed to inspect home socket folder: ${cause instanceof Error ? cause.message : String(cause)}`,
+    );
+    return false;
+  }
+  if (candidateStat.isSymbolicLink() || !candidateStat.isDirectory()) {
+    writeHostLog(log, name, 'refused to delete home socket folder: target is a link or not a folder');
+    return false;
+  }
+  let candidateReal: string;
+  try {
+    candidateReal = realpathSync(candidate);
+  } catch (cause) {
+    writeHostLog(
+      log,
+      name,
+      `failed to resolve home socket folder: ${cause instanceof Error ? cause.message : String(cause)}`,
+    );
+    return false;
+  }
+  if (candidateReal === rootReal || dirname(candidateReal) !== rootReal || basename(candidateReal) !== name) {
+    writeHostLog(log, name, 'refused to delete home socket folder: resolved path is outside socket folder');
+    return false;
+  }
+  let entries: string[];
+  try {
+    entries = readdirSync(candidateReal).sort();
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+      return true;
+    }
+    writeHostLog(
+      log,
+      name,
+      `failed to list home socket folder: ${cause instanceof Error ? cause.message : String(cause)}`,
+    );
+    return false;
+  }
+  for (const entry of entries) {
+    if (entry !== 'wall.sock' && entry !== 'dashboard.sock' && !privateSocketFilePattern.test(entry)) {
+      writeHostLog(log, name, 'refused to delete home socket folder: unexpected non-socket entry');
+      return false;
+    }
+  }
+  for (const entry of entries) {
+    try {
+      await removeStaleUnixSocket(join(candidateReal, entry));
+    } catch (cause) {
+      writeHostLog(
+        log,
+        name,
+        `failed to clean home socket ${entry}: ${cause instanceof Error ? cause.message : String(cause)}`,
+      );
+      return false;
+    }
+  }
+  try {
+    rmdirSync(candidateReal);
+    return true;
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+      return true;
+    }
+    writeHostLog(
+      log,
+      name,
+      `failed to delete home socket folder: ${cause instanceof Error ? cause.message : String(cause)}`,
+    );
+    return false;
+  }
 }
 
 type VerifiedHomeFolder =
@@ -557,14 +699,16 @@ function formatLeaveFailureLog(cause: unknown): string {
   return 'leave request failed';
 }
 
-function defaultSendLeave({ port, host, word, timeoutMs }: LeaveRequestInput): Promise<void> {
+function defaultSendLeave({ port, socketPath, host, word, timeoutMs }: LeaveRequestInput): Promise<void> {
+  if (socketPath === undefined && port === undefined) {
+    return Promise.reject(new Error('Leave request requires a port or socketPath.'));
+  }
   const body = Buffer.from(word, 'utf8');
   return new Promise<void>((resolveLeave, rejectLeave) => {
     let settled = false;
     const req = httpRequest(
       {
-        hostname: '127.0.0.1',
-        port,
+        ...(socketPath !== undefined ? { socketPath } : { hostname: '127.0.0.1', port }),
         method: 'POST',
         path: '/auth/leave',
         headers: {
@@ -786,18 +930,46 @@ export async function startHost(options: HostOptions): Promise<Host> {
   const trackFrontDoorClientIp =
     proxyProtocol || maxExchangesPerIp !== undefined || frontDoorRateLimit !== undefined;
 
-  const { first, count } = options.ports;
-  if (
-    !Number.isInteger(first) ||
-    first < 1 ||
-    first > 65535 ||
-    !Number.isInteger(count) ||
-    count < 2 ||
-    first + count - 1 > 65535
-  ) {
-    throw new Error('Invalid home port range: need at least 2 ports within 1..65535.');
+  if ((options.ports === undefined) === (options.sockets === undefined)) {
+    throw new Error('Host requires either ports or sockets, not both.');
   }
-  const isHomePort = (port: number): boolean => port >= first && port < first + count;
+
+  let portRange: { readonly first: number; readonly count: number } | undefined;
+  let socketsConfig: { readonly dir: string; readonly maxHomes: number } | undefined;
+  if (options.ports !== undefined) {
+    const { first, count } = options.ports;
+    if (
+      !Number.isInteger(first) ||
+      first < 1 ||
+      first > 65535 ||
+      !Number.isInteger(count) ||
+      count < 2 ||
+      first + count - 1 > 65535
+    ) {
+      throw new Error('Invalid home port range: need at least 2 ports within 1..65535.');
+    }
+    portRange = { first, count };
+  } else if (options.sockets !== undefined) {
+    const { dir, maxHomes } = options.sockets;
+    if (typeof dir !== 'string' || dir.trim().length === 0 || hasControlChars(dir)) {
+      throw new Error('Invalid socket directory.');
+    }
+    if (!Number.isInteger(maxHomes) || maxHomes < 1 || maxHomes > 65535) {
+      throw new Error('Invalid maxHomes: expected an integer between 1 and 65535.');
+    }
+    const resolvedDir = resolve(dir);
+    if (
+      Buffer.byteLength(join(resolvedDir, sampleSocketHomeName, 'dashboard.sock'), 'utf8') >
+      maxUnixSocketPathBytes
+    ) {
+      throw new Error(`Socket directory path is too long (exceeds ${maxUnixSocketPathBytes} bytes).`);
+    }
+    socketsConfig = { dir: resolvedDir, maxHomes };
+  }
+
+  const maxHomes = socketsConfig !== undefined ? socketsConfig.maxHomes : Math.floor(portRange!.count / 2);
+  const isHomePort = (port: number): boolean =>
+    portRange !== undefined && port >= portRange.first && port < portRange.first + portRange.count;
   if (listenPort > 0 && isHomePort(listenPort)) {
     throw new Error('The router listen port must not fall inside the home port range.');
   }
@@ -857,6 +1029,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
 
   throwIfAborted();
   const resolvedDataDir = resolve(options.dataDir);
+  if (socketsConfig !== undefined && pathsOverlap(resolvedDataDir, socketsConfig.dir)) {
+    throw new Error('Socket directory must not overlap the host data directory.');
+  }
   if (!existsSync(resolvedDataDir)) {
     mkdirSync(resolvedDataDir, { recursive: true, mode: 0o700 });
   }
@@ -1159,11 +1334,25 @@ export async function startHost(options: HostOptions): Promise<Host> {
 
     throwIfAborted();
     const homesDir = join(resolvedDataDir, 'homes');
+    const keptRetiredHomes = new Set<string>();
     const startupEntries = assertPlainHomesFolder(resolvedDataDir) ? readdirSync(homesDir).sort() : [];
     for (const entry of startupEntries) {
       throwIfAborted();
       if (activeDirectory.retired(entry)) {
-        deleteHomeFolder(resolvedDataDir, entry, options.log);
+        if (!deleteHomeFolder(resolvedDataDir, entry, options.log)) {
+          keptRetiredHomes.add(entry);
+        }
+      }
+    }
+    if (socketsConfig !== undefined) {
+      const socketEntries = assertPlainSocketFolder(socketsConfig.dir)
+        ? readdirSync(socketsConfig.dir).sort()
+        : [];
+      for (const entry of socketEntries) {
+        throwIfAborted();
+        if (activeDirectory.retired(entry) && !keptRetiredHomes.has(entry)) {
+          await deleteHomeSocketFolder(socketsConfig.dir, entry, options.log);
+        }
       }
     }
     throwIfAborted();
@@ -1181,7 +1370,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
       frontDoor: frontDoorOrigin,
       ticketKey: publicTicketKey,
       launcher,
-      ports: { first, count },
+      ...(socketsConfig !== undefined ? { sockets: socketsConfig } : { ports: portRange! }),
       startupTimeoutMs: options.startupTimeoutMs,
       closeTimeoutMs,
       log: options.log,
@@ -1229,7 +1418,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
             try {
               const leavePromise = Promise.resolve().then(() =>
                 sendLeave({
-                  port: currentRoute.ports.dashboard,
+                  ...(currentRoute.sockets !== undefined
+                    ? { socketPath: currentRoute.sockets.dashboard }
+                    : { port: currentRoute.ports.dashboard }),
                   host: homeHost,
                   word: leaveWord,
                   timeoutMs: leaveTimeoutMs,
@@ -1272,6 +1463,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
           }
 
           const folderRemoved = deleteHomeFolder(resolvedDataDir, name, options.log);
+          if (folderRemoved && socketsConfig !== undefined) {
+            await deleteHomeSocketFolder(socketsConfig.dir, name, options.log);
+          }
           writeHostLog(
             options.log,
             name,
@@ -1298,7 +1492,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
       clientSecret: options.oidc.clientSecret,
       directory: activeDirectory,
       seal,
-      maxHomes: Math.floor(count / 2),
+      maxHomes,
       maxExchangesPerIp,
       rateLimit: frontDoorRateLimit,
       readyTimeoutMs,
@@ -1517,7 +1711,11 @@ export async function startHost(options: HostOptions): Promise<Host> {
       } catch (cause) {
         if (cause instanceof NoFreePortsError) {
           activeSupervisor.park(home.name);
-          safeLog(options.log, home.name, 'no free ports');
+          safeLog(
+            options.log,
+            home.name,
+            socketsConfig !== undefined ? 'no free home slots' : 'no free ports',
+          );
           continue;
         }
         throw cause;

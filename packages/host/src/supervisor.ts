@@ -1,10 +1,69 @@
-import { chmodSync, mkdirSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, realpathSync, type Stats } from 'node:fs';
 import { connect as tcpConnect } from 'node:net';
-import { join } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { types } from 'node:util';
 import { destroySocket, flattenCloseErrors, hasSocketDestroyFailed, toCloseError } from './sockets.ts';
-import type { HomePorts, Launched, Launcher, Lookup, Route } from './types.ts';
+import type { HomePorts, HomeSockets, Launched, Launcher, Lookup, Route } from './types.ts';
+
+const maxUnixSocketPathBytes = 103;
+const sampleSocketHomeName = 'a'.repeat(10);
+
+function canonicalizePath(targetPath: string): string {
+  const missing: string[] = [];
+  let current = resolve(targetPath);
+  for (;;) {
+    try {
+      return join(realpathSync(current), ...missing);
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw cause;
+      }
+      const parent = dirname(current);
+      if (parent === current) {
+        return resolve(targetPath);
+      }
+      missing.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
+
+function isWithinOrEqual(base: string, candidate: string): boolean {
+  const rel = relative(base, candidate);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+export function pathsOverlap(firstPath: string, secondPath: string): boolean {
+  const first = canonicalizePath(firstPath);
+  const second = canonicalizePath(secondPath);
+  return isWithinOrEqual(first, second) || isWithinOrEqual(second, first);
+}
+
+function hasSocketControlChars(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function assertPlainDir(dir: string, label: string): void {
+  let stat: Stats;
+  try {
+    stat = lstatSync(dir);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      chmodSync(dir, 0o700);
+      return;
+    }
+    throw cause;
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`${label} ${dir} must be a plain folder.`);
+  }
+}
 
 const probeIntervalMs = 200;
 const probeTimeoutMs = 2_000;
@@ -28,11 +87,13 @@ export interface SupervisorOptions {
   readonly frontDoor: string;
   readonly ticketKey: string;
   readonly launcher: Launcher;
-  readonly ports: { readonly first: number; readonly count: number };
+  readonly ports?: { readonly first: number; readonly count: number };
+  readonly sockets?: { readonly dir: string; readonly maxHomes: number };
   readonly startupTimeoutMs?: number;
   readonly closeTimeoutMs?: number;
   readonly portReuseCooldownMs?: number;
   readonly probe?: (port: number, host: string) => Promise<boolean>;
+  readonly probeSocket?: (socketPath: string, host: string) => Promise<boolean>;
   readonly timers?: { set: (run: () => void, ms: number) => unknown; clear: (timer: unknown) => void };
   readonly now?: () => number;
   readonly log?: (home: string, line: string) => void;
@@ -82,7 +143,8 @@ interface StopWaiter {
 
 interface ActiveRun {
   readonly name: string;
-  readonly ports: HomePorts;
+  readonly ports?: HomePorts;
+  readonly sockets?: HomeSockets;
   readonly launched: Launched;
   readonly startupDeadlineTimer: TimerSlot;
   readonly probeTimer: TimerSlot;
@@ -135,8 +197,19 @@ function isHealthzOk(raw: Buffer): boolean {
   return body.length === 2 && body[0] === 0x6f && body[1] === 0x6b;
 }
 
-function createDefaultProbe(port: number, host: string, onFailure: (err: Error) => void): RunningProbe {
-  if (!Number.isInteger(port) || port < 1 || port > 65535 || host.length === 0 || /[\r\n\0]/.test(host)) {
+type ProbeTarget =
+  { readonly kind: 'tcp'; readonly port: number } | { readonly kind: 'unix'; readonly path: string };
+
+function createDefaultProbe(
+  target: ProbeTarget,
+  host: string,
+  onFailure: (err: Error) => void,
+): RunningProbe {
+  const invalidTarget =
+    target.kind === 'tcp'
+      ? !Number.isInteger(target.port) || target.port < 1 || target.port > 65535
+      : target.path.length === 0 || /[\r\n\0]/.test(target.path);
+  if (invalidTarget || host.length === 0 || /[\r\n\0]/.test(host)) {
     return {
       result: Promise.resolve(false),
       closed: Promise.resolve(),
@@ -150,7 +223,10 @@ function createDefaultProbe(port: number, host: string, onFailure: (err: Error) 
   let socketClosed = false;
   let bytes = 0;
   const chunks: Buffer[] = [];
-  const socket = tcpConnect({ port, host: '127.0.0.1' });
+  const socket =
+    target.kind === 'unix'
+      ? tcpConnect({ path: target.path })
+      : tcpConnect({ port: target.port, host: '127.0.0.1' });
 
   let resolveClosed!: () => void;
   const closedPromise = new Promise<void>((resolve) => {
@@ -229,16 +305,62 @@ function createDefaultProbe(port: number, host: string, onFailure: (err: Error) 
 export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
   const { root, domain, frontDoor, ticketKey, launcher } = options;
   const rawLog = options.log;
-  const { first, count } = options.ports;
-  if (
-    !Number.isInteger(first) ||
-    first < 1 ||
-    first > 65535 ||
-    !Number.isInteger(count) ||
-    count < 0 ||
-    (count > 0 && first + count - 1 > 65535)
-  ) {
-    throw new Error('Invalid supervisor port range.');
+  if ((options.ports === undefined) === (options.sockets === undefined)) {
+    throw new Error('Supervisor requires either ports or sockets.');
+  }
+  const portConfig = options.ports;
+  let first = 0;
+  let count = 0;
+  if (portConfig !== undefined) {
+    if (
+      !Number.isInteger(portConfig.first) ||
+      portConfig.first < 1 ||
+      portConfig.first > 65535 ||
+      !Number.isInteger(portConfig.count) ||
+      portConfig.count < 0 ||
+      (portConfig.count > 0 && portConfig.first + portConfig.count - 1 > 65535)
+    ) {
+      throw new Error('Invalid supervisor port range.');
+    }
+    first = portConfig.first;
+    count = portConfig.count;
+  }
+
+  let socketConfig: { readonly dir: string; readonly maxHomes: number } | undefined;
+  if (options.sockets !== undefined) {
+    if (
+      typeof options.sockets.dir !== 'string' ||
+      options.sockets.dir.trim().length === 0 ||
+      hasSocketControlChars(options.sockets.dir)
+    ) {
+      throw new Error('Invalid supervisor socket directory.');
+    }
+    if (
+      !Number.isInteger(options.sockets.maxHomes) ||
+      options.sockets.maxHomes < 1 ||
+      options.sockets.maxHomes > 65535
+    ) {
+      throw new Error('Invalid supervisor maxHomes limit.');
+    }
+    const resolvedSocketDir = resolve(options.sockets.dir);
+    try {
+      const existing = lstatSync(resolvedSocketDir);
+      if (existing.isSymbolicLink() || !existing.isDirectory()) {
+        throw new Error(`Socket folder ${resolvedSocketDir} must be a plain folder.`);
+      }
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw cause;
+      }
+    }
+    if (pathsOverlap(root, resolvedSocketDir)) {
+      throw new Error('Socket directory must not overlap the host data directory.');
+    }
+    const worstCasePath = join(resolvedSocketDir, sampleSocketHomeName, 'dashboard.sock');
+    if (Buffer.byteLength(worstCasePath, 'utf8') > maxUnixSocketPathBytes) {
+      throw new Error(`Socket directory path is too long (exceeds ${maxUnixSocketPathBytes} bytes).`);
+    }
+    socketConfig = { dir: resolvedSocketDir, maxHomes: options.sockets.maxHomes };
   }
 
   const startupTimeoutMs = options.startupTimeoutMs ?? defaultStartupTimeoutMs;
@@ -269,6 +391,7 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
   }
 
   const customProbe = options.probe;
+  const customProbeSocket = options.probeSocket;
   const timers = options.timers ?? defaultTimers;
   const now = options.now ?? (() => Date.now());
   const rawCooldownNow = options.now ?? (() => performance.now());
@@ -298,8 +421,9 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     }
     return lastCooldownTime;
   }
-  const maxPairs = Math.floor(count / 2);
+  const maxPairs = socketConfig !== undefined ? socketConfig.maxHomes : Math.floor(count / 2);
   const usedPorts = new Set<number>();
+  const activeSocketHomes = new Set<string>();
   const releasedPorts = new Map<
     number,
     { readonly home: string; readonly at: number | undefined; readonly seq: number }
@@ -705,7 +829,11 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
           } catch {
             run.runningAt = undefined;
           }
-          writeLog(home.name, `running on wall ${run.ports.wall}, dashboard ${run.ports.dashboard}`);
+          if (run.sockets !== undefined) {
+            writeLog(home.name, `running on wall ${run.sockets.wall}, dashboard ${run.sockets.dashboard}`);
+          } else if (run.ports !== undefined) {
+            writeLog(home.name, `running on wall ${run.ports.wall}, dashboard ${run.ports.dashboard}`);
+          }
           settleWaiters(home.name, true);
           return;
         }
@@ -718,15 +846,38 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
 
       const host = `${home.name}.${domain}`;
       let pending: Promise<boolean>;
-      if (customProbe !== undefined) {
+      if (run.sockets !== undefined) {
+        if (customProbeSocket !== undefined) {
+          try {
+            pending = customProbeSocket(run.sockets.wall, host);
+          } catch {
+            finishAttempt(false);
+            return;
+          }
+        } else {
+          const runningProbe = createDefaultProbe({ kind: 'unix', path: run.sockets.wall }, host, (err) => {
+            run.probeFailures.add(err);
+            supervisorProbeFailures.add(err);
+          });
+          if (!runningProbe.isClosed()) {
+            run.activeProbes.add(runningProbe);
+            allActiveProbes.add(runningProbe);
+            void runningProbe.closed.then(() => {
+              run.activeProbes.delete(runningProbe);
+              allActiveProbes.delete(runningProbe);
+            });
+          }
+          pending = runningProbe.result;
+        }
+      } else if (customProbe !== undefined) {
         try {
-          pending = customProbe(run.ports.wall, host);
+          pending = customProbe(run.ports!.wall, host);
         } catch {
           finishAttempt(false);
           return;
         }
       } else {
-        const runningProbe = createDefaultProbe(run.ports.wall, host, (err) => {
+        const runningProbe = createDefaultProbe({ kind: 'tcp', port: run.ports!.wall }, host, (err) => {
           run.probeFailures.add(err);
           supervisorProbeFailures.add(err);
         });
@@ -748,30 +899,68 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
   }
 
   function launchNow(home: HomeRecord): void {
-    const ports = allocatePorts(home.name);
     const dataDir = join(root, 'homes', home.name);
+    let ports: HomePorts | undefined;
+    let sockets: HomeSockets | undefined;
     let launched: Launched;
-    try {
-      mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-      chmodSync(dataDir, 0o700);
-      launched = launcher({
-        name: home.name,
-        dataDir,
-        origin: `https://${home.name}.${domain}`,
-        frontDoor,
-        ticketKey,
-        ports,
-      });
-    } catch (cause) {
-      releasePorts(ports);
-      throw cause;
+    if (socketConfig !== undefined) {
+      if (activeSocketHomes.size >= socketConfig.maxHomes) {
+        throw new NoFreePortsError('No free home slots in supervisor limit.');
+      }
+      assertPlainDir(socketConfig.dir, 'Socket folder');
+      const homeSockDir = join(socketConfig.dir, home.name);
+      assertPlainDir(homeSockDir, 'Home socket folder');
+      chmodSync(homeSockDir, 0o700);
+      const wallSocket = join(homeSockDir, 'wall.sock');
+      const dashboardSocket = join(homeSockDir, 'dashboard.sock');
+      if (
+        Buffer.byteLength(wallSocket, 'utf8') > maxUnixSocketPathBytes ||
+        Buffer.byteLength(dashboardSocket, 'utf8') > maxUnixSocketPathBytes
+      ) {
+        throw new Error(`Socket path for home "${home.name}" exceeds ${maxUnixSocketPathBytes} bytes.`);
+      }
+      sockets = { wall: wallSocket, dashboard: dashboardSocket };
+      activeSocketHomes.add(home.name);
+      try {
+        mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+        chmodSync(dataDir, 0o700);
+        launched = launcher({
+          name: home.name,
+          dataDir,
+          origin: `https://${home.name}.${domain}`,
+          frontDoor,
+          ticketKey,
+          sockets,
+        });
+      } catch (cause) {
+        activeSocketHomes.delete(home.name);
+        throw cause;
+      }
+    } else {
+      ports = allocatePorts(home.name);
+      try {
+        mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+        chmodSync(dataDir, 0o700);
+        launched = launcher({
+          name: home.name,
+          dataDir,
+          origin: `https://${home.name}.${domain}`,
+          frontDoor,
+          ticketKey,
+          ports,
+        });
+      } catch (cause) {
+        releasePorts(ports);
+        throw cause;
+      }
+      releasedPorts.delete(ports.wall);
+      releasedPorts.delete(ports.dashboard);
     }
-    releasedPorts.delete(ports.wall);
-    releasedPorts.delete(ports.dashboard);
 
     const run: ActiveRun = {
       name: home.name,
-      ports,
+      ...(ports !== undefined ? { ports } : {}),
+      ...(sockets !== undefined ? { sockets } : {}),
       launched,
       startupDeadlineTimer: { active: false, id: undefined },
       probeTimer: { active: false, id: undefined },
@@ -796,7 +985,12 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       if (run.ended) return;
       run.ended = true;
       cancelProbes(run);
-      releasePorts(ports, home.name);
+      if (ports !== undefined) {
+        releasePorts(ports, home.name);
+      }
+      if (sockets !== undefined) {
+        activeSocketHomes.delete(home.name);
+      }
       if (home.active === run) {
         home.active = undefined;
       }
@@ -883,7 +1077,9 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
     const alreadyOccupiesPair = existing !== undefined && existing.active !== undefined;
     if (!alreadyOccupiesPair && occupiedPairs() >= maxPairs) {
       throw new NoFreePortsError(
-        `No free port pair in range ${first}..${first + count - 1} for home "${name}".`,
+        socketConfig !== undefined
+          ? `No free home slots (limit ${socketConfig.maxHomes}) for home "${name}".`
+          : `No free port pair in range ${first}..${first + count - 1} for home "${name}".`,
       );
     }
     const home: HomeRecord = existing ?? {
@@ -1051,7 +1247,9 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       !home.active.stopRequested &&
       home.active.childReady
     ) {
-      return { state: 'running', ports: home.active.ports };
+      return home.active.sockets !== undefined
+        ? { state: 'running', sockets: home.active.sockets }
+        : { state: 'running', ports: home.active.ports! };
     }
     return { state: 'starting' };
   };

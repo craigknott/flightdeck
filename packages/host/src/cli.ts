@@ -39,6 +39,7 @@ import {
 import { isName } from './names.ts';
 import { isAllowedOidcUrl } from './oidc.ts';
 import { defaultRouterCloseTimeoutMs } from './router.ts';
+import { pathsOverlap } from './supervisor.ts';
 
 export interface CliIo {
   readonly out: (text: string) => void;
@@ -67,6 +68,8 @@ Options:
   --drain-ms <ms>                   Milliseconds to answer 503 on /healthz before closing on stop (0..60000)
   --port-first <n>                  First port for supervised homes
   --port-count <n>                  Number of ports for supervised homes
+  --socket-dir <dir>                Unix socket directory for supervised homes
+  --max-homes <n>                   Maximum homes when using --socket-dir (1..65535)
   --oidc-issuer <https url>         OpenID Connect issuer URL
   --oidc-client-id <text>           OpenID Connect client ID
   --oidc-client-secret-file <path>  File owned by this user (mode 0600) with client secret
@@ -75,6 +78,8 @@ Options:
 `;
 
 const integerPattern = /^\d+$/;
+const maxUnixSocketPathBytes = 103;
+const sampleSocketHomeName = 'a'.repeat(10);
 
 interface ParsedCliValues {
   data?: string;
@@ -87,6 +92,8 @@ interface ParsedCliValues {
   'drain-ms'?: string;
   'port-first'?: string;
   'port-count'?: string;
+  'socket-dir'?: string;
+  'max-homes'?: string;
   'oidc-issuer'?: string;
   'oidc-client-id'?: string;
   'oidc-client-secret-file'?: string;
@@ -220,6 +227,8 @@ function hasStartOnlyFlags(values: ParsedCliValues): boolean {
     values['drain-ms'] !== undefined ||
     values['port-first'] !== undefined ||
     values['port-count'] !== undefined ||
+    values['socket-dir'] !== undefined ||
+    values['max-homes'] !== undefined ||
     values['oidc-issuer'] !== undefined ||
     values['oidc-client-id'] !== undefined ||
     values['oidc-client-secret-file'] !== undefined
@@ -278,29 +287,64 @@ function parseStartOptions(
   }
 
   const rawFirst = values['port-first'];
-  if (rawFirst === undefined || rawFirst.length === 0) {
-    throw new Error('flightdeck-host start requires --port-first <n>.');
-  }
-  const portFirst = parseStrictInt(rawFirst, '--port-first', 1, 65535);
-
   const rawCount = values['port-count'];
-  if (rawCount === undefined || rawCount.length === 0) {
-    throw new Error('flightdeck-host start requires --port-count <n>.');
+  const rawSocketDir = values['socket-dir'];
+  const rawMaxHomes = values['max-homes'];
+  const hasPortFlags = rawFirst !== undefined || rawCount !== undefined;
+  const hasSocketFlags = rawSocketDir !== undefined || rawMaxHomes !== undefined;
+
+  if (hasPortFlags && hasSocketFlags) {
+    throw new Error('--socket-dir and --max-homes cannot be combined with --port-first or --port-count.');
   }
-  const portCount = parseStrictInt(rawCount, '--port-count', 2, 65535);
-  if (portFirst + portCount - 1 > 65535) {
-    throw new Error('Invalid home port range: --port-first plus --port-count exceeds 65535.');
-  }
-  if (listen > 0 && listen >= portFirst && listen < portFirst + portCount) {
-    throw new Error('The --listen port must not fall inside the home port range.');
-  }
-  if (healthListen !== undefined && healthListen > 0) {
-    if (healthListen >= portFirst && healthListen < portFirst + portCount) {
-      throw new Error('The --health-listen port must not fall inside the home port range.');
+
+  let ports: { readonly first: number; readonly count: number } | undefined;
+  let sockets: { readonly dir: string; readonly maxHomes: number } | undefined;
+  if (hasSocketFlags) {
+    if (rawSocketDir === undefined || rawSocketDir.length === 0) {
+      throw new Error('flightdeck-host start with --max-homes requires --socket-dir <dir>.');
     }
-    if (listen > 0 && healthListen === listen) {
-      throw new Error('The --health-listen port and the --listen port must not be the same.');
+    if (rawSocketDir.trim().length === 0 || hasControlChars(rawSocketDir)) {
+      throw new Error('Invalid --socket-dir path.');
     }
+    if (rawMaxHomes === undefined || rawMaxHomes.length === 0) {
+      throw new Error('flightdeck-host start with --socket-dir requires --max-homes <n>.');
+    }
+    const maxHomes = parseStrictInt(rawMaxHomes, '--max-homes', 1, 65535);
+    const resolvedSocketDir = resolve(rawSocketDir);
+    if (
+      Buffer.byteLength(join(resolvedSocketDir, sampleSocketHomeName, 'dashboard.sock'), 'utf8') >
+      maxUnixSocketPathBytes
+    ) {
+      throw new Error(`--socket-dir path is too long (exceeds ${maxUnixSocketPathBytes} bytes).`);
+    }
+    sockets = { dir: resolvedSocketDir, maxHomes };
+  } else {
+    if (rawFirst === undefined || rawFirst.length === 0) {
+      throw new Error('flightdeck-host start requires --port-first <n>.');
+    }
+    const portFirst = parseStrictInt(rawFirst, '--port-first', 1, 65535);
+    if (rawCount === undefined || rawCount.length === 0) {
+      throw new Error('flightdeck-host start requires --port-count <n>.');
+    }
+    const portCount = parseStrictInt(rawCount, '--port-count', 2, 65535);
+    if (portFirst + portCount - 1 > 65535) {
+      throw new Error('Invalid home port range: --port-first plus --port-count exceeds 65535.');
+    }
+    if (listen > 0 && listen >= portFirst && listen < portFirst + portCount) {
+      throw new Error('The --listen port must not fall inside the home port range.');
+    }
+    if (healthListen !== undefined && healthListen > 0) {
+      if (healthListen >= portFirst && healthListen < portFirst + portCount) {
+        throw new Error('The --health-listen port must not fall inside the home port range.');
+      }
+      if (listen > 0 && healthListen === listen) {
+        throw new Error('The --health-listen port and the --listen port must not be the same.');
+      }
+    }
+    ports = { first: portFirst, count: portCount };
+  }
+  if (healthListen !== undefined && healthListen > 0 && listen > 0 && healthListen === listen) {
+    throw new Error('The --health-listen port and the --listen port must not be the same.');
   }
 
   const issuer = values['oidc-issuer'];
@@ -341,6 +385,9 @@ function parseStartOptions(
   }
 
   const dataDir = resolveDataDir(values.data, env);
+  if (sockets !== undefined && pathsOverlap(dataDir, sockets.dir)) {
+    throw new Error('--socket-dir must not overlap --data.');
+  }
 
   return {
     dataDir,
@@ -350,7 +397,7 @@ function parseStartOptions(
     ...(proxyProtocol ? { proxyProtocol: true } : {}),
     ...(healthListen !== undefined ? { healthListen, healthListenHost } : {}),
     ...(drainMs !== undefined ? { drainMs } : {}),
-    ports: { first: portFirst, count: portCount },
+    ...(sockets !== undefined ? { sockets } : { ports: ports! }),
     oidc: {
       issuer,
       clientId,
@@ -395,6 +442,8 @@ function prepareOrRunSync(
         'drain-ms': { type: 'string' },
         'port-first': { type: 'string' },
         'port-count': { type: 'string' },
+        'socket-dir': { type: 'string' },
+        'max-homes': { type: 'string' },
         'oidc-issuer': { type: 'string' },
         'oidc-client-id': { type: 'string' },
         'oidc-client-secret-file': { type: 'string' },

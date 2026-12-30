@@ -5,9 +5,9 @@ listens on one TCP port, reads the `Host` line and the path of each connection, 
 door and `<name>.example.com` to that home's wall or dashboard port, and passes every byte on unchanged. The front door
 signs invited people in through an OpenID Connect sign-in service, keeps accounts and homes in the SQLite directory, and
 sends each browser to its home (with a signed one-time ticket when the sign-in started at the home, or by a plain
-redirect to the home without a ticket when the sign-in started at the front door). The supervisor starts each home on
-`127.0.0.1` with its own data folder, sends it nothing before its wall port answers `/healthz`, and starts a home again
-when its process exits. Today the
+redirect to the home without a ticket when the sign-in started at the front door). The supervisor starts each home on `127.0.0.1` (or on Unix domain sockets with `--socket-dir` and `--max-homes`) with
+its own data folder, sends it nothing before its wall port or socket answers `/healthz`, and starts a home again when its
+process exits. Today the
 supervisor runs every home under one machine user for one customer only, this guide describes no cloud set-up, and
 sign-in was tested only against a stand-in for the sign-in service.
 
@@ -61,8 +61,10 @@ node packages/host/src/cli.ts start \
 | `--health-listen <port>` | — | off — optional plain HTTP `GET`/`HEAD /healthz` listener port without PROXY protocol for load balancer health checks and graceful draining (must not fall inside the home port range or match `--listen`) |
 | `--health-listen-host <address>` | — | `127.0.0.1` — health listener bind address (requires `--health-listen`) |
 | `--drain-ms <ms>` | — | `0` — milliseconds (`0..60000`) to answer `503 draining` on `/healthz` before closing listeners and homes on stop (`> 0` requires `--health-listen`) |
-| `--port-first <n>` | — | Required. First localhost TCP port for supervised homes |
-| `--port-count <n>` | — | Required. Number of ports for supervised homes (at least `2`; each running home uses two ports, so at most `Math.floor(n / 2)` homes run at once and new invited people are admitted only while fewer than `Math.floor(n / 2)` homes exist in the directory) |
+| `--port-first <n>` | — | First localhost TCP port for supervised homes (use together with `--port-count`; mutually exclusive with `--socket-dir`/`--max-homes`) |
+| `--port-count <n>` | — | Number of ports for supervised homes (at least `2`; each running home uses two ports, so at most `Math.floor(n / 2)` homes run at once and new invited people are admitted only while fewer than `Math.floor(n / 2)` homes exist in the directory) |
+| `--socket-dir <dir>` | — | Unix domain socket directory for supervised homes (creates `<dir>/<name>/{wall,dashboard}.sock` with mode `0660`, path length capped at 103 bytes, must not overlap `--data`; use together with `--max-homes`, mutually exclusive with `--port-first`/`--port-count`) |
+| `--max-homes <n>` | — | Maximum number of homes when using `--socket-dir` (`1..65535`; bounds both running homes and new invited admissions) |
 | `--oidc-issuer <https url>` | — | Required. OpenID Connect issuer URL (`https://`, without query, fragment, or credentials) |
 | `--oidc-client-id <text>` | — | Required. OpenID Connect client ID |
 | `--oidc-client-secret-file <path>` | `FLIGHTDECK_HOST_OIDC_CLIENT_SECRET` | Required (give one, not both). Non-empty plain file owned by this user with exact mode `0600` (set-user-id, set-group-id, and sticky bits are refused), or the environment variable |
@@ -137,9 +139,12 @@ with the excess parked as `stopped`, so deleting a home frees a place for a new 
 the directory finds an existing account by `(issuer, subject)`, updates the stored e-mail address for display only, and
 admits that person even when the host has no room for new homes.
 
-Each running home is its own Node 26 server and plugin worker (whose old-generation heap limit defaults to `768 MB`) and
-takes two localhost ports from `--port-first` and `--port-count`. Size your invitations and port range to fit the
-machine's memory.
+Each running home is its own Node 26 server and plugin worker (whose old-generation heap limit defaults to `768 MB`).
+With `--port-first` and `--port-count`, each running home takes two localhost ports (bounding both running homes and
+new invited admissions to `Math.floor(n / 2)`). With `--socket-dir` and `--max-homes`, each running home binds
+`<socket-dir>/<name>/{wall,dashboard}.sock` instead (bounding both running homes and new invited admissions to
+`--max-homes`; `--socket-dir` must not overlap `--data`). Size your invitations and capacity limit to fit the machine's
+memory.
 
 ## Removing a home
 
@@ -233,15 +238,16 @@ Give this notice to the people you invite (replace `example.com` with your domai
 At start, `flightdeck-host start` installs `SIGTERM` and `SIGINT` handlers before `startHost` runs (`startHost` accepts
 `signal` in its options), takes `host.lock`, refuses to start if `<data>/homes` exists and is a link or not a folder,
 tries to remove any leftover folder of a retired home whose `lock.db` is writable and not held (logging and retrying on
-later starts if a folder cannot be removed), starts the homes in the directory that fit in the port range, opens the
-router port, and prints `Flightdeck host is running.`. If a home has no free port pair left in the `--port-count` range,
-the supervisor leaves it stopped (`park`), the host logs one `[<name>] no free ports` line for it, the router answers
-`503` for it, and the start goes on. If `SIGTERM` or `SIGINT` arrives during the start, the host stops what was already
-started, releases `host.lock`, and exits with status `0` without printing `Flightdeck host is running.` (with status
-`1` and an error line when that cleanup fails).
+later starts if a folder cannot be removed), starts the homes in the directory that fit in the configured capacity (the `--port-count` port pairs or `--max-homes`
+socket slots), opens the router port, and prints `Flightdeck host is running.`. If a home has no free capacity left,
+the supervisor leaves it stopped (`park`), the host logs one `[<name>] no free ports` line (or
+`[<name>] no free home slots` in `--socket-dir` mode) for it, the router answers `503` for it, and the start goes on.
+If `SIGTERM` or `SIGINT` arrives during the start, the host stops what was already started, releases `host.lock`, and
+exits with status `0` without printing `Flightdeck host is running.` (with status `1` and an error line when that
+cleanup fails).
 
 The supervisor waits up to 60 seconds for a started home to print `Flightdeck is running.` and answer `GET /healthz`
-(`200` and `ok`) on its wall port. Until then, the supervisor reports that home as `starting`. When a running home exits
+(`200` and `ok`) on its wall port or Unix socket. Until then, the supervisor reports that home as `starting`. When a running home exits
 (or fails to come up within 60 seconds), the supervisor starts it again after 1 second, doubling the wait up to 30
 seconds on repeated exits and resetting the wait to 1 second once the home has stayed up for 60 seconds. Settings,
 sessions, hook tokens, and wall keys live in `<data>/homes/<name>/`, so browsers stay signed in and walls come back by

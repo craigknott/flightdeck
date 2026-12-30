@@ -48,22 +48,31 @@ export interface HomePorts {
   readonly dashboard: number;
 }
 
+export interface HomeSockets {
+  readonly wall: string;
+  readonly dashboard: string;
+}
+
 export type Route =
-  | { readonly state: 'running'; readonly ports: HomePorts }
+  | { readonly state: 'running'; readonly ports: HomePorts; readonly sockets?: undefined }
+  | { readonly state: 'running'; readonly sockets: HomeSockets; readonly ports?: undefined }
   | { readonly state: 'starting' }
   | { readonly state: 'stopped' }
   | { readonly state: 'unknown' };
 
 export type Lookup = (name: string) => Route;
 
-export interface Launch {
+interface LaunchCommon {
   readonly name: string;
   readonly dataDir: string;
   readonly origin: string;
   readonly frontDoor: string;
   readonly ticketKey: string;
-  readonly ports: HomePorts;
 }
+
+export type Launch =
+  | (LaunchCommon & { readonly ports: HomePorts; readonly sockets?: undefined })
+  | (LaunchCommon & { readonly sockets: HomeSockets; readonly ports?: undefined });
 
 export interface Launched {
   readonly ready: Promise<void>;
