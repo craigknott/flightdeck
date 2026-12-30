@@ -224,7 +224,7 @@ for (const entry of readdirSync('/proc')) {
       sudo(['chmod', '0644', scenarioCfg]);
 
       const sudoersContent = [
-        `Defaults:${hostUser} !use_pty, !requiretty`,
+        `Defaults:${hostUser} !use_pty`,
         `${hostUser} ALL=(root) NOPASSWD: ${nodeBin} ${homeCtlPath} --config ${scenarioCfg} *`,
         '',
       ].join('\n');

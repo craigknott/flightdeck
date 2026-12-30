@@ -163,7 +163,7 @@ others (no symlinks, hard links, or special bits):
 - `hostUid` and `hostGid` must stay outside `[uidFirst, uidFirst + uidCount - 1]`. Each home gets a unique persistent
   UID in `directory.sqlite` (schema v2). Retired UIDs remain locked (`uid_released = 0`) until `flightdeck-home-ctl remove`
   confirms both the home folder and socket directory are gone.
-- Pin `/etc/sudoers.d/flightdeck-host` (mode `0440`) with `Defaults:#<hostUid> !use_pty, !requiretty` to allow the
+- Pin `/etc/sudoers.d/flightdeck-host` (mode `0440`) with `Defaults:<host-user> !use_pty` to allow the
   unprivileged host user to run only `node` with `flightdeck-home-ctl` and `--config /etc/flightdeck-host/home-ctl.json`
   via `sudo -n`, then pass `--home-ctl-sudo`.
 - When removing an isolated home while the host is stopped, pass `--home-ctl-config <path>` (and `--home-ctl-sudo` when
