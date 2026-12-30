@@ -1594,6 +1594,162 @@ describe('createSupervisor', () => {
       expect(closing).resolves.toBeUndefined(),
     ]);
   });
+
+  it('awaits pending stop settlement for reentrant close, stop, and remove calls invoked synchronously inside launcher stop', async () => {
+    const runSubcase = async (label: string, firstPort: number, shouldReject: boolean) => {
+      let resolveExited!: () => void;
+      let resolveStop!: () => void;
+      let rejectStop!: (cause: Error) => void;
+      let stopSettled = false;
+      const stopPromise = new Promise<void>((resolve, reject) => {
+        resolveStop = () => {
+          if (stopSettled) return;
+          stopSettled = true;
+          resolve();
+        };
+        rejectStop = (cause: Error) => {
+          if (stopSettled) return;
+          stopSettled = true;
+          reject(cause);
+        };
+      });
+      onTestFinished(() => {
+        resolveStop();
+      });
+
+      let reentrantClose: Promise<void> | undefined;
+      let reentrantStop: Promise<void> | undefined;
+      let reentrantRemove: Promise<void> | undefined;
+      let stopCalls = 0;
+
+      const sup = createSupervisor({
+        root: join(rootDir, label),
+        domain: 'example.test',
+        frontDoor: 'https://app.example.test',
+        ticketKey: 'ed25519-public-key',
+        ports: { first: firstPort, count: 2 },
+        probe: async () => true,
+        launcher: () => ({
+          ready: Promise.resolve(),
+          exited: new Promise<void>((resolve) => {
+            resolveExited = resolve;
+          }),
+          stop: () => {
+            stopCalls += 1;
+            resolveExited();
+            if (stopCalls === 1) {
+              reentrantClose = sup.close({ timeoutMs: 2_000 });
+              if (shouldReject) {
+                reentrantStop = sup.stop('alpha');
+                reentrantRemove = sup.remove('alpha');
+              }
+            }
+            return stopPromise;
+          },
+        }),
+      });
+
+      sup.start('alpha');
+      const outerClose = sup.close({ timeoutMs: 2_000 });
+      expect(reentrantClose).toBeDefined();
+
+      const flags = {
+        outerClose: false,
+        reentrantClose: false,
+        reentrantStop: false,
+        reentrantRemove: false,
+      };
+      const track = (promise: Promise<void>, key: keyof typeof flags) => {
+        void promise.then(
+          () => {
+            flags[key] = true;
+          },
+          () => {
+            flags[key] = true;
+          },
+        );
+      };
+      track(outerClose, 'outerClose');
+      track(reentrantClose!, 'reentrantClose');
+      if (shouldReject) {
+        expect(reentrantStop).toBeDefined();
+        expect(reentrantRemove).toBeDefined();
+        track(reentrantStop!, 'reentrantStop');
+        track(reentrantRemove!, 'reentrantRemove');
+      }
+
+      await flushMicrotasks();
+      expect(flags).toEqual({
+        outerClose: false,
+        reentrantClose: false,
+        reentrantStop: false,
+        reentrantRemove: false,
+      });
+
+      if (shouldReject) {
+        rejectStop(new Error('reentrant-stop-boom'));
+        await Promise.all([
+          expect(outerClose).rejects.toThrow('reentrant-stop-boom'),
+          expect(reentrantClose!).rejects.toThrow('reentrant-stop-boom'),
+          expect(reentrantStop!).rejects.toThrow('reentrant-stop-boom'),
+          expect(reentrantRemove!).rejects.toThrow('reentrant-stop-boom'),
+        ]);
+        await expect(sup.close({ timeoutMs: 2_000 })).resolves.toBeUndefined();
+      } else {
+        resolveStop();
+        await Promise.all([
+          expect(outerClose).resolves.toBeUndefined(),
+          expect(reentrantClose!).resolves.toBeUndefined(),
+        ]);
+      }
+      expect(stopCalls).toBe(1);
+    };
+
+    await runSubcase('reentrant-stop-reject', 37_040, true);
+    await runSubcase('reentrant-stop-resolve', 37_050, false);
+  });
+
+  it('stops remaining homes and clears settlingRuns when launcher stop returns a Promise with a throwing then getter', async () => {
+    let betaStopCalls = 0;
+    const sup = createSupervisor({
+      root: join(rootDir, 'throwing-then-getter'),
+      domain: 'example.test',
+      frontDoor: 'https://app.example.test',
+      ticketKey: 'ed25519-public-key',
+      ports: { first: 37_060, count: 4 },
+      probe: async () => true,
+      launcher: (launch) => {
+        let resolveExited!: () => void;
+        return {
+          ready: Promise.resolve(),
+          exited: new Promise<void>((resolve) => {
+            resolveExited = resolve;
+          }),
+          stop: () => {
+            resolveExited();
+            if (launch.name === 'alpha') {
+              const bad = Promise.resolve();
+              return Object.defineProperty(bad, 'then', {
+                get() {
+                  throw new Error('then-getter-boom');
+                },
+              });
+            }
+            betaStopCalls += 1;
+            return Promise.resolve();
+          },
+        };
+      },
+    });
+
+    sup.start('alpha');
+    sup.start('beta');
+
+    await expect(sup.close({ timeoutMs: 2_000 })).rejects.toThrow('then-getter-boom');
+    expect(betaStopCalls).toBe(1);
+    await flushMicrotasks();
+    await expect(sup.close({ timeoutMs: 2_000 })).resolves.toBeUndefined();
+  });
 });
 
 async function viWaitUntil(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {

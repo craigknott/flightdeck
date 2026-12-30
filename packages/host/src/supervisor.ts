@@ -411,28 +411,31 @@ export function createSupervisor(options: SupervisorOptions): HomeSupervisor {
       rejectStopFailed = reject;
     });
     run.stopFailed.catch(() => undefined);
-    let stopPromise: Promise<unknown>;
-    try {
-      stopPromise = Promise.resolve(run.launched.stop());
-    } catch (cause) {
-      const err = toCloseError(cause);
-      run.stopError = err;
-      rejectStopFailed(err);
-      run.stopSettlement = Promise.resolve();
-      return;
-    }
+    let resolveStopSettlement!: () => void;
+    let settled = false;
+    run.stopSettlement = new Promise<void>((resolve) => {
+      resolveStopSettlement = resolve;
+    });
     settlingRuns.add(run);
-    run.stopSettlement = stopPromise.then(
-      () => {
-        settlingRuns.delete(run);
-      },
-      (cause: unknown) => {
+    const finishSettlement = (cause?: unknown, failed = false) => {
+      if (settled) return;
+      settled = true;
+      settlingRuns.delete(run);
+      if (failed) {
         const err = toCloseError(cause);
         run.stopError = err;
-        settlingRuns.delete(run);
         rejectStopFailed(err);
-      },
-    );
+      }
+      resolveStopSettlement();
+    };
+    try {
+      Promise.resolve(run.launched.stop()).then(
+        () => finishSettlement(),
+        (cause: unknown) => finishSettlement(cause, true),
+      );
+    } catch (cause) {
+      finishSettlement(cause, true);
+    }
   }
 
   async function waitRunStopped(
