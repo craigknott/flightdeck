@@ -3898,6 +3898,7 @@ describe('host TCP router', () => {
       });
       const impostorSock = join(sockDir, 'impostor.sock');
       const impostorServer = net.createServer((socket) => {
+        socket.on('error', () => undefined);
         acceptedCount += 1;
         notifyAccepted();
         socket.on('data', (chunk: Buffer) => receivedBytes.push(Buffer.from(chunk)));

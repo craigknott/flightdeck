@@ -5506,6 +5506,7 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     const retiredLiveSock = join(retiredLiveDir, 'wall.sock');
     mkdirSync(retiredLiveDir, { recursive: true, mode: 0o700 });
     const liveRetiredServer = createNetServer((socket) => {
+      socket.on('error', () => undefined);
       socket.end('live-retired');
     });
     await new Promise<void>((resolveListen) => liveRetiredServer.listen(retiredLiveSock, resolveListen));

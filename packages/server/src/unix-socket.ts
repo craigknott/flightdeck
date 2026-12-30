@@ -110,7 +110,7 @@ export function isUnixSocketAlive(socketPath: string): Promise<boolean> {
     probe.once('connect', () => {
       finish(() => resolveAlive(true));
     });
-    probe.once('error', (cause: NodeJS.ErrnoException) => {
+    probe.on('error', (cause: NodeJS.ErrnoException) => {
       if (cause.code === 'ECONNREFUSED' || cause.code === 'ENOENT') {
         finish(() => resolveAlive(false));
       } else {

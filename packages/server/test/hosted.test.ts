@@ -2600,6 +2600,7 @@ describe('hosted Unix domain socket transport', () => {
 
     const liveSock = join(sockDir, 'live.sock');
     const liveServer = createNetServer((socket) => {
+      socket.on('error', () => undefined);
       socket.end('still-alive');
     });
     await new Promise<void>((resolveListen) => liveServer.listen(liveSock, resolveListen));
@@ -2677,6 +2678,7 @@ describe('hosted Unix domain socket transport', () => {
     expect(existsSync(apiSocket)).toBe(true);
     unlinkSync(apiSocket);
     const replacement = createNetServer((socket) => {
+      socket.on('error', () => undefined);
       socket.end('replacement-ok');
     });
     await new Promise<void>((resolveListen) => replacement.listen(apiSocket, resolveListen));
@@ -2759,6 +2761,7 @@ describe('hosted Unix domain socket transport', () => {
     const probeRaceSock = join(sockDir, 'probe-race.sock');
     await createStale(probeRaceSock);
     const probeReplacement = createNetServer((socket) => {
+      socket.on('error', () => undefined);
       socket.end('probe-replacement-alive');
     });
     onTestFinished(
@@ -2796,6 +2799,7 @@ describe('hosted Unix domain socket transport', () => {
 
     unlinkSync(apiSocket);
     const beforeCloseReplacement = createNetServer((socket) => {
+      socket.on('error', () => undefined);
       socket.end('replacement-before-close');
     });
     await new Promise<void>((resolveListen) => beforeCloseReplacement.listen(apiSocket, resolveListen));
