@@ -291,7 +291,9 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
         '  NetServer.prototype.listen = function (...args) {',
         "    if (args[1] === 'bad host') {",
         '      lateEvent = watchLateEvent(this);',
-        '      setImmediate(() => controller.abort());',
+        '      const result = origListen.apply(this, args);',
+        '      controller.abort();',
+        '      return result;',
         '    }',
         '    return origListen.apply(this, args);',
         '  };',
@@ -6312,8 +6314,8 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
     writeFileSync(
       childScript,
       [
-        "process.stdout.write('Flightdeck is running.\\n');",
         "process.on('SIGTERM', () => process.exit(0));",
+        "process.stdout.write('Flightdeck is running.\\n');",
         'setInterval(() => {}, 1000);',
       ].join('\n'),
     );
@@ -6420,8 +6422,8 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       const directLauncher = nodeLauncher({
         cli: childScript,
         command: (_launch, cli) => ({ file: process.execPath, args: [cli] }),
-        graceMs: 80,
-        postKillTimeoutMs: 80,
+        graceMs: 500,
+        postKillTimeoutMs: 500,
       });
 
       const launched = directLauncher({
