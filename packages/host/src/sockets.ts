@@ -14,48 +14,110 @@ export interface EndableSocket extends DestroyableSocket {
 const failedDestroys = new WeakMap<object, Error>();
 const failedCloses = new WeakMap<object, Error>();
 
-export function toCloseError(cause: unknown): Error {
-  if (cause instanceof Error) {
-    return cause;
+function readInnerSocket(target: DestroyableSocket): DestroyableSocket | undefined {
+  try {
+    const inner = target.socket;
+    return inner !== undefined && inner !== null ? inner : undefined;
+  } catch {
+    return undefined;
   }
-  const label =
-    typeof cause === 'string' && cause.length > 0
-      ? cause
-      : typeof cause === 'number' || typeof cause === 'boolean' || typeof cause === 'bigint'
-        ? String(cause)
-        : `Socket close threw ${cause === null ? 'null' : typeof cause}.`;
-  return new Error(label, { cause });
 }
 
-export function flattenCloseErrors(cause: unknown, out: Error[]): void {
-  if (cause instanceof AggregateError) {
-    const inner = cause.errors as unknown[];
-    if (inner.length === 0) {
-      out.push(cause);
+function readErrorCode(cause: unknown): unknown {
+  if (cause === null || (typeof cause !== 'object' && typeof cause !== 'function')) {
+    return undefined;
+  }
+  try {
+    return (cause as { code?: unknown }).code;
+  } catch {
+    return undefined;
+  }
+}
+
+function isServerListening(server: NetServer): boolean {
+  try {
+    return Boolean(server.listening);
+  } catch {
+    return true;
+  }
+}
+
+export function toCloseError(cause: unknown): Error {
+  try {
+    if (cause instanceof Error) {
+      const rawMessage: unknown = cause.message;
+      const rawName: unknown = cause.name;
+      void rawMessage;
+      void rawName;
+      return cause;
+    }
+    const label =
+      typeof cause === 'string' && cause.length > 0
+        ? cause
+        : typeof cause === 'number' || typeof cause === 'boolean' || typeof cause === 'bigint'
+          ? String(cause)
+          : `Socket close threw ${cause === null ? 'null' : typeof cause}.`;
+    return new Error(label, { cause });
+  } catch {
+    return new Error('Socket close threw an unreadable error.', { cause });
+  }
+}
+
+function flattenInto(cause: unknown, out: Error[], visited: Set<unknown>): void {
+  let isAggregate: boolean;
+  try {
+    isAggregate = cause instanceof AggregateError;
+  } catch {
+    out.push(toCloseError(cause));
+    return;
+  }
+  if (isAggregate) {
+    if (visited.has(cause)) {
       return;
     }
-    for (const item of inner) {
-      flattenCloseErrors(item, out);
+    visited.add(cause);
+    let items: unknown[];
+    try {
+      const rawErrors: unknown = (cause as AggregateError).errors;
+      if (!Array.isArray(rawErrors)) {
+        out.push(toCloseError(cause));
+        return;
+      }
+      items = Array.from(rawErrors);
+    } catch {
+      out.push(new Error('Socket close threw an unreadable AggregateError.', { cause }));
+      return;
+    }
+    if (items.length === 0) {
+      out.push(toCloseError(cause));
+      return;
+    }
+    for (const item of items) {
+      flattenInto(item, out, visited);
     }
     return;
   }
   out.push(toCloseError(cause));
 }
 
+export function flattenCloseErrors(cause: unknown, out: Error[]): void {
+  flattenInto(cause, out, new Set<unknown>());
+}
+
 export function hasSocketDestroyFailed(target: DestroyableSocket): boolean {
   if (failedDestroys.has(target)) {
     return true;
   }
-  const inner = target.socket;
-  return inner !== undefined && inner !== null && failedDestroys.has(inner);
+  const inner = readInnerSocket(target);
+  return inner !== undefined && failedDestroys.has(inner);
 }
 
 export function socketDestroyFailure(target: DestroyableSocket): Error | undefined {
   if (failedDestroys.has(target)) {
     return failedDestroys.get(target);
   }
-  const inner = target.socket;
-  if (inner !== undefined && inner !== null && failedDestroys.has(inner)) {
+  const inner = readInnerSocket(target);
+  if (inner !== undefined && failedDestroys.has(inner)) {
     return failedDestroys.get(inner);
   }
   return undefined;
@@ -65,16 +127,16 @@ export function hasSocketCloseFailed(target: DestroyableSocket): boolean {
   if (failedCloses.has(target)) {
     return true;
   }
-  const inner = target.socket;
-  return inner !== undefined && inner !== null && failedCloses.has(inner);
+  const inner = readInnerSocket(target);
+  return inner !== undefined && failedCloses.has(inner);
 }
 
 export function socketCloseFailure(target: DestroyableSocket): Error | undefined {
   if (failedCloses.has(target)) {
     return failedCloses.get(target);
   }
-  const inner = target.socket;
-  if (inner !== undefined && inner !== null && failedCloses.has(inner)) {
+  const inner = readInnerSocket(target);
+  if (inner !== undefined && failedCloses.has(inner)) {
     return failedCloses.get(inner);
   }
   return socketDestroyFailure(target);
@@ -84,20 +146,28 @@ function recordCloseFailure(target: DestroyableSocket, error: Error): void {
   if (!failedCloses.has(target)) {
     failedCloses.set(target, error);
   }
-  const inner = target.socket;
-  if (inner !== undefined && inner !== null && !failedCloses.has(inner)) {
+  const inner = readInnerSocket(target);
+  if (inner !== undefined && !failedCloses.has(inner)) {
     failedCloses.set(inner, error);
   }
 }
 
 function disableAutoDestroy(target: object): void {
-  const writableState = Reflect.get(target, '_writableState') as { autoDestroy?: boolean } | undefined;
-  if (writableState && typeof writableState === 'object') {
-    writableState.autoDestroy = false;
+  try {
+    const writableState = Reflect.get(target, '_writableState') as { autoDestroy?: boolean } | undefined;
+    if (writableState && typeof writableState === 'object') {
+      writableState.autoDestroy = false;
+    }
+  } catch {
+    void 0;
   }
-  const readableState = Reflect.get(target, '_readableState') as { autoDestroy?: boolean } | undefined;
-  if (readableState && typeof readableState === 'object') {
-    readableState.autoDestroy = false;
+  try {
+    const readableState = Reflect.get(target, '_readableState') as { autoDestroy?: boolean } | undefined;
+    if (readableState && typeof readableState === 'object') {
+      readableState.autoDestroy = false;
+    }
+  } catch {
+    void 0;
   }
 }
 
@@ -106,10 +176,10 @@ export function destroySocket(target: DestroyableSocket): Error | undefined {
   if (existing !== undefined) {
     return existing;
   }
-  if (target.destroyed) {
-    return undefined;
-  }
   try {
+    if (target.destroyed) {
+      return undefined;
+    }
     target.destroy();
     return undefined;
   } catch (cause) {
@@ -117,8 +187,8 @@ export function destroySocket(target: DestroyableSocket): Error | undefined {
     failedDestroys.set(target, error);
     recordCloseFailure(target, error);
     disableAutoDestroy(target);
-    const inner = target.socket;
-    if (inner !== undefined && inner !== null) {
+    const inner = readInnerSocket(target);
+    if (inner !== undefined) {
       failedDestroys.set(inner, error);
       disableAutoDestroy(inner);
     }
@@ -135,10 +205,10 @@ export function endSocket(
   if (existing !== undefined) {
     return existing;
   }
-  if (target.destroyed) {
-    return undefined;
-  }
   try {
+    if (target.destroyed) {
+      return undefined;
+    }
     if (payload !== undefined) {
       target.end(payload);
     } else {
@@ -149,8 +219,8 @@ export function endSocket(
     const error = toCloseError(cause);
     recordCloseFailure(target, error);
     disableAutoDestroy(target);
-    const inner = target.socket;
-    if (inner !== undefined && inner !== null) {
+    const inner = readInnerSocket(target);
+    if (inner !== undefined) {
       disableAutoDestroy(inner);
     }
     destroySocket(target);
@@ -178,7 +248,7 @@ function startOrReuseServerClose(server: NetServer): ServerCloseState {
   if (existing !== undefined) {
     return existing;
   }
-  if (!server.listening) {
+  if (!isServerListening(server)) {
     return {
       done: true,
       error: undefined,
@@ -197,19 +267,25 @@ function startOrReuseServerClose(server: NetServer): ServerCloseState {
   serverCloseStates.set(server, state);
   try {
     server.close((err) => {
-      state.done = true;
-      const isBenignNotRunning =
-        err !== undefined &&
-        (err as NodeJS.ErrnoException).code === 'ERR_SERVER_NOT_RUNNING' &&
-        !server.listening;
-      if (err !== undefined && !isBenignNotRunning) {
-        state.error = toCloseError(err);
-      } else if (server.listening) {
-        state.error = new Error('Server close callback completed while listener was still active.');
-      } else if (state.error === undefined) {
-        serverCloseStates.delete(server);
+      try {
+        state.done = true;
+        const listening = isServerListening(server);
+        const isBenignNotRunning =
+          err !== undefined && readErrorCode(err) === 'ERR_SERVER_NOT_RUNNING' && !listening;
+        if (err !== undefined && !isBenignNotRunning) {
+          state.error = toCloseError(err);
+        } else if (listening) {
+          state.error = new Error('Server close callback completed while listener was still active.');
+        } else if (state.error === undefined) {
+          serverCloseStates.delete(server);
+        }
+      } catch (callbackCause) {
+        state.done = true;
+        state.error = toCloseError(callbackCause);
+      } finally {
+        state.done = true;
+        resolveClose();
       }
-      resolveClose();
     });
   } catch (cause) {
     state.done = true;
@@ -300,7 +376,7 @@ export async function closeServerWithDeadline(config: BoundedServerCloseConfig):
     }
   }
 
-  if (config.server.listening && failures.length === 0) {
+  if (isServerListening(config.server) && failures.length === 0) {
     addFailure(new Error('Server remained listening after close completed.'));
   }
 
@@ -371,7 +447,7 @@ export function bindAbortableServer(config: BindAbortableServerConfig): Promise<
     const onAbort = () => {
       if (settled || closingOnAbort || abortDeadlineAt !== undefined) return;
       abortDeadlineAt = Date.now() + closeTimeoutMs;
-      if (bindOutcome === 'listening' || server.listening) {
+      if (bindOutcome === 'listening' || isServerListening(server)) {
         server.off('error', onError);
         server.off('listening', onListening);
         finishAbortClose(closeTimeoutMs);

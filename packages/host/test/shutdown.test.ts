@@ -25,6 +25,15 @@ import type * as SupervisorModule from '../src/supervisor.ts';
 import { hasHostCleanupFailed } from '../src/host.ts';
 import { hasUnconfirmedChildren, killUnreapedChildren } from '../src/launcher.ts';
 import {
+  closeServerWithDeadline,
+  destroySocket,
+  endSocket,
+  flattenCloseErrors,
+  socketCloseFailure,
+  socketDestroyFailure,
+  toCloseError,
+} from '../src/sockets.ts';
+import {
   closeRouter,
   createFrontDoor,
   createRouter,
@@ -6645,4 +6654,303 @@ describe('host abortable listen and shutdown guarantees', { timeout: 60_000 }, (
       expect(exitedSettled, order).toBe(true);
     }
   });
+
+  it('normalizes throwing proxies, unreadable Errors, cyclic AggregateErrors, and throwing socket or server close state without escaping or stranding waiters', async () => {
+    const throwingProxy = new Proxy(
+      {},
+      {
+        getPrototypeOf() {
+          throw new Error('prototype trap');
+        },
+        get() {
+          throw new Error('get trap');
+        },
+        has() {
+          throw new Error('has trap');
+        },
+        ownKeys() {
+          throw new Error('ownKeys trap');
+        },
+      },
+    );
+    const throwableProxy = throwingProxy as unknown as Error;
+    const errorProtoProxy = new Proxy(
+      {},
+      {
+        getPrototypeOf() {
+          return Error.prototype;
+        },
+        get() {
+          throw new Error('error-proto get trap');
+        },
+      },
+    );
+    const throwingError = new Error('hidden');
+    Object.defineProperty(throwingError, 'message', {
+      get() {
+        throw new Error('message getter trap');
+      },
+    });
+    Object.defineProperty(throwingError, 'name', {
+      get() {
+        throw new Error('name getter trap');
+      },
+    });
+    const throwingAggregate = new AggregateError([], 'bad-aggregate');
+    Object.defineProperty(throwingAggregate, 'errors', {
+      get() {
+        throw new Error('errors getter trap');
+      },
+    });
+    const cyclicAggregate = new AggregateError([], 'cyclic-aggregate');
+    (cyclicAggregate.errors as unknown[]).push(cyclicAggregate);
+
+    for (const cause of [throwingProxy, errorProtoProxy, throwingError]) {
+      const normalized = toCloseError(cause);
+      expect(normalized).toBeInstanceOf(Error);
+      expect(normalized.message).toBe('Socket close threw an unreadable error.');
+      expect(normalized.cause).toBe(cause);
+    }
+
+    for (const cause of [throwingProxy, errorProtoProxy, throwingError, throwingAggregate, cyclicAggregate]) {
+      const out: Error[] = [];
+      flattenCloseErrors(cause, out);
+      if (cause === cyclicAggregate) {
+        expect(out).toEqual([]);
+      } else {
+        expect(out).toHaveLength(1);
+        expect(out[0]).toBeInstanceOf(Error);
+        expect(out[0]!.cause).toBe(cause);
+      }
+    }
+
+    const destroyTarget = {
+      destroyed: false,
+      destroy() {
+        throw throwableProxy;
+      },
+    };
+    const destroyErr = destroySocket(destroyTarget);
+    expect(destroyErr).toBeInstanceOf(Error);
+    expect(destroyErr!.cause).toBe(throwingProxy);
+    expect(socketDestroyFailure(destroyTarget)).toBe(destroyErr);
+    expect(socketCloseFailure(destroyTarget)).toBe(destroyErr);
+
+    const endTarget = {
+      destroyed: false,
+      end() {
+        throw throwableProxy;
+      },
+      destroy() {
+        return undefined;
+      },
+    };
+    const endErr = endSocket(endTarget);
+    expect(endErr).toBeInstanceOf(Error);
+    expect(endErr!.cause).toBe(throwingProxy);
+    expect(socketCloseFailure(endTarget)).toBe(endErr);
+
+    const destroyedGetterTarget = {
+      get destroyed(): boolean {
+        throw throwableProxy;
+      },
+      destroy() {
+        return undefined;
+      },
+    };
+    const getterErr = destroySocket(destroyedGetterTarget);
+    expect(getterErr).toBeInstanceOf(Error);
+    expect(getterErr!.cause).toBe(throwingProxy);
+    expect(socketDestroyFailure(destroyedGetterTarget)).toBe(getterErr);
+
+    const fakeServer = {
+      listening: true,
+      close(cb: (err?: Error) => void) {
+        setImmediate(() => {
+          cb(throwingProxy as unknown as Error);
+        });
+      },
+    } as unknown as NetServer;
+    const closeStart = Date.now();
+    let closeOutcome: unknown;
+    try {
+      await closeServerWithDeadline({
+        server: fakeServer,
+        timeoutMs: 5_000,
+        maxTimeoutMs: 10_000,
+        invalidTimeoutMessage: 'invalid timeout',
+        aggregateMessage: 'aggregate close error',
+        drainBeforeServerClose: async () => undefined,
+        formatTimeoutError: () => new Error('close timed out'),
+      });
+    } catch (cause) {
+      closeOutcome = cause;
+    }
+    expect(Date.now() - closeStart).toBeLessThan(1_500);
+    expect(closeOutcome).toBeInstanceOf(Error);
+    expect((closeOutcome as Error).cause).toBe(throwingProxy);
+
+    const uncaught: unknown[] = [];
+    const onUncaught = (err: unknown) => {
+      uncaught.push(err);
+    };
+    process.on('uncaughtException', onUncaught);
+    onTestFinished(() => {
+      process.off('uncaughtException', onUncaught);
+    });
+
+    const router = createRouter({
+      domain: 'example.test',
+      frontDoor: { name: 'app.example.test', port: 1 },
+      lookup: () => ({ state: 'unknown' }),
+      headTimeoutMs: 2_000,
+    });
+    router.on('connection', (socket) => {
+      socket.end = () => {
+        throw throwableProxy;
+      };
+    });
+    await new Promise<void>((resolveListen, rejectListen) => {
+      router.once('error', rejectListen);
+      router.listen(0, '127.0.0.1', () => {
+        router.off('error', rejectListen);
+        resolveListen();
+      });
+    });
+    const routerPort = (router.address() as AddressInfo).port;
+    const reqSocket = tcpConnect(routerPort, '127.0.0.1');
+    await new Promise<void>((resolveConnect) => reqSocket.once('connect', resolveConnect));
+    reqSocket.write('GET / HTTP/1.1\r\nHost: missing.example.test\r\n\r\n');
+    await new Promise<void>((resolveClose) => reqSocket.once('close', resolveClose));
+    expect(uncaught).toEqual([]);
+    let routerCloseErr: unknown;
+    try {
+      await closeRouter(router, { timeoutMs: 1_000 });
+    } catch (cause) {
+      routerCloseErr = cause;
+    }
+    expect(routerCloseErr).toBeInstanceOf(Error);
+    expect((routerCloseErr as Error).cause).toBe(throwingProxy);
+  });
+
+  it('contains throwing proxies from accepted socket end and listener close callback in the real CLI', async () => {
+    const root = makeTempDir();
+    for (const mode of ['socket-end', 'listener-close'] as const) {
+      const range = await reserveFreePortRange(3);
+      const listenPort = range.first;
+      const wallPort = range.first + 1;
+      const dashPort = range.first + 2;
+      const dataDir = join(root, `proxy-cli-${mode}`);
+      mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+      const secretFile = join(root, `proxy-secret-${mode}.txt`);
+      writeFileSync(secretFile, 'proxy-secret\n', { mode: 0o600 });
+      chmodSync(secretFile, 0o600);
+      const preloadPath = join(root, `proxy-preload-${mode}.mjs`);
+      writeFileSync(
+        preloadPath,
+        [
+          "import { Server as NetServer } from 'node:net';",
+          `const mode = ${JSON.stringify(mode)};`,
+          `const targetPort = ${String(listenPort)};`,
+          'const throwingProxy = new Proxy({}, {',
+          "  getPrototypeOf() { throw new Error('prototype trap'); },",
+          "  get() { throw new Error('get trap'); },",
+          "  has() { throw new Error('has trap'); },",
+          "  ownKeys() { throw new Error('ownKeys trap'); },",
+          '});',
+          'const origListen = NetServer.prototype.listen;',
+          'NetServer.prototype.listen = function (...args) {',
+          '  if (args[0] === targetPort) {',
+          "    if (mode === 'socket-end') {",
+          "      this.on('connection', (socket) => {",
+          '        socket.end = () => { throw throwingProxy; };',
+          '      });',
+          '    } else {',
+          '      const origClose = this.close.bind(this);',
+          '      this.close = function (cb) {',
+          '        return origClose(() => { cb?.(throwingProxy); });',
+          '      };',
+          '    }',
+          '  }',
+          '  return origListen.apply(this, args);',
+          '};',
+        ].join('\n'),
+      );
+
+      const child = spawn(
+        process.execPath,
+        [
+          '--import',
+          pathToFileURL(preloadPath).href,
+          hostCliPath,
+          'start',
+          '--data',
+          dataDir,
+          '--domain',
+          'example.test',
+          '--listen',
+          String(listenPort),
+          '--port-first',
+          String(wallPort),
+          '--port-count',
+          '2',
+          '--oidc-issuer',
+          'https://accounts.example.test',
+          '--oidc-client-id',
+          'client-1',
+          '--oidc-client-secret-file',
+          secretFile,
+        ],
+        {
+          env: { PATH: process.env['PATH'] ?? '', HOME: root },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+      onTestFinished(async () => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+          await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+        }
+      });
+
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+
+      await vi.waitFor(() => expect(stdout).toContain('Flightdeck host is running.\n'), { timeout: 15_000 });
+      if (mode === 'socket-end') {
+        const reqSocket = tcpConnect(listenPort, '127.0.0.1');
+        await new Promise<void>((resolveConnect) => reqSocket.once('connect', resolveConnect));
+        reqSocket.write('GET / HTTP/1.1\r\nHost: missing.example.test\r\n\r\n');
+        await new Promise<void>((resolveClose) => reqSocket.once('close', resolveClose));
+        expect(stderr, mode).toBe('');
+      }
+
+      const stopStartedAt = Date.now();
+      const exitOutcome = await new Promise<{
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+      }>((resolveClose, rejectClose) => {
+        const timer = setTimeout(() => rejectClose(new Error(`proxy CLI ${mode} hung`)), 10_000);
+        child.once('close', (code, signal) => {
+          clearTimeout(timer);
+          resolveClose({ code, signal });
+        });
+        child.kill('SIGTERM');
+      });
+
+      expect(Date.now() - stopStartedAt, mode).toBeLessThan(5_000);
+      expect(exitOutcome, mode).toEqual({ code: 1, signal: null });
+      expect(stderr, mode).toBe('Failed to stop Flightdeck host cleanly.\n');
+      await expectPortRefused(listenPort);
+      await expectPortRefused(wallPort);
+      await expectPortRefused(dashPort);
+    }
+  });
+
 });
