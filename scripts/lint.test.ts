@@ -421,6 +421,22 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
     ],
     ['zero logical-or timeout', 'await vi.waitFor(() => true, { timeout: 0 || 5_000 });'],
     [
+      'guaranteed positive unary plus string in logical-and timeout',
+      "const raw = process.env.CI ? '5000' : '10000'; await vi.waitFor(() => true, { timeout: +raw && 5_000 });",
+    ],
+    [
+      'guaranteed positive unary minus negative in logical-and timeout',
+      'const neg = process.env.CI ? -5_000 : -10_000; await vi.waitFor(() => true, { timeout: -neg && 5_000 });',
+    ],
+    [
+      'guaranteed positive unary plus string timeout',
+      "const raw = process.env.CI ? '5000' : '10000'; await vi.waitFor(() => true, { timeout: +raw });",
+    ],
+    [
+      'guaranteed positive unary minus negative timeout',
+      'const neg = process.env.CI ? -5_000 : -10_000; await vi.waitFor(() => true, { timeout: -neg });',
+    ],
+    [
       'double nullish fallback timeout',
       'export function doubleNullishFallback(ms?: number) { return vi.waitFor(() => true, { timeout: (ms ?? 5_000) ?? 0 }); }',
     ],
