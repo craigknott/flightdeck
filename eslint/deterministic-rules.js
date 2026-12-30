@@ -777,7 +777,8 @@ const requireWaitforTimeout = {
     const domainCache = new Map();
     const numericVarCache = new Map();
     const checkingNumericVars = new Set();
-    let numericCycleHit = false;
+    const tentativeNumericTrue = new Map();
+    let activeNumericCycleDeps = null;
 
     function evaluateStaticValue(expr, visited = new Set(), env = null) {
       const target = unwrapExpr(expr);
@@ -1206,14 +1207,24 @@ const requireWaitforTimeout = {
       return false;
     }
 
-    function isGuaranteedNumericExpr(target, visited, env) {
+    function isGuaranteedNumericExpr(target, env) {
       if (target.type !== 'Identifier') return false;
       const variable = resolveVariable(context, target);
       if (!variable || variable.defs.length !== 1) return false;
       if (env === null && numericVarCache.has(variable)) return numericVarCache.get(variable);
       if (checkingNumericVars.has(variable)) {
-        numericCycleHit = true;
+        if (activeNumericCycleDeps) activeNumericCycleDeps.add(variable);
         return true;
+      }
+      if (env === null && tentativeNumericTrue.has(variable)) {
+        const deps = tentativeNumericTrue.get(variable);
+        if ([...deps].every((dep) => checkingNumericVars.has(dep))) {
+          if (activeNumericCycleDeps) {
+            for (const dep of deps) activeNumericCycleDeps.add(dep);
+          }
+          return true;
+        }
+        tentativeNumericTrue.delete(variable);
       }
       const def = variable.defs[0];
       if (
@@ -1225,12 +1236,13 @@ const requireWaitforTimeout = {
         return false;
       }
       checkingNumericVars.add(variable);
-      const prevCycleHit = numericCycleHit;
-      numericCycleHit = false;
+      const prevCycleDeps = activeNumericCycleDeps;
+      const localCycleDeps = new Set();
+      activeNumericCycleDeps = localCycleDeps;
       let result = true;
       try {
         if (def.name.parent?.type === 'AssignmentPattern' && def.name.parent.left === def.name) {
-          const defaultDomain = analyzeTimeoutDomain(def.name.parent.right, visited, env);
+          const defaultDomain = analyzeTimeoutDomain(def.name.parent.right, new Set(), env);
           if (defaultDomain.cyclic || !defaultDomain.numeric) result = false;
         }
         if (result) {
@@ -1250,7 +1262,7 @@ const requireWaitforTimeout = {
             ) {
               continue;
             }
-            const writeDomain = analyzeTimeoutDomain(source.rootExpr, visited, env);
+            const writeDomain = analyzeTimeoutDomain(source.rootExpr, new Set(), env);
             if (writeDomain.cyclic || !writeDomain.numeric) {
               result = false;
               break;
@@ -1259,11 +1271,29 @@ const requireWaitforTimeout = {
         }
       } finally {
         checkingNumericVars.delete(variable);
+        activeNumericCycleDeps = prevCycleDeps;
       }
-      const sawCycle = numericCycleHit;
-      numericCycleHit = prevCycleHit || sawCycle;
-      if (env === null && (!result || !sawCycle || checkingNumericVars.size === 0)) {
-        numericVarCache.set(variable, result);
+      localCycleDeps.delete(variable);
+      if (!result) {
+        if (env === null) {
+          numericVarCache.set(variable, false);
+          tentativeNumericTrue.delete(variable);
+        }
+      } else if (localCycleDeps.size === 0) {
+        if (env === null) {
+          numericVarCache.set(variable, true);
+          tentativeNumericTrue.delete(variable);
+        }
+      } else {
+        if (env === null) {
+          tentativeNumericTrue.set(variable, new Set(localCycleDeps));
+        }
+        if (prevCycleDeps) {
+          for (const dep of localCycleDeps) prevCycleDeps.add(dep);
+        }
+      }
+      if (checkingNumericVars.size === 0) {
+        tentativeNumericTrue.clear();
       }
       return result;
     }
@@ -1896,7 +1926,7 @@ const requireWaitforTimeout = {
       if (target.type === 'SequenceExpression') {
         return analyzeTimeoutDomain(target.expressions.at(-1), visited, env);
       }
-      return isGuaranteedNumericExpr(target, visited, env) ? unknownNumericDomain : unknownDomain;
+      return isGuaranteedNumericExpr(target, env) ? unknownNumericDomain : unknownDomain;
     }
 
     function isValidTimeoutValue(expr) {

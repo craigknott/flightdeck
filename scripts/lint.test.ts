@@ -34,6 +34,27 @@ function chainedDefaultCode(depth: number): string {
   return `export function f(${params.join(', ')}) { return vi.waitFor(() => true, { timeout: m${depth} }); }`;
 }
 
+function chainedCyclicWriteCode(depth: number): string {
+  const params = Array.from({ length: depth + 1 }, (_, i) => `m${i}: number`);
+  const stmts = ['m0 = m0 + 1;'];
+  for (let i = 1; i <= depth; i += 1) {
+    const prev = `m${i - 1}`;
+    stmts.push(`m${i} = ${prev} + ${prev} + ${prev} + ${prev};`);
+  }
+  return `export function f(${params.join(', ')}) { ${stmts.join(' ')} return vi.waitFor(() => true, { timeout: m${depth} }); }`;
+}
+
+function chainedSccWriteCode(depth: number): string {
+  const params = Array.from({ length: depth + 1 }, (_, i) => `m${i}: number`);
+  const stmts: string[] = [];
+  for (let i = 0; i < depth; i += 1) {
+    const next = `m${i + 1}`;
+    stmts.push(`m${i} = ${next} + ${next} + ${next} + ${next};`);
+  }
+  stmts.push(`m${depth} = m0 + 1;`);
+  return `export function f(${params.join(', ')}) { ${stmts.join(' ')} return vi.waitFor(() => true, { timeout: m0 }); }`;
+}
+
 const planted: [string, string, string][] = [
   ['the clock of the machine', 'export const a = Date.now();', 'no-restricted-properties'],
   ['a date without a value', 'export const a = new Date();', 'no-restricted-syntax'],
@@ -540,6 +561,10 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'numeric then cast reassigned parameter addition with remainder by zero conditional timeout',
       'export function f(raw: number | string, ms: number) { ms = 1_000; ms = raw as number; return vi.waitFor(() => true, { timeout: (ms + (ms % 0)) ? 0 : 5_000 }); }',
     ],
+    [
+      'mutual cyclic parameter writes with cast write',
+      'export function f(raw: number | string, a: number, b: number) { a = b + 1; b = a + 1; b = raw as number; return vi.waitFor(() => true, { timeout: (a + (a % 0)) ? 0 : 5_000 }); }',
+    ],
   ])('refuses %s in test and spec files', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).toContain(
       'local/require-waitfor-timeout',
@@ -684,6 +709,16 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'export function f(ms: number) { ms = ms + 1; return vi.waitFor(() => true, { timeout: (ms + (ms % 0)) ? 0 : 5_000 }); }',
     ],
     ['chained parameter defaults without exponential blowup', chainedDefaultCode(16)],
+    ['chained cyclic parameter writes without exponential blowup', chainedCyclicWriteCode(16)],
+    ['single-SCC cyclic parameter writes without exponential blowup', chainedSccWriteCode(16)],
+    [
+      'const alias before parameter write with prior wait first',
+      'export async function f(ms: number) { const prior = ms; ms = prior + 1; await vi.waitFor(() => true, { timeout: prior % 0 ? 0 : 5_000 }); await vi.waitFor(() => true, { timeout: (ms + (ms % 0)) ? 0 : 5_000 }); }',
+    ],
+    [
+      'const alias before parameter write with parameter wait first',
+      'export async function f(ms: number) { const prior = ms; ms = prior + 1; await vi.waitFor(() => true, { timeout: (ms + (ms % 0)) ? 0 : 5_000 }); await vi.waitFor(() => true, { timeout: prior % 0 ? 0 : 5_000 }); }',
+    ],
   ])('does not refuse %s', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).not.toContain(
       'local/require-waitfor-timeout',
@@ -727,6 +762,14 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       { filePath: 'packages/host/test/host.test.ts' },
     );
     expect(acceptedReassigned?.messages.map(({ ruleId }) => ruleId) ?? []).not.toContain(
+      'local/require-waitfor-timeout',
+    );
+
+    const [acceptedOrder] = await typeAwareEslint.lintText(
+      "import { vi } from 'vitest';\nexport async function f(ms: number) { const prior = ms; ms = prior + 1; await vi.waitFor(() => true, { timeout: prior % 0 ? 0 : 5_000 }); await vi.waitFor(() => true, { timeout: (ms + (ms % 0)) ? 0 : 5_000 }); }\n",
+      { filePath: 'packages/host/test/host.test.ts' },
+    );
+    expect(acceptedOrder?.messages.map(({ ruleId }) => ruleId) ?? []).not.toContain(
       'local/require-waitfor-timeout',
     );
   }, 15_000);
