@@ -411,6 +411,46 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'correlated zero difference timeout',
       'const x = process.env.CI ? 10_000 : 5_000; await vi.waitFor(() => true, { timeout: x - x });',
     ],
+    [
+      '64-value signed zero interval multiplication timeout',
+      `const x = ${rangeExpr(1, 64)}; await vi.waitFor(() => true, { timeout: +(1 / (x * -0) > 0) && 5_000 });`,
+    ],
+    [
+      '65-value signed zero interval multiplication timeout',
+      `const x = ${rangeExpr(1, 65)}; await vi.waitFor(() => true, { timeout: +(1 / (x * -0) > 0) && 5_000 });`,
+    ],
+    [
+      '64-value division by negative one timeout',
+      `const x = ${rangeExpr(1, 64)}; await vi.waitFor(() => true, { timeout: x / -1 });`,
+    ],
+    [
+      '65-value division by negative one timeout',
+      `const x = ${rangeExpr(1, 65)}; await vi.waitFor(() => true, { timeout: x / -1 });`,
+    ],
+    [
+      '64-value remainder by one timeout',
+      `const x = ${rangeExpr(1, 64)}; await vi.waitFor(() => true, { timeout: x % 1 });`,
+    ],
+    [
+      '65-value remainder by one timeout',
+      `const x = ${rangeExpr(1, 65)}; await vi.waitFor(() => true, { timeout: x % 1 });`,
+    ],
+    [
+      '64-value addition with Infinity timeout',
+      `const x = ${rangeExpr(1, 64)}; await vi.waitFor(() => true, { timeout: x + Infinity });`,
+    ],
+    [
+      '65-value addition with Infinity timeout',
+      `const x = ${rangeExpr(1, 65)}; await vi.waitFor(() => true, { timeout: x + Infinity });`,
+    ],
+    [
+      '64-value overflowed multiplication addition timeout',
+      `const x = ${rangeExpr(1, 64)}; await vi.waitFor(() => true, { timeout: (x * 1e308) + 1 });`,
+    ],
+    [
+      '65-value overflowed multiplication addition timeout',
+      `const x = ${rangeExpr(1, 65)}; await vi.waitFor(() => true, { timeout: (x * 1e308) + 1 });`,
+    ],
   ])('refuses %s in test and spec files', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).toContain(
       'local/require-waitfor-timeout',
@@ -493,6 +533,22 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
     [
       '65-value positive interval addition timeout',
       `const a = ${rangeExpr(1, 65)}; const b = ${rangeExpr(1, 65)}; await vi.waitFor(() => true, { timeout: (a + 0) + (b + 0) });`,
+    ],
+    [
+      '4-value derived binding post-order split timeout',
+      `const x = ${rangeExpr(1, 4)}; const y = x / 2; await vi.waitFor(() => true, { timeout: (y + 1) - (x - y) });`,
+    ],
+    [
+      '64-value derived binding post-order split timeout',
+      `const x = ${rangeExpr(1, 64)}; const y = x / 2; await vi.waitFor(() => true, { timeout: (y + 1) - (x - y) });`,
+    ],
+    [
+      '65-value positive interval division timeout',
+      `const x = ${rangeExpr(1, 65)}; await vi.waitFor(() => true, { timeout: x / 2 });`,
+    ],
+    [
+      '65-value signed zero fallback timeout',
+      `const x = ${rangeExpr(1, 65)}; await vi.waitFor(() => true, { timeout: (x * -0) || 5_000 });`,
     ],
   ])('does not refuse %s', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).not.toContain(

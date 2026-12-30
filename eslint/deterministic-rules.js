@@ -726,8 +726,8 @@ const requireWaitforTimeout = {
         const constBinding = resolveConstInit(expr);
         if (constBinding && !visited.has(constBinding.variable)) {
           visited.add(constBinding.variable);
-          deps.add(constBinding.variable);
           collectConstDeps(constBinding.init, deps, visited);
+          deps.add(constBinding.variable);
         }
         return;
       }
@@ -758,15 +758,18 @@ const requireWaitforTimeout = {
       }
     }
 
-    function findSharedSplitVar(exprA, exprB, env) {
+    function findSharedSplitVars(exprA, exprBs, env) {
       const depsA = new Set();
       const depsB = new Set();
       collectConstDeps(exprA, depsA);
-      collectConstDeps(exprB, depsB);
-      for (const variable of depsA) {
-        if (depsB.has(variable) && !env?.has(variable)) return variable;
+      for (const exprB of exprBs) {
+        collectConstDeps(exprB, depsB);
       }
-      return null;
+      const shared = [];
+      for (const variable of depsA) {
+        if (depsB.has(variable) && !env?.has(variable)) shared.push(variable);
+      }
+      return shared;
     }
 
     function evaluateStaticValue(expr, visited = new Set(), env = null) {
@@ -871,6 +874,18 @@ const requireWaitforTimeout = {
               return { known: true, value: left.value >> right.value };
             case '>>>':
               return { known: true, value: left.value >>> right.value };
+            case '===':
+              return { known: true, value: left.value === right.value };
+            case '!==':
+              return { known: true, value: left.value !== right.value };
+            case '<':
+              return { known: true, value: left.value < right.value };
+            case '<=':
+              return { known: true, value: left.value <= right.value };
+            case '>':
+              return { known: true, value: left.value > right.value };
+            case '>=':
+              return { known: true, value: left.value >= right.value };
             default:
               return { known: false };
           }
@@ -963,6 +978,7 @@ const requireWaitforTimeout = {
         maybeNullish: false,
         maybeFalsy: false,
         cyclic: false,
+        dynamic: false,
         values: valueList.length <= maxDomainValues ? valueList : null,
         range: computeNumericRange(valueList),
       };
@@ -992,6 +1008,7 @@ const requireWaitforTimeout = {
         maybeNullish: a.maybeNullish || b.maybeNullish,
         maybeFalsy: a.maybeFalsy || b.maybeFalsy,
         cyclic: a.cyclic || b.cyclic,
+        dynamic: a.dynamic || b.dynamic,
         values,
         range,
       };
@@ -1005,6 +1022,7 @@ const requireWaitforTimeout = {
       maybeNullish: false,
       maybeFalsy: false,
       cyclic: true,
+      dynamic: false,
       values: null,
       range: null,
     };
@@ -1017,6 +1035,7 @@ const requireWaitforTimeout = {
       maybeNullish: false,
       maybeFalsy: false,
       cyclic: false,
+      dynamic: false,
       values: null,
       range: null,
     };
@@ -1029,6 +1048,7 @@ const requireWaitforTimeout = {
       maybeNullish: false,
       maybeFalsy: false,
       cyclic: false,
+      dynamic: false,
       values: null,
       range: null,
     };
@@ -1041,6 +1061,20 @@ const requireWaitforTimeout = {
       maybeNullish: true,
       maybeFalsy: true,
       cyclic: false,
+      dynamic: true,
+      values: null,
+      range: null,
+    };
+
+    const unprovenStaticDomain = {
+      valid: true,
+      nullish: true,
+      falsyOther: true,
+      truthyInvalid: true,
+      maybeNullish: true,
+      maybeFalsy: true,
+      cyclic: false,
+      dynamic: false,
       values: null,
       range: null,
     };
@@ -1053,6 +1087,7 @@ const requireWaitforTimeout = {
       maybeNullish: false,
       maybeFalsy: false,
       cyclic: false,
+      dynamic: false,
       values: null,
       range: null,
     };
@@ -1065,6 +1100,7 @@ const requireWaitforTimeout = {
       maybeNullish: false,
       maybeFalsy: false,
       cyclic: false,
+      dynamic: false,
       values: null,
       range: null,
     };
@@ -1215,6 +1251,7 @@ const requireWaitforTimeout = {
         maybeNullish: false,
         maybeFalsy: false,
         cyclic: false,
+        dynamic: false,
         values: overflowed ? null : mapped,
         range: allFiniteNumbers && min <= max ? { min, max } : null,
       };
@@ -1222,6 +1259,22 @@ const requireWaitforTimeout = {
 
     function isZeroRange(range) {
       return range !== null && range.min === 0 && range.max === 0;
+    }
+
+    function hasOnlyNonFiniteNumbers(domain) {
+      return (
+        domain.values !== null &&
+        domain.values.length > 0 &&
+        domain.values.every((value) => typeof value === 'number' && !Number.isFinite(value))
+      );
+    }
+
+    function hasOnlyNaN(domain) {
+      return (
+        domain.values !== null &&
+        domain.values.length > 0 &&
+        domain.values.every((value) => typeof value === 'number' && Number.isNaN(value))
+      );
     }
 
     function intervalBinaryDomain(operator, left, right) {
@@ -1237,58 +1290,85 @@ const requireWaitforTimeout = {
       ) {
         return boolDomain;
       }
-      if (operator === '/' && isZeroRange(right.range)) {
+      if ((operator === '/' || operator === '%') && isZeroRange(right.range)) {
         return boolDomain;
       }
       if (operator === '*' && (isZeroRange(left.range) || isZeroRange(right.range))) {
-        if (left.range && right.range) return domainFromValues([0]);
-        return falsyZeroUnknownDomain;
+        if (!left.range || !right.range) {
+          return left.dynamic || right.dynamic ? falsyZeroUnknownDomain : unprovenStaticDomain;
+        }
       }
-      if (!left.range || !right.range) return unknownDomain;
-      let min;
-      let max;
-      if (operator === '+') {
-        min = left.range.min + right.range.min;
-        max = left.range.max + right.range.max;
-      } else if (operator === '-') {
-        min = left.range.min - right.range.max;
-        max = left.range.max - right.range.min;
-      } else if (operator === '*') {
-        const products = [
-          left.range.min * right.range.min,
-          left.range.min * right.range.max,
-          left.range.max * right.range.min,
-          left.range.max * right.range.max,
-        ];
-        min = Math.min(...products);
-        max = Math.max(...products);
-      } else {
-        return unknownDomain;
+      if (left.range && right.range) {
+        let min;
+        let max;
+        let supported = true;
+        if (operator === '+') {
+          min = left.range.min + right.range.min;
+          max = left.range.max + right.range.max;
+        } else if (operator === '-') {
+          min = left.range.min - right.range.max;
+          max = left.range.max - right.range.min;
+        } else if (operator === '*') {
+          const products = [
+            left.range.min * right.range.min,
+            left.range.min * right.range.max,
+            left.range.max * right.range.min,
+            left.range.max * right.range.max,
+          ];
+          min = Math.min(...products);
+          max = Math.max(...products);
+        } else if (operator === '/' && (right.range.min > 0 || right.range.max < 0)) {
+          const quotients = [
+            left.range.min / right.range.min,
+            left.range.min / right.range.max,
+            left.range.max / right.range.min,
+            left.range.max / right.range.max,
+          ];
+          min = Math.min(...quotients);
+          max = Math.max(...quotients);
+        } else {
+          supported = false;
+        }
+        if (supported) {
+          if (!Number.isFinite(min) || !Number.isFinite(max)) {
+            return {
+              valid: max > 0,
+              nullish: false,
+              falsyOther: min <= 0 && max >= 0,
+              truthyInvalid: true,
+              maybeNullish: false,
+              maybeFalsy: false,
+              cyclic: false,
+              dynamic: false,
+              values: null,
+              range: null,
+            };
+          }
+          return {
+            valid: max > 0,
+            nullish: false,
+            falsyOther: min <= 0 && max >= 0,
+            truthyInvalid: min < 0,
+            maybeNullish: false,
+            maybeFalsy: false,
+            cyclic: false,
+            dynamic: false,
+            values: null,
+            range: { min, max },
+          };
+        }
       }
-      if (!Number.isFinite(min) || !Number.isFinite(max)) {
-        return {
-          valid: max > 0,
-          nullish: false,
-          falsyOther: min <= 0 && max >= 0,
-          truthyInvalid: true,
-          maybeNullish: false,
-          maybeFalsy: false,
-          cyclic: false,
-          values: null,
-          range: null,
-        };
+      if (!left.dynamic && !right.dynamic) return unprovenStaticDomain;
+      if (
+        (operator === '+' || operator === '-' || operator === '*' || operator === '/') &&
+        (hasOnlyNonFiniteNumbers(left) || hasOnlyNonFiniteNumbers(right))
+      ) {
+        return unprovenStaticDomain;
       }
-      return {
-        valid: max > 0,
-        nullish: false,
-        falsyOther: min <= 0 && max >= 0,
-        truthyInvalid: min < 0,
-        maybeNullish: false,
-        maybeFalsy: false,
-        cyclic: false,
-        values: null,
-        range: { min, max },
-      };
+      if (operator === '%' && (hasOnlyNaN(left) || hasOnlyNaN(right))) {
+        return unprovenStaticDomain;
+      }
+      return unknownDomain;
     }
 
     function splitOnSharedVar(target, sharedVar, visited, env) {
@@ -1317,6 +1397,14 @@ const requireWaitforTimeout = {
       return combined;
     }
 
+    function trySplitSharedVars(target, sharedVars, visited, env) {
+      for (const sharedVar of sharedVars) {
+        const split = splitOnSharedVar(target, sharedVar, visited, env);
+        if (split) return split;
+      }
+      return null;
+    }
+
     function analyzeTimeoutDomain(expr, visited = new Set(), env = null) {
       const target = unwrapExpr(expr);
       if (!target) return nullishDomain;
@@ -1337,24 +1425,18 @@ const requireWaitforTimeout = {
             ? analyzeTimeoutDomain(target.consequent, visited, env)
             : analyzeTimeoutDomain(target.alternate, visited, env);
         }
-        const sharedVar =
-          findSharedSplitVar(target.test, target.consequent, env) ??
-          findSharedSplitVar(target.test, target.alternate, env);
-        if (sharedVar) {
-          const split = splitOnSharedVar(target, sharedVar, visited, env);
-          if (split) return split;
-        }
+        const sharedVars = findSharedSplitVars(target.test, [target.consequent, target.alternate], env);
+        const split = trySplitSharedVars(target, sharedVars, visited, env);
+        if (split) return split;
         return unionDomain(
           analyzeTimeoutDomain(target.consequent, visited, env),
           analyzeTimeoutDomain(target.alternate, visited, env),
         );
       }
       if (target.type === 'LogicalExpression') {
-        const sharedVar = findSharedSplitVar(target.left, target.right, env);
-        if (sharedVar) {
-          const split = splitOnSharedVar(target, sharedVar, visited, env);
-          if (split) return split;
-        }
+        const sharedVars = findSharedSplitVars(target.left, [target.right], env);
+        const split = trySplitSharedVars(target, sharedVars, visited, env);
+        if (split) return split;
         const left = analyzeTimeoutDomain(target.left, visited, env);
         if (left.cyclic) return cyclicDomain;
         if (left.values !== null) {
@@ -1398,13 +1480,15 @@ const requireWaitforTimeout = {
             maybeNullish: false,
             maybeFalsy: left.maybeFalsy,
             cyclic: false,
+            dynamic: left.dynamic,
             values: null,
             range: left.range,
           };
-          if (left.nullish || left.maybeNullish) {
-            return unionDomain(kept, analyzeTimeoutDomain(target.right, visited, env));
-          }
-          return kept;
+          const canKeep = left.valid || left.falsyOther || left.truthyInvalid || left.maybeFalsy;
+          const canFallback = left.nullish || left.maybeNullish;
+          if (!canFallback) return kept;
+          if (!canKeep) return analyzeTimeoutDomain(target.right, visited, env);
+          return unionDomain(kept, analyzeTimeoutDomain(target.right, visited, env));
         }
         if (target.operator === '||') {
           const kept = {
@@ -1415,13 +1499,16 @@ const requireWaitforTimeout = {
             maybeNullish: false,
             maybeFalsy: false,
             cyclic: false,
+            dynamic: left.dynamic,
             values: null,
-            range: left.range,
+            range:
+              left.falsyOther || left.nullish || left.maybeNullish || left.maybeFalsy ? null : left.range,
           };
-          if (left.nullish || left.falsyOther || left.maybeNullish || left.maybeFalsy) {
-            return unionDomain(kept, analyzeTimeoutDomain(target.right, visited, env));
-          }
-          return kept;
+          const canKeep = left.valid || left.truthyInvalid || left.maybeNullish || left.maybeFalsy;
+          const canFallback = left.nullish || left.falsyOther || left.maybeNullish || left.maybeFalsy;
+          if (!canFallback) return kept;
+          if (!canKeep) return analyzeTimeoutDomain(target.right, visited, env);
+          return unionDomain(kept, analyzeTimeoutDomain(target.right, visited, env));
         }
         if (target.operator === '&&') {
           const shortCircuit = {
@@ -1432,13 +1519,15 @@ const requireWaitforTimeout = {
             maybeNullish: false,
             maybeFalsy: false,
             cyclic: false,
+            dynamic: false,
             values: null,
             range: null,
           };
-          if (left.valid || left.truthyInvalid || left.maybeNullish || left.maybeFalsy) {
-            return unionDomain(shortCircuit, analyzeTimeoutDomain(target.right, visited, env));
-          }
-          return shortCircuit;
+          const canShortCircuit = left.nullish || left.falsyOther || left.maybeNullish || left.maybeFalsy;
+          const canContinue = left.valid || left.truthyInvalid || left.maybeNullish || left.maybeFalsy;
+          if (!canContinue) return shortCircuit;
+          if (!canShortCircuit) return analyzeTimeoutDomain(target.right, visited, env);
+          return unionDomain(shortCircuit, analyzeTimeoutDomain(target.right, visited, env));
         }
       }
       if (target.type === 'UnaryExpression') {
@@ -1448,6 +1537,20 @@ const requireWaitforTimeout = {
           return applyUnaryToValues(target.operator, arg.values);
         }
         if (target.operator === '+') {
+          if (arg.range !== null) {
+            return {
+              valid: arg.range.max > 0,
+              nullish: false,
+              falsyOther: arg.range.min <= 0 && arg.range.max >= 0,
+              truthyInvalid: arg.range.min < 0,
+              maybeNullish: false,
+              maybeFalsy: false,
+              cyclic: false,
+              dynamic: false,
+              values: null,
+              range: arg.range,
+            };
+          }
           return {
             valid: arg.valid,
             nullish: false,
@@ -1456,11 +1559,28 @@ const requireWaitforTimeout = {
             maybeNullish: false,
             maybeFalsy: arg.maybeNullish || arg.maybeFalsy,
             cyclic: false,
+            dynamic: arg.dynamic,
             values: null,
-            range: arg.range,
+            range: null,
           };
         }
         if (target.operator === '-') {
+          if (arg.range !== null) {
+            const min = -arg.range.max;
+            const max = -arg.range.min;
+            return {
+              valid: max > 0,
+              nullish: false,
+              falsyOther: min <= 0 && max >= 0,
+              truthyInvalid: min < 0,
+              maybeNullish: false,
+              maybeFalsy: false,
+              cyclic: false,
+              dynamic: false,
+              values: null,
+              range: { min, max },
+            };
+          }
           return {
             valid: false,
             nullish: false,
@@ -1470,8 +1590,9 @@ const requireWaitforTimeout = {
             maybeNullish: false,
             maybeFalsy: false,
             cyclic: false,
+            dynamic: false,
             values: null,
-            range: arg.range ? { min: -arg.range.max, max: -arg.range.min } : null,
+            range: null,
           };
         }
         if (target.operator === '~' || target.operator === 'delete') {
@@ -1486,6 +1607,7 @@ const requireWaitforTimeout = {
             maybeNullish: false,
             maybeFalsy: false,
             cyclic: false,
+            dynamic: false,
             values: null,
             range: null,
           };
@@ -1493,11 +1615,9 @@ const requireWaitforTimeout = {
         return truthyInvalidDomain;
       }
       if (target.type === 'BinaryExpression') {
-        const sharedVar = findSharedSplitVar(target.left, target.right, env);
-        if (sharedVar) {
-          const split = splitOnSharedVar(target, sharedVar, visited, env);
-          if (split) return split;
-        }
+        const sharedVars = findSharedSplitVars(target.left, [target.right], env);
+        const split = trySplitSharedVars(target, sharedVars, visited, env);
+        if (split) return split;
         const left = analyzeTimeoutDomain(target.left, visited, env);
         const right = analyzeTimeoutDomain(target.right, visited, env);
         if (left.cyclic || right.cyclic) return cyclicDomain;
