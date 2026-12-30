@@ -55,6 +55,27 @@ function chainedSccWriteCode(depth: number): string {
   return `export function f(${params.join(', ')}) { ${stmts.join(' ')} return vi.waitFor(() => true, { timeout: m0 }); }`;
 }
 
+function chainedEnvSccWriteCode(depth: number): string {
+  const params = ['flag: boolean', ...Array.from({ length: depth + 1 }, (_, i) => `m${i}: number`)];
+  const stmts = ['const prior = m0;', 'm0 = prior || m1;'];
+  for (let i = 1; i < depth; i += 1) {
+    const next = `m${i + 1}`;
+    stmts.push(`m${i} = ${next} + ${next} + ${next} + ${next};`);
+  }
+  stmts.push(`m${depth} = m0 + 1;`);
+  stmts.push('const k = flag ? 1 : 2;');
+  return `export function f(${params.join(', ')}) { ${stmts.join(' ')} return vi.waitFor(() => true, { timeout: k + (prior + k) }); }`;
+}
+
+function chainedConstInsideCyclicWriteCode(depth: number): string {
+  const decls = ['const c0 = m0;'];
+  for (let i = 1; i <= depth; i += 1) {
+    const prev = `c${i - 1}`;
+    decls.push(`const c${i} = ${prev} + ${prev} + ${prev} + ${prev};`);
+  }
+  return `export function f(m0: number) { ${decls.join(' ')} m0 = c${depth}; return vi.waitFor(() => true, { timeout: (m0 + (m0 % 0)) ? 0 : 5_000 }); }`;
+}
+
 const planted: [string, string, string][] = [
   ['the clock of the machine', 'export const a = Date.now();', 'no-restricted-properties'],
   ['a date without a value', 'export const a = new Date();', 'no-restricted-syntax'],
@@ -711,6 +732,11 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
     ['chained parameter defaults without exponential blowup', chainedDefaultCode(16)],
     ['chained cyclic parameter writes without exponential blowup', chainedCyclicWriteCode(16)],
     ['single-SCC cyclic parameter writes without exponential blowup', chainedSccWriteCode(16)],
+    ['shared-const env SCC cyclic parameter writes without exponential blowup', chainedEnvSccWriteCode(16)],
+    [
+      'chained const inside cyclic parameter write without exponential blowup',
+      chainedConstInsideCyclicWriteCode(16),
+    ],
     [
       'const alias before parameter write with prior wait first',
       'export async function f(ms: number) { const prior = ms; ms = prior + 1; await vi.waitFor(() => true, { timeout: prior % 0 ? 0 : 5_000 }); await vi.waitFor(() => true, { timeout: (ms + (ms % 0)) ? 0 : 5_000 }); }',
@@ -770,6 +796,14 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       { filePath: 'packages/host/test/host.test.ts' },
     );
     expect(acceptedOrder?.messages.map(({ ruleId }) => ruleId) ?? []).not.toContain(
+      'local/require-waitfor-timeout',
+    );
+
+    const [acceptedEnvScc] = await typeAwareEslint.lintText(
+      `import { vi } from 'vitest';\n${chainedEnvSccWriteCode(16)}\n`,
+      { filePath: 'packages/host/test/host.test.ts' },
+    );
+    expect(acceptedEnvScc?.messages.map(({ ruleId }) => ruleId) ?? []).not.toContain(
       'local/require-waitfor-timeout',
     );
   }, 15_000);

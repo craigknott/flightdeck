@@ -776,16 +776,31 @@ const requireWaitforTimeout = {
     const staticCache = new Map();
     const domainCache = new Map();
     const numericVarCache = new Map();
+    const envStaticCaches = new WeakMap();
+    const envDomainCaches = new WeakMap();
+    const envNumericCaches = new WeakMap();
     const checkingNumericVars = new Set();
     const tentativeNumericTrue = new Map();
+    const tentativeDomainCache = new Map();
     let activeNumericCycleDeps = null;
+
+    function getCacheForEnv(env, rootCache, envCaches) {
+      if (env === null) return rootCache;
+      let cache = envCaches.get(env);
+      if (!cache) {
+        cache = new Map();
+        envCaches.set(env, cache);
+      }
+      return cache;
+    }
 
     function evaluateStaticValue(expr, visited = new Set(), env = null) {
       const target = unwrapExpr(expr);
       if (!target) return { known: false };
-      if (env === null && staticCache.has(target)) return staticCache.get(target);
+      const cache = getCacheForEnv(env, staticCache, envStaticCaches);
+      if (cache.has(target)) return cache.get(target);
       const result = computeStaticValue(target, visited, env);
-      if (env === null && !result.cyclic) staticCache.set(target, result);
+      if (!result.cyclic) cache.set(target, result);
       return result;
     }
 
@@ -1211,20 +1226,23 @@ const requireWaitforTimeout = {
       if (target.type !== 'Identifier') return false;
       const variable = resolveVariable(context, target);
       if (!variable || variable.defs.length !== 1) return false;
-      if (env === null && numericVarCache.has(variable)) return numericVarCache.get(variable);
+      const numCache = getCacheForEnv(env, numericVarCache, envNumericCaches);
+      if (numCache.has(variable)) return numCache.get(variable);
       if (checkingNumericVars.has(variable)) {
         if (activeNumericCycleDeps) activeNumericCycleDeps.add(variable);
         return true;
       }
-      if (env === null && tentativeNumericTrue.has(variable)) {
-        const deps = tentativeNumericTrue.get(variable);
-        if ([...deps].every((dep) => checkingNumericVars.has(dep))) {
-          if (activeNumericCycleDeps) {
-            for (const dep of deps) activeNumericCycleDeps.add(dep);
+      if (tentativeNumericTrue.has(variable)) {
+        const entry = tentativeNumericTrue.get(variable);
+        if (entry.env === env) {
+          if ([...entry.deps].every((dep) => checkingNumericVars.has(dep))) {
+            if (activeNumericCycleDeps) {
+              for (const dep of entry.deps) activeNumericCycleDeps.add(dep);
+            }
+            return true;
           }
-          return true;
+          tentativeNumericTrue.delete(variable);
         }
-        tentativeNumericTrue.delete(variable);
       }
       const def = variable.defs[0];
       if (
@@ -1232,7 +1250,7 @@ const requireWaitforTimeout = {
         def.name?.type !== 'Identifier' ||
         !isNumericTypeNode(def.name.typeAnnotation?.typeAnnotation)
       ) {
-        if (env === null) numericVarCache.set(variable, false);
+        numCache.set(variable, false);
         return false;
       }
       checkingNumericVars.add(variable);
@@ -1275,25 +1293,20 @@ const requireWaitforTimeout = {
       }
       localCycleDeps.delete(variable);
       if (!result) {
-        if (env === null) {
-          numericVarCache.set(variable, false);
-          tentativeNumericTrue.delete(variable);
-        }
+        numCache.set(variable, false);
+        tentativeNumericTrue.delete(variable);
       } else if (localCycleDeps.size === 0) {
-        if (env === null) {
-          numericVarCache.set(variable, true);
-          tentativeNumericTrue.delete(variable);
-        }
+        numCache.set(variable, true);
+        tentativeNumericTrue.delete(variable);
       } else {
-        if (env === null) {
-          tentativeNumericTrue.set(variable, new Set(localCycleDeps));
-        }
+        tentativeNumericTrue.set(variable, { env, deps: new Set(localCycleDeps) });
         if (prevCycleDeps) {
           for (const dep of localCycleDeps) prevCycleDeps.add(dep);
         }
       }
       if (checkingNumericVars.size === 0) {
         tentativeNumericTrue.clear();
+        tentativeDomainCache.clear();
       }
       return result;
     }
@@ -1643,10 +1656,35 @@ const requireWaitforTimeout = {
     function analyzeTimeoutDomain(expr, visited = new Set(), env = null) {
       const target = unwrapExpr(expr);
       if (!target) return nullishDomain;
-      if (env === null && domainCache.has(target)) return domainCache.get(target);
-      const result = computeTimeoutDomain(target, visited, env);
-      if (env === null && !result.cyclic && checkingNumericVars.size === 0) {
-        domainCache.set(target, result);
+      const dCache = getCacheForEnv(env, domainCache, envDomainCaches);
+      if (dCache.has(target)) return dCache.get(target);
+      if (checkingNumericVars.size === 0) {
+        const result = computeTimeoutDomain(target, visited, env);
+        if (!result.cyclic) dCache.set(target, result);
+        return result;
+      }
+      const entry = tentativeDomainCache.get(target);
+      if (entry && entry.env === env && [...entry.deps].every((dep) => checkingNumericVars.has(dep))) {
+        if (activeNumericCycleDeps) {
+          for (const dep of entry.deps) activeNumericCycleDeps.add(dep);
+        }
+        return entry.result;
+      }
+      const prevDeps = activeNumericCycleDeps;
+      const subDeps = new Set();
+      activeNumericCycleDeps = subDeps;
+      let result;
+      try {
+        result = computeTimeoutDomain(target, visited, env);
+      } finally {
+        activeNumericCycleDeps = prevDeps;
+      }
+      if (prevDeps) {
+        for (const dep of subDeps) prevDeps.add(dep);
+      }
+      if (!result.cyclic) {
+        if (subDeps.size === 0) dCache.set(target, result);
+        else tentativeDomainCache.set(target, { env, deps: subDeps, result });
       }
       return result;
     }
