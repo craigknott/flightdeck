@@ -7,13 +7,6 @@ const unwrapTypes = new Set([
 ]);
 
 const functionTypes = new Set(['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression']);
-const loopTypes = new Set([
-  'ForStatement',
-  'ForInStatement',
-  'ForOfStatement',
-  'WhileStatement',
-  'DoWhileStatement',
-]);
 const containerTypes = new Set(['BlockStatement', 'Program', 'SwitchCase']);
 
 function unwrapExpr(node) {
@@ -98,14 +91,17 @@ function extractWriteSource(idNode) {
         path,
         anchor: parent.parent,
         isUnconditionalInBlock: true,
+        isPlainAssignment: true,
       };
     }
     if (parent.type === 'AssignmentExpression' && parent.left === current) {
+      const isPlainAssignment = parent.operator === '=';
       return {
         rootExpr: parent.right,
         path,
         anchor: parent,
-        isUnconditionalInBlock: parent.parent?.type === 'ExpressionStatement',
+        isUnconditionalInBlock: isPlainAssignment && parent.parent?.type === 'ExpressionStatement',
+        isPlainAssignment,
       };
     }
     return null;
@@ -147,15 +143,6 @@ function enclosingFunction(node) {
   return null;
 }
 
-function isInsideLoop(node) {
-  let current = node;
-  while (current && !functionTypes.has(current.type)) {
-    if (loopTypes.has(current.type)) return true;
-    current = current.parent;
-  }
-  return false;
-}
-
 function isAncestor(ancestor, node) {
   let current = node;
   while (current) {
@@ -175,6 +162,23 @@ function statementIndexIn(container, node) {
   return body.indexOf(current);
 }
 
+function findSequenceChain(node) {
+  const chain = [];
+  let current = node;
+  while (current?.parent) {
+    const parent = current.parent;
+    if (parent.type === 'SequenceExpression') {
+      const index = parent.expressions.indexOf(current);
+      if (index !== -1) {
+        chain.push({ sequence: parent, index });
+      }
+    }
+    if (functionTypes.has(parent.type)) break;
+    current = parent;
+  }
+  return chain;
+}
+
 function findContainerChain(node) {
   const chain = [];
   let current = node;
@@ -192,8 +196,12 @@ function findContainerChain(node) {
   return chain;
 }
 
-function resolveClassifiedVariable(variable, readNode, classifyWrite, classifyImport, visited) {
-  if (!variable || visited.has(variable)) return null;
+function resolveClassifiedVariable(variable, readNode, classifyWrite, classifyImport, visited, cycleVars) {
+  if (!variable) return null;
+  if (visited.has(variable)) {
+    cycleVars?.add(variable);
+    return null;
+  }
   const nextVisited = new Set(visited);
   nextVisited.add(variable);
 
@@ -210,8 +218,12 @@ function resolveClassifiedVariable(variable, readNode, classifyWrite, classifyIm
   let firstNonNull = null;
   for (const writeId of writeIds) {
     const source = extractWriteSource(writeId);
-    const kind = source ? classifyWrite(source, writeId, nextVisited) : null;
-    writes.push({ writeId, source, kind });
+    const writeCycles = new Set();
+    const kind = source ? classifyWrite(source, writeId, nextVisited, writeCycles) : null;
+    for (const cycled of writeCycles) {
+      if (cycled !== variable) cycleVars?.add(cycled);
+    }
+    writes.push({ writeId, source, kind, selfRef: writeCycles.has(variable) });
     if (kind !== null) {
       nonNullKinds.add(kind);
       if (firstNonNull === null) firstNonNull = kind;
@@ -231,12 +243,45 @@ function resolveClassifiedVariable(variable, readNode, classifyWrite, classifyIm
     }
   }
 
-  const declNode = variable.defs[0]?.node ?? null;
+  const sequenceChain = findSequenceChain(readNode);
+  for (const { sequence, index: readIdx } of sequenceChain) {
+    const mapped = [];
+    for (const write of writes) {
+      const targetNode = write.source?.anchor ?? write.writeId;
+      if (!isAncestor(sequence, targetNode)) continue;
+      let element = targetNode;
+      while (element && element.parent !== sequence) {
+        element = element.parent;
+      }
+      if (!element) continue;
+      const eIdx = sequence.expressions.indexOf(element);
+      if (eIdx === -1) continue;
+      const isDirectUnconditional =
+        write.source !== null &&
+        write.source.isPlainAssignment &&
+        !(write.selfRef && write.kind === null) &&
+        write.source.anchor === unwrapExpr(sequence.expressions[eIdx]);
+      mapped.push({ eIdx, isDirectUnconditional, kind: write.kind });
+    }
+
+    let lastUncond = null;
+    for (const entry of mapped) {
+      if (entry.isDirectUnconditional && entry.eIdx < readIdx) {
+        if (!lastUncond || entry.eIdx > lastUncond.eIdx) {
+          lastUncond = entry;
+        }
+      }
+    }
+    if (!lastUncond) continue;
+
+    const hasInterveningWrite = mapped.some((entry) => entry.eIdx > lastUncond.eIdx && entry.eIdx <= readIdx);
+    if (!hasInterveningWrite) {
+      return lastUncond.kind;
+    }
+  }
+
   const chain = findContainerChain(readNode);
   for (const { container, index: readStmtIdx } of chain) {
-    if (isInsideLoop(container) && declNode && !isAncestor(container, declNode)) {
-      continue;
-    }
     const body = getContainerBody(container);
     const mapped = [];
     for (const write of writes) {
@@ -247,6 +292,8 @@ function resolveClassifiedVariable(variable, readNode, classifyWrite, classifyIm
       const stmtNode = body[wStmtIdx];
       const isDirectUnconditional =
         write.source !== null &&
+        write.source.isPlainAssignment &&
+        !(write.selfRef && write.kind === null) &&
         (write.source.anchor === stmtNode ||
           (write.source.isUnconditionalInBlock && write.source.anchor?.parent === stmtNode));
       mapped.push({ wStmtIdx, isDirectUnconditional, kind: write.kind });
@@ -320,8 +367,8 @@ const noHostProcessControl = {
     messages: { forbidden: hostProcessMessage },
   },
   create(context) {
-    function classifyProcessWrite(source, writeId, visited) {
-      let kind = classifyProcessExpr(source.rootExpr, writeId, visited);
+    function classifyProcessWrite(source, writeId, visited, cycleVars) {
+      let kind = classifyProcessExpr(source.rootExpr, writeId, visited, cycleVars);
       for (const segment of source.path) {
         kind = stepProcessKind(kind, segment);
         if (kind === null) return null;
@@ -329,7 +376,7 @@ const noHostProcessControl = {
       return kind;
     }
 
-    function classifyProcessExpr(expr, readNode, visited = new Set()) {
+    function classifyProcessExpr(expr, readNode, visited = new Set(), cycleVars = new Set()) {
       const target = unwrapExpr(expr);
       if (!target) return null;
       if (target.type === 'Identifier') {
@@ -347,13 +394,33 @@ const noHostProcessControl = {
           classifyProcessWrite,
           classifyProcessImport,
           visited,
+          cycleVars,
         );
       }
       if (target.type === 'MemberExpression') {
         const prop = staticPropertyName(target);
-        if (prop === 'process' && classifyProcessExpr(target.object, readNode, visited) === 'global') {
+        if (
+          prop === 'process' &&
+          classifyProcessExpr(target.object, readNode, visited, cycleVars) === 'global'
+        ) {
           return 'process';
         }
+        return null;
+      }
+      if (target.type === 'ConditionalExpression') {
+        return (
+          classifyProcessExpr(target.consequent, readNode, visited, cycleVars) ??
+          classifyProcessExpr(target.alternate, readNode, visited, cycleVars)
+        );
+      }
+      if (target.type === 'LogicalExpression') {
+        return (
+          classifyProcessExpr(target.left, readNode, visited, cycleVars) ??
+          classifyProcessExpr(target.right, readNode, visited, cycleVars)
+        );
+      }
+      if (target.type === 'SequenceExpression') {
+        return classifyProcessExpr(target.expressions.at(-1), readNode, visited, cycleVars);
       }
       return null;
     }
@@ -523,6 +590,7 @@ function classifyVitestImport(def) {
 }
 
 const invalidStaticValue = { known: true, value: Number.NaN, invalid: true };
+const cyclicStaticValue = { known: false, cyclic: true };
 
 const requireWaitforTimeout = {
   meta: {
@@ -535,8 +603,8 @@ const requireWaitforTimeout = {
     },
   },
   create(context) {
-    function classifyVitestWrite(source, writeId, visited) {
-      let kind = classifyVitestExpr(source.rootExpr, writeId, visited);
+    function classifyVitestWrite(source, writeId, visited, cycleVars) {
+      let kind = classifyVitestExpr(source.rootExpr, writeId, visited, cycleVars);
       for (const segment of source.path) {
         kind = stepVitestKind(kind, segment);
         if (kind === null) return null;
@@ -544,7 +612,7 @@ const requireWaitforTimeout = {
       return kind;
     }
 
-    function classifyVitestExpr(expr, readNode, visited = new Set()) {
+    function classifyVitestExpr(expr, readNode, visited = new Set(), cycleVars = new Set()) {
       const target = unwrapExpr(expr);
       if (!target) return null;
       if (target.type === 'Identifier') {
@@ -556,12 +624,45 @@ const requireWaitforTimeout = {
           classifyVitestWrite,
           classifyVitestImport,
           visited,
+          cycleVars,
         );
       }
       if (target.type === 'MemberExpression') {
         const prop = staticPropertyName(target);
         if (prop === null) return null;
-        return stepVitestKind(classifyVitestExpr(target.object, readNode, visited), prop);
+        return stepVitestKind(classifyVitestExpr(target.object, readNode, visited, cycleVars), prop);
+      }
+      if (target.type === 'ConditionalExpression') {
+        return (
+          classifyVitestExpr(target.consequent, readNode, visited, cycleVars) ??
+          classifyVitestExpr(target.alternate, readNode, visited, cycleVars)
+        );
+      }
+      if (target.type === 'LogicalExpression') {
+        return (
+          classifyVitestExpr(target.left, readNode, visited, cycleVars) ??
+          classifyVitestExpr(target.right, readNode, visited, cycleVars)
+        );
+      }
+      if (target.type === 'SequenceExpression') {
+        return classifyVitestExpr(target.expressions.at(-1), readNode, visited, cycleVars);
+      }
+      return null;
+    }
+
+    function resolveConstInit(target) {
+      if (target.type !== 'Identifier') return null;
+      const variable = resolveVariable(context, target);
+      if (!variable || variable.defs.length !== 1) return null;
+      const def = variable.defs[0];
+      if (
+        def?.type === 'Variable' &&
+        def.parent?.kind === 'const' &&
+        def.node?.type === 'VariableDeclarator' &&
+        def.node.id.type === 'Identifier' &&
+        def.node.init
+      ) {
+        return { variable, init: def.node.init };
       }
       return null;
     }
@@ -582,21 +683,12 @@ const requireWaitforTimeout = {
         if (knownGlobalValues.has(target.name) && isUnshadowedGlobal(context, target, target.name)) {
           return { known: true, value: knownGlobalValues.get(target.name) };
         }
-        const variable = resolveVariable(context, target);
-        if (!variable || visited.has(variable) || variable.defs.length !== 1) return { known: false };
-        const def = variable.defs[0];
-        if (
-          def?.type === 'Variable' &&
-          def.parent?.kind === 'const' &&
-          def.node?.type === 'VariableDeclarator' &&
-          def.node.id.type === 'Identifier' &&
-          def.node.init
-        ) {
-          const nextVisited = new Set(visited);
-          nextVisited.add(variable);
-          return evaluateStaticValue(def.node.init, nextVisited);
-        }
-        return { known: false };
+        const constBinding = resolveConstInit(target);
+        if (!constBinding) return { known: false };
+        if (visited.has(constBinding.variable)) return cyclicStaticValue;
+        const nextVisited = new Set(visited);
+        nextVisited.add(constBinding.variable);
+        return evaluateStaticValue(constBinding.init, nextVisited);
       }
       if (target.type === 'MemberExpression') {
         const name = staticPropertyName(target);
@@ -622,6 +714,7 @@ const requireWaitforTimeout = {
           target.operator === '!'
         ) {
           const inner = evaluateStaticValue(target.argument, visited);
+          if (inner.cyclic) return cyclicStaticValue;
           if (!inner.known) return { known: false };
           if (inner.invalid) return invalidStaticValue;
           try {
@@ -644,6 +737,7 @@ const requireWaitforTimeout = {
       if (target.type === 'BinaryExpression') {
         const left = evaluateStaticValue(target.left, visited);
         const right = evaluateStaticValue(target.right, visited);
+        if (left.cyclic || right.cyclic) return cyclicStaticValue;
         if (left.invalid || right.invalid) return invalidStaticValue;
         if (!left.known || !right.known) return { known: false };
         try {
@@ -679,34 +773,106 @@ const requireWaitforTimeout = {
           return invalidStaticValue;
         }
       }
+      if (target.type === 'ConditionalExpression') {
+        const test = evaluateStaticValue(target.test, visited);
+        if (test.cyclic) return cyclicStaticValue;
+        if (test.known && !test.invalid) {
+          return test.value
+            ? evaluateStaticValue(target.consequent, visited)
+            : evaluateStaticValue(target.alternate, visited);
+        }
+        const consequent = evaluateStaticValue(target.consequent, visited);
+        const alternate = evaluateStaticValue(target.alternate, visited);
+        if (consequent.cyclic || alternate.cyclic) return cyclicStaticValue;
+        return { known: false };
+      }
+      if (target.type === 'LogicalExpression') {
+        const left = evaluateStaticValue(target.left, visited);
+        if (left.cyclic) return cyclicStaticValue;
+        if (left.invalid) return invalidStaticValue;
+        if (left.known) {
+          if (target.operator === '??') {
+            return left.value !== null && left.value !== undefined
+              ? left
+              : evaluateStaticValue(target.right, visited);
+          }
+          if (target.operator === '||') {
+            return left.value ? left : evaluateStaticValue(target.right, visited);
+          }
+          if (target.operator === '&&') {
+            return !left.value ? left : evaluateStaticValue(target.right, visited);
+          }
+        }
+        const right = evaluateStaticValue(target.right, visited);
+        if (right.cyclic) return cyclicStaticValue;
+        return { known: false };
+      }
       if (target.type === 'SequenceExpression') {
         return evaluateStaticValue(target.expressions.at(-1), visited);
       }
       return { known: false };
     }
 
+    function isValidNullishLeft(expr, visited = new Set()) {
+      const target = unwrapExpr(expr);
+      if (!target) return false;
+      const evaluated = evaluateStaticValue(target, visited);
+      if (evaluated.cyclic) return false;
+      if (evaluated.known) {
+        if (evaluated.invalid) return false;
+        if (evaluated.value === null || evaluated.value === undefined) return true;
+        return isPositiveFiniteNumber(evaluated.value);
+      }
+      const constBinding = resolveConstInit(target);
+      if (constBinding) {
+        if (visited.has(constBinding.variable)) return false;
+        const nextVisited = new Set(visited);
+        nextVisited.add(constBinding.variable);
+        return isValidNullishLeft(constBinding.init, nextVisited);
+      }
+      if (target.type === 'ConditionalExpression') {
+        return (
+          isValidNullishLeft(target.consequent, visited) && isValidNullishLeft(target.alternate, visited)
+        );
+      }
+      return true;
+    }
+
+    function isValidFalsyLeft(expr, visited = new Set()) {
+      const target = unwrapExpr(expr);
+      if (!target) return false;
+      const evaluated = evaluateStaticValue(target, visited);
+      if (evaluated.cyclic) return false;
+      if (evaluated.known) {
+        if (evaluated.invalid) return false;
+        if (!evaluated.value) return true;
+        return isPositiveFiniteNumber(evaluated.value);
+      }
+      const constBinding = resolveConstInit(target);
+      if (constBinding) {
+        if (visited.has(constBinding.variable)) return false;
+        const nextVisited = new Set(visited);
+        nextVisited.add(constBinding.variable);
+        return isValidFalsyLeft(constBinding.init, nextVisited);
+      }
+      if (target.type === 'ConditionalExpression') {
+        return isValidFalsyLeft(target.consequent, visited) && isValidFalsyLeft(target.alternate, visited);
+      }
+      return true;
+    }
+
     function isValidTimeoutValue(expr, visited = new Set()) {
       const target = unwrapExpr(expr);
       if (!target) return false;
       const evaluated = evaluateStaticValue(target, visited);
+      if (evaluated.cyclic) return false;
       if (evaluated.known) return !evaluated.invalid && isPositiveFiniteNumber(evaluated.value);
-      if (target.type === 'Identifier') {
-        const variable = resolveVariable(context, target);
-        if (!variable || variable.defs.length !== 1) return true;
-        const def = variable.defs[0];
-        if (
-          def?.type === 'Variable' &&
-          def.parent?.kind === 'const' &&
-          def.node?.type === 'VariableDeclarator' &&
-          def.node.id.type === 'Identifier' &&
-          def.node.init
-        ) {
-          if (visited.has(variable)) return false;
-          const nextVisited = new Set(visited);
-          nextVisited.add(variable);
-          return isValidTimeoutValue(def.node.init, nextVisited);
-        }
-        return true;
+      const constBinding = resolveConstInit(target);
+      if (constBinding) {
+        if (visited.has(constBinding.variable)) return false;
+        const nextVisited = new Set(visited);
+        nextVisited.add(constBinding.variable);
+        return isValidTimeoutValue(constBinding.init, nextVisited);
       }
       if (target.type === 'ConditionalExpression') {
         return (
@@ -714,8 +880,29 @@ const requireWaitforTimeout = {
         );
       }
       if (target.type === 'LogicalExpression') {
-        if (target.operator === '??' || target.operator === '||' || target.operator === '&&') {
-          return isValidTimeoutValue(target.right, visited);
+        const leftEval = evaluateStaticValue(target.left, visited);
+        if (leftEval.cyclic || leftEval.invalid) return false;
+        if (target.operator === '??') {
+          if (leftEval.known) {
+            return leftEval.value !== null && leftEval.value !== undefined
+              ? isPositiveFiniteNumber(leftEval.value)
+              : isValidTimeoutValue(target.right, visited);
+          }
+          return isValidNullishLeft(target.left, visited) && isValidTimeoutValue(target.right, visited);
+        }
+        if (target.operator === '||') {
+          if (leftEval.known) {
+            return leftEval.value
+              ? isPositiveFiniteNumber(leftEval.value)
+              : isValidTimeoutValue(target.right, visited);
+          }
+          return isValidFalsyLeft(target.left, visited) && isValidTimeoutValue(target.right, visited);
+        }
+        if (target.operator === '&&') {
+          if (leftEval.known && Boolean(leftEval.value)) {
+            return isValidTimeoutValue(target.right, visited);
+          }
+          return false;
         }
       }
       if (target.type === 'UnaryExpression') {

@@ -126,6 +126,26 @@ describe('the lint rule for host process control', () => {
       'closure reading process alias overwritten later',
       'let p: { exit(code?: number): void } = process; function stop() { p.exit(1); } stop(); p = { exit() {} }; void p;',
     ],
+    [
+      'nullish assignment on process alias',
+      'let p: { exit(code?: number): void } = process; p ??= { exit() {} }; p.exit(1);',
+    ],
+    [
+      'conditional self-referential process overwrite',
+      'let p: { exit(code?: number): void } = process; p = Object.keys({}).length > 0 ? p : { exit() {} }; p.exit(1);',
+    ],
+    [
+      'indirect conditional self-referential process overwrite',
+      'let p: { exit(code?: number): void } = process; const q = p; p = Object.keys({}).length > 0 ? q : { exit() {} }; p.exit(1);',
+    ],
+    [
+      'comma expression assigning process before call',
+      'let p: { exit(code?: number): void } = { exit() {} }; void p; (p = process, p.exit(1));',
+    ],
+    [
+      'loop reassigning process after call',
+      'let p: { exit(code?: number): void } = process; void p; p = { exit() {} }; for (let i = 0; i < 2; i += 1) { p.exit(1); p = process; }',
+    ],
     ['aliased process exit', 'const p = process; p.exit(1);'],
   ])('refuses %s outside cli.ts', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/src/host.ts')).toContain('local/no-host-process-control');
@@ -151,6 +171,8 @@ describe('the lint rule for host process control', () => {
       'export const { exitCode } = process;',
       "import { exitCode as importedExitCode } from 'node:process'; export const code = importedExitCode;",
       'export function reassigned() { let p: { exit(): void } = process; void p; p = { exit() {} }; p.exit(); }',
+      'export function loopOverwrite() { let p: { exit(): void } = process; void p; for (let i = 0; i < 2; i += 1) { p = { exit() {} }; p.exit(); } }',
+      'export function commaOverwrite() { let p: { exit(): void } = process; void p; return (p = { exit() {} }, p.exit()); }',
       'export function run(process: { exit(): void }) { process.exit(); }',
       '',
     ].join('\n');
@@ -251,6 +273,32 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'forward-referenced chained waitFor alias',
       'export function run() { return w2(() => true); } const w2 = w1; const { waitFor: w1 } = vi;',
     ],
+    [
+      'logical-or assignment on waitFor alias',
+      'let w: (cb: () => boolean) => Promise<boolean> = vi.waitFor as unknown as (cb: () => boolean) => Promise<boolean>; w ||= async (cb) => cb(); await w(() => true);',
+    ],
+    [
+      'conditional self-referential waitFor overwrite',
+      'let w: (cb: () => boolean) => Promise<boolean> = vi.waitFor as unknown as (cb: () => boolean) => Promise<boolean>; w = Object.keys({}).length > 0 ? w : async (cb) => cb(); await w(() => true);',
+    ],
+    ['NaN nullish coalescing timeout', 'await vi.waitFor(() => true, { timeout: Number.NaN ?? 5_000 });'],
+    [
+      'negative logical-or timeout',
+      'await vi.waitFor(() => true, { timeout: Number.MIN_SAFE_INTEGER || 5_000 });',
+    ],
+    [
+      'const zero logical-and timeout',
+      'const base = 0; await vi.waitFor(() => true, { timeout: base && 5_000 });',
+    ],
+    ['dynamic logical-and timeout', 'await vi.waitFor(() => true, { timeout: process.env.CI && 5_000 });'],
+    [
+      'circular binary const timeout',
+      'const a: number = b + 1; const b: number = a + 1; await vi.waitFor(() => true, { timeout: a });',
+    ],
+    [
+      'circular nullish const timeout',
+      'const a: number = b ?? 5_000; const b: number = a ?? 5_000; await vi.waitFor(() => true, { timeout: a });',
+    ],
   ])('refuses %s in test and spec files', async (_name, code) => {
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).toContain(
       'local/require-waitfor-timeout',
@@ -269,12 +317,31 @@ describe('the lint rule for explicit vi.waitFor timeouts', () => {
       'await vi.waitFor(() => true, { timeout, interval: 25 });',
       'let mutableTimeout = 0; if (Object.keys(opts).length === 0) mutableTimeout = 5_000; await vi.waitFor(() => true, { timeout: mutableTimeout });',
       'const ciTimeout = process.env.CI ? 10_000 : 5_000; await vi.waitFor(() => true, { timeout: ciTimeout });',
+      'export function waitWithFallback(ms?: number) { return vi.waitFor(() => true, { timeout: ms ?? 5_000 }); }',
       'export function reassignedWaitFor() { let w: (cb: () => void) => void = vi.waitFor as unknown as (cb: () => void) => void; void w; w = (cb) => cb(); w(() => undefined); }',
+      'export function loopOverwriteWaitFor() { let w: (cb: () => void) => void = vi.waitFor as unknown as (cb: () => void) => void; void w; for (let i = 0; i < 2; i += 1) { w = (cb) => cb(); w(() => undefined); } }',
+      'export function commaOverwriteWaitFor() { let w: (cb: () => void) => void = vi.waitFor as unknown as (cb: () => void) => void; void w; return (w = (cb) => cb(), w(() => undefined)); }',
       'export function wait(t: number) { return vi.waitFor(() => true, { timeout: t }); }',
       'await vi.waitFor(() => true, 5_000);',
       'export function run() { const vi = { waitFor: (cb: () => void) => cb() }; vi.waitFor(() => undefined); }',
       '',
     ].join('\n');
     expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).toEqual([]);
+  });
+
+  it.each([
+    [
+      'positive nullish coalescing timeout',
+      'const positive = 5_000; await vi.waitFor(() => true, { timeout: positive ?? 0 });',
+    ],
+    [
+      'undefined nullish coalescing timeout',
+      'await vi.waitFor(() => true, { timeout: undefined ?? 5_000 });',
+    ],
+    ['zero logical-or timeout', 'await vi.waitFor(() => true, { timeout: 0 || 5_000 });'],
+  ])('does not refuse %s', async (_name, code) => {
+    expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).not.toContain(
+      'local/require-waitfor-timeout',
+    );
   });
 });
