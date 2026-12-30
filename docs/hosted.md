@@ -565,15 +565,15 @@ runs the homes as plain child processes of one user, so the host serves one cust
 Each line is one pull request.
 
 1. Hub: waiting connections, numbers, the steps of a pairing, signature only. With the model. _High risk._ — Model: #21;
-   hub: #26.
-2. API and **Walls** page for pairing by number. _Medium._ — Pull request: none.
-3. Bench test with an intruder, and the documents for one home behind a front end. _Medium._ — Pull request: none.
-4. Home: `--hosted` (ticket, cookie, own name, public addresses, shipped plugins only). _High._ — Pull request: none.
+   hub: #26 (follow-up: #35).
+2. API and **Walls** page for pairing by number. _Medium._ — #29 (follow-up: #35).
+3. Bench test with an intruder, and the documents for one home behind a front end. _Medium._ — #30.
+4. Home: `--hosted` (ticket, cookie, own name, public addresses, shipped plugins only). _High._ — #31.
 5. Host: directory and command line. _Medium._ — #22.
-6. Host: supervisor and router. _High._ — #23.
-7. Host: front door with OpenID Connect, invitations, the first home. _High._ — Front door: #25; `startHost` and
-   `flightdeck-host start`: pull request: none.
-8. Delete my home, and the documents. _Medium._ — Pull request: none.
+6. Host: supervisor and router. _High._ — #23 (hardening: #32).
+7. Host: front door with OpenID Connect, invitations, the first home. _High._ — Front door: #25 (hardening: #32);
+   `startHost` and `flightdeck-host start`: #36 (shutdown test fix: #39).
+8. Delete my home, offline `remove-home`, host lock, and the documents. _High risk._ — #38.
 
 ## Choices for the owner
 

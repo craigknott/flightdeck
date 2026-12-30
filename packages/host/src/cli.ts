@@ -93,9 +93,12 @@ function hasControlChars(value: string): boolean {
   return false;
 }
 
+const lineBreakPattern = /[\r\n\v\f\u0085\u2028\u2029]+/g;
+const outerLineBreakPattern = /^[\r\n\v\f\u0085\u2028\u2029]+|[\r\n\v\f\u0085\u2028\u2029]+$/g;
+
 function formatSingleLineDiagnostic(raw: string): string {
-  const withoutOuterBreaks = raw.replace(/^[\r\n]+|[\r\n]+$/g, '');
-  return `${withoutOuterBreaks.replace(/[\r\n]+/g, ' ')}\n`;
+  const withoutOuterBreaks = raw.replace(outerLineBreakPattern, '');
+  return `${withoutOuterBreaks.replace(lineBreakPattern, ' ')}\n`;
 }
 
 function formatCommandErrorLine(cause: unknown): string {
@@ -425,7 +428,7 @@ function prepareOrRunSync(
       const rawName = (positionals[1] ?? '').trim();
       if (!isName(rawName)) {
         const shown = hasControlChars(rawName) ? '' : rawName;
-        writeErr(`Unknown home "${shown}".\n`);
+        writeErr(formatSingleLineDiagnostic(`Unknown home "${shown}".`));
         return { kind: 'done', code: 1 };
       }
       const directory = openDirectory(join(dataDir, 'directory.sqlite'));
@@ -877,7 +880,7 @@ function trackOutputStream(stream: ExitStreamLike): OutputStreamTracker {
 const maxFatalTextLength = 500;
 
 function normalizeFatalText(raw: string): string {
-  const collapsed = raw.replace(/[\r\n]+/g, ' ').trim();
+  const collapsed = raw.replace(lineBreakPattern, ' ').trim();
   return collapsed.length > maxFatalTextLength ? collapsed.slice(0, maxFatalTextLength) : collapsed;
 }
 

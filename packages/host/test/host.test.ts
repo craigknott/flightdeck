@@ -31,6 +31,7 @@ import {
   openDirectory,
   run,
   startHost,
+  validateHostDomain,
 } from '../src/index.ts';
 import { assertPortFree, reserveFreePortRange } from './support/harness.ts';
 import { type StandInIdp, startStandInIdp } from './support/idp.ts';
@@ -4653,5 +4654,11 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     const routerAbortErr = await runEighthCloseAbortCase('router');
     expect(routerAbortErr).toBeInstanceOf(Error);
     expect((routerAbortErr as Error).name).toBe('AbortError');
+  });
+
+  it('normalizes Unicode line separators in validateHostDomain error messages', () => {
+    expect(() => validateHostDomain('a\vb\fc\u0085d\u2028e\u2029f')).toThrow(
+      'Invalid host domain "a b c d e f".',
+    );
   });
 });
