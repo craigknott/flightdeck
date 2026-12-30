@@ -56,7 +56,7 @@ pnpm verify
 4. `pnpm typecheck:dashboard` — `packages/dashboard` TypeScript check.
 5. `pnpm build:dashboard` — Vite production bundle to `packages/dashboard/dist`.
 6. `pnpm test` — Vitest suite (canvas, sdk, engine, server, host in `packages/host/test/*.test.ts`, dashboard, all 29 plugins + contract tests, scripts tests including docs, lint, and model-map, and C++ firmware parser and bench tests including `firmware/test/hosted.test.ts`).
-7. `pnpm test:e2e` — Playwright E2E suite (`e2e/dashboard.spec.ts`, `e2e/hosted.spec.ts`, and `e2e/host.spec.ts`) across desktop (`1280×800`) and mobile (`390×844`) viewports.
+7. `pnpm test:e2e` — Playwright E2E suite (`e2e/dashboard.spec.ts`, `e2e/hosted.spec.ts`, and `e2e/host.spec.ts`) across desktop (`1280×800`) and mobile (`390×844`) viewports (`pnpm test:e2e` builds the dashboard first, while `pnpm verify:code` runs `playwright test` directly after step 5 `pnpm build:dashboard`).
 8. `pnpm verify:formal` — `sh formal/verify.sh`: every line of `formal/checks`, about two minutes on a laptop with twelve cores. It needs Java 17 or newer on the `PATH` (on macOS with Homebrew: `PATH="$(brew --prefix openjdk)/bin:$PATH"`) and fetches the TLA+ tools once, by checksum, into `~/.cache/formal-verification`.
 
 Additional targeted checks:

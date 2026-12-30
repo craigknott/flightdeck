@@ -853,7 +853,9 @@ describe('the host command line', () => {
       },
     );
 
-    await vi.waitFor(() => expect(outputOne).toContain('Flightdeck host is running.\n'));
+    await vi.waitFor(() => expect(outputOne).toContain('Flightdeck host is running.\n'), {
+      timeout: 15_000,
+    });
     expect(process.listenerCount('SIGTERM')).toBe(baseSigtermCount + 1);
     expect(process.listenerCount('SIGINT')).toBe(baseSigintCount + 1);
 
@@ -929,7 +931,9 @@ describe('the host command line', () => {
       },
     );
 
-    await vi.waitFor(() => expect(outputTwo).toContain('Flightdeck host is running.\n'));
+    await vi.waitFor(() => expect(outputTwo).toContain('Flightdeck host is running.\n'), {
+      timeout: 15_000,
+    });
     outputTwo = '';
     throwOnNextClose = true;
     const secondSigterm = process.listeners('SIGTERM').at(-1);
@@ -1031,7 +1035,7 @@ describe('the host command line', () => {
           err += text;
         },
       );
-      await vi.waitFor(() => expect(out).toBe('Flightdeck host is running.\n'));
+      await vi.waitFor(() => expect(out).toBe('Flightdeck host is running.\n'), { timeout: 15_000 });
       process.listeners('SIGTERM').at(-1)?.('SIGTERM');
       expect(await running).toBe(0);
       expect(err).toBe('');

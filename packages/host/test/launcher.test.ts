@@ -747,11 +747,7 @@ describe('homeCommand and nodeLauncher', () => {
       parent.kill('SIGKILL');
     });
 
-    const deadline = Date.now() + 5_000;
-    while (isPidAlive(childPid) && Date.now() < deadline) {
-      await new Promise<void>((resolveTick) => setTimeout(resolveTick, 15));
-    }
-    expect(isPidAlive(childPid)).toBe(false);
+    await vi.waitFor(() => expect(isPidAlive(childPid)).toBe(false), { timeout: 5_000, interval: 15 });
     trackedPids.delete(childPid);
     if (parent.pid !== undefined) {
       trackedPids.delete(parent.pid);

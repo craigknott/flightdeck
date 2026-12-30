@@ -2963,7 +2963,7 @@ describe('front door', () => {
       return res;
     });
 
-    await vi.waitFor(() => expect(readyCalls).toEqual([firstHome]));
+    await vi.waitFor(() => expect(readyCalls).toEqual([firstHome]), { timeout: 5_000 });
     expect(directory.home(firstHome)?.name).toBe(firstHome);
     expect(sealed).toHaveLength(0);
     expect(finished1).toBe(false);

@@ -657,7 +657,9 @@ describe('POST /api/walls/pair authorization and mode guard', () => {
       ws.once('error', reject);
     });
     try {
-      await vi.waitFor(() => expect(wsMessages.some((msg) => msg['type'] === 'state')).toBe(true));
+      await vi.waitFor(() => expect(wsMessages.some((msg) => msg['type'] === 'state')).toBe(true), {
+        timeout: 5_000,
+      });
       const firstSnapshot = wsMessages.find((msg) => msg['type'] === 'state') ?? {};
       const parsedSnapshot = strictLiveStateSnapshot.parse(firstSnapshot);
       expect(parsedSnapshot).toMatchObject({
@@ -769,12 +771,16 @@ describe('dashboard payloads and live socket in pair mode', () => {
       const interleaveState = async () => {
         const statesBefore = messages.filter((msg) => msg['type'] === 'state').length;
         server.deck.emit('state', server.deck.state());
-        await vi.waitFor(() =>
-          expect(messages.filter((msg) => msg['type'] === 'state').length).toBeGreaterThan(statesBefore),
+        await vi.waitFor(
+          () =>
+            expect(messages.filter((msg) => msg['type'] === 'state').length).toBeGreaterThan(statesBefore),
+          { timeout: 5_000 },
         );
       };
 
-      await vi.waitFor(() => expect(messages.some((msg) => msg['type'] === 'state')).toBe(true));
+      await vi.waitFor(() => expect(messages.some((msg) => msg['type'] === 'state')).toBe(true), {
+        timeout: 5_000,
+      });
       const initial = messages.find((msg) => msg['type'] === 'state');
       expect(initial).toMatchObject({
         pairByNumber: true,
@@ -788,7 +794,9 @@ describe('dashboard payloads and live socket in pair mode', () => {
       const issueSpy = vi.spyOn(NumberBook.prototype, 'issue').mockReturnValueOnce(timestampPrefix);
       const first = await connectWaitingWall(server.wallPort, 'fe12dc', caps);
       issueSpy.mockRestore();
-      await vi.waitFor(() => expect(wallsMessages().length).toBeGreaterThan(wallsBeforeFirst));
+      await vi.waitFor(() => expect(wallsMessages().length).toBeGreaterThan(wallsBeforeFirst), {
+        timeout: 5_000,
+      });
       await interleaveState();
       const firstNumber = first.number ?? '';
       expect(firstNumber).toBe(timestampPrefix);
@@ -805,7 +813,9 @@ describe('dashboard payloads and live socket in pair mode', () => {
       const wallsBeforeSecond = wallsMessages().length;
       const unnumbered = await connectWaitingWall(server.wallPort, 'ab34ef', 'state,card');
       expect(unnumbered.number).toBeUndefined();
-      await vi.waitFor(() => expect(wallsMessages().length).toBeGreaterThan(wallsBeforeSecond));
+      await vi.waitFor(() => expect(wallsMessages().length).toBeGreaterThan(wallsBeforeSecond), {
+        timeout: 5_000,
+      });
       await interleaveState();
       expect(latestWalls()).toMatchObject({
         type: 'walls',
@@ -839,7 +849,9 @@ describe('dashboard payloads and live socket in pair mode', () => {
 
       const wallsBeforeDrop = wallsMessages().length;
       unnumbered.wall.drop();
-      await vi.waitFor(() => expect(wallsMessages().length).toBeGreaterThan(wallsBeforeDrop));
+      await vi.waitFor(() => expect(wallsMessages().length).toBeGreaterThan(wallsBeforeDrop), {
+        timeout: 5_000,
+      });
       await interleaveState();
       expect(latestWalls()).toMatchObject({
         type: 'walls',
@@ -869,7 +881,9 @@ describe('dashboard payloads and live socket in pair mode', () => {
     });
 
     try {
-      await vi.waitFor(() => expect(wsMessages.some((msg) => msg['type'] === 'state')).toBe(true));
+      await vi.waitFor(() => expect(wsMessages.some((msg) => msg['type'] === 'state')).toBe(true), {
+        timeout: 5_000,
+      });
       const initialWs = strictLiveStateSnapshot.parse(
         wsMessages.find((msg) => msg['type'] === 'state') ?? {},
       );
@@ -883,14 +897,16 @@ describe('dashboard payloads and live socket in pair mode', () => {
       const secondNumber = secondWaiting.number ?? '';
       expect(firstNumber).toMatch(/^\d{6}$/);
       expect(secondNumber).toMatch(/^\d{6}$/);
-      await vi.waitFor(() =>
-        expect(
-          wsMessages.filter(
-            (msg) =>
-              msg['type'] === 'walls' &&
-              (msg['waiting'] as { readonly total?: number } | undefined)?.total === 2,
-          ).length,
-        ).toBeGreaterThanOrEqual(1),
+      await vi.waitFor(
+        () =>
+          expect(
+            wsMessages.filter(
+              (msg) =>
+                msg['type'] === 'walls' &&
+                (msg['waiting'] as { readonly total?: number } | undefined)?.total === 2,
+            ).length,
+          ).toBeGreaterThanOrEqual(1),
+        { timeout: 5_000 },
       );
 
       now += 10_000;
@@ -935,8 +951,12 @@ describe('dashboard payloads and live socket in pair mode', () => {
       expect(pairBody.waiting).toEqual({ total: 1, numbered: 1 });
       firstStartsSeen.push(pairBody.wallsOrder.start);
 
-      await vi.waitFor(() =>
-        expect(wsMessages.filter((msg) => msg['type'] === 'walls').length).toBeGreaterThan(wsWallsBeforePair),
+      await vi.waitFor(
+        () =>
+          expect(wsMessages.filter((msg) => msg['type'] === 'walls').length).toBeGreaterThan(
+            wsWallsBeforePair,
+          ),
+        { timeout: 5_000 },
       );
       const pairBroadcast = strictLiveWallsMessage.parse(
         wsMessages.filter((msg) => msg['type'] === 'walls').at(-1),
@@ -963,10 +983,12 @@ describe('dashboard payloads and live socket in pair mode', () => {
       const thirdWaiting = await connectWaitingWall(server.wallPort, 'fe98dc');
       const thirdNumber = thirdWaiting.number ?? '';
       expect(thirdNumber).toMatch(/^\d{6}$/);
-      await vi.waitFor(() =>
-        expect(wsMessages.filter((msg) => msg['type'] === 'walls').length).toBeGreaterThan(
-          wsWallsBeforeConnect,
-        ),
+      await vi.waitFor(
+        () =>
+          expect(wsMessages.filter((msg) => msg['type'] === 'walls').length).toBeGreaterThan(
+            wsWallsBeforeConnect,
+          ),
+        { timeout: 5_000 },
       );
       const connectBroadcast = strictLiveWallsMessage.parse(
         wsMessages.filter((msg) => msg['type'] === 'walls').at(-1),
@@ -1059,9 +1081,13 @@ describe('dashboard payloads and live socket in pair mode', () => {
         narrowWs.once('error', reject);
       });
       try {
-        await vi.waitFor(() => expect(narrowWsMsgs.some((msg) => msg['type'] === 'state')).toBe(true));
+        await vi.waitFor(() => expect(narrowWsMsgs.some((msg) => msg['type'] === 'state')).toBe(true), {
+          timeout: 5_000,
+        });
         thirdWaiting.wall.drop();
-        await vi.waitFor(() => expect(narrowWsMsgs.some((msg) => msg['type'] === 'walls')).toBe(true));
+        await vi.waitFor(() => expect(narrowWsMsgs.some((msg) => msg['type'] === 'walls')).toBe(true), {
+          timeout: 5_000,
+        });
         const narrowWsState = strictLiveStateSnapshot.parse(
           narrowWsMsgs.find((msg) => msg['type'] === 'state'),
         );
@@ -1130,7 +1156,9 @@ describe('dashboard payloads and live socket in pair mode', () => {
         secondWs.once('error', reject);
       });
       try {
-        await vi.waitFor(() => expect(secondWsMsgs.some((msg) => msg['type'] === 'state')).toBe(true));
+        await vi.waitFor(() => expect(secondWsMsgs.some((msg) => msg['type'] === 'state')).toBe(true), {
+          timeout: 5_000,
+        });
         const secondInitWs = strictLiveStateSnapshot.parse(
           secondWsMsgs.find((msg) => msg['type'] === 'state'),
         );
@@ -1157,7 +1185,9 @@ describe('dashboard payloads and live socket in pair mode', () => {
           ),
         );
         const nextWaiting = await connectWaitingWall(restarted.wallPort, 'ab99cd');
-        await vi.waitFor(() => expect(secondWsMsgs.some((msg) => msg['type'] === 'walls')).toBe(true));
+        await vi.waitFor(() => expect(secondWsMsgs.some((msg) => msg['type'] === 'walls')).toBe(true), {
+          timeout: 5_000,
+        });
         const secondLiveWalls = strictLiveWallsMessage.parse(
           secondWsMsgs.findLast((msg) => msg['type'] === 'walls'),
         );

@@ -1089,7 +1089,9 @@ describe('live WebSocket', () => {
     expect(received.frameSize).toBe(128 * 64 * 2);
     expect(received.initialWalls).toMatchObject([{ id: wallId, location: null }]);
     await running.deck.updateWall(wallId, { location: { latitude: -33.86, longitude: 151.21 } });
-    await vi.waitFor(() => expect(received.walls).toMatchObject([{ id: wallId, location: null }]));
+    await vi.waitFor(() => expect(received.walls).toMatchObject([{ id: wallId, location: null }]), {
+      timeout: 5_000,
+    });
 
     const closed = new Promise<number>((resolve) => {
       ws.on('close', (code) => resolve(code));
@@ -1109,10 +1111,13 @@ describe('live WebSocket', () => {
     const wall = openStream(running.wallPort, '/wall?id=0a1b2c&v=0.3.0&caps=state,card');
     const cardsOnly = { pictures: false, cards: true };
     try {
-      await vi.waitFor(() => {
-        expect(running.deck.host.audience).toEqual(cardsOnly);
-        expect(running.deck.liveFrame()).toBeUndefined();
-      });
+      await vi.waitFor(
+        () => {
+          expect(running.deck.host.audience).toEqual(cardsOnly);
+          expect(running.deck.liveFrame()).toBeUndefined();
+        },
+        { timeout: 5_000 },
+      );
 
       const still = await customRequest(
         running.apiPort,
@@ -1131,11 +1136,13 @@ describe('live WebSocket', () => {
       ws.on('message', (data, isBinary) => {
         if (isBinary) frames.push(Buffer.from(data as Buffer));
       });
-      await vi.waitFor(() => expect(frames.at(-1)?.some((byte) => byte !== 0)).toBe(true));
+      await vi.waitFor(() => expect(frames.at(-1)?.some((byte) => byte !== 0)).toBe(true), {
+        timeout: 5_000,
+      });
       expect(running.deck.host.audience).toEqual({ pictures: true, cards: true });
 
       ws.close();
-      await vi.waitFor(() => expect(running.deck.host.audience).toEqual(cardsOnly));
+      await vi.waitFor(() => expect(running.deck.host.audience).toEqual(cardsOnly), { timeout: 5_000 });
     } finally {
       wall.close();
     }
@@ -1268,7 +1275,7 @@ describe('live WebSocket', () => {
       ws.once('error', reject);
     });
     try {
-      await vi.waitFor(() => expect(states.length).toBeGreaterThanOrEqual(1));
+      await vi.waitFor(() => expect(states.length).toBeGreaterThanOrEqual(1), { timeout: 5_000 });
       expect(states[0]).toMatchObject({
         epoch: running.deck.vault.epoch,
         version: running.deck.vault.version,
@@ -1276,7 +1283,7 @@ describe('live WebSocket', () => {
       });
       const before = states.length;
       running.deck.emit('state', running.deck.state());
-      await vi.waitFor(() => expect(states.length).toBeGreaterThan(before));
+      await vi.waitFor(() => expect(states.length).toBeGreaterThan(before), { timeout: 5_000 });
       expect(states.at(-1)).toMatchObject({
         epoch: running.deck.vault.epoch,
         version: running.deck.vault.version,
@@ -1345,11 +1352,14 @@ describe('live WebSocket', () => {
     });
 
     try {
-      await vi.waitFor(() => {
-        expect(initialStart).toBe(running.deck.startNumber);
-        expect(initialStart).toBeGreaterThan(0);
-        expect(running.deck.hub.list()).toHaveLength(2);
-      });
+      await vi.waitFor(
+        () => {
+          expect(initialStart).toBe(running.deck.startNumber);
+          expect(initialStart).toBeGreaterThan(0);
+          expect(running.deck.hub.list()).toHaveLength(2);
+        },
+        { timeout: 5_000 },
+      );
       if (wsWalls.length > 0) {
         lastN = Math.max(lastN, wsWalls.at(-1)!.wallsOrder.n);
       }
@@ -1372,7 +1382,7 @@ describe('live WebSocket', () => {
         expect(json.pairByNumber).toBe(false);
         expect(json.wallsOrder.start).toBe(initialStart);
         expect(json.wallsOrder.n).toBeGreaterThan(lastN);
-        await vi.waitFor(() => expect(wsWalls.length).toBeGreaterThan(wsCountBefore));
+        await vi.waitFor(() => expect(wsWalls.length).toBeGreaterThan(wsCountBefore), { timeout: 5_000 });
         const broadcast = wsWalls.at(-1)!;
         expect(broadcast.pairByNumber).toBe(false);
         expect(broadcast.wallsOrder.start).toBe(initialStart);
@@ -1445,8 +1455,9 @@ describe('live WebSocket', () => {
       await checkMutation('PATCH', '/api/walls/0a1b2c', { update: '0.6.1' });
 
       secondStream.close();
-      await vi.waitFor(() =>
-        expect(running.deck.hub.list().find((wall) => wall.id === '0a1b2d')?.connected).toBe(false),
+      await vi.waitFor(
+        () => expect(running.deck.hub.list().find((wall) => wall.id === '0a1b2d')?.connected).toBe(false),
+        { timeout: 5_000 },
       );
       lastN = Math.max(lastN, wsWalls.at(-1)!.wallsOrder.n);
 

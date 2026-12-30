@@ -20,11 +20,23 @@ import {
   observeServerState,
 } from '../../dashboard/src/revision.ts';
 import { CrashDisk } from './support/crash-disk.ts';
-import { rawGet, SimWall } from './support/sim-wall.ts';
+import { type Feed, rawGet, SimWall } from './support/sim-wall.ts';
 
 const id = '0a1b2c';
 const caps = 'rle,state,btn,hmac';
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const waitDisconnected = (targetHub: WallHub) =>
+  vi.waitFor(() => expect(targetHub.list().every((entry) => !entry.connected)).toBe(true), {
+    timeout: 5_000,
+  });
+let nextLightMarker = 31;
+async function syncApprovedFeed(targetHub: WallHub, feed: Feed): Promise<void> {
+  const marker = nextLightMarker;
+  nextLightMarker = nextLightMarker >= 69 ? 31 : nextLightMarker + 1;
+  const before = feed.of('L').filter((body) => body[0] === marker).length;
+  targetHub.setLight({ on: true, brightness: marker, alert: false });
+  await feed.until(() => feed.of('L').filter((body) => body[0] === marker).length > before);
+}
 
 function image(fill: number): Buffer {
   const bytes = Buffer.alloc(minFirmwareOfferBytes, fill);
@@ -286,7 +298,7 @@ describe('the wall server and a wall with a key', () => {
     expect(hub.list()[0]).toMatchObject({ theme: 'streamed' });
     const late = wall.sign(path);
     await feed.close();
-    await pause(30);
+    await waitDisconnected(hub);
     expect((await rawGet(port, late)).status).toBe(404);
   });
 
@@ -301,7 +313,7 @@ describe('the wall server and a wall with a key', () => {
     expect(wall.unsealed(feed)[0]?.body.toString('latin1')).toMatch(/^0\.3\.0 [0-9a-f]{64} 100001$/);
     const path = wall.sign(`/firmware.bin?id=${id}`);
     await feed.close();
-    await pause(30);
+    await waitDisconnected(hub);
     expect((await rawGet(port, '/firmware.bin')).status).toBe(403);
     expect((await rawGet(port, `/firmware.bin?id=${id}`)).status).toBe(403);
     const reply = await rawGet(port, path);
@@ -322,7 +334,7 @@ describe('the wall server and a wall with a key', () => {
     access.changeWall(id, { update: null });
     expect((await rawGet(port, wall.sign(`/firmware.bin?id=${id}`))).status).toBe(403);
     await feed.close();
-    await pause(30);
+    await waitDisconnected(hub);
     expect((await rawGet(port, wall.sign(`/firmware.bin?id=${id}`))).status).toBe(403);
     access.changeWall(id, { update: '0.3.0' });
     expect((await rawGet(port, wall.sign(`/firmware.bin?id=${id}`))).status).toBe(403);
@@ -340,7 +352,7 @@ describe('the wall server and a wall with a key', () => {
     expect((await rawGet(port, `/alive?id=${id}&rssi=-80&heap=20000&low=15000`)).status).toBe(200);
     expect(hub.list()[0]).toMatchObject({ signal: -80, lowestHeap: 15_000, secured: false, caps: [] });
     await feed.close();
-    await pause(30);
+    await waitDisconnected(hub);
     const reply = await rawGet(port, '/firmware.bin');
     expect(reply.status).toBe(200);
     expect(reply.body.equals(bytes)).toBe(true);
@@ -402,13 +414,13 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     await legacy.until(() => legacy.of('U').length === 1);
     expect(new Set(legacy.heard.map(({ kind }) => kind))).toEqual(new Set(['T', 'L', 'F', 'U']));
     await legacy.close();
-    await pause(30);
+    await waitDisconnected(deck.hub);
     expect((await rawGet(running.wallPort, '/firmware.bin')).body.equals(image(0x21))).toBe(true);
 
     wall.version = '0.2.0';
     const trial = await wall.open('rle,state');
     await trial.until(() => trial.of('C').length === 1 && trial.of('T').length === 1);
-    await pause(50);
+    await syncApprovedFeed(deck.hub, trial);
     expect(trial.of('K')).toEqual([]);
     expect(trial.of('U')).toEqual([]);
     expect(deck.hub.list()[0]).toMatchObject({ approved: true, secured: false, caps: ['rle', 'state'] });
@@ -436,7 +448,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     expect((await wall.get(`/button?id=${id}&e=1`)).status).toBe(200);
     await pause(60);
     expect(deck.vault.settings.display.on).toBe(false);
-    for (let waited = 0; deck.state().display.on && waited < 200; waited += 1) await pause(10);
+    await vi.waitFor(() => expect(deck.state().display.on).toBe(false), { timeout: 5_000, interval: 10 });
     expect(deck.state().display.on).toBe(false);
     clock += 1;
     expect((await wall.get(`/button?id=${id}&e=1`)).status).toBe(200);
@@ -450,7 +462,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     expect(signed.of('U')).toEqual([]);
     const fetch = wall.sign(`/firmware.bin?id=${id}`);
     await signed.close();
-    await pause(30);
+    await waitDisconnected(deck.hub);
     expect((await rawGet(running.wallPort, '/firmware.bin')).status).toBe(403);
     expect((await rawGet(running.wallPort, fetch)).body.equals(image(0x31))).toBe(true);
     expect((await rawGet(running.wallPort, fetch)).status).toBe(401);
@@ -507,10 +519,10 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     await signed.until(() => signed.heard.length > 0);
     deck.approveWall(id, 'Den');
     expect(deck.access.wall(id)).toMatchObject({ name: 'Den', secured: true });
-    await pause(30);
+    await syncApprovedFeed(deck.hub, signed);
     expect(signed.ended).toBe(false);
     await signed.close();
-    await pause(30);
+    await waitDisconnected(deck.hub);
 
     wall.key = undefined;
     const erased = await wall.open(caps);
@@ -543,7 +555,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     const signed = await wall.open(caps);
     await signed.until(() => signed.heard.length > 0);
     await signed.close();
-    await pause(30);
+    await waitDisconnected(deck.hub);
     const held = keys();
 
     const copy = new SimWall(running.wallPort, id, '0.1.7');
@@ -561,11 +573,11 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     expect(back.heard[0]?.body.equals(wall.proof ?? Buffer.alloc(0))).toBe(true);
     expect(deck.hub.list()[0]).toMatchObject({ approved: true, secured: true, connected: true });
     deck.dismissWall(id);
-    await pause(30);
+    await syncApprovedFeed(deck.hub, back);
     expect(back.ended).toBe(false);
     expect(deck.hub.list()[0]).toMatchObject({ approved: true, secured: true, connected: true });
     await back.close();
-    await pause(30);
+    await waitDisconnected(deck.hub);
     const waiting = await copy.open();
     await waiting.until(() => waiting.of('F').length === 1);
     expect(deck.hub.list()[0]).toMatchObject({ approved: false, lostKey: true });
@@ -667,11 +679,11 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     const given = { '@walls': { [id]: wall.key?.toString('hex') } };
     expect(keys()).toEqual(given);
     deck.approveWall(id, 'Office');
-    await pause(30);
+    await syncApprovedFeed(deck.hub, first);
     expect(first.of('K')).toHaveLength(1);
     expect(keys()).toEqual(given);
     await first.close();
-    await pause(30);
+    await waitDisconnected(deck.hub);
     deck.approveWall(id, 'Office');
     expect(keys()).toEqual(given);
     expect((await rawGet(running.wallPort, `/challenge?id=${id}`)).status).toBe(200);
@@ -718,7 +730,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     const signed = await wall.open(caps);
     await signed.until(() => signed.heard.length > 0);
     await signed.close();
-    await pause(30);
+    await waitDisconnected(deck.hub);
     expect(deck.access.wall(id)).toMatchObject({ secured: true, address: '127.0.0.1' });
 
     const stranger = new SimWall(running.wallPort, id, '0.2.0');
@@ -748,25 +760,25 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     const wall = new SimWall(running.wallPort, id, '0.2.0');
     const first = await wall.open(caps);
     await first.until(() => first.of('U').length === 1);
-    await pause(50);
+    await syncApprovedFeed(deck.hub, first);
     expect(first.of('K')).toEqual([]);
     expect((await rawGet(running.wallPort, `/challenge?id=${id}`)).status).toBe(404);
     await first.close();
-    await pause(30);
+    await waitDisconnected(deck.hub);
 
     wall.version = '0.3.0';
     const updated = await wall.open(caps);
     await updated.until(() => updated.of('K').length === 1);
     expect(updated.of('U')).toEqual([]);
     await updated.close();
-    await pause(30);
+    await waitDisconnected(deck.hub);
 
     deck.approveWall(id, 'Office', '127.0.0.1');
     const other = new SimWall(running.wallPort, id, '0.2.0');
     await deck.updateWall(id, { update: '0.3.0' });
     const waits = await other.open(caps);
     await waits.until(() => waits.of('U').length === 1);
-    await pause(50);
+    await syncApprovedFeed(deck.hub, waits);
     expect(waits.of('K')).toEqual([]);
     await deck.updateWall(id, { update: null });
     await waits.until(() => waits.of('K').length === 1);
@@ -789,7 +801,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     await deck.updateWall(id, { update: '0.3.0' });
     await signed.until(() => wall.unsealed(signed).length === 1);
     await signed.close();
-    await pause(30);
+    await waitDisconnected(deck.hub);
 
     wall.key = undefined;
     const paired = await wall.open(caps);
@@ -797,11 +809,11 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     expect(deck.hub.list()[0]).toMatchObject({ approved: false, lostKey: true, update: '0.3.0' });
     deck.approveWall(id, 'Office');
     await paired.until(() => paired.of('U').length === 1);
-    await pause(50);
+    await syncApprovedFeed(deck.hub, paired);
     expect(paired.of('K')).toEqual([]);
     expect(deck.access.wall(id)).toMatchObject({ update: '0.3.0', secured: false });
     await paired.close();
-    await pause(30);
+    await waitDisconnected(deck.hub);
     expect((await rawGet(running.wallPort, '/firmware.bin')).body.equals(image(0x31))).toBe(true);
 
     wall.version = '0.3.0';
@@ -820,11 +832,15 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     putFirmware(deck.folder.firmware, '0.2.0', image(0x21));
     await deck.updateWall(id, { update: '0.2.0' });
     await legacy.until(() => legacy.of('U').length === 1);
-    const heard = legacy.heard.filter(({ kind }) => kind !== 'T' && kind !== 'F').length;
+    const lightBefore = legacy.of('L').length;
+    const heard = legacy.heard.filter(({ kind }) => kind !== 'T' && kind !== 'F' && kind !== 'L').length;
     deck.approveWall(id, 'Den');
-    await pause(80);
+    await syncApprovedFeed(deck.hub, legacy);
+    expect(legacy.of('L')).toHaveLength(lightBefore + 1);
     expect(legacy.of('U')).toHaveLength(1);
-    expect(legacy.heard.filter(({ kind }) => kind !== 'T' && kind !== 'F')).toHaveLength(heard);
+    expect(legacy.heard.filter(({ kind }) => kind !== 'T' && kind !== 'F' && kind !== 'L')).toHaveLength(
+      heard,
+    );
     expect(new Set(legacy.heard.map(({ kind }) => kind))).toEqual(new Set(['T', 'L', 'F', 'U']));
     expect(deck.access.wall(id)).toMatchObject({ name: 'Den', update: null });
     expect((await rawGet(running.wallPort, '/firmware.bin')).status).toBe(403);
@@ -842,7 +858,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     await deck.updateWall(id, { update: '0.2.0' });
     await legacy.until(() => legacy.of('U').length === 1);
     await legacy.close();
-    await pause(30);
+    await waitDisconnected(deck.hub);
     deck.approveWall(id, 'Office', '192.168.7.99');
     expect(deck.hub.mayFetchFirmware('127.0.0.1')).toBe(false);
     expect((await rawGet(running.wallPort, '/firmware.bin')).status).toBe(403);
@@ -859,7 +875,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     const wall = new SimWall(running.wallPort, id, '0.2.0');
     const feed = await wall.open(caps);
     await feed.until(() => feed.of('C').length === 1 && feed.of('T').length === 1);
-    await pause(50);
+    await syncApprovedFeed(deck.hub, feed);
     expect(feed.of('K')).toEqual([]);
     expect(deck.hub.list()[0]).toMatchObject({
       approved: true,
@@ -882,7 +898,7 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
     );
     const before = deck.vault.revision;
     deck.hub.emit('button', id, 2);
-    await vi.waitFor(() => expect(told).toHaveLength(1));
+    await vi.waitFor(() => expect(told).toHaveLength(1), { timeout: 5_000 });
     expect(told[0]).toEqual({ previous: before, revision: deck.vault.revision, on: false });
     expect(told[0]?.revision).not.toBe(before);
     await deck.updateDisplay({ brightness: 35 }, told[0]?.revision);
@@ -904,19 +920,20 @@ describe('a wall from 0.1.7 to a key and beyond, on a whole server', () => {
       then: [{ type: 'power' as const, on: false }],
     };
     await deck.saveSettings({ automations: [dark] });
-    await vi.waitFor(() => expect(deck.state().display.on).toBe(false));
+    await vi.waitFor(() => expect(deck.state().display.on).toBe(false), { timeout: 5_000 });
     expect(deck.vault.settings.display.on).toBe(true);
     const notes = () =>
       deck.logs(500).filter(({ message }) => message.startsWith('The wall button did nothing'));
+    clock = Date.now();
     for (const presses of [2, 1] as const) {
       const noted = notes().length;
       deck.hub.emit('button', id, presses);
-      await vi.waitFor(() => expect(notes()).toHaveLength(noted + 1));
-      await pause(350);
+      await vi.waitFor(() => expect(notes()).toHaveLength(noted + 1), { timeout: 5_000 });
+      clock += 350;
     }
     expect(deck.vault.settings.display.on).toBe(true);
     await deck.saveSettings({ automations: [] });
-    await vi.waitFor(() => expect(deck.state().display.on).toBe(true));
+    await vi.waitFor(() => expect(deck.state().display.on).toBe(true), { timeout: 5_000 });
   }, 30_000);
 
   it('orders repeated display revisions and concurrent plugin saves monotonically on a real deck', async () => {

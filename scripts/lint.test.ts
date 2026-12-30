@@ -75,3 +75,131 @@ describe('the lint rule for dashboard wall setters', () => {
     );
   });
 });
+
+describe('the lint rule for host process control', () => {
+  it.each([
+    ['process.exit', 'process.exit(1);'],
+    ['computed process.exit', "process['exit'](1);"],
+    ['optional process.exit', 'process.exit?.(1);'],
+    ['globalThis.process.exit', 'globalThis.process.exit(1);'],
+    ['process.abort', 'process.abort();'],
+    ['process.exitCode assignment', 'process.exitCode = 1;'],
+    ['process.on', "process.on('SIGTERM', () => undefined);"],
+    ['process.once', "process.once('uncaughtException', () => undefined);"],
+    ['process.addListener', "process.addListener('SIGINT', () => undefined);"],
+    ['process.prependListener', "process.prependListener('unhandledRejection', () => undefined);"],
+    ['process.prependOnceListener', "process.prependOnceListener('exit', () => undefined);"],
+    [
+      'process.setUncaughtExceptionCaptureCallback',
+      'process.setUncaughtExceptionCaptureCallback(() => undefined);',
+    ],
+    ['named import exit', "import { exit } from 'node:process'; export const x = exit;"],
+    [
+      'default import process handler',
+      "import proc from 'node:process'; proc.on('SIGTERM', () => undefined);",
+    ],
+    ['destructured process exit', 'const { exit } = process; export const x = exit;'],
+    ['aliased process exit', 'const p = process; p.exit(1);'],
+  ])('refuses %s outside cli.ts', async (_name, code) => {
+    expect(await rulesFor(code, 'packages/host/src/host.ts')).toContain('local/no-host-process-control');
+    expect(await rulesFor(code, 'packages/host/src/sockets.ts')).toContain('local/no-host-process-control');
+  });
+
+  it('accepts process control in cli.ts', async () => {
+    const code = [
+      "process.on('SIGTERM', () => undefined);",
+      'process.exitCode = 1;',
+      'process.exit(1);',
+      '',
+    ].join('\n');
+    expect(await rulesFor(code, 'packages/host/src/cli.ts')).toEqual([]);
+  });
+
+  it('accepts permitted process reads and shadowed parameters outside cli.ts', async () => {
+    const code = [
+      'export const uid = process.getuid?.();',
+      'export const path = process.env.PATH;',
+      'export const bin = process.execPath;',
+      "export function killChild(pid: number) { process.kill(pid, 'SIGKILL'); }",
+      'export function run(process: { exit(): void }) { process.exit(); }',
+      '',
+    ].join('\n');
+    expect(await rulesFor(code, 'packages/host/src/host.ts')).toEqual([]);
+  });
+
+  it('keeps the sockets.ts no-restricted-syntax guard active in host.ts', async () => {
+    const code = 'export function close(socket: { destroy(): void }) { socket.destroy(); }\n';
+    expect(await rulesFor(code, 'packages/host/src/host.ts')).toContain('no-restricted-syntax');
+  });
+});
+
+describe('the lint rule for waitForTimeout in e2e tests', () => {
+  it.each([
+    [
+      'direct call',
+      'export async function run(page: { waitForTimeout(ms: number): Promise<void> }) { await page.waitForTimeout(100); }',
+    ],
+    [
+      'computed call',
+      "export async function run(page: { waitForTimeout(ms: number): Promise<void> }) { await page['waitForTimeout'](100); }",
+    ],
+    [
+      'optional call',
+      'export async function run(page?: { waitForTimeout?(ms: number): Promise<void> }) { await page?.waitForTimeout?.(100); }',
+    ],
+    [
+      'destructuring',
+      'export function run(page: { waitForTimeout(ms: number): Promise<void> }) { const { waitForTimeout } = page; return waitForTimeout; }',
+    ],
+  ])('refuses %s in e2e files', async (_name, code) => {
+    expect(await rulesFor(code, 'e2e/planted.spec.ts')).toContain('local/no-wait-for-timeout');
+  });
+
+  it('accepts observable locator waits in e2e files', async () => {
+    const code =
+      "export async function run(page: { getByText(t: string): { waitFor(): Promise<void> } }) { await page.getByText('ok').waitFor(); }\n";
+    expect(await rulesFor(code, 'e2e/planted.spec.ts')).toEqual([]);
+  });
+});
+
+describe('the lint rule for explicit vi.waitFor timeouts', () => {
+  it.each([
+    ['omitted options', 'await vi.waitFor(() => true);'],
+    ['missing timeout key', 'await vi.waitFor(() => true, { interval: 25 });'],
+    ['undefined timeout', 'await vi.waitFor(() => true, { timeout: undefined });'],
+    ['zero timeout', 'await vi.waitFor(() => true, { timeout: 0 });'],
+    ['negative timeout', 'await vi.waitFor(() => true, { timeout: -1 });'],
+    ['NaN timeout', 'await vi.waitFor(() => true, { timeout: NaN });'],
+    ['Infinity timeout', 'await vi.waitFor(() => true, { timeout: Infinity });'],
+    [
+      'trailing spread after timeout',
+      'const opts = {}; await vi.waitFor(() => true, { timeout: 5_000, ...opts });',
+    ],
+    ['numeric zero', 'await vi.waitFor(() => true, 0);'],
+    ['numeric negative', 'await vi.waitFor(() => true, -5);'],
+    ['opaque options variable', 'const opts = { timeout: 5_000 }; await vi.waitFor(() => true, opts);'],
+    ['computed waitFor', "await vi['waitFor'](() => true);"],
+    ['destructured waitFor', 'const { waitFor } = vi; await waitFor(() => true);'],
+    ['aliased vi import', "import { vi as v } from 'vitest'; await v.waitFor(() => true);"],
+  ])('refuses %s in test and spec files', async (_name, code) => {
+    expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).toContain(
+      'local/require-waitfor-timeout',
+    );
+    expect(await rulesFor(code, 'e2e/planted.spec.ts')).toContain('local/require-waitfor-timeout');
+  });
+
+  it('accepts explicit positive timeouts and shadowed vi objects', async () => {
+    const code = [
+      "import { vi } from 'vitest';",
+      'const opts = {};',
+      'const timeout = 5_000;',
+      'await vi.waitFor(() => true, { timeout: 5_000 });',
+      'await vi.waitFor(() => true, { ...opts, timeout: 5_000 });',
+      'await vi.waitFor(() => true, { timeout, interval: 25 });',
+      'await vi.waitFor(() => true, 5_000);',
+      'export function run() { const vi = { waitFor: (cb: () => void) => cb() }; vi.waitFor(() => undefined); }',
+      '',
+    ].join('\n');
+    expect(await rulesFor(code, 'packages/host/test/planted.test.ts')).toEqual([]);
+  });
+});

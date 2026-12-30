@@ -2,6 +2,7 @@ import js from '@eslint/js';
 import { defineConfig, globalIgnores } from 'eslint/config';
 import globals from 'globals';
 import tseslint from 'typescript-eslint';
+import deterministicRules from './eslint/deterministic-rules.js';
 import noComments from './eslint/no-comments.js';
 import pluginRules from './eslint/plugin-rules.js';
 
@@ -25,7 +26,16 @@ export default defineConfig([
       globals: globals.node,
       parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname },
     },
-    plugins: { local: { rules: { 'no-comments': noComments } } },
+    plugins: {
+      local: {
+        rules: {
+          'no-comments': noComments,
+          'no-host-process-control': deterministicRules.noHostProcessControl,
+          'no-wait-for-timeout': deterministicRules.noWaitForTimeout,
+          'require-waitfor-timeout': deterministicRules.requireWaitforTimeout,
+        },
+      },
+    },
     rules: {
       'local/no-comments': 'error',
       '@typescript-eslint/consistent-type-imports': ['error', { fixStyle: 'inline-type-imports' }],
@@ -60,6 +70,25 @@ export default defineConfig([
             'Close or end a socket or stream with destroySocket or endSocket from sockets.ts, so that a failure is recorded and never thrown.',
         },
       ],
+    },
+  },
+  {
+    files: ['packages/host/src/**/*.ts'],
+    ignores: ['packages/host/src/cli.ts'],
+    rules: {
+      'local/no-host-process-control': 'error',
+    },
+  },
+  {
+    files: ['e2e/**/*.ts'],
+    rules: {
+      'local/no-wait-for-timeout': 'error',
+    },
+  },
+  {
+    files: ['**/*.test.ts', '**/*.spec.ts'],
+    rules: {
+      'local/require-waitfor-timeout': 'error',
     },
   },
   {
