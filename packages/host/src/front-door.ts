@@ -445,6 +445,8 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
   let activeExchanges = 0;
   let lastRememberedAt = Number.NEGATIVE_INFINITY;
   const rememberedStates = new Map<string, number>();
+  let lastFailedAt = Number.NEGATIVE_INFINITY;
+  const failedStates = new Map<string, number>();
   const inFlightStates = new Set<string>();
 
   const pruneRememberedStates = (currentTime: number, scanAll = false): void => {
@@ -467,6 +469,37 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
       lastRememberedAt = recordedAt;
     }
     rememberedStates.set(stateKey, recordedAt);
+  };
+
+  const pruneFailedStates = (currentTime: number, scanAll = false): void => {
+    const monotonic = !scanAll && currentTime >= lastFailedAt;
+    for (const [stateKey, recordedAt] of failedStates) {
+      if (currentTime - recordedAt >= signInLifetimeMs) {
+        failedStates.delete(stateKey);
+      } else if (monotonic) {
+        break;
+      }
+    }
+    if (failedStates.size === 0) {
+      lastFailedAt = Number.NEGATIVE_INFINITY;
+    }
+  };
+
+  const rememberFailedState = (stateKey: string, recordedAt: number): void => {
+    pruneFailedStates(recordedAt);
+    if (failedStates.size >= maxRememberedStates && !failedStates.has(stateKey)) {
+      pruneFailedStates(recordedAt, true);
+      while (failedStates.size >= maxRememberedStates) {
+        const oldest = failedStates.keys().next();
+        if (oldest.done) break;
+        failedStates.delete(oldest.value);
+      }
+    }
+    if (recordedAt > lastFailedAt) {
+      lastFailedAt = recordedAt;
+    }
+    failedStates.delete(stateKey);
+    failedStates.set(stateKey, recordedAt);
   };
 
   const sealDoorCookie = (payload: SealedDoorCookie | SealedDeletePermit): string => {
@@ -1001,7 +1034,12 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
     }
 
     pruneRememberedStates(currentTime);
-    if (rememberedStates.has(entry.state) || inFlightStates.has(entry.state)) {
+    pruneFailedStates(currentTime);
+    if (
+      rememberedStates.has(entry.state) ||
+      inFlightStates.has(entry.state) ||
+      failedStates.has(entry.state)
+    ) {
       return failAfterStateMatch();
     }
 
@@ -1046,6 +1084,8 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
       } finally {
         if (verifiedToken) {
           rememberState(entry.state, admittedAt);
+        } else if (!stopped) {
+          rememberFailedState(entry.state, now());
         }
         inFlightStates.delete(entry.state);
         activeExchanges -= 1;

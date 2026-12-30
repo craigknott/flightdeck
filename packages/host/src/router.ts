@@ -183,7 +183,12 @@ function parseHead(headBytes: Buffer): ParsedHead {
 }
 
 type Resolution =
-  | { readonly kind: 'forward'; readonly port: number; readonly share: TargetShare }
+  | {
+      readonly kind: 'forward';
+      readonly port: number;
+      readonly share: TargetShare;
+      readonly homeRoute?: { readonly name: string; readonly target: 'wall' | 'dashboard' };
+    }
   | { readonly kind: 'reply'; readonly payload: Buffer; readonly share: TargetShare }
   | { readonly kind: 'refuse' };
 
@@ -224,12 +229,15 @@ function resolveTarget(
     case 'starting':
     case 'stopped':
       return { kind: 'reply', payload: REPLY_503, share: { kind: 'home', name: label } };
-    case 'running':
+    case 'running': {
+      const targetKind = WALL_PATHS.has(path) ? 'wall' : 'dashboard';
       return {
         kind: 'forward',
-        port: WALL_PATHS.has(path) ? route.ports.wall : route.ports.dashboard,
+        port: targetKind === 'wall' ? route.ports.wall : route.ports.dashboard,
         share: { kind: 'home', name: label },
+        homeRoute: { name: label, target: targetKind },
       };
+    }
   }
 }
 
@@ -605,6 +613,9 @@ function handleConnection(
         return;
       }
       recordFailure(destroySocket(target));
+      if (phase === 'done') {
+        return;
+      }
       clearTimers();
       recordFailure(destroySocket(client));
     });
@@ -614,6 +625,38 @@ function handleConnection(
         chunks.length = 0;
         recordFailure(destroySocket(target));
         return;
+      }
+      if (resolution.homeRoute !== undefined) {
+        let currentRoute;
+        try {
+          currentRoute = lookup(resolution.homeRoute.name);
+        } catch {
+          phase = 'done';
+          chunks.length = 0;
+          recordFailure(destroySocket(target));
+          endClient(REPLY_503);
+          return;
+        }
+        if (currentRoute.state === 'unknown') {
+          phase = 'done';
+          chunks.length = 0;
+          recordFailure(destroySocket(target));
+          endClient(REPLY_404);
+          return;
+        }
+        const expectedPort =
+          currentRoute.state === 'running'
+            ? resolution.homeRoute.target === 'wall'
+              ? currentRoute.ports.wall
+              : currentRoute.ports.dashboard
+            : undefined;
+        if (expectedPort !== resolution.port) {
+          phase = 'done';
+          chunks.length = 0;
+          recordFailure(destroySocket(target));
+          endClient(REPLY_503);
+          return;
+        }
       }
       phase = 'proxying';
       target.setNoDelay(true);
