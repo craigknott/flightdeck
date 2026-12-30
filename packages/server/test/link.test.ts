@@ -1,4 +1,4 @@
-import { Engine, type Film, openStore, settings as settingsShape } from '@flightdeck/engine';
+import { Engine, type Film, openStore, settings as settingsShape, type Store } from '@flightdeck/engine';
 import { definePlugin, z } from '@flightdeck/sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PictureLink, taggedPipe } from '../src/link.ts';
@@ -388,6 +388,7 @@ describe('stored-theme handover with a controlled engine clock', () => {
     },
   });
   const engines: Engine[] = [];
+  const stores: Store[] = [];
 
   beforeEach(() => {
     vi.useFakeTimers({ now: start });
@@ -395,14 +396,17 @@ describe('stored-theme handover with a controlled engine clock', () => {
 
   afterEach(async () => {
     await Promise.all(engines.splice(0).map((engine) => engine.stop()));
+    for (const store of stores.splice(0)) store.close();
     vi.useRealTimers();
   });
 
   function setupHandover() {
     let clock = start;
+    const store = openStore(':memory:');
+    stores.push(store);
     const engine = new Engine({
       library: { plugins: [{ plugin: demoPlugin, folder: '', builtIn: true }], broken: [] },
-      store: openStore(':memory:'),
+      store,
       media: { read: async () => undefined },
       now: () => clock,
     });

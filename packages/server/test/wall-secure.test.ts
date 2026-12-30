@@ -1192,7 +1192,8 @@ describe('canceled firmware offers under backpressure', () => {
       const feed = await homeWall.open(caps);
       const expectedNote = 'The wall "Office" keeps its old way to connect: its key could not be saved.';
       await vi.waitFor(() => expect(notes).toContain(expectedNote), { timeout: 5_000 });
-      await feed.until(() => feed.heard.length >= 2);
+      homeHub.setLight({ on: true, brightness: 37, alert: false });
+      await feed.until(() => feed.of('L').some((body) => body[0] === 37));
       expect(notes.filter((line) => line.includes('keeps its old way'))).toEqual([expectedNote]);
       expect(feed.of('K')).toEqual([]);
       expect(vault.wallKey(id)).toBeUndefined();
