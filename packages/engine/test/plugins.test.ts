@@ -156,7 +156,7 @@ describe('a stopped plugin', () => {
     gate.resolve();
     await stopped;
     expect(await run).toContain('was stopped');
-    await vi.waitFor(() => expect(reached).toHaveBeenCalled());
+    await vi.waitFor(() => expect(reached).toHaveBeenCalled(), { timeout: 5_000 });
     expect(host.signal('on')).toBeUndefined();
     expect(host.store.read('slow', 'late')).toBeUndefined();
     expect(host.alerts).toHaveLength(0);

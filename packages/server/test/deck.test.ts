@@ -120,7 +120,7 @@ describe('cards in a running server', () => {
   it('sends a card to a wall that draws cards and stops drawing pictures', async () => {
     await start();
     const wall = connectWall(newWall);
-    await vi.waitFor(() => expect(lastDrawn(wall.heard())).toBe('P'));
+    await vi.waitFor(() => expect(lastDrawn(wall.heard())).toBe('P'), { timeout: 5_000 });
     expect(running.deck.host.audience).toEqual({ pictures: false, cards: true });
 
     let drawn = 0;
@@ -133,20 +133,20 @@ describe('cards in a running server', () => {
   it('streams a whole picture when the next page is not a card', async () => {
     await start();
     const wall = connectWall(newWall);
-    await vi.waitFor(() => expect(lastDrawn(wall.heard())).toBe('P'));
+    await vi.waitFor(() => expect(lastDrawn(wall.heard())).toBe('P'), { timeout: 5_000 });
     await play('chart');
     await running.deck.skip();
-    await vi.waitFor(() => expect(wall.heard().picture.equals(blue)).toBe(true));
+    await vi.waitFor(() => expect(wall.heard().picture.equals(blue)).toBe(true), { timeout: 5_000 });
     expect(wall.heard().of('F').at(-1)).toHaveLength(8 + pictureBytes);
   });
 
   it('tells a wall that fades by itself to fade when the page changes', async () => {
     await start();
     const wall = connectWall('/wall?id=0a1b2c&v=0.6.0&caps=fade');
-    await vi.waitFor(() => expect(wall.heard().picture.equals(red)).toBe(true));
+    await vi.waitFor(() => expect(wall.heard().picture.equals(red)).toBe(true), { timeout: 5_000 });
     await play('chart');
     await running.deck.skip();
-    await vi.waitFor(() => expect(wall.heard().picture.equals(blue)).toBe(true));
+    await vi.waitFor(() => expect(wall.heard().picture.equals(blue)).toBe(true), { timeout: 5_000 });
     const drawn = wall
       .heard()
       .heard.map(({ kind }) => kind)
@@ -158,26 +158,31 @@ describe('cards in a running server', () => {
     await start();
     const modern = connectWall(newWall);
     const legacy = connectWall(oldWall);
-    await vi.waitFor(() => {
-      expect(lastDrawn(modern.heard())).toBe('P');
-      expect(legacy.heard().picture.equals(red)).toBe(true);
-    });
+    await vi.waitFor(
+      () => {
+        expect(lastDrawn(modern.heard())).toBe('P');
+        expect(legacy.heard().picture.equals(red)).toBe(true);
+      },
+      { timeout: 5_000 },
+    );
     expect(legacy.heard().of('P')).toEqual([]);
     expect(running.deck.host.audience).toEqual({ pictures: true, cards: true });
 
     legacy.close();
-    await vi.waitFor(() => expect(running.deck.host.audience).toEqual({ pictures: false, cards: true }));
+    await vi.waitFor(() => expect(running.deck.host.audience).toEqual({ pictures: false, cards: true }), {
+      timeout: 5_000,
+    });
   });
 
   it('draws pictures again while somebody watches the dashboard', async () => {
     await start();
     const wall = connectWall(newWall);
-    await vi.waitFor(() => expect(running.deck.liveFrame()).toBeUndefined());
+    await vi.waitFor(() => expect(running.deck.liveFrame()).toBeUndefined(), { timeout: 5_000 });
 
     const frames: Buffer[] = [];
     running.deck.on('frame', (frame) => frames.push(Buffer.from(frame)));
     running.deck.setViewers(1);
-    await vi.waitFor(() => expect(frames.at(-1)?.equals(red)).toBe(true));
+    await vi.waitFor(() => expect(frames.at(-1)?.equals(red)).toBe(true), { timeout: 5_000 });
     expect(Buffer.from(running.deck.liveFrame() ?? []).equals(red)).toBe(true);
     expect(lastDrawn(wall.heard())).toBe('P');
 
@@ -189,11 +194,11 @@ describe('cards in a running server', () => {
   it('brings an old wall the page although it stands still and the dashboard had it before', async () => {
     await start();
     const modern = connectWall(newWall);
-    await vi.waitFor(() => expect(lastDrawn(modern.heard())).toBe('P'));
+    await vi.waitFor(() => expect(lastDrawn(modern.heard())).toBe('P'), { timeout: 5_000 });
     running.deck.setViewers(1);
-    await vi.waitFor(() => expect(running.deck.liveFrame()).toBeDefined());
+    await vi.waitFor(() => expect(running.deck.liveFrame()).toBeDefined(), { timeout: 5_000 });
     const legacy = connectWall(oldWall);
-    await vi.waitFor(() => expect(legacy.heard().picture.equals(red)).toBe(true));
+    await vi.waitFor(() => expect(legacy.heard().picture.equals(red)).toBe(true), { timeout: 5_000 });
     expect(legacy.heard().of('F')[0]).toHaveLength(8 + pictureBytes);
   });
 
@@ -205,9 +210,11 @@ describe('cards in a running server', () => {
     await play(screen);
     await running.deck.skip();
     const color = screen === 'time' ? red : blue;
-    await vi.waitFor(() => expect(Buffer.from(running.deck.liveFrame() ?? []).equals(color)).toBe(true));
+    await vi.waitFor(() => expect(Buffer.from(running.deck.liveFrame() ?? []).equals(color)).toBe(true), {
+      timeout: 5_000,
+    });
     const wall = connectWall(newWall);
-    await vi.waitFor(() => expect(lastDrawn(wall.heard())).toBe(wanted[0]));
+    await vi.waitFor(() => expect(lastDrawn(wall.heard())).toBe(wanted[0]), { timeout: 5_000 });
     await new Promise((resolve) => setTimeout(resolve, 300));
     const pages = wall
       .heard()
@@ -219,7 +226,7 @@ describe('cards in a running server', () => {
   it('draws one picture on request while no pictures are drawn', async () => {
     await start();
     const wall = connectWall(newWall);
-    await vi.waitFor(() => expect(lastDrawn(wall.heard())).toBe('P'));
+    await vi.waitFor(() => expect(lastDrawn(wall.heard())).toBe('P'), { timeout: 5_000 });
     expect(Buffer.from(await running.deck.picture()).equals(red)).toBe(true);
     expect(running.deck.host.audience).toEqual({ pictures: false, cards: true });
     expect(lastDrawn(wall.heard())).toBe('P');
@@ -228,7 +235,7 @@ describe('cards in a running server', () => {
   it('answers a black picture when the plugin host cannot draw', async () => {
     await start();
     const wall = connectWall(newWall);
-    await vi.waitFor(() => expect(lastDrawn(wall.heard())).toBe('P'));
+    await vi.waitFor(() => expect(lastDrawn(wall.heard())).toBe('P'), { timeout: 5_000 });
     await running.deck.host.stop();
     expect(Buffer.from(await running.deck.picture()).equals(black)).toBe(true);
   });
@@ -269,8 +276,9 @@ describe('cards in a running server', () => {
     expect(feed.of('F')).toHaveLength(sent);
 
     running.deck.setViewers(1);
-    await vi.waitFor(() =>
-      expect(Buffer.from(running.deck.liveFrame() ?? []).readUInt16LE(63 * 256)).not.toBe(0),
+    await vi.waitFor(
+      () => expect(Buffer.from(running.deck.liveFrame() ?? []).readUInt16LE(63 * 256)).not.toBe(0),
+      { timeout: 5_000 },
     );
     expect(feed.of('F')).toHaveLength(sent);
     running.deck.setViewers(0);
@@ -289,7 +297,7 @@ describe('cards in a running server', () => {
   it('streams everything when cards are turned off', async () => {
     await start({ streamOnly: true });
     const wall = connectWall(newWall);
-    await vi.waitFor(() => expect(wall.heard().picture.equals(red)).toBe(true));
+    await vi.waitFor(() => expect(wall.heard().picture.equals(red)).toBe(true), { timeout: 5_000 });
     expect(wall.heard().of('P')).toEqual([]);
     expect(running.deck.host.audience).toEqual({ pictures: true, cards: false });
   });

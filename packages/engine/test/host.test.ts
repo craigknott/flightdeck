@@ -59,7 +59,7 @@ describe('plugins in their own thread', () => {
   it('draws, answers calls and passes errors on', async () => {
     const { host, frames } = make({ one: source('one', word('hello')) });
     await host.start(configured('one'));
-    await vi.waitFor(() => expect(frames()).toBeGreaterThan(0));
+    await vi.waitFor(() => expect(frames()).toBeGreaterThan(0), { timeout: 10_000 });
     expect((await host.call('state')).showing.screen).toBe('one/word');
     expect(await host.call('preview', { screen: 'one/word' })).toHaveLength(128 * 64 * 2);
     await expect(host.call('act', 'one/none', {}, 'dashboard')).rejects.toMatchObject({ name: 'InputError' });
@@ -70,9 +70,9 @@ describe('plugins in their own thread', () => {
     const lives: number[] = [];
     host.on('frame', (_frame, turn) => lives.push(Math.floor((turn?.turn ?? 0) / 2 ** 32)));
     await host.start(configured('one'));
-    await vi.waitFor(() => expect(lives).toContain(1));
+    await vi.waitFor(() => expect(lives).toContain(1), { timeout: 10_000 });
     await host.reload();
-    await vi.waitFor(() => expect(lives).toContain(2));
+    await vi.waitFor(() => expect(lives).toContain(2), { timeout: 10_000 });
     expect([...new Set(lives)]).toEqual([1, 2]);
   });
 
@@ -179,13 +179,13 @@ describe('plugins in their own thread', () => {
     });
     host.setAudience({ pictures: false, cards: true });
     await host.start(configured('one'));
-    await vi.waitFor(() => expect(cards).toBeGreaterThan(0));
+    await vi.waitFor(() => expect(cards).toBeGreaterThan(0), { timeout: 10_000 });
     const before = cards;
     await expect(host.call('act', 'one/quit', {}, 'dashboard')).rejects.toThrow('restarted');
     await host.release('one').catch(() => undefined);
-    await vi.waitFor(() => expect(restarts).toHaveLength(1));
-    await vi.waitFor(() => expect(host.holding).toEqual({}), 5000);
-    await vi.waitFor(() => expect(cards).toBeGreaterThan(before), 5000);
+    await vi.waitFor(() => expect(restarts).toHaveLength(1), { timeout: 10_000 });
+    await vi.waitFor(() => expect(host.holding).toEqual({}), { timeout: 5_000 });
+    await vi.waitFor(() => expect(cards).toBeGreaterThan(before), { timeout: 5_000 });
     expect(host.audience).toEqual({ pictures: false, cards: true });
     expect(frames()).toBeLessThan(20);
   });

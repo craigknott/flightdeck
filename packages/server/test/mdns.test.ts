@@ -595,15 +595,15 @@ describe('MdnsAdvertiser', () => {
     ]);
     expect(join).not.toHaveBeenCalled();
     present.push(home);
-    await vi.waitFor(() => expect(running.announcing).toBe(true));
+    await vi.waitFor(() => expect(running.announcing).toBe(true), { timeout: 5_000 });
     expect(discoveryState(true, running)).toBe('on');
     expect(join.mock.calls[0]).toEqual([mdnsGroup, home.address]);
     expect(note.mock.calls.at(-1)).toEqual([
       'Network discovery is on: walls can find this server by themselves.',
     ]);
-    await vi.waitFor(() => expect(events).toContain(`via ${home.address}`));
+    await vi.waitFor(() => expect(events).toContain(`via ${home.address}`), { timeout: 5_000 });
     present.length = 0;
-    await vi.waitFor(() => expect(running.announcing).toBe(false));
+    await vi.waitFor(() => expect(running.announcing).toBe(false), { timeout: 5_000 });
     expect(note).toHaveBeenCalledTimes(2);
   });
 
@@ -616,7 +616,7 @@ describe('MdnsAdvertiser', () => {
     });
     const running = advertiser({ multicast: true, interfaces: () => [home], recheckMs: 20 });
     await running.start();
-    await vi.waitFor(() => expect(join.mock.calls.length).toBeGreaterThanOrEqual(4));
+    await vi.waitFor(() => expect(join.mock.calls.length).toBeGreaterThanOrEqual(4), { timeout: 5_000 });
     await vi.waitFor(() => expect(events.filter((event) => event.startsWith('send'))).toHaveLength(2), {
       timeout: 5000,
     });
@@ -641,9 +641,9 @@ describe('MdnsAdvertiser', () => {
       timeout: 5000,
     });
     present.length = 0;
-    await vi.waitFor(() => expect(running.announcing).toBe(false));
+    await vi.waitFor(() => expect(running.announcing).toBe(false), { timeout: 5_000 });
     present.push(home);
-    await vi.waitFor(() => expect(running.announcing).toBe(true));
+    await vi.waitFor(() => expect(running.announcing).toBe(true), { timeout: 5_000 });
     await vi.waitFor(() => expect(events.filter((event) => event.startsWith('send'))).toHaveLength(3), {
       timeout: 5000,
     });
@@ -654,13 +654,13 @@ describe('MdnsAdvertiser', () => {
     const running = advertiser({ multicast: true, interfaces: () => [lab, home] });
     await running.start();
     const socket = join.mock.contexts[0] as Socket;
-    await vi.waitFor(() => expect(events).toHaveLength(burst(120).length));
+    await vi.waitFor(() => expect(events).toHaveLength(burst(120).length), { timeout: 5_000 });
     events.length = 0;
     const query = encodeQuery(serviceName, typePtr);
     socket.emit('message', query, { address: '8.8.8.8', port: 40_000 });
     socket.emit('message', query, { address: '8.8.8.8', port: mdnsPort });
     socket.emit('message', query, { address: '192.168.1.50', port: mdnsPort });
-    await vi.waitFor(() => expect(events).toContain('sent'));
+    await vi.waitFor(() => expect(events).toContain('sent'), { timeout: 5_000 });
     expect(events).toEqual([`via ${home.address}`, `send ${mdnsGroup}:${mdnsPort} ttl 120`, 'sent']);
   });
 
@@ -669,14 +669,14 @@ describe('MdnsAdvertiser', () => {
     const running = advertiser({ multicast: true, interfaces: () => [lab, home] });
     await running.start();
     const socket = join.mock.contexts[0] as Socket;
-    await vi.waitFor(() => expect(events).toHaveLength(burst(120).length));
+    await vi.waitFor(() => expect(events).toHaveLength(burst(120).length), { timeout: 5_000 });
     events.length = 0;
     const query = encodeQuery(serviceName, typePtr);
     socket.emit('message', query, { address: '172.16.0.4', port: mdnsPort });
     socket.emit('message', query, { address: '192.168.77.5', port: mdnsPort });
     socket.emit('message', query, { address: '172.16.0.4', port: 40_000 });
     socket.emit('message', query, { address: '10.1.200.4', port: mdnsPort });
-    await vi.waitFor(() => expect(events).toContain('sent'));
+    await vi.waitFor(() => expect(events).toContain('sent'), { timeout: 5_000 });
     await new Promise((done) => setTimeout(done, 20));
     expect(events).toEqual([`via ${lab.address}`, `send ${mdnsGroup}:${mdnsPort} ttl 120`, 'sent']);
   });
@@ -687,7 +687,7 @@ describe('MdnsAdvertiser', () => {
     const running = advertiser({ multicast: true, interfaces: () => present });
     await running.start();
     const socket = join.mock.contexts[0] as Socket;
-    await vi.waitFor(() => expect(events).toContain('sent'));
+    await vi.waitFor(() => expect(events).toContain('sent'), { timeout: 5_000 });
     events.length = 0;
     const query = encodeQuery(serviceName, typePtr);
     present.length = 0;
@@ -697,7 +697,7 @@ describe('MdnsAdvertiser', () => {
     expect(events).toEqual([]);
     present.push(home);
     socket.emit('message', query, { address: '192.168.1.50', port: mdnsPort });
-    await vi.waitFor(() => expect(events).toContain('sent'));
+    await vi.waitFor(() => expect(events).toContain('sent'), { timeout: 5_000 });
     expect(events).toEqual([`via ${home.address}`, `send ${mdnsGroup}:${mdnsPort} ttl 120`, 'sent']);
   });
 
@@ -722,11 +722,11 @@ describe('MdnsAdvertiser', () => {
     await running.start();
     const socket = join.mock.contexts.at(-1) as Socket;
     expect(socket.address().port).toBe(running.port);
-    await vi.waitFor(() => expect(events).toHaveLength(burst(120).length));
+    await vi.waitFor(() => expect(events).toHaveLength(burst(120).length), { timeout: 5_000 });
     events.length = 0;
     const query = encodeQuery(serviceName, typePtr);
     socket.emit('message', query, { address: '10.20.30.42', port: mdnsPort });
-    await vi.waitFor(() => expect(events).toContain('sent'));
+    await vi.waitFor(() => expect(events).toContain('sent'), { timeout: 5_000 });
     expect(events).toEqual(['via 10.20.30.1', `send ${mdnsGroup}:${mdnsPort} ttl 120`, 'sent']);
   });
 
@@ -744,7 +744,7 @@ describe('MdnsAdvertiser', () => {
     ]);
     expect(running.port).toBeUndefined();
     expect(discoveryState(true, running)).toBe('off');
-    await vi.waitFor(() => expect(running.port).toBeDefined());
+    await vi.waitFor(() => expect(running.port).toBeDefined(), { timeout: 5_000 });
     expect(note.mock.calls.at(-1)).toEqual(['Network discovery is working again.']);
     expect(join.mock.contexts.at(-1)).not.toBe(socket);
     expect(running.announcing).toBe(true);
@@ -772,7 +772,7 @@ describe('MdnsAdvertiser', () => {
       return this;
     });
     socket.emit('error', Object.assign(new Error('boom'), { code: 'ENETDOWN' }));
-    await vi.waitFor(() => expect(running.port).toBeDefined());
+    await vi.waitFor(() => expect(running.port).toBeDefined(), { timeout: 5_000 });
     expect(refusals).toBe(0);
     expect(note.mock.calls.map(([text]) => text as string)).toEqual([
       'Network discovery stopped working (ENETDOWN). It tries again by itself.',

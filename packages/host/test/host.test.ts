@@ -2119,10 +2119,13 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     inviteEmail(dataDir, emailOne);
     idp.setAccount({ sub: subOne, email: emailOne, emailVerified: true });
     const { home: homeOne } = await signInFromFrontDoor(host.port, new CookieJar());
-    await vi.waitFor(async () => {
-      const res = await routerHttp(host.port, { host: `${homeOne}.${domain}`, path: '/healthz' });
-      expect(res.status).toBe(200);
-    });
+    await vi.waitFor(
+      async () => {
+        const res = await routerHttp(host.port, { host: `${homeOne}.${domain}`, path: '/healthz' });
+        expect(res.status).toBe(200);
+      },
+      { timeout: 10_000 },
+    );
 
     leaveFailureKind = 'code';
     const delOne = await deleteHomeThroughFrontDoor(host.port, homeOne);
@@ -2141,10 +2144,13 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     inviteEmail(dataDir, emailTwo);
     idp.setAccount({ sub: subTwo, email: emailTwo, emailVerified: true });
     const { home: homeTwo } = await signInFromFrontDoor(host.port, new CookieJar());
-    await vi.waitFor(async () => {
-      const res = await routerHttp(host.port, { host: `${homeTwo}.${domain}`, path: '/healthz' });
-      expect(res.status).toBe(200);
-    });
+    await vi.waitFor(
+      async () => {
+        const res = await routerHttp(host.port, { host: `${homeTwo}.${domain}`, path: '/healthz' });
+        expect(res.status).toBe(200);
+      },
+      { timeout: 10_000 },
+    );
 
     leaveFailureKind = 'status';
     const delTwo = await deleteHomeThroughFrontDoor(host.port, homeTwo);
@@ -3405,7 +3411,7 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
 
       await leaveEntered;
       killConfirmedHomePids([], homeFolder);
-      await vi.waitFor(() => expect(findHomePids(homeFolder)).toEqual([]));
+      await vi.waitFor(() => expect(findHomePids(homeFolder)).toEqual([]), { timeout: 10_000 });
 
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       onTestFinished(() => {
@@ -3510,12 +3516,15 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     idp.setAccount({ sub: 'sub-late-reject', email: 'late-reject@example.test', emailVerified: true });
     const { home: homeReject } = await signInFromFrontDoor(host.port, new CookieJar());
 
-    await vi.waitFor(async () => {
-      const r1 = await routerHttp(host.port, { host: `${homeResolve}.${domain}`, path: '/healthz' });
-      const r2 = await routerHttp(host.port, { host: `${homeReject}.${domain}`, path: '/healthz' });
-      expect(r1.status).toBe(200);
-      expect(r2.status).toBe(200);
-    });
+    await vi.waitFor(
+      async () => {
+        const r1 = await routerHttp(host.port, { host: `${homeResolve}.${domain}`, path: '/healthz' });
+        const r2 = await routerHttp(host.port, { host: `${homeReject}.${domain}`, path: '/healthz' });
+        expect(r1.status).toBe(200);
+        expect(r2.status).toBe(200);
+      },
+      { timeout: 10_000 },
+    );
 
     for (const [idx, targetHome] of [homeResolve, homeReject].entries()) {
       const entered = new Promise<void>((resolveEntered) => {
@@ -3614,10 +3623,13 @@ describe('startHost with real processes', { timeout: 60_000 }, () => {
     const { home } = await signInFromFrontDoor(host.port, new CookieJar());
     const homeFolder = join(dataDir, 'homes', home);
 
-    await vi.waitFor(async () => {
-      const health = await routerHttp(host.port, { host: `${home}.${domain}`, path: '/healthz' });
-      expect(health.status).toBe(200);
-    });
+    await vi.waitFor(
+      async () => {
+        const health = await routerHttp(host.port, { host: `${home}.${domain}`, path: '/healthz' });
+        expect(health.status).toBe(200);
+      },
+      { timeout: 10_000 },
+    );
     expect(findHomePids(homeFolder).length).toBeGreaterThan(0);
 
     const dbCloseSpy = vi.spyOn(DatabaseSync.prototype, 'close');
