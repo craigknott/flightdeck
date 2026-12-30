@@ -43,17 +43,32 @@ describe('host test harness port lease coordination', () => {
           'const db = new DatabaseSync(process.argv[1]);',
           "db.exec('BEGIN IMMEDIATE;');",
           "db.exec('CREATE TABLE IF NOT EXISTS leases (first INTEGER NOT NULL, count INTEGER NOT NULL, pid INTEGER NOT NULL, at INTEGER NOT NULL);');",
-          "process.stdout.write('LOCKED\\n');",
-          'setTimeout(() => {',
+          'let done = false;',
+          "let input = '';",
+          'const release = () => {',
+          '  if (done) return;',
+          '  done = true;',
+          '  clearTimeout(watchdog);',
           "  db.exec('COMMIT;');",
           '  db.close();',
-          '}, 150);',
+          '  process.stdin.destroy();',
+          '};',
+          'const watchdog = setTimeout(release, 10_000);',
+          "process.stdin.on('data', (chunk) => {",
+          "  input += chunk.toString('utf8');",
+          "  if (input.includes('RELEASE')) release();",
+          '});',
+          "process.stdin.once('end', release);",
+          "process.stdin.once('close', release);",
+          'process.stdin.resume();',
+          "process.stdout.write('LOCKED\\n');",
         ].join(' '),
         '--input-type=module',
         dbPath,
       ],
-      { stdio: ['ignore', 'pipe', 'pipe'] },
+      { stdio: ['pipe', 'pipe', 'pipe'] },
     );
+    holder.stdin.on('error', () => {});
     onTestFinished(async () => {
       if (holder.exitCode === null && holder.signalCode === null) {
         holder.kill('SIGKILL');
@@ -100,6 +115,9 @@ describe('host test harness port lease coordination', () => {
       setTimeout(() => {
         if (!settled) {
           eventLoopTickedWhileWaiting = true;
+        }
+        if (holder.exitCode === null && holder.signalCode === null) {
+          holder.stdin.end('RELEASE\n');
         }
         resolveTick();
       }, 20);
