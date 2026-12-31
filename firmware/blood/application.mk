@@ -1,0 +1,21 @@
+APP_COMPILER := $(TOOLS)/blood-app
+ABI := $(OUT)/abi
+APP := $(OUT)/app
+
+$(APP_COMPILER): application.patch slices.patch $(TOOLS)/blood-s3
+	set -e; dir=$$(mktemp -d "$(TOOLS)/app.XXXXXX"); trap 'rm -rf "$$dir"' EXIT; \
+	cp -R "$(TOOLS)/src/." "$$dir"; cd "$$dir"; git apply "$(CURDIR)/slices.patch"; \
+	git apply "$(CURDIR)/application.patch"; "$(TOOLS)/blood" build --dev blood.drive.main -o "$@"
+
+.PHONY: abi
+abi: setup $(APP_COMPILER)
+	mkdir -p "$(ABI)/wall" "$(ABI)/std"
+	cp workspace.blood "$(ABI)"
+	cp std/*.blood "$(ABI)/std/"
+	cp tests/abi/abi.blood wall/package.blood "$(ABI)/wall/"
+	sed -i.bak 's/"fd_blood_\*"/"fd_blood_*","fd_hw_*"/' "$(ABI)/wall/package.blood"
+	cd "$(ABI)" && "$(TOOLS)/blood" build --emit staticlib wall --emit-header flight_abi.h -o host.a
+	c++ -std=c++11 -Wall -Werror -I"$(ABI)" tests/abi/main/abi.cpp "$(ABI)/host.a" -o "$(ABI)/test"
+	"$(ABI)/test"
+	"$(TOOLS)/venv/bin/python" cross.py "$(ABI)"
+	"$(TOOLS)/venv/bin/python" qemu.py abi 'Blood ABI OK 512 calls'
