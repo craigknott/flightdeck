@@ -521,6 +521,66 @@ process.stdout.write('PROBE_OK\\n');
           `import { createSocket } from 'node:dgram'; import { statSync } from 'node:fs'; import { connect } from 'node:net'; let procHidden = false; try { statSync('/proc/${home2Pid}'); } catch { procHidden = true; } if (!procHidden) throw new Error('proc visible'); await new Promise((res, rej) => { const u = createSocket('udp4'); let done = false; const finish = (fn, val) => { if (done) return; done = true; try { u.close(); } catch {} fn(val); }; u.once('error', (err) => finish(rej, err)); u.send(Buffer.from('x'), ${routerPort}, '127.0.0.1', (err) => { if (err && err.code === 'EPERM') finish(res); else finish(rej, new Error('udp loopback not blocked: ' + (err ? err.code || err.message : 'sent'))); }); }); await new Promise((res, rej) => { const s = connect({ host: '127.0.0.1', port: ${routerPort} }); const timer = setTimeout(() => { s.destroy(); res(); }, 1500); s.once('connect', () => { clearTimeout(timer); s.destroy(); rej(new Error('loopback reachable')); }); s.once('error', () => { clearTimeout(timer); res(); }); }); console.log('SYSTEMD_OK');`,
         ]);
         expect(sdProbeOut.trim()).toBe('SYSTEMD_OK');
+
+        idp.setAccount({
+          sub: `sub-u1-${sandbox}`,
+          email: `u1-${sandbox}@example.test`,
+          emailVerified: true,
+        });
+        const homeSignIn = await routerRequest(routerPort, `${user1.home}.${domain}`, 'GET', '/auth/sign-in');
+        expect(homeSignIn.status).toBe(302);
+        const signInCookie = parseSetCookie(homeSignIn.headers['set-cookie']);
+        const doorUrl = new URL(String(homeSignIn.headers['location'] ?? ''));
+        const doorStart = await routerRequest(
+          routerPort,
+          frontDoorHost,
+          'GET',
+          `${doorUrl.pathname}${doorUrl.search}`,
+        );
+        expect(doorStart.status).toBe(302);
+        const doorCookie = parseSetCookie(doorStart.headers['set-cookie']);
+        const doorIdp = await fetch(String(doorStart.headers['location'] ?? ''), { redirect: 'manual' });
+        const doorCbUrl = new URL(doorIdp.headers.get('location') ?? '');
+        const doorFinish = await routerRequest(
+          routerPort,
+          frontDoorHost,
+          'GET',
+          `${doorCbUrl.pathname}${doorCbUrl.search}`,
+          { Cookie: doorCookie },
+        );
+        expect(doorFinish.status).toBe(302);
+        const ticketUrl = new URL(String(doorFinish.headers['location'] ?? ''));
+        const ticketRes = await routerRequest(
+          routerPort,
+          `${user1.home}.${domain}`,
+          'GET',
+          `${ticketUrl.pathname}${ticketUrl.search}`,
+          { Cookie: signInCookie },
+        );
+        expect(ticketRes.status).toBe(200);
+        const sessionCookie = parseSetCookie(ticketRes.headers['set-cookie']);
+        let pluginCount = 0;
+        const pluginDeadline = Date.now() + 10_000;
+        while (Date.now() < pluginDeadline) {
+          const pluginsRes = await routerRequest(
+            routerPort,
+            `${user1.home}.${domain}`,
+            'GET',
+            '/api/plugins',
+            {
+              Cookie: sessionCookie,
+            },
+          );
+          if (pluginsRes.status === 200) {
+            const parsed = JSON.parse(pluginsRes.body) as { plugins?: unknown[] };
+            if (Array.isArray(parsed.plugins) && parsed.plugins.length > 0) {
+              pluginCount = parsed.plugins.length;
+              break;
+            }
+          }
+          await new Promise((done) => setTimeout(done, 100));
+        }
+        expect(pluginCount).toBeGreaterThan(0);
       }
 
       const status2 = await routerRequest(routerPort, `${user2.home}.${domain}`, 'GET', '/api/auth/status');
@@ -719,6 +779,7 @@ process.stdout.write('PROBE_OK\\n');
         sudo(['chown', '0:0', collisionCfgPath]);
         sudo(['chmod', '0644', collisionCfgPath]);
 
+        const collisionHome = 'k7m2q9xw4d';
         const ticketKey = ticketKeyText(generateKeyPairSync('ed25519').publicKey);
         const collisionRun = spawnSync(
           'sudo',
@@ -729,20 +790,21 @@ process.stdout.write('PROBE_OK\\n');
             '--config',
             collisionCfgPath,
             'run',
-            'collhome1',
+            collisionHome,
             String(collisionUid),
-            ticketKey,
+            `--ticket-key=${ticketKey}`,
           ],
           { encoding: 'utf8', input: '', stdio: ['pipe', 'pipe', 'pipe'] },
         );
         expect(collisionRun.status).not.toBe(0);
+        expect(collisionRun.stderr).not.toMatch(/Usage:|Invalid home name/i);
         expect(collisionRun.stderr).toMatch(/process identity mismatch/i);
         expect(collisionRun.stdout).not.toContain('SERVER_LOADED');
       }
     } finally {
       killAllTestPids();
       try {
-        sudo(['systemctl', 'reset-failed', 'flightdeck-home-collhome1.service']);
+        sudo(['systemctl', 'reset-failed', 'flightdeck-home-k7m2q9xw4d.service']);
       } catch {
         void 0;
       }

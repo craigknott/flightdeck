@@ -183,6 +183,7 @@ const allowedConfigKeys = new Set([
 ]);
 
 export const defaultHomeCtlPath = fileURLToPath(new URL('./home-ctl.ts', import.meta.url));
+export const defaultHomeEntryPath = fileURLToPath(new URL('./home-entry.ts', import.meta.url));
 
 function hasControlChars(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
@@ -497,36 +498,6 @@ export function parseProcStatusGroups(statusText: string): readonly number[] | n
   return null;
 }
 
-export function buildSystemdIdentityGuard(uid: number, serverCli: string): string {
-  if (!Number.isInteger(uid) || uid < 1000 || uid > 0x7fff_fffe) {
-    throw new Error(`Invalid home UID ${String(uid)}.`);
-  }
-  const resolvedCli = validateAbsolutePath(serverCli, 'server CLI path');
-  const uidText = String(uid);
-  const cliJson = JSON.stringify(resolvedCli);
-  const expectedLine = [uidText, uidText, uidText, uidText].join(' ');
-  return [
-    `import { readFileSync } from 'node:fs';`,
-    `import { pathToFileURL } from 'node:url';`,
-    `const expected = ${uidText};`,
-    `const fail = () => { process.stderr.write('Refusing to start home server: process identity mismatch.\\n'); process.exit(1); };`,
-    `let status = '';`,
-    `try { status = readFileSync('/proc/self/status', 'utf8'); } catch { fail(); }`,
-    `const lines = status.split(/\\r?\\n/);`,
-    `const field = (name) => { const line = lines.find((item) => item.startsWith(name + ':')); if (line === undefined) return null; const rest = line.slice(name.length + 1).trim(); return rest === '' ? [] : rest.split(/\\s+/); };`,
-    `const uidFields = field('Uid');`,
-    `const gidFields = field('Gid');`,
-    `const groupFields = field('Groups');`,
-    `const nnpFields = field('NoNewPrivs');`,
-    `const capNames = ['CapInh', 'CapPrm', 'CapEff', 'CapAmb'];`,
-    `const capsZero = capNames.every((name) => { const parts = field(name); return parts !== null && parts.length === 1 && /^0+$/.test(parts[0]); });`,
-    `const runtimeOk = typeof process.getuid === 'function' && process.getuid() === expected && typeof process.geteuid === 'function' && process.geteuid() === expected && typeof process.getgid === 'function' && process.getgid() === expected && typeof process.getegid === 'function' && process.getegid() === expected && typeof process.getgroups === 'function' && process.getgroups().length === 0;`,
-    `const statusOk = uidFields !== null && uidFields.join(' ') === ${JSON.stringify(expectedLine)} && gidFields !== null && gidFields.join(' ') === ${JSON.stringify(expectedLine)} && groupFields !== null && groupFields.length === 0 && nnpFields !== null && nnpFields.length === 1 && nnpFields[0] === '1' && capsZero;`,
-    `if (!runtimeOk || !statusOk) fail();`,
-    `await import(pathToFileURL(${cliJson}).href);`,
-  ].join(' ');
-}
-
 function allowedEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const key of allowedEnvKeys) {
@@ -575,16 +546,22 @@ export function buildSystemdRunArgs(
   uid: number,
   ticketKey: string,
   env: NodeJS.ProcessEnv = process.env,
+  homeEntryPath: string = defaultHomeEntryPath,
 ): string[] {
   if (!isName(name)) {
     throw new Error(`Invalid home name "${cleanSingleLine(name)}".`);
   }
   validateHomeUidInRange(uid, config);
+  const resolvedHomeEntry = validateAbsolutePath(homeEntryPath, 'home entry path');
   const homeDir = join(config.dataDir, 'homes', name);
   const homeSocketDir = join(config.socketDir, name);
-  const protectHome = ![config.nodeBin, config.serverCli, config.dataDir, config.socketDir].some(
-    isUnderHomeOrRoot,
-  );
+  const protectHome = ![
+    config.nodeBin,
+    resolvedHomeEntry,
+    config.serverCli,
+    config.dataDir,
+    config.socketDir,
+  ].some(isUnderHomeOrRoot);
   const args: string[] = [
     '--pipe',
     '--wait',
@@ -657,10 +634,8 @@ export function buildSystemdRunArgs(
     '--no-new-privs',
     '--',
     config.nodeBin,
-    '--input-type=module',
-    '-e',
-    buildSystemdIdentityGuard(uid, config.serverCli),
-    '--',
+    resolvedHomeEntry,
+    String(uid),
     ...buildHomeServerArgs(config, name, ticketKey),
   );
   return args;

@@ -23,13 +23,14 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { run } from '../src/cli.ts';
 import { openDirectory } from '../src/directory.ts';
 import { acquireHostLock, startHost } from '../src/host.ts';
+import { verifySystemdProcessIdentity } from '../src/home-entry.ts';
 import {
   assertValidSandboxPaths,
   buildHomeCtlInvocation,
   buildHomeServerArgs,
-  buildSystemdIdentityGuard,
   buildSystemdRunArgs,
   createHomeCtlClient,
+  defaultHomeEntryPath,
   type HomeCtlConfig,
   isolatedLauncher,
   loadHomeCtlConfig,
@@ -408,15 +409,23 @@ describe('isolation config and argument builders', () => {
     expect(serverArgs).toContain(`--socket=${join(baseConfig.socketDir, 'k7m2q9xw4d', 'dashboard.sock')}`);
     expect(serverArgs).toContain(`--wall-socket=${join(baseConfig.socketDir, 'k7m2q9xw4d', 'wall.sock')}`);
 
+    const optHomeEntry = '/opt/flightdeck/packages/host/src/home-entry.ts';
     const optPathCfg: HomeCtlConfig = {
       ...baseConfig,
       nodeBin: '/usr/bin/node',
       serverCli: '/opt/flightdeck/packages/server/src/cli.ts',
     };
-    const sdArgs = buildSystemdRunArgs(optPathCfg, 'k7m2q9xw4d', 61_000, ticketKey, {
-      PATH: '/usr/bin',
-      TZ: 'UTC',
-    });
+    const sdArgs = buildSystemdRunArgs(
+      optPathCfg,
+      'k7m2q9xw4d',
+      61_000,
+      ticketKey,
+      {
+        PATH: '/usr/bin',
+        TZ: 'UTC',
+      },
+      optHomeEntry,
+    );
     expect(sdArgs).toContain('--pipe');
     expect(sdArgs).toContain('/usr/bin/setpriv');
     expect(sdArgs).toContain('--reuid=61000');
@@ -430,23 +439,58 @@ describe('isolation config and argument builders', () => {
     expect(sdArgs).toContain('ProtectProc=invisible');
     expect(sdArgs).toContain('IPAddressDeny=127.0.0.0/8');
     expect(sdArgs).toContain('IPAddressAllow=1.1.1.1');
+    expect(sdArgs).not.toContain('--input-type=module');
+    expect(sdArgs).not.toContain('-e');
     const nodeIdx = sdArgs.indexOf(optPathCfg.nodeBin);
     expect(nodeIdx).toBeGreaterThan(-1);
-    expect(sdArgs[nodeIdx + 1]).toBe('--input-type=module');
-    expect(sdArgs[nodeIdx + 2]).toBe('-e');
-    const guardScript = sdArgs[nodeIdx + 3] ?? '';
-    expect(guardScript).toContain('/proc/self/status');
-    expect(guardScript).toContain('process identity mismatch');
-    expect(guardScript).not.toContain('\n');
-    expect(guardScript).not.toContain('%');
-    expect(sdArgs[nodeIdx + 4]).toBe('--');
-    expect(sdArgs[nodeIdx + 5]).toBe(optPathCfg.serverCli);
+    expect(sdArgs.slice(nodeIdx, nodeIdx + 5)).toEqual([
+      optPathCfg.nodeBin,
+      optHomeEntry,
+      '61000',
+      optPathCfg.serverCli,
+      'start',
+    ]);
+
+    const percentCliCfg: HomeCtlConfig = { ...optPathCfg, serverCli: '/opt/app%foo/cli.ts' };
+    const sdPercentArgs = buildSystemdRunArgs(
+      percentCliCfg,
+      'k7m2q9xw4d',
+      61_000,
+      ticketKey,
+      { PATH: '/usr/bin' },
+      optHomeEntry,
+    );
+    expect(sdPercentArgs).not.toContain('-e');
+    expect(sdPercentArgs).not.toContain('--input-type=module');
+    const pctNodeIdx = sdPercentArgs.indexOf(percentCliCfg.nodeBin);
+    expect(sdPercentArgs.slice(pctNodeIdx, pctNodeIdx + 5)).toEqual([
+      percentCliCfg.nodeBin,
+      optHomeEntry,
+      '61000',
+      '/opt/app%foo/cli.ts',
+      'start',
+    ]);
 
     const homePathCfg: HomeCtlConfig = { ...optPathCfg, serverCli: '/home/runner/app/cli.ts' };
-    const sdNoProtectHome = buildSystemdRunArgs(homePathCfg, 'k7m2q9xw4d', 61_000, ticketKey, {
-      PATH: '/usr/bin',
-    });
+    const sdNoProtectHome = buildSystemdRunArgs(
+      homePathCfg,
+      'k7m2q9xw4d',
+      61_000,
+      ticketKey,
+      { PATH: '/usr/bin' },
+      optHomeEntry,
+    );
     expect(sdNoProtectHome).not.toContain('ProtectHome=yes');
+
+    const sdHomeEntryNoProtectHome = buildSystemdRunArgs(
+      optPathCfg,
+      'k7m2q9xw4d',
+      61_000,
+      ticketKey,
+      { PATH: '/usr/bin' },
+      '/home/runner/app/home-entry.ts',
+    );
+    expect(sdHomeEntryNoProtectHome).not.toContain('ProtectHome=yes');
 
     expect(
       buildHomeCtlInvocation(
@@ -1975,24 +2019,129 @@ if (cmd === 'prepare-roots') {
     }
   });
 
-  it('refuses to import server CLI when the systemd identity guard sees a mismatch', () => {
-    const { base } = makeTempConfigDir();
+  it('verifies systemd process identity strictly while allowing Node effective GID in getgroups()', () => {
+    const validStatus = [
+      'Name:\tnode',
+      'Uid:\t61000\t61000\t61000\t61000',
+      'Gid:\t61000\t61000\t61000\t61000',
+      'Groups:\t',
+      'NoNewPrivs:\t1',
+      'CapInh:\t0000000000000000',
+      'CapPrm:\t0000000000000000',
+      'CapEff:\t0000000000000000',
+      'CapAmb:\t0000000000000000',
+    ].join('\n');
+    const validRuntime = {
+      uid: 61_000,
+      euid: 61_000,
+      gid: 61_000,
+      egid: 61_000,
+      groups: [61_000],
+    };
+    expect(verifySystemdProcessIdentity(61_000, validRuntime, validStatus)).toBe(true);
+    expect(verifySystemdProcessIdentity(61_000, { ...validRuntime, groups: [] }, validStatus)).toBe(true);
+    expect(
+      verifySystemdProcessIdentity(61_000, { ...validRuntime, groups: [61_000, 60_000] }, validStatus),
+    ).toBe(false);
+    expect(verifySystemdProcessIdentity(61_000, { ...validRuntime, groups: undefined }, validStatus)).toBe(
+      false,
+    );
+    expect(verifySystemdProcessIdentity(61_000, { ...validRuntime, uid: 61_001 }, validStatus)).toBe(false);
+    expect(verifySystemdProcessIdentity(61_000, { ...validRuntime, euid: 61_001 }, validStatus)).toBe(false);
+    expect(verifySystemdProcessIdentity(61_000, { ...validRuntime, gid: 61_001 }, validStatus)).toBe(false);
+    expect(verifySystemdProcessIdentity(61_000, { ...validRuntime, egid: 61_001 }, validStatus)).toBe(false);
+    expect(
+      verifySystemdProcessIdentity(
+        61_000,
+        validRuntime,
+        validStatus.replace('Uid:\t61000\t61000\t61000\t61000', 'Uid:\t61000\t61000\t0\t61000'),
+      ),
+    ).toBe(false);
+    expect(
+      verifySystemdProcessIdentity(
+        61_000,
+        validRuntime,
+        validStatus.replace('Gid:\t61000\t61000\t61000\t61000', 'Gid:\t61000\t61000\t60000\t61000'),
+      ),
+    ).toBe(false);
+    expect(
+      verifySystemdProcessIdentity(61_000, validRuntime, validStatus.replace('Groups:\t', 'Groups:\t60000')),
+    ).toBe(false);
+    expect(
+      verifySystemdProcessIdentity(
+        61_000,
+        validRuntime,
+        validStatus.replace('NoNewPrivs:\t1', 'NoNewPrivs:\t0'),
+      ),
+    ).toBe(false);
+    expect(
+      verifySystemdProcessIdentity(
+        61_000,
+        validRuntime,
+        validStatus.replace('CapEff:\t0000000000000000', 'CapEff:\t0000000000000001'),
+      ),
+    ).toBe(false);
+    expect(
+      verifySystemdProcessIdentity(
+        61_000,
+        validRuntime,
+        validStatus.replace('CapAmb:\t0000000000000000\n', '').replace('\nCapAmb:\t0000000000000000', ''),
+      ),
+    ).toBe(false);
+    expect(verifySystemdProcessIdentity(999, { ...validRuntime, uid: 999 }, validStatus)).toBe(false);
+  });
+
+  it('refuses to import server CLI (including % paths) on identity mismatch and preserves worker thread compatibility', () => {
+    const { base, baseConfig } = makeTempConfigDir();
+    const percentDir = join(base, 'app%foo');
+    mkdirSync(percentDir, { recursive: true });
     const markerFile = join(base, 'loaded');
-    const markerCli = join(base, 'marker.mjs');
+    const percentMarkerCli = join(percentDir, 'marker.mjs');
     writeFileSync(
-      markerCli,
+      percentMarkerCli,
       `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(markerFile)}, 'loaded'); process.stdout.write('SERVER_LOADED\\n');\n`,
       { mode: 0o644 },
     );
-    const guard = buildSystemdIdentityGuard(61_000, markerCli);
-    expect(guard).not.toContain('\n');
-    expect(guard).not.toContain('%');
-    const result = spawnSync(process.execPath, ['--input-type=module', '-e', guard, '--', markerCli], {
+    const result = spawnSync(process.execPath, [defaultHomeEntryPath, '61000', percentMarkerCli], {
       encoding: 'utf8',
     });
     expect(result.status).toBe(1);
     expect(result.stderr).toMatch(/process identity mismatch/i);
     expect(result.stdout).not.toContain('SERVER_LOADED');
     expect(existsSync(markerFile)).toBe(false);
+
+    const { publicKey } = generateKeyPairSync('ed25519');
+    const sdArgs = buildSystemdRunArgs(
+      { ...baseConfig, nodeBin: '/usr/bin/node', serverCli: '/opt/flightdeck/packages/server/src/cli.ts' },
+      'k7m2q9xw4d',
+      61_000,
+      ticketKeyText(publicKey),
+      { PATH: '/usr/bin' },
+      defaultHomeEntryPath,
+    );
+    const nodeIdx = sdArgs.indexOf('/usr/bin/node');
+    const entryIdx = sdArgs.indexOf(defaultHomeEntryPath);
+    expect(nodeIdx).toBeGreaterThan(-1);
+    expect(entryIdx).toBeGreaterThan(nodeIdx);
+    const nodeFlags = sdArgs.slice(nodeIdx + 1, entryIdx);
+    expect(nodeFlags).toEqual([]);
+
+    const tsWorkerPath = join(base, 'tiny-worker.ts');
+    writeFileSync(
+      tsWorkerPath,
+      `import { parentPort } from 'node:worker_threads'; parentPort?.postMessage('WORKER_OK' as const);\n`,
+      { mode: 0o644 },
+    );
+    const workerLauncherPath = join(base, 'launch-worker.mjs');
+    writeFileSync(
+      workerLauncherPath,
+      `import { Worker } from 'node:worker_threads'; import { pathToFileURL } from 'node:url'; const w = new Worker(pathToFileURL(${JSON.stringify(tsWorkerPath)})); w.once('message', (m) => { process.stdout.write(String(m) + '\\n'); process.exit(0); }); w.once('error', (e) => { process.stderr.write(String(e) + '\\n'); process.exit(1); });\n`,
+      { mode: 0o644 },
+    );
+    const workerRun = spawnSync(process.execPath, [...nodeFlags, workerLauncherPath], {
+      encoding: 'utf8',
+    });
+    expect(workerRun.status).toBe(0);
+    expect(workerRun.stdout.trim()).toBe('WORKER_OK');
   });
 });
