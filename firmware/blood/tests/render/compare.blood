@@ -1,0 +1,32 @@
+namespace wall
+
+@export("fd_blood_read_card")
+pub fn check_card(data: [u8], mut card: Card) -> u32 {
+    if read_card(data, mut card) { 1 } else { 0 }
+}
+
+@export("fd_blood_draw_card")
+pub fn paint_card(mut c: Canvas, card: Card, local: u32) -> u32 needs { Hw } {
+    draw_card(mut c, card, local)
+    1
+}
+
+@export("fd_blood_screen")
+@overflow(wrap)
+pub fn paint_screen(mut c: Canvas, kind: u32, t: u32) -> u32 needs { Hw } {
+    let empty = [0u8; 1]
+    if kind == 0 { screen_setup(mut c, b"Flightdeck-Setup"[..], b"48213907"[..], b"New here"[..]) }
+    if kind == 1 { screen_phone(mut c, b"192.168.4.1"[..], t != 0) }
+    if kind == 2 { screen_note(mut c, b"Wrong password"[..], b"Caf\xc3\xa9 Wi-Fi"[..], b"Try again on your phone"[..], RED) }
+    if kind >= 3 && kind <= 6 { screen_away(mut c, t, true, kind - 3, b"Server unreachable"[..], empty, empty) }
+    if kind == 7 { screen_update(mut c, t) }
+    if kind == 8 { screen_note(mut c, b"Joining Wi-Fi"[..], b"A network with a very long name"[..], empty, AMBER) }
+    if kind == 9 { screen_away(mut c, t, false, 0, b"Wi-Fi down"[..], b"Home"[..], b"Signal lost"[..]) }
+    if kind == 10 {
+        box(mut c, -1, -1, 4, 4, RED)
+        box(mut c, 126, 62, 4, 4, AMBER)
+        dot(mut c, 32, t.to_i32(), GREEN)
+        text_at(mut c, 1, 31, b"8?0"[..], CLOCK, WHITE, 128)
+    }
+    1
+}

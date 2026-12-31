@@ -1,0 +1,4 @@
+    pub fn sha(data: [u8], mut out: [u8]) -> bool = "fd_hw_sha";
+    pub fn sha_start() -> bool = "fd_hw_sha_start";
+    pub fn sha_add(data: [u8]) -> bool = "fd_hw_sha_add";
+    pub fn sha_end(mut out: [u8]) -> bool = "fd_hw_sha_end";

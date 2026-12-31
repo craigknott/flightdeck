@@ -1,0 +1,123 @@
+namespace wall
+
+pub const WHITE: u32 = 0xffff
+pub const AMBER: u32 = 0xfd42
+pub const RED: u32 = 0xf9e6
+pub const GREEN: u32 = 0x3f0d
+priv const SOFT: u32 = 0xb5d8
+priv const DIM: u32 = 0x5b2e
+priv const FAINT: u32 = 0x1905
+
+priv const SMALL: u32 = 0
+priv const LIGHT: u32 = 1
+priv const SEMI: u32 = 2
+priv const CLOCK: u32 = 3
+
+pub fn clear(mut c: Canvas) {
+    for at in 0..c.px.len { c.px[at] = 0 }
+    c.changed = 0xffffffffffffffff
+}
+
+@overflow(wrap)
+priv fn dot(mut c: Canvas, x: i32, y: i32, color: u32) {
+    if x < 0 || y < 0 || x >= 128 || y >= 64 { return }
+    let at = (y * 256 + x * 2).to_u64()
+    c.px[at] = color.to_u8()
+    c.px[at + 1] = (color >> 8).to_u8()
+    c.changed |= 1u64 << y.to_u64()
+}
+
+@overflow(wrap)
+priv fn box(mut c: Canvas, x: i32, y: i32, w: i32, h: i32, color: u32) {
+    for j in 0..h {
+        for i in 0..w { dot(mut c, x + i, y + j, color) }
+    }
+}
+
+@overflow(wrap)
+priv fn glyph_index(span: u32, ch: u8) -> u32 {
+    let first = span & 255
+    let count = span >> 8
+    let index = ch.to_u32() - first
+    if index < count { return index }
+    let question = 63u32 - first
+    if question < count { question } else { 0 }
+}
+
+@overflow(wrap)
+priv fn text_width(s: [u8], font: u32) -> i32 needs { Hw } {
+    let span = Hw.font_span(font)
+    let width = 0i32
+    for i in 0..s.len {
+        let ch = s[i]
+        if ch == 0 { break }
+        if (ch & 0xc0) == 0x80 { continue }
+        let g = Hw.font_glyph(font, glyph_index(span, ch))
+        width += (g & 63).to_i32()
+    }
+    width
+}
+
+@overflow(wrap)
+priv fn draw_glyph(mut c: Canvas, x: i32, y: i32, font: u32, index: u32, g: u32, color: u32) needs { Hw } {
+    let w = (g >> 6) & 63
+    let h = (g >> 12) & 63
+    let left = x + ((g >> 18) & 127).to_i32() - 64
+    let top = y - (g >> 25).to_i32() + 64 - h.to_i32()
+    for r in 0..h {
+        let bits = Hw.font_row(font, index, r)
+        for i in 0..w {
+            if (bits >> (w - 1 - i) & 1) != 0 { dot(mut c, left + i.to_i32(), top + r.to_i32(), color) }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn text_at(mut c: Canvas, x: i32, y: i32, s: [u8], font: u32, color: u32, room: i32) needs { Hw } {
+    let cut = text_width(s, font) > room
+    let span = Hw.font_span(font)
+    let period = glyph_index(span, '.')
+    let dots = Hw.font_glyph(font, period)
+    let spacing = (dots & 63).to_i32()
+    let end = x + room - 3 * spacing
+    let pen = x
+    for i in 0..s.len {
+        let ch = s[i]
+        if ch == 0 { break }
+        if (ch & 0xc0) == 0x80 { continue }
+        let index = glyph_index(span, ch)
+        let g = Hw.font_glyph(font, index)
+        let step = (g & 63).to_i32()
+        if cut && pen + step > end {
+            for _ in 0..3u32 {
+                draw_glyph(mut c, pen, y, font, period, dots, color)
+                pen += spacing
+            }
+            return
+        }
+        draw_glyph(mut c, pen, y, font, index, g, color)
+        pen += step
+    }
+}
+
+@overflow(wrap)
+priv fn middle(mut c: Canvas, y: i32, s: [u8], font: u32, color: u32) needs { Hw } {
+    let w = text_width(s, font)
+    let x = if w < 124 { (128 - w) / 2 } else { 2 }
+    text_at(mut c, x, y, s, font, color, 124)
+}
+
+@overflow(wrap)
+priv fn draw_qr(mut c: Canvas, s: [u8]) needs { Hw } {
+    let code = [0u8; 107]
+    let n = Hw.qr_encode(s, mut code)
+    if n == 0 { return }
+    box(mut c, 0, 0, 64, 64, WHITE)
+    for y in 0..n {
+        for x in 0..n {
+            if Hw.qr_module(code, x, y) != 0 {
+                box(mut c, 3 + x.to_i32() * 2, 3 + y.to_i32() * 2, 2, 2, 0)
+            }
+        }
+    }
+}

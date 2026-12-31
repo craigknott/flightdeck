@@ -1,0 +1,5 @@
+    pub fn font_span(font: u32) -> u32 = "fd_hw_font_span";
+    pub fn font_glyph(font: u32, index: u32) -> u32 = "fd_hw_font_glyph";
+    pub fn font_row(font: u32, index: u32, row: u32) -> u32 = "fd_hw_font_row";
+    pub fn qr_encode(text: [u8], mut code: [u8]) -> u32 = "fd_hw_qr_encode";
+    pub fn qr_module(code: [u8], x: u32, y: u32) -> u32 = "fd_hw_qr_module";

@@ -15,3 +15,4 @@ FLIGHTDECK_OTA_TRIAL="$PWD/firmware/.work/blood-ota" \
   pnpm exec vitest run firmware/test/device.test.ts -t 'trials the staged Blood'
 
 make -C firmware/blood abi
+make -C firmware/blood feed graphics

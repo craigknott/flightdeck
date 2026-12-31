@@ -1,0 +1,13 @@
+    pub fn flash_partition() -> u32 = "fd_hw_flash_partition";
+    pub fn flash_address() -> u32 = "fd_hw_flash_address";
+    pub fn flash_encrypted() -> bool = "fd_hw_flash_encrypted";
+    pub fn flash_map(size: u32) -> bool = "fd_hw_flash_map";
+    pub fn flash_hash(at: u32, size: u32, mut digest: [u8]) -> bool = "fd_hw_flash_hash";
+    pub fn flash_read(at: u32, mut out: [u8]) -> bool = "fd_hw_flash_read";
+    pub fn flash_erase(at: u32, size: u32) -> bool = "fd_hw_flash_erase";
+    pub fn flash_write(at: u32, data: [u8]) -> bool = "fd_hw_flash_write";
+    pub fn dma_start() -> bool = "fd_hw_dma_start";
+    pub fn dma_timed() -> bool = "fd_hw_dma_timed";
+    pub fn dma_row(y: u32, pixels: [u8]) = "fd_hw_dma_row";
+    pub fn dma_flip() = "fd_hw_dma_flip";
+    pub fn dma_glow(value: u32, changed: bool, percent: u32, veil: u32) = "fd_hw_dma_glow";

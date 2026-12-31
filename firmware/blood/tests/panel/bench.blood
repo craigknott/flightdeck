@@ -1,0 +1,37 @@
+namespace wall
+
+@export("fd_test_film_id")
+pub fn test_film_id(hash: [u8]) -> u32 {
+    film_id(hash)
+}
+
+@export("fd_test_shelf_start")
+pub fn test_shelf_start(mut s: Shelves) -> bool needs { Hw } {
+    shelf_start(mut s)
+}
+
+@export("fd_test_shelf_find")
+pub fn test_shelf_find(s: Shelves, id: u32) -> u32 {
+    shelf_find(s, id)
+}
+
+@export("fd_test_shelf_begin")
+pub fn test_shelf_begin(mut s: Shelves, hash: [u8], size: u32, keep: u32) -> bool needs { Hw } {
+    shelf_begin(mut s, hash, size, keep)
+}
+
+@export("fd_test_shelf_add")
+pub fn test_shelf_add(mut s: Shelves, data: [u8]) -> bool needs { Hw } {
+    shelf_add(mut s, data)
+}
+
+@export("fd_test_shelf_end")
+pub fn test_shelf_end(mut s: Shelves) -> u32 needs { Hw } {
+    shelf_end(mut s)
+}
+
+@export("fd_test_draw")
+pub fn test_draw(mut p: Panel, mut c: Canvas, s: Shelves, frame_no: u32, bare: bool, drawn: bool) -> bool needs { Hw } {
+    panel_show(mut p, mut c, s, 1, frame_no, bare, drawn)
+    c.changed == 0
+}

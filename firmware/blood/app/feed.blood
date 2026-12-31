@@ -1,0 +1,347 @@
+namespace wall
+
+@repr(C)
+@derive(Copy)
+pub struct Worn {
+    pub id: u32
+    pub bare: bool
+    pub drawn: bool
+}
+
+@repr(C)
+pub struct Feed {
+    pub pictures: u32
+    pub words: u32
+    pub epoch: u32
+    pub zone: u32
+    pub light: u32
+    pub style: u32
+    pub offer: [u8; 112]
+    pub key: [u8; 32]
+    pub forget: bool
+    pub got_time: bool
+    pub got_light: bool
+    pub got_offer: bool
+    pub got_style: bool
+    pub got_key: bool
+    pub proven: bool
+    pub styled: bool
+    pub card: Card
+    pub cards: u32
+    pub local: bool
+    pub got_card: bool
+    pub worn: Worn
+    pub next: Worn
+    pub was: Worn
+    pub torn: bool
+    pub fading: u32
+    pub film_hash: [u8; 32]
+    pub film_size: u32
+    pub got_film: bool
+    pub piece: [u8; 2056]
+    pub piece_size: u32
+    pub got_piece: bool
+    pub head: [u8; 3]
+    pub small: [u8; 136]
+    pub kind: u32
+    pub length: u32
+    pub done: u32
+    pub have: u32
+    pub cursor: [u8; 24]
+    pub fade: u32
+    pub locked: bool
+    pub covered: bool
+    pub awaiting: bool
+    pub interrupted: bool
+    pub wanted: [u8; 32]
+    pub session: [u8; 32]
+    pub due: [u8; 32]
+    pub tag: [u8; 16]
+    pub held_kind: u32
+    pub held_length: u32
+    pub number: u32
+    pub asked_film: u32
+    pub asked_from: u32
+    pub asking: bool
+    pub taking: bool
+}
+
+pub fn feed_cut(mut f: Feed) {
+    f.have = 0
+    f.kind = 0
+    f.length = 0
+    f.done = 0
+    f.fade = 0
+    if f.interrupted {
+        f.local = true
+        f.got_card = true
+    }
+    f.interrupted = false
+    f.awaiting = false
+}
+
+pub fn feed_drop(mut f: Feed) {
+    f.local = false
+    f.interrupted = false
+    f.got_card = false
+}
+
+pub fn feed_refuse(mut f: Feed) {
+    feed_drop(mut f)
+    f.worn = f.was
+}
+
+pub fn feed_unask(mut f: Feed) {
+    f.asking = false
+    f.taking = false
+    f.got_piece = false
+}
+
+pub fn feed_ask(mut f: Feed, id: u32, from: u32) {
+    feed_unask(mut f)
+    f.asked_film = id
+    f.asked_from = from
+    f.asking = true
+}
+
+pub fn feed_restart(mut f: Feed) {
+    feed_cut(mut f)
+    f.cursor = [0u8; 24]
+    f.locked = false
+    f.proven = false
+    f.covered = false
+    f.styled = false
+    f.got_time = false
+    f.got_light = false
+    f.got_offer = false
+    f.got_style = false
+    f.got_key = false
+    f.forget = false
+    f.got_film = false
+    feed_unask(mut f)
+    f.next = Worn { id: 0, bare: false, drawn: false }
+    f.film_size = 0
+    f.number = 0
+    f.words = 0
+}
+
+@overflow(wrap)
+pub fn feed_expect(mut f: Feed, proof: [u8], key: [u8]) {
+    for i in 0..32u64 {
+        f.wanted[i] = proof[i]
+        f.session[i] = key[i]
+    }
+    f.locked = true
+    f.proven = false
+    f.awaiting = false
+    f.number = 0
+}
+
+priv fn is_picture(k: u32) -> bool { k == 'F' || k == 'R' }
+
+pub fn painting(f: Feed) -> bool {
+    if f.awaiting { return is_picture(f.held_kind) }
+    if f.kind != 0 { return is_picture(f.kind) }
+    f.have != 0 && is_picture(f.head[0].to_u32())
+}
+
+@overflow(wrap)
+priv fn open_word(mut f: Feed) -> bool needs { Hw } {
+    let k = f.head[0].to_u32()
+    f.kind = k
+    f.length = le16(f.head, 1)
+    f.done = 0
+    f.have = 0
+    if k == 0 || (f.locked && !f.proven && k != 'A') { return false }
+    if f.proven {
+        if f.awaiting != (k == 'M') || (f.awaiting && f.length != 16) { return false }
+        if !f.awaiting && !(mac_start(f.session, f.number) && Hw.sha_add(f.head)) { return false }
+    }
+    if is_picture(k) {
+        if f.length < 8 || (k == 'F' && (f.length - 8) % 256 != 0) { return false }
+        f.torn = true
+        if f.local {
+            f.interrupted = true
+            f.local = false
+        }
+    }
+    if k == 'G' { f.taking = f.asking }
+    true
+}
+
+@overflow(wrap)
+priv fn open_picture(mut f: Feed) -> bool {
+    let packed = if f.kind == 'R' { 1u32 } else { 0u32 }
+    let covered = if f.covered { 1u32 } else { 0u32 }
+    let first = begin(f.small[..8], f.length, packed | (covered << 1))
+    if first == 0 { return false }
+    f.cursor = [0u8; 24]
+    for i in 0..8u64 { f.cursor[i] = f.small[i] }
+    f.cursor[16] = (first - 1).to_u8()
+    f.cursor[21] = packed.to_u8()
+    f.cursor[22] = covered.to_u8()
+    true
+}
+
+@overflow(wrap)
+priv fn take_pixels(mut f: Feed, mut c: Canvas, data: [u8]) -> bool {
+    for i in 0..8u64 { f.cursor[8 + i] = (c.changed >> (i * 8)).to_u8() }
+    f.cursor[23] = if f.done + data.len.to_u32() == f.length { 1 } else { 0 }
+    let valid = picture(data, mut c.px, mut f.cursor)
+    c.changed = le32(f.cursor, 8).to_u64() | (le32(f.cursor, 12).to_u64() << 32)
+    valid != 0
+}
+
+@overflow(wrap)
+priv fn apply_word(mut f: Feed, k: u32, size: u32) -> i32 needs { Hw } {
+    f.words += 1
+    if is_picture(k) {
+        if le32(f.cursor, 0) == 0xffffffff && le32(f.cursor, 4) == 0xffffffff { f.covered = true }
+        f.pictures += 1
+        f.interrupted = false
+        f.torn = false
+        f.worn = f.next
+        f.fading = f.fade
+        f.fade = 0
+        return 1
+    }
+    if k == 'A' && f.locked {
+        if f.proven || size != 32 || !matches_tag(f.small[..32], f.wanted) { return -1 }
+        f.proven = true
+    }
+    if k == 'T' && size == 8 {
+        f.epoch = le32(f.small, 0)
+        f.zone = le32(f.small, 4)
+        f.got_time = true
+        return 1
+    }
+    if k == 'L' && size == 1 {
+        f.light = if f.small[0] > 100 { 100 } else { f.small[0].to_u32() }
+        f.got_light = true
+    }
+    if k == 'C' && size == 1 {
+        f.style = f.small[0].to_u32()
+        f.got_style = true
+        f.styled = true
+    }
+    if k == 'V' { f.fade = if size == 1 && !f.local { f.small[0].to_u32() } else { 0 } }
+    let n = size.to_u64()
+    if k == 'P' && n <= f.small.len && read_card(f.small[..n], mut f.card) {
+        f.cards += 1
+        f.local = true
+        f.got_card = true
+        f.covered = false
+        f.fade = 0
+        f.was = f.worn
+        f.worn = f.next
+        f.worn.drawn = true
+        return 1
+    }
+    if k == 'D' && f.proven && size == 5 {
+        f.next.id = film_id(f.small)
+        f.next.bare = (f.small[4] & 1) != 0
+    }
+    if k == 'N' && f.proven && size == 36 {
+        let bytes = le32(f.small, 32)
+        if bytes != f.film_size || !same(f.film_hash, f.small[..32]) { f.got_film = true }
+        for i in 0..32u64 { f.film_hash[i] = f.small[i] }
+        f.film_size = bytes
+    }
+    if k == 'G' && f.proven && f.taking && size >= 8 && n <= f.piece.len
+        && film_id(f.piece) == f.asked_film && le32(f.piece, 4) == f.asked_from {
+        feed_unask(mut f)
+        f.piece_size = size - 8
+        f.got_piece = f.piece_size > 0
+        if !f.got_piece && f.asked_film == film_id(f.film_hash) { f.film_size = 0 }
+    }
+    if k == 'U' && n < f.offer.len && !f.locked {
+        copy_text(mut f.offer, f.small[..n])
+        f.got_offer = true
+    }
+    if k == 'K' && size == 32 && !f.locked {
+        for i in 0..32u64 { f.key[i] = f.small[i] }
+        f.forget = false
+        f.got_key = true
+    }
+    if k == 'S' && f.proven && n > 32 && n <= f.small.len {
+        let sum = [0u8; 32]
+        if !hmac(f.session, f.small[32..n], mut sum) || !matches_tag(sum, f.small[..32]) { return -1 }
+        if f.small[32] == 'U' && n - 33 < f.offer.len {
+            copy_text(mut f.offer, f.small[33..n])
+            f.got_offer = true
+        }
+        if f.small[32] == 'K' && n == 33 {
+            f.forget = true
+            f.got_key = true
+        }
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn finish_word(mut f: Feed) -> i32 needs { Hw } {
+    let k = f.kind
+    f.kind = 0
+    if !f.proven { return apply_word(mut f, k, f.length) }
+    if k != 'M' {
+        if !mac_end(f.session, mut f.due) { return -1 }
+        f.held_kind = k
+        f.held_length = f.length
+        f.awaiting = true
+        f.number += 1
+        return 0
+    }
+    f.awaiting = false
+    if !matches_tag(f.tag, f.due[..16]) { return -1 }
+    apply_word(mut f, f.held_kind, f.held_length)
+}
+
+@overflow(wrap)
+pub fn feed_take(mut f: Feed, mut c: Canvas, data: [u8]) -> i32 needs { Hw } {
+    let i = 0u64
+    while i < data.len {
+        if f.kind == 0 {
+            f.head[f.have.to_u64()] = data[i]
+            f.have += 1
+            i += 1
+            if f.have < 3 { continue }
+            if !open_word(mut f) { return -1 }
+            if f.length != 0 { continue }
+        }
+        let start = i
+        if is_picture(f.kind) && f.done >= 8 {
+            let room = if f.kind == 'F' { 256 - (f.done - 8) % 256 } else { f.length - f.done }
+            let n = if room.to_u64() < data.len - i { room.to_u64() } else { data.len - i }
+            if !take_pixels(mut f, mut c, data[i..i + n]) { return -1 }
+            i += n
+            f.done += n.to_u32()
+        } else if f.kind == 'G' && f.done < f.length {
+            let left = (f.length - f.done).to_u64()
+            let n = if left < data.len - i { left } else { data.len - i }
+            let at = f.done.to_u64()
+            if f.taking {
+                for j in 0..n {
+                    if at + j >= f.piece.len { break }
+                    f.piece[at + j] = data[i + j]
+                }
+            }
+            i += n
+            f.done += n.to_u32()
+        } else if f.done < f.length {
+            let at = f.done.to_u64()
+            if f.kind == 'M' && f.proven {
+                if at < f.tag.len { f.tag[at] = data[i] }
+            } else if at < f.small.len { f.small[at] = data[i] }
+            i += 1
+            f.done += 1
+            if is_picture(f.kind) && f.done == 8 && !open_picture(mut f) { return -1 }
+        }
+        if f.proven && f.kind != 'M' && i > start && !Hw.sha_add(data[start..i]) { return -1 }
+        if f.done == f.length {
+            let result = finish_word(mut f)
+            if result < 0 { return -1 }
+            if result > 0 { return i.to_i32() }
+        }
+    }
+    i.to_i32()
+}

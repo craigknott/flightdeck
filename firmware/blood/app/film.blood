@@ -1,0 +1,134 @@
+namespace wall
+
+priv const TABLE_AT: u32 = 4 + 128 * 64 * 2
+
+@overflow(wrap)
+priv fn film_row(at: u32, end: u32, mut row: [u8]) -> u32 needs { Hw } {
+    if at > end || end - at < 4 || row.len < 4 || !Hw.flash_read(at, mut row[0..4]) { return 0 }
+    let size = 4 + 3 * (row[1].to_u32() + row[2].to_u32() + row[3].to_u32())
+    if size.to_u64() > row.len || size > end - at || size == 4 { return 0 }
+    if !Hw.flash_read(at + 4, mut row[4..size.to_u64()]) { return 0 }
+    if frame(row[0..size.to_u64()]) == 0 { return 0 }
+    size
+}
+
+@overflow(wrap)
+pub fn film_read(body: u32, size: u32) -> bool needs { Hw } {
+    let head = [0u8; 4]
+    if size < TABLE_AT || !Hw.flash_read(body, mut head) || head[0] != 1 { return false }
+    let count = le16(head, 2)
+    if head[1] == 0 || head[1] > 30 || count == 0 || count > 1000 { return false }
+    let from = TABLE_AT + 4 * (count + 1)
+    if size < from { return false }
+    let row = [0u8; 1156]
+    let prior = 0u32
+    for i in 0..count + 1 {
+        if !Hw.flash_read(body + TABLE_AT + 4 * i, mut head) { return false }
+        let stop = le32(head, 0)
+        if (i == 0 && stop != 0) || stop < prior || stop > size - from { return false }
+        let least = 0u32
+        while prior < stop {
+            let used = film_row(body + from + prior, body + from + stop, mut row)
+            if used == 0 || row[0].to_u32() < least { return false }
+            least = row[0].to_u32() + 1
+            prior += used
+        }
+    }
+    prior == size - from
+}
+
+@overflow(wrap)
+priv fn shade(page: [u8], y: u32, drawn: bool, mut masks: [u8], mut near: [u8]) {
+    for i in 0..32u64 { masks[i] = masks[i + 16] }
+    if y < 63 {
+        let next = (y + 1).to_u64() * 256
+        let _ = solid(page[next..next + 256], if drawn { 1 } else { 0 }, mut masks[32..48])
+    } else {
+        for i in 32..48u64 { masks[i] = 0 }
+    }
+    let prev = 0u8
+    for i in 0..16u64 {
+        let bits = masks[i] | masks[i + 16] | masks[i + 32]
+        near[i] = bits | bits << 1 | bits >> 1 | prev >> 7
+        if i > 0 { near[i - 1] |= bits << 7 }
+        prev = bits
+    }
+}
+
+@overflow(wrap)
+priv fn close_to_page(near: [u8], x: u64) -> u32 {
+    near[x >> 3].to_u32() >> (x.to_u32() & 7) & 1
+}
+
+@overflow(wrap)
+priv fn blend_row(page: [u8], near: [u8], row: [u8], bare: bool, mut line: [u8]) {
+    let front = 4u64
+    let stop = 4u64
+    if row.len != 0 {
+        front += row[1].to_u64() * 3
+        stop = front + row[2].to_u64() * 3
+        if bare { stop = row.len }
+        else {
+            let pos = 4u64
+            while pos < front {
+                let x = row[pos].to_u64() * 2
+                line[x] = row[pos + 1]
+                line[x + 1] = row[pos + 2]
+                pos += 3
+            }
+        }
+    }
+    for x in 0..128u64 {
+        let at = x * 2
+        let background = if bare { 0u32 } else { le16(line, at) }
+        let color = compose(le16(page, at), background, close_to_page(near, x))
+        line[at] = color.to_u8()
+        line[at + 1] = (color >> 8).to_u8()
+    }
+    while front < stop {
+        let x = row[front].to_u64()
+        let at = x * 2
+        if le16(page, at) == 0 && close_to_page(near, x) == 0 {
+            line[at] = row[front + 1]
+            line[at + 1] = row[front + 2]
+        }
+        front += 3
+    }
+}
+
+@overflow(wrap)
+priv fn film_draw(page: [u8], s: Shelves, slot: u32, frame_no: u32, bare: bool, drawn: bool) -> bool needs { Hw } {
+    let count = film_frames(s, slot)
+    if count == 0 || count > 1000 || page.len != 16384 { return false }
+    let first = film_offset(slot)
+    let index = if frame_no < count { frame_no } else { 0 }
+    let offsets = [0u8; 8]
+    if !Hw.flash_read(first + TABLE_AT + 4 * index, mut offsets) { return false }
+    let data = TABLE_AT + 4 * (count + 1)
+    let start = le32(offsets, 0)
+    let stop = le32(offsets, 4)
+    let size = s.sizes[(slot - 1).to_u64()]
+    if size < data || start > stop || stop > size - data { return false }
+    let at = first + data + start
+    let end = first + data + stop
+    let row = [0u8; 1156]
+    let line = [0u8; 256]
+    let masks = [0u8; 48]
+    let near = [0u8; 16]
+    let _ = solid(page[0..256], if drawn { 1 } else { 0 }, mut masks[32..48])
+    let used = 0u32
+    for y in 0..64u32 {
+        if used == 0 && at < end {
+            used = film_row(at, end, mut row)
+            if used == 0 || row[0].to_u32() < y { return false }
+        }
+        let n = if row[0].to_u32() == y { used } else { 0 }
+        if !bare && !Hw.flash_read(first + 4 + y * 256, mut line) { return false }
+        shade(page, y, drawn, mut masks, mut near)
+        let pos = y.to_u64() * 256
+        blend_row(page[pos..pos + 256], near, row[0..n.to_u64()], bare, mut line)
+        send_row(y, line)
+        if n != 0 { at += n; used = 0 }
+    }
+    at == end
+}
