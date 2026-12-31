@@ -2,6 +2,8 @@ pnpm-lock.yaml
 **/*.md
 firmware/wall
 firmware/backups
+firmware/rust/target
+firmware/.work
 **/dist
 packages/canvas/src/fonts.json
 packages/canvas/fonts

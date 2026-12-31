@@ -72,7 +72,11 @@ static bool install(const std::string& sha, uint32_t size, Canvas& c, const Stri
   long length = -1;
   if (netOpen(net, address, path, 10000, &length) != 200 || length != (long)size) { net.stop(); return false; }
   if (!Update.begin(size)) { net.stop(); return false; }
+#ifdef FD_SHARED_TRANSFER
+  auto& buf = wallTransfer;
+#else
   static uint8_t buf[4096];
+#endif
   Digest digest;
   if (!digest.start()) { net.stop(); Update.abort(); return false; }
   uint32_t got = 0, last = millis();

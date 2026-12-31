@@ -251,6 +251,14 @@ wl_status_t WiFiClass::status() { return joined ? WL_CONNECTED : WL_DISCONNECTED
 
 wl_status_t WiFiClass::begin(const char* ssid, const char*) {
   network = ssid ? ssid : "";
+  selected = {6, -58};
+  if (network == "mesh") {
+    const AccessPoint matches[] = {{1, -77}, {11, -47}, {6, -65}};
+    selected = matches[0];
+    if (scan == WIFI_ALL_CHANNEL_SCAN && sort == WIFI_CONNECT_AP_BY_SIGNAL) {
+      for (const AccessPoint& ap : matches) if (ap.signal > selected.signal) selected = ap;
+    }
+  }
   joined = true;
   tell(ARDUINO_EVENT_WIFI_STA_GOT_IP, 0);
   return WL_CONNECTED;
@@ -294,9 +302,9 @@ IPAddress WiFiClass::subnetMask() { return joined ? IPAddress(255, 0, 0, 0) : IP
 
 String WiFiClass::SSID() { return String(joined ? network.c_str() : ""); }
 
-int8_t WiFiClass::RSSI() { return -58; }
+int8_t WiFiClass::RSSI() { return selected.signal; }
 
-int32_t WiFiClass::channel() { return 6; }
+int32_t WiFiClass::channel() { return selected.channel; }
 
 uint8_t WiFiUDP::begin(uint16_t) {
   open = true;

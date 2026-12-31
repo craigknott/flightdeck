@@ -1,8 +1,16 @@
 # FlightWall Mini Firmware Guide
 
-This folder contains the thin ESP32-S3 display firmware (`firmware/wall`, version 0.5.0, MIT, based on
+This folder contains the thin ESP32-S3 display firmware (`firmware/wall`, version 0.6.1, MIT, based on
 [pbarcio/flightwall-mini](https://github.com/pbarcio/flightwall-mini) v0.1.7) and safe USB scripts for backing up,
 flashing, and restoring your board. [wall/SOURCE.md](wall/SOURCE.md) lists what differs from upstream.
+
+The [Rust prototype](rust/README.md) compares four ESP32-S3 builds and describes how to test a
+signed update on the bench. The normal build and USB flashing still use the C++ firmware.
+
+## What 0.6.1 changes
+
+When several access points share a Wi-Fi name, the wall scans all channels and prefers the strongest matching
+signal when it joins. Joining can take a little longer. The wall does no background scanning during playback.
 
 ## What 0.5.0 adds to 0.4.0
 
@@ -124,7 +132,7 @@ Flightdeck only offers firmware from `<data>/firmware/` when:
 
 1. Build and stage: `./firmware/flash.sh --build-only --stage-ota ~/.flightdeck/firmware` (needs a verified backup and
    PlatformIO, but no USB cable).
-2. In the **Walls** tab, click **Update to 0.5.0** for the wall. It downloads the image, checks its SHA-256, and
+2. In the **Walls** tab, click **Update to 0.6.1** for the wall. It downloads the image, checks its SHA-256, and
    restarts.
 3. The new firmware is on trial for five minutes. If it cannot hear the server for six minutes, or crashes, the chip
    starts 0.1.7 again by itself and the wall does not take that version again.

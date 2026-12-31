@@ -11,7 +11,12 @@ void Feed::cut() {
 
 void Feed::restart() {
   cut();
-  mask = 0; row = col = left = 0; run = op = half = low = 0;
+  mask = 0;
+#ifdef FD_RUST_PICTURE
+  cursor = {};
+#else
+  row = col = left = 0; run = op = half = low = 0;
+#endif
   locked = proven = covered = styled = false;
   gotTime = gotLight = gotOffer = gotStyle = gotKey = forget = gotFilm = false;
   unask();
@@ -53,6 +58,13 @@ int Feed::take(const uint8_t* data, size_t n) {
       if (length) continue;
     }
     size_t from = i;
+#ifdef FD_RUST_PICTURE
+    if ((kind == 'F' || kind == 'R') && done >= 8) {
+      size_t some = kind == 'F' ? 256 - (done - 8) % 256 : length - done;
+      if (some > n - i) some = n - i;
+      if (!fd_picture(&cursor, &canvas.px, &canvas.changed, &mask, data + i, some, done + some == length)) return -1;
+      i += some; done += some;
+#else
     if (kind == 'F' && done >= 8) {
       size_t at = (done - 8) % 256, some = 256 - at;
       if (some > n - i) some = n - i;
@@ -67,6 +79,7 @@ int Feed::take(const uint8_t* data, size_t n) {
         done++;
         if (packed(data[i++]) < 0) return -1;
       }
+#endif
     } else if (kind == 'G' && done < length) {
       size_t some = length - done, room = done < sizeof piece ? sizeof piece - done : 0;
       if (some > n - i) some = n - i;
@@ -78,12 +91,22 @@ int Feed::take(const uint8_t* data, size_t n) {
       i++; done++;
       if ((kind == 'F' || kind == 'R') && done == 8) {
         mask = u32(small) | (uint64_t)u32(small + 4) << 32;
+#ifdef FD_RUST_PICTURE
+        int left;
+#endif
         left = __builtin_popcountll(mask);
         if (!covered && ~mask) return -1;
         if (kind == 'F' && left * 256 + 8 != length) return -1;
         if (kind == 'R' && (left ? length < 8 + left * 2 : length != 8)) return -1;
+#ifdef FD_RUST_PICTURE
+        cursor = {};
+        cursor.row = mask ? __builtin_ctzll(mask) : 0;
+        cursor.packed = kind == 'R';
+        cursor.covered = covered;
+#else
         row = mask ? __builtin_ctzll(mask) : 0;
         col = 0; run = op = half = 0;
+#endif
       }
     }
     if (proven && kind != 'M' && i > from && !macAdd(data + from, i - from)) return -1;
@@ -96,6 +119,7 @@ int Feed::take(const uint8_t* data, size_t n) {
   return i;
 }
 
+#ifndef FD_RUST_PICTURE
 int Feed::packed(uint8_t b) {
   if (!left || row < 0 || row >= H) return -1;
   if (!run) {
@@ -124,6 +148,7 @@ int Feed::packed(uint8_t b) {
   }
   return done == length ? 0 : -1;
 }
+#endif
 
 int Feed::finish() {
   uint8_t k = kind;

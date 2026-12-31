@@ -9,6 +9,7 @@ server="${WALL_SERVER:-}"
 port="${FLIGHTDECK_USB_PORT:-}"
 stage_ota=""
 build_only=false
+rust=false
 assume_yes=false
 flash_size_bytes=8388608
 
@@ -28,6 +29,7 @@ Options:
   --backup <file>     Specific backup file to verify
   --stage-ota <dir>   Copy built firmware.bin and manifest.json to an OTA folder
   --build-only        Build firmware without flashing over USB
+  --rust              Build the Rust RAM prototype (requires --build-only)
   --yes               Skip interactive confirmation prompt
   -h, --help          Show this help
 EOF
@@ -62,6 +64,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --build-only)
       build_only=true
+      shift
+      ;;
+    --rust)
+      rust=true
       shift
       ;;
     --yes)
@@ -119,6 +125,16 @@ if [[ -n "$server" ]] && ! validate_server "$server"; then
 fi
 
 server_label="${server:-found by the wall on its network}"
+build=wall
+version_file="${wall_dir}/VERSION"
+if [[ "$rust" == "true" ]]; then
+  if [[ "$build_only" != "true" ]]; then
+    echo "Error: --rust requires --build-only. Use --stage-ota for a trial." >&2
+    exit 2
+  fi
+  build=rust-shared
+  version_file="${script_dir}/rust/VERSION"
+fi
 
 sha256_file() {
   local target="$1"
@@ -264,15 +280,18 @@ fi
 
 if [[ "$build_only" == "true" ]]; then
   echo "Building firmware for server ${server_label}..."
-  WALL_SERVER="$server" pio run -d "$wall_dir" -e wall
+  if [[ "$rust" == "true" ]]; then
+    WALL_SERVER="$server" pio run -d "$wall_dir" -c "${script_dir}/rust/platformio.ini" -e "$build"
+  else
+    WALL_SERVER="$server" pio run -d "$wall_dir" -e wall
+  fi
 else
   echo "Building and flashing firmware for server ${server_label} on ${port}..."
   WALL_SERVER="$server" pio run -d "$wall_dir" -e wall -t upload --upload-port "$port"
 fi
 
 if [[ -n "$stage_ota" ]]; then
-  built_bin="${wall_dir}/.pio/build/wall/firmware.bin"
-  version_file="${wall_dir}/VERSION"
+  built_bin="${wall_dir}/.pio/build/${build}/firmware.bin"
   if [[ ! -f "$built_bin" ]]; then
     echo "Error: built firmware not found at ${built_bin}." >&2
     exit 1
@@ -300,6 +319,9 @@ if [[ -n "$stage_ota" ]]; then
   tmp_manifest="${stage_ota}/.manifest.json.$$.tmp"
   trap 'rm -f "$tmp_bin" "$tmp_manifest"' EXIT
   cp "$built_bin" "$tmp_bin"
+  if [[ "$rust" == "true" ]]; then
+    node "${script_dir}/test/ram.ts" --check-ota "$tmp_bin" "$fw_version"
+  fi
   fw_sha="$(sha256_file "$tmp_bin")"
   staged_name="firmware-${fw_sha:0:12}.bin"
   staged_bin="${stage_ota}/${staged_name}"

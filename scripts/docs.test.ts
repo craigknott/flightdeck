@@ -161,6 +161,17 @@ function cppStrings(source: string): Set<string> {
 }
 
 describe('the install and README guides', () => {
+  it('name the current wall firmware version', () => {
+    const version = readFileSync(join(root, 'firmware/wall/VERSION'), 'utf8').trim();
+    expect(readme).toContain(`Thin MIT firmware ${version} in`);
+    expect(agentsGuide).toContain(`ESP32-S3 firmware ${version},`);
+    const firmware = readFileSync(join(root, 'firmware/README.md'), 'utf8');
+    expect(firmware).toContain(`(\`firmware/wall\`, version ${version},`);
+    expect(firmware).toContain(`**Update to ${version}**`);
+    const source = readFileSync(join(root, 'firmware/wall/SOURCE.md'), 'utf8');
+    expect(source).toContain(`## What Flightdeck changed (version ${version})`);
+  });
+
   it('name the exact setup-page checkbox and section from the wall firmware', () => {
     const sections = checkboxesBySection(setupPage);
     const allCheckboxes = new Set(

@@ -103,7 +103,13 @@ int netFind(String found[FOUND_MOST], void (*meanwhile)()) {
   WiFiUDP udp;
   if (!udp.begin(53535)) return 0;
   uint8_t question[MDNS_QUESTION_BYTES];
-  static uint8_t answer[600];
+  constexpr size_t maxAnswer = 600;
+#ifdef FD_SHARED_TRANSFER
+  static_assert(maxAnswer <= sizeof wallTransfer, "Room for mDNS");
+  auto& answer = wallTransfer;
+#else
+  static uint8_t answer[maxAnswer];
+#endif
   size_t size = mdnsQuestion(question, sizeof question);
   IPAddress ours = WiFi.localIP(), mask = WiFi.subnetMask();
   const uint8_t us[4] = {ours[0], ours[1], ours[2], ours[3]}, net[4] = {mask[0], mask[1], mask[2], mask[3]};
@@ -115,7 +121,7 @@ int netFind(String found[FOUND_MOST], void (*meanwhile)()) {
       if (udp.beginPacket(IPAddress(224, 0, 0, 251), 5353)) { udp.write(question, size); udp.endPacket(); }
     }
     if (udp.parsePacket() <= 0) { if (meanwhile) meanwhile(); delay(10); continue; }
-    int got = udp.read(answer, sizeof answer);
+    int got = udp.read(answer, maxAnswer);
     IPAddress from = udp.remoteIP();
     udp.flush();
     const uint8_t them[4] = {from[0], from[1], from[2], from[3]};

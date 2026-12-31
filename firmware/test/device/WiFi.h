@@ -11,6 +11,8 @@ typedef enum {
   WL_DISCONNECTED = 6
 } wl_status_t;
 typedef enum { WIFI_STA = 1, WIFI_AP = 2, WIFI_AP_STA = 3 } wifi_mode_t;
+typedef enum { WIFI_FAST_SCAN, WIFI_ALL_CHANNEL_SCAN } wifi_scan_method_t;
+typedef enum { WIFI_CONNECT_AP_BY_SIGNAL, WIFI_CONNECT_AP_BY_SECURITY } wifi_sort_method_t;
 enum {
   WIFI_REASON_AUTH_EXPIRE = 2,
   WIFI_REASON_ASSOC_LEAVE = 8,
@@ -60,7 +62,14 @@ class WiFiClient : public Print {
 };
 
 class WiFiClass {
+  wifi_scan_method_t scan = WIFI_FAST_SCAN;
+  wifi_sort_method_t sort = WIFI_CONNECT_AP_BY_SIGNAL;
+  struct AccessPoint { int32_t channel; int8_t signal; };
+  AccessPoint selected = {6, -58};
+
  public:
+  void setScanMethod(wifi_scan_method_t method) { scan = method; }
+  void setSortMethod(wifi_sort_method_t method) { sort = method; }
   wl_status_t status();
   wl_status_t begin(const char* ssid, const char* passphrase = nullptr);
   bool disconnect(bool wifioff = false, bool eraseap = false);

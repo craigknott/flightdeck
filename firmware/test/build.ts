@@ -12,6 +12,20 @@ const current = [`-I${wall('src')}`, `-I${wall('lib', 'qrcodegen')}`];
 const frozen = [`-I${ours('legacy-0.1.7')}`, ...current];
 const sources = (...names: string[]) => names.map((name) => wall('src', `${name}.cpp`));
 const compile = promisify(execFile);
+const variant = process.env['FLIGHTDECK_WALL_BUILD'] ?? 'wall';
+if (!['wall', 'rust', 'shared', 'rust-shared'].includes(variant)) throw new Error('Unknown wall build');
+const rust = variant.startsWith('rust');
+const defines = [
+  ...(rust ? ['-DFD_RUST_PICTURE'] : []),
+  ...(variant.endsWith('shared') ? ['-DFD_SHARED_TRANSFER'] : []),
+];
+
+function pictureLibraries(): string[] {
+  if (!rust) return [];
+  const cwd = join(firmware, 'rust');
+  execFileSync('cargo', ['build', '--locked', '--release', '--target-dir', 'target'], { cwd });
+  return [join(cwd, 'target/release/libwall_picture.a')];
+}
 
 const chipOnly = ['panel.cpp', 'portal.cpp'];
 
@@ -23,7 +37,17 @@ function qrCode(folder: string): string {
 
 function build(folder: string, name: string, flags: readonly string[], files: readonly string[]): string {
   const program = join(folder, name);
-  execFileSync('c++', ['-std=c++17', ...checks, ...flags, ...files, '-o', program]);
+  const picture = files.includes(wall('src', 'feed.cpp'));
+  execFileSync('c++', [
+    '-std=c++17',
+    ...checks,
+    ...flags,
+    ...(picture ? defines : []),
+    ...files,
+    ...(picture ? pictureLibraries() : []),
+    '-o',
+    program,
+  ]);
   return program;
 }
 
@@ -161,8 +185,19 @@ export function deviceBenchNames(): string[] {
   return readdirSync(ours('device'), { recursive: true, encoding: 'utf8' }).map((name) => basename(name));
 }
 
-export async function buildDevice(folder: string, versions: readonly string[]): Promise<Map<string, string>> {
-  const flags = ['-std=gnu++11', ...checks, `-I${ours('device')}`, ...current, '-DSERVER_ADDRESS=""'];
+export async function buildDevice(
+  folder: string,
+  versions: readonly string[],
+  stock = false,
+): Promise<Map<string, string>> {
+  const flags = [
+    '-std=gnu++11',
+    ...checks,
+    `-I${ours('device')}`,
+    ...current,
+    ...(stock ? [] : defines),
+    '-DSERVER_ADDRESS=""',
+  ];
   const isSource = (name: string) => name.endsWith('.cpp');
   const files = [
     ...readdirSync(ours('device'))
@@ -185,11 +220,12 @@ export async function buildDevice(folder: string, versions: readonly string[]): 
     }
   }
   await together(jobs);
+  const libraries = stock ? [] : pictureLibraries();
   const programs = new Map<string, string>();
   await together(
     versions.map((version) => async () => {
       const program = join(folder, `wall-${version}`);
-      await compile('c++', [...checks, ...shared, ...(own.get(version) ?? []), '-o', program]);
+      await compile('c++', [...checks, ...shared, ...(own.get(version) ?? []), ...libraries, '-o', program]);
       programs.set(version, program);
     }),
   );

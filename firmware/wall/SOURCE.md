@@ -8,7 +8,9 @@ Nayuki, also MIT.
 Left out from upstream: `builder/`, `build.sh`, and `usb.sh`, because they need Linux and Docker. The scripts in
 [`..`](..) replace them.
 
-## What Flightdeck changed (version 0.6.0)
+## What Flightdeck changed (version 0.6.1)
+
+Since 0.6.1, `main.cpp` asks the Wi-Fi driver to scan all channels when joining and prefer the strongest matching signal.
 
 Unchanged: the pinout and HUB75 timing in `panel.cpp`, `canvas.*`, `font.h`, `trial.h`, `lib/`, `platformio.ini`,
 and `version.py`.
