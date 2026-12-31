@@ -6,6 +6,10 @@ struct Safe;
 
 constexpr int FOUND_MOST = 3;
 
+#ifdef FD_SHARED_TRANSFER
+extern uint8_t wallTransfer[2048];
+#endif
+
 class Cable {
  public:
   Cable() {}

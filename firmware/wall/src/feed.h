@@ -13,6 +13,16 @@
 
 constexpr size_t PIECE_HEAD = 8, PIECE_MOST = 2048;
 
+#ifdef FD_RUST_PICTURE
+struct PictureCursor {
+  uint16_t at;
+  uint8_t row, op, run, low;
+  bool packed, covered;
+};
+static_assert(sizeof(PictureCursor) == 8 && W == 128 && H == 64, "Rust picture layout");
+extern "C" bool fd_picture(PictureCursor*, uint16_t (*)[H][W], uint64_t*, const uint64_t*, const uint8_t*, size_t, bool);
+#endif
+
 struct Worn {
   uint32_t id = 0;
   bool bare = false, drawn = false;
@@ -61,15 +71,20 @@ struct Feed {
   uint8_t head[3], small[136], kind = 0;
   uint16_t length = 0, done = 0, have = 0;
   uint64_t mask = 0;
+#ifdef FD_RUST_PICTURE
+  PictureCursor cursor = {};
+  uint8_t fade = 0;
+#else
   int row = 0, col = 0, left = 0;
   uint8_t run = 0, op = 0, half = 0, low = 0, fade = 0;
+  int packed(uint8_t b);
+#endif
   bool locked = false, covered = false, awaiting = false, interrupted = false;
   uint8_t wanted[32], session[KEY_BYTES];
   uint8_t due[16], tag[16], heldKind = 0;
   uint16_t heldLength = 0;
   uint32_t number = 0, askedFilm = 0, askedFrom = 0;
   bool asking = false, taking = false;
-  int packed(uint8_t b);
   int finish();
   int apply(uint8_t k, uint16_t size);
 };

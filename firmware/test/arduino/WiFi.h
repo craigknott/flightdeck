@@ -3,6 +3,8 @@
 
 typedef enum { WL_IDLE_STATUS, WL_CONNECTED, WL_DISCONNECTED } wl_status_t;
 typedef enum { WIFI_STA = 1, WIFI_AP = 2, WIFI_AP_STA = 3 } wifi_mode_t;
+typedef enum { WIFI_FAST_SCAN, WIFI_ALL_CHANNEL_SCAN } wifi_scan_method_t;
+typedef enum { WIFI_CONNECT_AP_BY_SIGNAL, WIFI_CONNECT_AP_BY_SECURITY } wifi_sort_method_t;
 typedef enum { WIFI_AUTH_OPEN, WIFI_AUTH_WPA2_PSK } wifi_auth_mode_t;
 enum {
   WIFI_REASON_AUTH_EXPIRE = 2,
@@ -50,6 +52,8 @@ class WiFiClass {
   void persistent(bool on);
   bool setHostname(const char* name);
   bool setSleep(bool on);
+  void setScanMethod(wifi_scan_method_t method);
+  void setSortMethod(wifi_sort_method_t method);
   bool setAutoReconnect(bool on);
   int onEvent(WiFiEventSysCb callback, arduino_event_id_t event = ARDUINO_EVENT_MAX);
   int hostByName(const char* name, IPAddress& address);

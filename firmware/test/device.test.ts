@@ -43,6 +43,7 @@ import {
   wallSourceNames,
   wallVersion,
 } from './build.ts';
+import { checkOta } from './ram.ts';
 import { awayScreen, flashOf, keep, settleBench, startUp, until, Wall, Wires } from './device.ts';
 import { bigFilm, FilmBench, filmOf, liveFilm } from './film.ts';
 import { Script, VirtualWall } from './wall.ts';
@@ -61,7 +62,10 @@ vi.mock(import('../../packages/server/src/link.ts'), async (original) => {
 
 const id = 'a1b2c3';
 const settled = wallVersion();
-const newer = `${settled}.1`;
+const trialFolder = process.env['FLIGHTDECK_OTA_TRIAL'];
+const newer = trialFolder
+  ? readFileSync(join(import.meta.dirname, '../rust/VERSION'), 'utf8').trim()
+  : `${settled}.1`;
 const second = 1000;
 const minute = 60 * second;
 const watchdog = 40 * second;
@@ -135,7 +139,15 @@ let programs = new Map<string, string>();
 
 beforeAll(async () => {
   built = mkdtempSync(join(tmpdir(), 'flightdeck-device-'));
-  programs = await buildDevice(built, [settled, newer]);
+  if (trialFolder) {
+    if (process.env['FLIGHTDECK_WALL_BUILD'] !== 'rust-shared') throw new Error('Expected rust-shared trial');
+    const stock = join(built, 'stock');
+    mkdirSync(stock);
+    programs = new Map([
+      ...(await buildDevice(stock, [settled], true)),
+      ...(await buildDevice(built, [newer])),
+    ]);
+  } else programs = await buildDevice(built, [settled, newer]);
 }, 120_000);
 afterAll(() => {
   rmSync(built, { recursive: true, force: true });
@@ -1532,6 +1544,23 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
     };
     const bare = () => home.address.replace('https://', '');
 
+    it('prefers the strongest access point during setup and on the next boot', async () => {
+      home.access.approveWall(id, 'Office', '127.0.0.1');
+      home.hub.show(green);
+      const wall = await setup();
+      wall.order(`wish mesh same ${home.address}`);
+      await pass(wall, 20 * second);
+      const joined = { connected: true, secured: true, channel: 11, signal: -47 };
+      expect(first(home)).toMatchObject(joined);
+      expect(wall.state.panel).toBe(sum(green));
+      expect(flash().kept.ssid).toBe('mesh');
+      await wall.off();
+      const next = await boot(true);
+      await pass(next, 10 * second);
+      expect(first(home)).toMatchObject(joined);
+      expect(next.state.panel).toBe(sum(green));
+    });
+
     it('closes the page and shows what that server sends', async () => {
       home.access.approveWall(id, 'Office', '127.0.0.1');
       home.hub.show(green);
@@ -1609,6 +1638,65 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
       awayScreen(program(), 'Not paired', 'Hold the button 3 s', 'to pair it again'),
     );
   });
+
+  if (trialFolder) {
+    it('trials the staged Rust image and takes the stock image back over signed OTA', async () => {
+      const candidate = new FirmwareStore(trialFolder).read();
+      if (!candidate || candidate.offer.version !== newer) throw new Error('Wrong staged OTA firmware');
+      const builtImage = join(import.meta.dirname, '../wall/.pio/build/rust-shared/firmware');
+      checkOta(
+        readFileSync(builtImage + '.map', 'utf8'),
+        readFileSync(builtImage + '.bin'),
+        candidate.bytes,
+        newer,
+      );
+      const stock = readFileSync(join(import.meta.dirname, '../wall/.pio/build/wall/firmware.bin'));
+      expect(stock.includes(Buffer.from(`Version ${settled}\0`))).toBe(true);
+      const stage = (version: string, bytes: Buffer) => {
+        writeFileSync(
+          join(home.files, 'manifest.json'),
+          JSON.stringify({ version, file: 'firmware.bin', sha256: sum(bytes) }),
+        );
+        writeFileSync(join(home.files, 'firmware.bin'), bytes);
+        images.set(sum(bytes), version);
+        home.access.changeWall(id, { update: version });
+      };
+      paired(home, home.address);
+      home.hub.show(green);
+      stage(newer, candidate.bytes);
+      const old = await boot(true);
+      await pass(old, 10 * second);
+      expect(old.left).toBe('restart');
+      expect(flash().images[1]).toBe(candidate.offer.sha256);
+      const trial = await boot();
+      await pass(trial, 10 * second);
+      const stripes = Uint8Array.from({ length: pictureBytes }, (_, i) => (i % 4 < 2 ? 0xff : 0));
+      expect(smallestPictureMessage(green, stripes)?.[0]).toBe(70);
+      expect(smallestPictureMessage(stripes, green)?.[0]).toBe(82);
+      home.hub.show(stripes);
+      await pass(trial, 5 * second);
+      expect(trial.state.panel).toBe(sum(stripes));
+      home.hub.show(green);
+      await pass(trial, 280 * second);
+      expect(flash().records[1]?.state).toBe('pending');
+      expect(trial.state.panel).toBe(sum(green));
+      await pass(trial, 20 * second);
+      expect(flash().records[1]?.state).toBe('valid');
+      expect(first(home)).toMatchObject({ version: newer, secured: true, connected: true });
+      stage(settled, stock);
+      await pass(trial, 10 * second);
+      expect(trial.left).toBe('restart');
+      expect(flash().images[0]).toBe(sum(stock));
+      const downloads = wires.asked.filter(({ target }) => target.startsWith('/firmware.bin'));
+      expect(downloads).toHaveLength(2);
+      for (const request of downloads) expect(request.target).toContain('&sig=');
+      const restored = await boot();
+      await pass(restored, 315 * second);
+      expect(first(home)).toMatchObject({ version: settled, secured: true, connected: true });
+      expect(restored.state.panel).toBe(sum(green));
+      expect(flash().records.some((record) => record.slot === 0 && record.state === 'valid')).toBe(true);
+    });
+  }
 
   it('installs an update from its saved server, keeps it after five minutes of hearing that server, and takes a key only then', async () => {
     const bytes = await install();

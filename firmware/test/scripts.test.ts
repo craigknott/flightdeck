@@ -9,6 +9,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -274,6 +275,54 @@ fi
     );
     expect(clash.status).not.toBe(0);
     expect(readFileSync(manifestPath, 'utf8')).toBe(priorManifest);
+  });
+
+  it('stages only the selected Rust image with the matching prototype version', () => {
+    const backup = makeFlashImage(0x33);
+    writeBackup('valid.bin', backup, `${sha256(backup)}  valid.bin\n`);
+    const fw = join(root, 'fw');
+    const stage = join(root, 'ota');
+    const version = '0.2.0-rust.1';
+    const build = join(fw, 'wall/.pio/build/rust-shared');
+    mkdirSync(join(fw, 'rust'));
+    mkdirSync(join(fw, 'test'));
+    mkdirSync(build, { recursive: true });
+    symlinkSync(join(repoRoot, 'packages'), join(root, 'packages'), 'dir');
+    copyFileSync(join(import.meta.dirname, 'ram.ts'), join(fw, 'test/ram.ts'));
+    writeFileSync(join(fw, 'rust/VERSION'), version);
+    writeFileSync(
+      join(build, 'firmware.map'),
+      `.dram0.data 0x3fc94320 0x5674
+.noinit 0x3fc99994 0x0
+.dram0.bss 0x3fc99998 0xb5f0
+0x3fca4f88 _heap_start
+0x42004a90 fd_picture
+0x3fc99a70 wallTransfer`,
+    );
+    const run = (...flags: string[]) =>
+      spawnSync(isolatedFlash, ['--backup-dir', backupDir, '--stage-ota', stage, ...flags], {
+        env: { ...envWithStubs(), WALL_SERVER: '' },
+        encoding: 'utf8',
+      });
+    expect(run('--rust').stderr).toContain('--rust requires --build-only');
+    expect(existsSync(logFile)).toBe(false);
+    expect(run('--build-only').status).toBe(0);
+    const manifest = join(stage, 'manifest.json');
+    const before = readFileSync(manifest, 'utf8');
+    const image = makeOtaImage(0x22);
+    image.writeUInt16LE(9, 12);
+    image.write(`Version ${version}0\0`, 512);
+    writeFileSync(join(build, 'firmware.bin'), image);
+    const refused = run('--rust', '--build-only');
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain('Wrong embedded version');
+    expect(readFileSync(manifest, 'utf8')).toBe(before);
+    image.write(`Version ${version}\0`, 512);
+    writeFileSync(join(build, 'firmware.bin'), image);
+    const accepted = run('--rust', '--build-only');
+    expect(accepted.status, accepted.stderr).toBe(0);
+    expect(readFileSync(logFile, 'utf8')).toContain(`-c ${fw}/rust/platformio.ini -e rust-shared`);
+    expect(new FirmwareStore(stage).read()?.offer).toMatchObject({ version, sha256: sha256(image) });
   });
 
   it('stages no build that a wall would refuse, and leaves the staged update as it was', () => {

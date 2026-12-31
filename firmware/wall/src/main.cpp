@@ -30,6 +30,9 @@ enum Mode { JOINING, LIVE, SETUP };
 enum Why { NEW, ASKED, NO_WIFI, NO_SERVER };
 
 static Canvas canvas;
+#ifdef FD_SHARED_TRANSFER
+uint8_t wallTransfer[2048];
+#endif
 static Feed feed(canvas);
 static Player player(canvas, feed);
 static Cable server;
@@ -534,7 +537,11 @@ static void runLive() {
   else if (now - lastWifi > 2 * MINUTE) { enterSetup(NO_WIFI); return; }
   else if (now - lastWifi > 15000 && now - lastTry > 20000) { lastTry = now; begin(saved.ssid, saved.pass); }
 
+#ifdef FD_SHARED_TRANSFER
+  auto& buf = wallTransfer;
+#else
   static uint8_t buf[2048];
+#endif
   if (server.connected() || server.available()) {
     if (player.overdue(now)) { dropFeed(); lastTry = 0; return; }
     runVeil();
@@ -673,6 +680,8 @@ void setup() {
   WiFi.persistent(false);
   WiFi.setHostname("flightdeck-wall");
   WiFi.setSleep(false);
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
     int r = info.wifi_sta_disconnected.reason;
     if (r != WIFI_REASON_ASSOC_LEAVE) reason = r;
