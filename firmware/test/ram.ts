@@ -1,9 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { maxFirmwareOfferBytes, minFirmwareOfferBytes } from '../../packages/server/src/firmware.ts';
 
-export function measure(map: string, image: Buffer, rust: boolean, shared: boolean) {
+type Prototype = 'rust' | 'blood';
+
+export function measure(map: string, image: Buffer, decoder: Prototype | 'stock', shared: boolean) {
   if (
     image.length < minFirmwareOfferBytes ||
     image.length > maxFirmwareOfferBytes ||
@@ -21,7 +24,12 @@ export function measure(map: string, image: Buffer, rust: boolean, shared: boole
   const symbol = (name: string) => new RegExp(`^\\s*(0x[\\da-f]+)\\s+${name}\\b`, 'm').exec(map)?.[1];
   const start = symbol('_heap_start');
   if (!start) throw new Error('Missing _heap_start');
-  if (Boolean(symbol('fd_picture')) !== rust) throw new Error('Unexpected fd_picture linkage');
+  if (Boolean(symbol('fd_picture')) !== (decoder === 'rust'))
+    throw new Error('Unexpected fd_picture linkage');
+  for (const name of ['begin', 'picture', 'frame', 'solid', 'compose', 'rgb888']) {
+    if (Boolean(symbol(`fd_blood_${name}`)) !== (decoder === 'blood'))
+      throw new Error(`Unexpected fd_blood_${name} linkage`);
+  }
   if (Boolean(symbol('wallTransfer')) !== shared) throw new Error('Unexpected wallTransfer linkage');
   const data = section('.dram0.data');
   const bss = section('.dram0.bss');
@@ -36,14 +44,46 @@ export function measure(map: string, image: Buffer, rust: boolean, shared: boole
   };
 }
 
-export function checkOta(map: string, image: Buffer, staged: Buffer, version: string) {
-  measure(map, image, true, true);
-  if (!image.equals(staged)) throw new Error('Staged image differs from rust-shared');
+export function checkOta(
+  map: string,
+  image: Buffer,
+  staged: Buffer,
+  version: string,
+  decoder: Prototype = 'rust',
+) {
+  measure(map, image, decoder, true);
+  if (!image.equals(staged)) throw new Error(`Staged image differs from ${decoder}-shared`);
   if (!image.includes(Buffer.from(`Version ${version}\0`))) throw new Error('Wrong embedded version');
 }
 
 const wall = join(import.meta.dirname, '../wall');
-if (import.meta.main && process.argv[2] === '--check-ota') {
+
+function compile(prototype: Prototype, builds: string[]) {
+  const config = join(import.meta.dirname, '..', prototype, 'platformio.ini');
+  execFileSync('pio', ['run', '-d', wall, '-c', config, ...builds.flatMap((build) => ['-e', build])], {
+    stdio: 'inherit',
+    env: { ...process.env, WALL_SERVER: '' },
+  });
+}
+
+if (import.meta.main && process.argv[2] === '--stage-blood') {
+  const version = readFileSync(join(wall, '../blood/VERSION'), 'utf8').trim();
+  if (!/^[\w.-]{1,23}$/.test(version) || version === readFileSync(join(wall, 'VERSION'), 'utf8').trim())
+    throw new Error('The Blood trial needs its own wall version');
+  const built = join(wall, '.pio/build/blood-shared/firmware');
+  const image = readFileSync(built + '.bin');
+  const sha256 = createHash('sha256').update(image).digest('hex');
+  const stage = join(wall, '../.work/blood-ota');
+  mkdirSync(stage, { recursive: true });
+  const file = `firmware-${sha256.slice(0, 12)}.bin`;
+  const temp = join(stage, `.${process.pid}.tmp`);
+  writeFileSync(temp, image);
+  checkOta(readFileSync(built + '.map', 'utf8'), image, readFileSync(temp), version, 'blood');
+  renameSync(temp, join(stage, file));
+  writeFileSync(temp, JSON.stringify({ version, file, sha256 }, null, 2) + '\n');
+  renameSync(temp, join(stage, 'manifest.json'));
+  console.log(`Staged ${version} for the bench in ${stage} (${sha256})`);
+} else if (import.meta.main && process.argv[2] === '--check-ota') {
   const [, , , staged, version] = process.argv;
   if (!staged || !version || version === readFileSync(join(wall, 'VERSION'), 'utf8').trim()) {
     throw new Error('The OTA prototype needs its own version');
@@ -51,17 +91,16 @@ if (import.meta.main && process.argv[2] === '--check-ota') {
   const file = join(wall, '.pio/build/rust-shared/firmware');
   checkOta(readFileSync(file + '.map', 'utf8'), readFileSync(file + '.bin'), readFileSync(staged), version);
 } else if (import.meta.main) {
-  const config = join(import.meta.dirname, '../rust/platformio.ini');
   const builds = ['wall', 'rust', 'shared', 'rust-shared'];
-  execFileSync('pio', ['run', '-d', wall, '-c', config, ...builds.flatMap((build) => ['-e', build])], {
-    stdio: 'inherit',
-    env: { ...process.env, WALL_SERVER: '' },
-  });
+  const blood = process.argv[2] === '--blood';
+  if (blood) builds.push('blood', 'blood-shared');
+  compile(blood ? 'blood' : 'rust', builds);
   const results = builds.map((build) => {
     const file = join(wall, '.pio/build', build, 'firmware');
     const map = readFileSync(file + '.map', 'utf8');
     const image = readFileSync(file + '.bin');
-    return { build, ...measure(map, image, build.startsWith('rust'), build.endsWith('shared')) };
+    const decoder = build.startsWith('rust') ? 'rust' : build.startsWith('blood') ? 'blood' : 'stock';
+    return { build, ...measure(map, image, decoder, build.endsWith('shared')) };
   });
   const [stock] = results;
   if (!stock) throw new Error('Missing baseline');

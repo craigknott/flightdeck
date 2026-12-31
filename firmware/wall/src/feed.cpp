@@ -1,5 +1,8 @@
 #include "feed.h"
 #include <string.h>
+#ifdef FD_BLOOD_PICTURE
+#include <flight_blood.h>
+#endif
 
 static uint32_t u32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 
@@ -12,7 +15,7 @@ void Feed::cut() {
 void Feed::restart() {
   cut();
   mask = 0;
-#ifdef FD_RUST_PICTURE
+#if defined(FD_RUST_PICTURE) || defined(FD_BLOOD_PICTURE)
   cursor = {};
 #else
   row = col = left = 0; run = op = half = low = 0;
@@ -58,11 +61,21 @@ int Feed::take(const uint8_t* data, size_t n) {
       if (length) continue;
     }
     size_t from = i;
-#ifdef FD_RUST_PICTURE
+#if defined(FD_RUST_PICTURE) || defined(FD_BLOOD_PICTURE)
     if ((kind == 'F' || kind == 'R') && done >= 8) {
       size_t some = kind == 'F' ? 256 - (done - 8) % 256 : length - done;
       if (some > n - i) some = n - i;
+#ifdef FD_BLOOD_PICTURE
+      BloodPicture picture = {mask, canvas.changed, cursor};
+      picture.cursor.last = done + some == length;
+      uint32_t valid = fd_blood_picture(data + i, some, (uint8_t*)&canvas.px, sizeof canvas.px,
+                                        (uint8_t*)&picture, sizeof picture);
+      canvas.changed = picture.changed;
+      if (!valid) return -1;
+      cursor = picture.cursor;
+#else
       if (!fd_picture(&cursor, &canvas.px, &canvas.changed, &mask, data + i, some, done + some == length)) return -1;
+#endif
       i += some; done += some;
 #else
     if (kind == 'F' && done >= 8) {
@@ -91,6 +104,14 @@ int Feed::take(const uint8_t* data, size_t n) {
       i++; done++;
       if ((kind == 'F' || kind == 'R') && done == 8) {
         mask = u32(small) | (uint64_t)u32(small + 4) << 32;
+#ifdef FD_BLOOD_PICTURE
+        uint32_t first = fd_blood_begin(small, 8, length, (kind == 'R' ? 1 : 0) | (covered ? 2 : 0));
+        if (!first) return -1;
+        cursor = {};
+        cursor.row = first - 1;
+        cursor.packed = kind == 'R';
+        cursor.covered = covered;
+#else
 #ifdef FD_RUST_PICTURE
         int left;
 #endif
@@ -107,6 +128,7 @@ int Feed::take(const uint8_t* data, size_t n) {
         row = mask ? __builtin_ctzll(mask) : 0;
         col = 0; run = op = half = 0;
 #endif
+#endif
       }
     }
     if (proven && kind != 'M' && i > from && !macAdd(data + from, i - from)) return -1;
@@ -119,7 +141,7 @@ int Feed::take(const uint8_t* data, size_t n) {
   return i;
 }
 
-#ifndef FD_RUST_PICTURE
+#if !defined(FD_RUST_PICTURE) && !defined(FD_BLOOD_PICTURE)
 int Feed::packed(uint8_t b) {
   if (!left || row < 0 || row >= H) return -1;
   if (!run) {

@@ -2,6 +2,9 @@
 #include <Arduino.h>
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
 #include "rules.h"
+#ifdef FD_BLOOD_PICTURE
+#include <flight_blood.h>
+#endif
 
 // Pins of the 75EX1 connector on the Huidu HD-WF2 (from mrcodetastic/HD-WF1-WF2-LED-MatrixPanel-DMA).
 static const HUB75_I2S_CFG::i2s_pins PINS = {2, 6, 10, 3, 7, 11, 39, 38, 37, 36, 21, 33, 35, 34};  // R1 G1 B1 R2 G2 B2 A B C D E LAT OE CLK
@@ -36,8 +39,13 @@ void panelShow(Canvas& c, Dress* dress) {
     const uint16_t* line = dress ? dress->row(y) : c.px[y];
     for (int x = 0; x < W; x++) {
       uint16_t p = line[x];
+#ifdef FD_BLOOD_PICTURE
+      uint32_t color = fd_blood_rgb888(p);
+      panel->drawPixelRGB888(x, y, color >> 16, color >> 8, color);
+#else
       uint8_t r = p >> 11, g = p >> 5 & 63, b = p & 31;
       panel->drawPixelRGB888(x, y, r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2);
+#endif
     }
   }
   waiting[back] = 0;
