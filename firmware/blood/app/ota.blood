@@ -1,0 +1,242 @@
+namespace wall
+
+pub const SETTLED: u32 = 0
+pub const TRYING: u32 = 1
+pub const UNSURE: u32 = 2
+priv const ANSWERED: u32 = 0
+priv const NO_ENTRY: u32 = 1
+priv const NOT_OTA: u32 = 2
+priv const IMAGE_UNSET: u32 = 0xffffffff
+priv const POWER_ON: u32 = 1
+
+@repr(C)
+pub struct UpdateState {
+    pub boot: u32
+    pub first: u32
+    pub last: u32
+    pub looked: u32
+    pub tries: u32
+}
+
+@overflow(wrap)
+priv fn record_live(record: [u8]) -> bool {
+    let state = le32(record, 24)
+    if state == 3 || state == 4 || le32(record, 0) == IMAGE_UNSET { return false }
+    let sum = 0u32
+    for i in 0..4u64 {
+        sum ^= record[i].to_u32()
+        for _ in 0..8u32 {
+            sum = if (sum & 1) != 0 { (sum >> 1) ^ 0xedb88320 } else { sum >> 1 }
+        }
+    }
+    (sum ^ IMAGE_UNSET) == le32(record, 28)
+}
+
+priv fn image_known(state: u32) -> bool { state <= 4 || state == IMAGE_UNSET }
+
+@overflow(wrap)
+priv fn boot_record(first: [u8], second: [u8], slot: u32, slots: u32) -> u32 {
+    if slots == 0 || slot >= slots || first.len != 32 || second.len != 32 { return UNSURE }
+    let one = record_live(first)
+    let two = record_live(second)
+    if !one && !two { return SETTLED }
+    let later = two && (!one || le32(second, 0) > le32(first, 0))
+    let sequence = if later { le32(second, 0) } else { le32(first, 0) }
+    if (sequence - 1) % slots != slot { return SETTLED }
+    let state = if later { le32(second, 24) } else { le32(first, 24) }
+    if state <= 1 { return TRYING }
+    if image_known(state) { SETTLED } else { UNSURE }
+}
+
+priv fn boot_state(lookup: u32, image: u32, record: u32) -> u32 {
+    if lookup == ANSWERED {
+        if image <= 1 || record == TRYING { return TRYING }
+        if image_known(image) && record == SETTLED { return SETTLED }
+    }
+    if lookup == NOT_OTA { return SETTLED }
+    if lookup == NO_ENTRY { return record }
+    UNSURE
+}
+
+priv fn inspect_boot() -> u32 needs { Hw } {
+    let image = IMAGE_UNSET
+    let slot = 0u32
+    let lookup = Hw.ota_lookup(mut image, mut slot)
+    let record = UNSURE
+    if lookup == ANSWERED || lookup == NO_ENTRY {
+        let first = [0u8; 32]
+        let second = [0u8; 32]
+        if Hw.ota_read(0, mut first) && Hw.ota_read(4096, mut second) {
+            record = boot_record(first, second, slot, Hw.ota_slots())
+        }
+    }
+    boot_state(lookup, image, record)
+}
+
+pub fn update_boot(mut u: UpdateState) needs { Hw } {
+    u.boot = inspect_boot()
+    let trying = [0u8; 24]
+    let version = [0u8; 24]
+    note(b"trying"[..], mut trying)
+    Hw.version(mut version)
+    if Hw.reset_reason() == POWER_ON {
+        let _ = set_note(b"bad"[..], [0u8][..])
+    } else if trying[0] != 0 && !equal(trying, version) {
+        let _ = set_note(b"bad"[..], trying)
+    }
+    if trying[0] != 0 && u.boot == SETTLED {
+        let _ = set_note(b"trying"[..], [0u8][..])
+    }
+}
+
+@overflow(wrap)
+pub fn update_works(mut u: UpdateState) needs { Hw } {
+    let now = Hw.now()
+    if u.first == 0 { u.first = now }
+    u.last = now
+    if u.boot != TRYING || now - u.first < 300000 || !Hw.ota_accept() { return }
+    u.boot = SETTLED
+    let _ = set_note(b"trying"[..], [0u8][..])
+    let _ = set_note(b"bad"[..], [0u8][..])
+}
+
+@overflow(wrap)
+pub fn update_mind(mut u: UpdateState) needs { Hw } {
+    if u.boot == UNSURE && Hw.now() - u.looked > 10000 {
+        u.looked = Hw.now()
+        u.boot = inspect_boot()
+        if u.boot == SETTLED { let _ = set_note(b"trying"[..], [0u8][..]) }
+    }
+    if u.boot == TRYING && Hw.now() - u.last > 360000 { Hw.ota_rollback() }
+}
+
+priv struct Offer {
+    priv version: [u8; 24] = [0u8; 24]
+    priv sha: [u8; 65] = [0u8; 65]
+    priv size: u32 = 0
+}
+
+priv fn offer_space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+@overflow(wrap)
+priv fn read_offer(text: [u8], mut offer: Offer) -> bool {
+    let n = zlen(text)
+    let at = 0u64
+    while at < n && offer_space(text[at]) { at += 1 }
+    let start = at
+    while at < n && !offer_space(text[at]) && at - start < 23 { at += 1 }
+    if at == start { return false }
+    copy_text(mut offer.version, text[start..at])
+    while at < n && offer_space(text[at]) { at += 1 }
+    if n - at < 64 || !is_hex(text[at..at + 64], 64) { return false }
+    copy_text(mut offer.sha, text[at..at + 64])
+    at += 64
+    while at < n && offer_space(text[at]) { at += 1 }
+    if at < n && text[at] == '+' { at += 1 }
+    let size = 0u32
+    while at < n && text[at] >= '0' && text[at] <= '9' {
+        size = size * 10 + text[at].to_u32() - 48
+        if size >= 0x330000 { return false }
+        at += 1
+    }
+    offer.size = size
+    size > 100000
+}
+
+pub fn update_wanted(u: UpdateState, offer: [u8], at_saved: bool) -> bool needs { Hw } {
+    if u.boot != SETTLED || u.tries >= 3 || !at_saved { return false }
+    let next = Offer {}
+    if !read_offer(offer, mut next) { return false }
+    let version = [0u8; 24]
+    Hw.version(mut version)
+    if equal(version, next.version) { return false }
+    note(b"bad"[..], mut version)
+    !equal(version, next.version)
+}
+
+@overflow(wrap)
+priv fn digest_matches(sha: [u8]) -> bool needs { Hw } {
+    let sum = [0u8; 32]
+    if !Hw.sha_end(mut sum) { return false }
+    let digits = b"0123456789abcdef"
+    for i in 0..32u64 {
+        if sha[2 * i] != digits[(sum[i] >> 4).to_u64()] || sha[2 * i + 1] != digits[(sum[i] & 15).to_u64()] { return false }
+    }
+    true
+}
+
+priv fn progress(mut c: Canvas, mut p: Panel, s: Shelves, percent: u32) needs { Hw } {
+    screen_update(mut c, percent)
+    panel_show(mut p, mut c, s, 0, 0, false, false)
+}
+
+@overflow(wrap)
+priv fn download(next: Offer, address: [u8], path: [u8], mut buf: [u8], mut c: Canvas, mut p: Panel, s: Shelves) -> bool needs { Hw } {
+    let length = 0u32
+    if net_open(2, address, path, 10000, mut length, false) != 200 || length != next.size || !Hw.ota_begin(next.size) {
+        Hw.close(2)
+        return false
+    }
+    if !Hw.sha_start() {
+        Hw.close(2)
+        Hw.ota_abort()
+        return false
+    }
+    let got = 0u32
+    let last = Hw.now()
+    let shown = 101u32
+    while got < next.size && Hw.now() - last < 15000 {
+        Hw.watchdog()
+        let room = Hw.available(2)
+        if room == 0 {
+            if !Hw.connected(2) && Hw.available(2) == 0 { break }
+            Hw.delay(2)
+            continue
+        }
+        if room > next.size - got { room = next.size - got }
+        if room.to_u64() > buf.len { room = buf.len.to_u32() }
+        let count = Hw.read(2, mut buf[..room.to_u64()])
+        if count <= 0 { continue }
+        let n = count.to_u32()
+        if n > room || !Hw.sha_add(buf[..n.to_u64()]) || Hw.ota_write(mut buf[..n.to_u64()]) != n { break }
+        got += n
+        last = Hw.now()
+        let percent = got * 100 / next.size
+        if percent != shown {
+            shown = percent
+            progress(mut c, mut p, s, percent)
+        }
+    }
+    Hw.close(2)
+    let right = digest_matches(next.sha)
+    if got != next.size || !right {
+        Hw.ota_abort()
+        return false
+    }
+    Hw.ota_end()
+}
+
+@overflow(wrap)
+pub fn update_install(mut u: UpdateState, offer: [u8], address: [u8], path: [u8], mut buf: [u8], mut c: Canvas, mut p: Panel, s: Shelves) needs { Hw } {
+    let next = Offer {}
+    if !read_offer(offer, mut next) { return }
+    u.tries += 1
+    progress(mut c, mut p, s, 0)
+    let line = [0u8; 128]
+    let version = [0u8; 24]
+    Hw.version(mut version)
+    copy_text(mut line, b"update: "[..])
+    append(mut line, version)
+    append(mut line, b" to "[..])
+    append(mut line, next.version)
+    Hw.log(line)
+    if !download(next, address, path, mut buf, mut c, mut p, s) {
+        copy_text(mut line, b"update failed: "[..])
+        Hw.ota_error(mut line[15..])
+        Hw.log(line)
+        return
+    }
+    let _ = set_note(b"trying"[..], next.version)
+    Hw.delay(300)
+    Hw.ota_restart()
+}

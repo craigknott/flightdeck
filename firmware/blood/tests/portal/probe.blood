@@ -1,0 +1,27 @@
+namespace wall
+
+@export("fd_test_portal_start")
+pub fn test_portal_start(mut code: [u8]) -> u32 needs { Hw } {
+    portal_start(true, true, b"https://wall.test"[..])
+    portal_code(mut code)
+    portal_phone()
+}
+
+@export("fd_test_portal_step")
+pub fn test_portal_step(action: u32) -> u32 needs { Hw } {
+    if action == 1 { portal_say(b"done"[..], b"ready"[..]) }
+    if action == 2 { portal_run() }
+    if action == 3 { portal_stop(); return 0 }
+    if action == 4 { return if portal_finds(b"mesh"[..]) { 1 } else { 0 } }
+    portal_phone()
+}
+
+@export("fd_test_portal_wish")
+pub fn test_portal_wish(mut w: Wish) -> u32 needs { Hw } {
+    if portal_wish(mut w) { 1 } else { 0 }
+}
+
+@export("fd_test_portal_dns")
+pub fn test_portal_dns(q: [u8], mut out: [u8], ip: [u8]) -> u32 {
+    name_reply(q, mut out, ip).to_u32()
+}

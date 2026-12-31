@@ -1,0 +1,260 @@
+namespace wall
+
+@repr(C)
+pub struct Wish {
+    pub ssid: [u8; 33] = [0u8; 33]
+    pub pass: [u8; 64] = [0u8; 64]
+    pub server: [u8; 80] = [0u8; 80]
+    pub fresh: bool = false
+}
+
+@repr(C)
+pub struct Portal {
+    pub wish: Wish = Wish {}
+    pub state: [u8; 12] = [0u8; 12]
+    pub said: [u8; 384] = [0u8; 384]
+    pub address: [u8; 80] = [0u8; 80]
+    pub code: [u8; 9] = [0u8; 9]
+    pub active: bool = false
+    pub wished: bool = false
+    pub reading: bool = false
+    pub looking: bool = false
+    pub paired: bool = false
+    pub again: bool = false
+}
+
+priv const SCAN_MS: u32 = 120
+
+priv fn portal_look(mut p: Portal) needs { Hw } {
+    Hw.portal_discard()
+    Hw.portal_scan(SCAN_MS)
+    p.looking = true
+}
+
+priv fn json_flag(cache: bool, on: bool) needs { Hw } {
+    if on { Hw.portal_emit(cache, b"true"[..]) }
+    else { Hw.portal_emit(cache, b"false"[..]) }
+}
+
+priv fn strongest(name: [u8], index: u32, signal: i32, count: u32) -> bool needs { Hw } {
+    if name[0] == 0 { return false }
+    let other = [0u8; 33]
+    for j in 0..count {
+        if j == index { continue }
+        let rssi = Hw.portal_signal(j)
+        if rssi > signal || (rssi == signal && j < index) {
+            Hw.portal_name(j, mut other)
+            if equal(other, name) { return false }
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn portal_found(mut p: Portal) needs { Hw } {
+    if !p.looking { return }
+    let n = Hw.portal_count()
+    if n == -1 { return }
+    if n < 0 { portal_look(mut p); return }
+    Hw.portal_clear()
+    let first = true
+    let name = [0u8; 33]
+    for i in 0..n.to_u32() {
+        Hw.portal_name(i, mut name)
+        let signal = Hw.portal_signal(i)
+        if !strongest(name, i, signal, n.to_u32()) { continue }
+        if !first { Hw.portal_emit(true, b","[..]) }
+        first = false
+        Hw.portal_emit(true, b"{\"name\":"[..])
+        json_text(true, name)
+        Hw.portal_emit(true, b",\"signal\":"[..])
+        let digits = [0u8; 12]
+        if signal < 0 { Hw.portal_emit(true, b"-"[..]) }
+        decimal(mut digits, if signal < 0 { 0u32 - signal.to_u32() } else { signal.to_u32() }, 0)
+        Hw.portal_emit(true, digits[0..zlen(digits)])
+        Hw.portal_emit(true, b",\"open\":"[..])
+        json_flag(true, Hw.portal_unlocked(i))
+        Hw.portal_emit(true, b"}"[..])
+    }
+    Hw.portal_discard()
+    p.looking = false
+}
+
+priv fn send_networks(mut p: Portal, rescan: bool) needs { Hw } {
+    p.reading = true
+    if !p.looking && rescan { portal_look(mut p) }
+    portal_found(mut p)
+    Hw.portal_emit(false, b"{\"ready\":"[..])
+    json_flag(false, !p.looking)
+    Hw.portal_emit(false, b",\"server\":"[..])
+    json_text(false, p.address)
+    Hw.portal_emit(false, b",\"paired\":"[..])
+    json_flag(false, p.paired)
+    Hw.portal_emit(false, b",\"again\":"[..])
+    json_flag(false, p.again)
+    Hw.portal_emit(false, b",\"networks\":["[..])
+    if !p.looking { Hw.portal_cached() }
+    Hw.portal_emit(false, b"]}"[..])
+}
+
+priv fn send_state(state: [u8], text: [u8]) needs { Hw } {
+    Hw.portal_emit(false, b"{\"state\":"[..])
+    json_text(false, state)
+    Hw.portal_emit(false, b",\"text\":"[..])
+    json_text(false, text)
+    Hw.portal_emit(false, b"}"[..])
+}
+
+priv fn reject_form(message: [u8]) -> u32 needs { Hw } {
+    send_state(b"error"[..], message)
+    400
+}
+
+priv fn portal_join(mut p: Portal, body: [u8]) -> u32 needs { Hw } {
+    if equal(p.state, b"busy"[..]) {
+        return reject_form(b"The wall is still busy with the last try."[..])
+    }
+    let w = Wish {}
+    let n = form_value(body, b"ssid"[..], mut w.ssid)
+    if n == 0 || n > 32 { return reject_form(b"Choose a network first."[..]) }
+    let m = form_value(body, b"pass"[..], mut w.pass)
+    if m != 0 && (m < 8 || m > 63) {
+        return reject_form(b"A Wi-Fi password has 8 to 63 characters."[..])
+    }
+    if !form_address(body, mut w.server) {
+        return reject_form(b"That server address doesn't look right. It should look like 192.168.1.5:8770 or https://wall.example.com, or stay empty."[..])
+    }
+    let fresh = [0u8; 2]
+    w.fresh = form_value(body, b"fresh"[..], mut fresh) == 1 && fresh[0] == '1'
+    copy_text(mut p.address, w.server)
+    copy_text(mut p.state, b"busy"[..])
+    copy_text(mut p.said, b"Joining "[..])
+    append(mut p.said, w.ssid)
+    append(mut p.said, b"..."[..])
+    p.wish = w
+    p.wished = true
+    send_state(p.state, p.said)
+    200
+}
+
+@export("fd_blood_portal_request")
+pub fn portal_request(mut p: Portal, route: u32, body: [u8]) -> u32 needs { Hw } {
+    if route == 1 || route == 2 { send_networks(mut p, route == 2) }
+    else if route == 3 { send_state(p.state, p.said) }
+    else if route == 4 { return portal_join(mut p, body) }
+    else { return 0 }
+    200
+}
+
+@overflow(wrap)
+pub fn portal_start(again: bool, keyed: bool, server: [u8]) needs { Hw } {
+    let p = Portal {}
+    Hw.portal_acquire(mut p, false)
+    if p.active { Hw.portal_release(p, false); return }
+    p.paired = keyed
+    p.again = again && keyed
+    Hw.portal_reconnect(false)
+    Hw.portal_radio(false)
+    portal_look(mut p)
+    let started = Hw.now()
+    while p.looking && Hw.now() - started < 4000 {
+        Hw.delay(20)
+        portal_found(mut p)
+    }
+    copy_text(mut p.state, b"idle"[..])
+    p.said[0] = 0
+    p.wish = Wish {}
+    p.wished = false
+    p.reading = false
+    copy_text(mut p.address, server)
+    Hw.portal_radio(true)
+    p.code[0] = 0
+    decimal(mut p.code, Hw.random() % 100000000, 8)
+    Hw.portal_ap(p.code, p.again)
+    Hw.delay(100)
+    p.active = true
+    Hw.portal_release(p, false)
+    Hw.portal_serve(53)
+}
+
+pub fn portal_stop() needs { Hw } {
+    let p = Portal {}
+    Hw.portal_acquire(mut p, false)
+    let active = p.active
+    p.active = false
+    Hw.portal_release(p, false)
+    if !active { return }
+    Hw.portal_shutdown()
+    Hw.portal_acquire(mut p, false)
+    p = Portal {}
+    Hw.portal_release(p, false)
+    Hw.portal_discard()
+    Hw.portal_radio(false)
+    Hw.portal_reconnect(true)
+}
+
+pub fn portal_run() needs { Hw } {
+    if !Hw.portal_listening() { return }
+    let question = [0u8; 512]
+    let answer = [0u8; 540]
+    let ip = [0u8; 4]
+    for _ in 0..10u32 {
+        let got = Hw.portal_query(mut question, mut ip)
+        if got == 0 { break }
+        if got < 0 || got > 512 { continue }
+        let n = name_reply(question[0..got.to_u32().to_u64()], mut answer, ip)
+        if n != 0 { Hw.portal_answer(answer[0..n]) }
+    }
+}
+
+pub fn portal_code(mut out: [u8]) needs { Hw } {
+    let p = Portal {}
+    Hw.portal_acquire(mut p, false)
+    copy_text(mut out, p.code)
+    Hw.portal_release(p, false)
+}
+
+pub fn portal_phone() -> u32 needs { Hw } {
+    let p = Portal {}
+    Hw.portal_acquire(mut p, false)
+    let present = Hw.portal_clients()
+    if !present { p.reading = false }
+    let status = if !present { 0u32 } else if p.reading { 2u32 } else { 1u32 }
+    Hw.portal_release(p, false)
+    status
+}
+
+pub fn portal_finds(ssid: [u8]) -> bool needs { Hw } {
+    let name = [0u8; 33]
+    if zlen(ssid) >= name.len { return false }
+    copy_text(mut name, ssid)
+    let p = Portal {}
+    Hw.portal_acquire(mut p, false)
+    let found = !p.looking && Hw.portal_probe(name, SCAN_MS)
+    Hw.portal_release(p, false)
+    found
+}
+
+pub fn portal_wish(mut w: Wish) -> bool needs { Hw } {
+    let p = Portal {}
+    Hw.portal_acquire(mut p, true)
+    let wished = p.wished
+    if wished {
+        w.ssid = p.wish.ssid
+        w.pass = p.wish.pass
+        w.server = p.wish.server
+        w.fresh = p.wish.fresh
+        p.wish = Wish {}
+        p.wished = false
+    }
+    Hw.portal_release(p, false)
+    wished
+}
+
+pub fn portal_say(state: [u8], text: [u8]) needs { Hw } {
+    let p = Portal {}
+    Hw.portal_acquire(mut p, false)
+    copy_text(mut p.state, state)
+    copy_text(mut p.said, text)
+    Hw.portal_release(p, true)
+}

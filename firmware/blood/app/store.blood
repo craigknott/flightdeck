@@ -1,0 +1,74 @@
+namespace wall
+
+@repr(C)
+pub struct Saved {
+    pub ssid: [u8; 33]
+    pub pass: [u8; 64]
+    pub server: [u8; 80]
+    pub proven: bool
+    pub key: [u8; 32]
+    pub keyed: bool
+}
+
+pub fn note(key: [u8], mut out: [u8]) needs { Hw } {
+    if out.len == 0 { return }
+    out[0] = 0
+    Hw.nv_read(key, mut out)
+}
+
+pub fn set_note(key: [u8], value: [u8]) -> bool needs { Hw } {
+    let size = zlen(value)
+    if size == 0 { return !Hw.nv_has(key) || Hw.nv_remove(key) }
+    Hw.nv_write(key, value[..size]) > 0
+}
+
+pub fn store_load(mut s: Saved) needs { Hw } {
+    Hw.nv_open(b"wall"[..])
+    note(b"ssid"[..], mut s.ssid)
+    note(b"pass"[..], mut s.pass)
+    Hw.default_server(mut s.server)
+    Hw.nv_read(b"tower"[..], mut s.server)
+    s.proven = Hw.nv_number(b"proven"[..]) == 1
+    let name = b"key"
+    s.keyed = Hw.nv_has(name) && Hw.nv_size(name) == 32 && Hw.nv_get_bytes(name, mut s.key) == 32
+}
+
+pub fn store_save(s: Saved) needs { Hw } {
+    let _ = Hw.nv_write(b"ssid"[..], s.ssid[..zlen(s.ssid)])
+    let _ = Hw.nv_write(b"pass"[..], s.pass[..zlen(s.pass)])
+    let _ = Hw.nv_write(b"tower"[..], s.server[..zlen(s.server)])
+    Hw.nv_put_number(b"proven"[..], if s.proven { 1 } else { 0 })
+}
+
+@overflow(wrap)
+pub fn third_start() -> bool needs { Hw } {
+    let name = b"starts"
+    let count = Hw.nv_number(name) + 1
+    Hw.nv_put_number(name, if count >= 3 { 0 } else { count })
+    count >= 3
+}
+
+pub fn calm() needs { Hw } {
+    let name = b"starts"
+    if Hw.nv_number(name) != 0 { Hw.nv_put_number(name, 0) }
+}
+
+pub fn clear_key(mut s: Saved) needs { Hw } {
+    s.keyed = false
+    s.key = [0u8; 32]
+    let name = b"key"
+    if Hw.nv_has(name) { let _ = Hw.nv_remove(name) }
+}
+
+pub fn set_key(mut s: Saved, key: [u8]) -> bool needs { Hw } {
+    if key.len != 32 { return false }
+    let name = b"key"
+    let back = [0u8; 32]
+    if Hw.nv_put_bytes(name, key) != 32 || Hw.nv_get_bytes(name, mut back) != 32 || !same(back, key) {
+        clear_key(mut s)
+        return false
+    }
+    s.key = back
+    s.keyed = true
+    true
+}

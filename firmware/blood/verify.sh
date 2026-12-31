@@ -16,3 +16,4 @@ FLIGHTDECK_OTA_TRIAL="$PWD/firmware/.work/blood-ota" \
 
 make -C firmware/blood abi
 make -C firmware/blood feed graphics
+make -C firmware/blood services
