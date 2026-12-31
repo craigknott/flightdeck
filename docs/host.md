@@ -171,6 +171,28 @@ others (no symlinks, hard links, or special bits):
 - When removing an isolated home while the host is stopped, pass `--home-ctl-config <path>` (and `--home-ctl-sudo` when
   using `sudo`) to `remove-home <name>`; omitting it refuses before changing `directory.sqlite`.
 
+### Sizing and certificate checks
+
+Before choosing VM memory, `--max-homes` / `--port-count`, or launching behind a TLS load balancer:
+
+- Check that the live TLS endpoint (or a PEM chain file) validates against the roots compiled into firmware `0.6.0`
+  (`firmware/wall/src/roots.h`), with at least 14 days remaining:
+
+  ```sh
+  node scripts/check-tls-roots.ts --host app.example.com --min-days 14
+  node scripts/check-tls-roots.ts --list-roots
+  ```
+
+- Measure real hosted-home RSS/PSS and startup time across workloads (`idle`, `active`, `burst`) using Unix sockets
+  (or add `--tcp`):
+
+  ```sh
+  node scripts/measure-home.ts --homes 3 --workload active --settle-ms 2000 --json
+  ```
+
+  On Linux the script reads `/proc/<pid>/status` (`VmRSS`, `VmHWM`) and `/proc/<pid>/smaps_rollup` (`Rss`, `Pss`,
+  `Private_Dirty`); on macOS it falls back to `ps -o rss=` and reports `null` for Linux-only fields.
+
 ## People
 
 Manage invitations and inspect homes from the command line on the machine (add `--data <dir>` or set
