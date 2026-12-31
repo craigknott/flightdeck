@@ -395,7 +395,12 @@ describe('isolation config and argument builders', () => {
     expect(serverArgs).toContain(`--socket=${join(baseConfig.socketDir, 'k7m2q9xw4d', 'dashboard.sock')}`);
     expect(serverArgs).toContain(`--wall-socket=${join(baseConfig.socketDir, 'k7m2q9xw4d', 'wall.sock')}`);
 
-    const sdArgs = buildSystemdRunArgs(baseConfig, 'k7m2q9xw4d', 61_000, ticketKey, {
+    const optPathCfg: HomeCtlConfig = {
+      ...baseConfig,
+      nodeBin: '/usr/bin/node',
+      serverCli: '/opt/flightdeck/packages/server/src/cli.ts',
+    };
+    const sdArgs = buildSystemdRunArgs(optPathCfg, 'k7m2q9xw4d', 61_000, ticketKey, {
       PATH: '/usr/bin',
       TZ: 'UTC',
     });
@@ -406,14 +411,14 @@ describe('isolation config and argument builders', () => {
     expect(sdArgs).toContain('--clear-groups');
     expect(sdArgs).toContain('--inh-caps=-all');
     expect(sdArgs).toContain('--no-new-privs');
-    expect(sdArgs).toContain(`ReadWritePaths=${join(baseConfig.dataDir, 'homes', 'k7m2q9xw4d')}`);
-    expect(sdArgs).toContain(`ReadWritePaths=${join(baseConfig.socketDir, 'k7m2q9xw4d')}`);
+    expect(sdArgs).toContain(`ReadWritePaths=${join(optPathCfg.dataDir, 'homes', 'k7m2q9xw4d')}`);
+    expect(sdArgs).toContain(`ReadWritePaths=${join(optPathCfg.socketDir, 'k7m2q9xw4d')}`);
     expect(sdArgs).toContain('ProtectHome=yes');
     expect(sdArgs).toContain('ProtectProc=invisible');
     expect(sdArgs).toContain('IPAddressDeny=127.0.0.0/8');
     expect(sdArgs).toContain('IPAddressAllow=1.1.1.1');
 
-    const homePathCfg: HomeCtlConfig = { ...baseConfig, serverCli: '/home/runner/app/cli.ts' };
+    const homePathCfg: HomeCtlConfig = { ...optPathCfg, serverCli: '/home/runner/app/cli.ts' };
     const sdNoProtectHome = buildSystemdRunArgs(homePathCfg, 'k7m2q9xw4d', 61_000, ticketKey, {
       PATH: '/usr/bin',
     });
