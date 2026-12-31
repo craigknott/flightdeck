@@ -1,5 +1,5 @@
 import type * as NodeChildProcess from 'node:child_process';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
 import type * as NodeFs from 'node:fs';
 import {
@@ -27,11 +27,14 @@ import {
   assertValidSandboxPaths,
   buildHomeCtlInvocation,
   buildHomeServerArgs,
+  buildSystemdIdentityGuard,
   buildSystemdRunArgs,
   createHomeCtlClient,
   type HomeCtlConfig,
   isolatedLauncher,
   loadHomeCtlConfig,
+  parseProcStatusGids,
+  parseProcStatusGroups,
   parseProcStatusUids,
   validateHomeUidInRange,
   verifyUnheldHomeLock,
@@ -385,6 +388,16 @@ describe('isolation config and argument builders', () => {
       61_000, 61_000, 61_000, 61_000,
     ]);
     expect(parseProcStatusUids('Name:\tnode\n')).toEqual([]);
+    expect(parseProcStatusGids('Name:\tnode\nGid:\t61000\t61000\t61000\t61000\n')).toEqual([
+      61_000, 61_000, 61_000, 61_000,
+    ]);
+    expect(parseProcStatusGids('Name:\tnode\nGid:\t61000\t61000\n')).toEqual([]);
+    expect(parseProcStatusGids('Name:\tnode\n')).toEqual([]);
+    expect(parseProcStatusGroups('Name:\tnode\nGroups:\t\n')).toEqual([]);
+    expect(parseProcStatusGroups('Name:\tnode\nGroups:\t60000\n')).toEqual([60_000]);
+    expect(parseProcStatusGroups('Name:\tnode\nGroups:\t0 60000\n')).toEqual([0, 60_000]);
+    expect(parseProcStatusGroups('Name:\tnode\nGroups:\tabc\n')).toBeNull();
+    expect(parseProcStatusGroups('Name:\tnode\n')).toBeNull();
 
     const { baseConfig, cfgPath } = makeTempConfigDir();
     const { publicKey } = generateKeyPairSync('ed25519');
@@ -417,6 +430,17 @@ describe('isolation config and argument builders', () => {
     expect(sdArgs).toContain('ProtectProc=invisible');
     expect(sdArgs).toContain('IPAddressDeny=127.0.0.0/8');
     expect(sdArgs).toContain('IPAddressAllow=1.1.1.1');
+    const nodeIdx = sdArgs.indexOf(optPathCfg.nodeBin);
+    expect(nodeIdx).toBeGreaterThan(-1);
+    expect(sdArgs[nodeIdx + 1]).toBe('--input-type=module');
+    expect(sdArgs[nodeIdx + 2]).toBe('-e');
+    const guardScript = sdArgs[nodeIdx + 3] ?? '';
+    expect(guardScript).toContain('/proc/self/status');
+    expect(guardScript).toContain('process identity mismatch');
+    expect(guardScript).not.toContain('\n');
+    expect(guardScript).not.toContain('%');
+    expect(sdArgs[nodeIdx + 4]).toBe('--');
+    expect(sdArgs[nodeIdx + 5]).toBe(optPathCfg.serverCli);
 
     const homePathCfg: HomeCtlConfig = { ...optPathCfg, serverCli: '/home/runner/app/cli.ts' };
     const sdNoProtectHome = buildSystemdRunArgs(homePathCfg, 'k7m2q9xw4d', 61_000, ticketKey, {
@@ -1949,5 +1973,26 @@ if (cmd === 'prepare-roots') {
       }
       await new Promise<void>((resolveClose) => gateServer.close(() => resolveClose()));
     }
+  });
+
+  it('refuses to import server CLI when the systemd identity guard sees a mismatch', () => {
+    const { base } = makeTempConfigDir();
+    const markerFile = join(base, 'loaded');
+    const markerCli = join(base, 'marker.mjs');
+    writeFileSync(
+      markerCli,
+      `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(markerFile)}, 'loaded'); process.stdout.write('SERVER_LOADED\\n');\n`,
+      { mode: 0o644 },
+    );
+    const guard = buildSystemdIdentityGuard(61_000, markerCli);
+    expect(guard).not.toContain('\n');
+    expect(guard).not.toContain('%');
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', guard, '--', markerCli], {
+      encoding: 'utf8',
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/process identity mismatch/i);
+    expect(result.stdout).not.toContain('SERVER_LOADED');
+    expect(existsSync(markerFile)).toBe(false);
   });
 });

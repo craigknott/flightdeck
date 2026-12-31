@@ -1,14 +1,17 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { generateKeyPairSync } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { ticketKeyText } from '@flightdeck/server';
 import { describe, expect, it } from 'vitest';
-import { parseProcStatusUids } from '../src/isolation.ts';
+import { parseProcStatusGids, parseProcStatusGroups, parseProcStatusUids } from '../src/isolation.ts';
 import { startStandInIdp } from './support/idp.ts';
 
 const runLinuxIsolation =
   process.platform === 'linux' && process.env['FLIGHTDECK_RUN_LINUX_ISOLATION_TESTS'] === '1';
+const requireSystemdIsolation = process.env['FLIGHTDECK_REQUIRE_SYSTEMD_ISOLATION'] === '1';
 
 function sudo(args: readonly string[], input?: string, cwd?: string): string {
   return execFileSync('sudo', ['-n', ...args], {
@@ -170,6 +173,7 @@ describe.skipIf(!runLinuxIsolation)('Linux multi-UID per-home isolation', { time
 
     let hostChild: ReturnType<typeof spawn> | undefined;
     let hostPid = 0;
+    let collisionUserName: string | undefined;
 
     const killAllTestPids = () => {
       const targetUids = new Set<number>([hostUid]);
@@ -363,7 +367,8 @@ process.once('SIGINT', () => void stop());
         const list = JSON.parse(raw) as Array<{ pid: number; status: string }>;
         for (const item of list) {
           expect(parseProcStatusUids(item.status)).toEqual([targetUid, targetUid, targetUid, targetUid]);
-          expect(item.status).not.toContain(` ${hostGid}`);
+          expect(parseProcStatusGids(item.status)).toEqual([targetUid, targetUid, targetUid, targetUid]);
+          expect(parseProcStatusGroups(item.status)).toEqual([]);
         }
         return list.map((item) => item.pid);
       };
@@ -481,8 +486,9 @@ process.stdout.write('PROBE_OK\\n');
         expect(unitProps.get('ReadWritePaths') ?? '').toContain(join(scenarioSock, user1.home));
 
         const home1Status = sudo(['cat', `/proc/${home1Pid}/status`]);
-        expect(home1Status).toContain(`Uid:\t${uid1}\t${uid1}\t${uid1}\t${uid1}`);
-        expect(home1Status).toContain(`Gid:\t${uid1}\t${uid1}\t${uid1}\t${uid1}`);
+        expect(parseProcStatusUids(home1Status)).toEqual([uid1, uid1, uid1, uid1]);
+        expect(parseProcStatusGids(home1Status)).toEqual([uid1, uid1, uid1, uid1]);
+        expect(parseProcStatusGroups(home1Status)).toEqual([]);
         expect(home1Status).toContain('NoNewPrivs:\t1');
         expect(home1Status).toContain('CapInh:\t0000000000000000');
         expect(home1Status).toContain('CapPrm:\t0000000000000000');
@@ -640,11 +646,113 @@ process.stdout.write('PROBE_OK\\n');
       sudo(['chmod', '0600', secretFile]);
 
       await runScenario('uid');
-      if (hasSystemd()) {
+      const runSystemd = requireSystemdIsolation || hasSystemd();
+      if (requireSystemdIsolation) {
+        expect(hasSystemd(), 'systemd-run and /usr/bin/setpriv are required in CI').toBe(true);
+      }
+      if (runSystemd) {
         await runScenario('systemd');
+        const collisionUid = uidFirst + 8;
+        const otherUid = uidFirst + 9;
+        expect(usedNames.has(String(collisionUid))).toBe(false);
+        collisionUserName = String(collisionUid);
+        sudo([
+          'useradd',
+          '--badname',
+          '--no-user-group',
+          '--uid',
+          String(otherUid),
+          '--gid',
+          String(hostGid),
+          '--no-create-home',
+          '--shell',
+          '/usr/sbin/nologin',
+          collisionUserName,
+        ]);
+        expect(
+          sudo([
+            '/usr/bin/setpriv',
+            `--reuid=${collisionUid}`,
+            `--regid=${collisionUid}`,
+            '--clear-groups',
+            '--',
+            '/usr/bin/id',
+            '-u',
+          ]).trim(),
+        ).toBe(String(otherUid));
+
+        const markerCli = join(etcDir, 'collision-marker.mjs');
+        sudo(['tee', markerCli], `process.stdout.write('SERVER_LOADED\\n');\n`);
+        sudo(['chown', '0:0', markerCli]);
+        sudo(['chmod', '0644', markerCli]);
+        expect(
+          sudo([
+            '/usr/bin/setpriv',
+            `--reuid=${otherUid}`,
+            `--regid=${hostGid}`,
+            '--clear-groups',
+            '--',
+            nodeBin,
+            markerCli,
+          ]).trim(),
+        ).toBe('SERVER_LOADED');
+
+        const collisionCfgPath = join(etcDir, 'home-ctl-collision.json');
+        const collisionCfg = {
+          hostUid,
+          hostGid,
+          uidFirst,
+          uidCount: 10,
+          dataDir: join(dataDir, 'collision'),
+          socketDir: join(socketDir, 'collision'),
+          nodeBin,
+          serverCli: markerCli,
+          domain,
+          frontDoor: frontDoorOrigin,
+          sandbox: 'systemd',
+          memoryMax: '512M',
+          tasksMax: 128,
+          denyPrivateNet: true,
+          allowDnsIps: [],
+        };
+        sudo(['tee', collisionCfgPath], `${JSON.stringify(collisionCfg, null, 2)}\n`);
+        sudo(['chown', '0:0', collisionCfgPath]);
+        sudo(['chmod', '0644', collisionCfgPath]);
+
+        const ticketKey = ticketKeyText(generateKeyPairSync('ed25519').publicKey);
+        const collisionRun = spawnSync(
+          'sudo',
+          [
+            '-n',
+            nodeBin,
+            homeCtlPath,
+            '--config',
+            collisionCfgPath,
+            'run',
+            'collhome1',
+            String(collisionUid),
+            ticketKey,
+          ],
+          { encoding: 'utf8', input: '', stdio: ['pipe', 'pipe', 'pipe'] },
+        );
+        expect(collisionRun.status).not.toBe(0);
+        expect(collisionRun.stderr).toMatch(/process identity mismatch/i);
+        expect(collisionRun.stdout).not.toContain('SERVER_LOADED');
       }
     } finally {
       killAllTestPids();
+      try {
+        sudo(['systemctl', 'reset-failed', 'flightdeck-home-collhome1.service']);
+      } catch {
+        void 0;
+      }
+      if (collisionUserName !== undefined) {
+        try {
+          sudo(['userdel', collisionUserName]);
+        } catch {
+          void 0;
+        }
+      }
       try {
         sudo(['rm', '-f', sudoersPath]);
       } catch {

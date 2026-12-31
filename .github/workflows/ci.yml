@@ -137,6 +137,7 @@ jobs:
         working-directory: /opt/flightdeck-ci
         env:
           FLIGHTDECK_RUN_LINUX_ISOLATION_TESTS: '1'
+          FLIGHTDECK_REQUIRE_SYSTEMD_ISOLATION: '1'
         run: pnpm vitest run packages/host/test/linux-isolation.test.ts
 
       - name: Unmount bind directory
