@@ -53,3 +53,9 @@ app-host scripted: setup
 
 app-library: app-host $(APP_COMPILER)
 	"$(TOOLS)/venv/bin/python" cross.py "$(APP)"
+
+.PHONY: audit
+audit:
+	"$(TOOLS)/venv/bin/python" audit.py
+
+include tests/loop/target.mk
