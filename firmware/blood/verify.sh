@@ -14,5 +14,4 @@ export FLIGHTDECK_WALL_BUILD=blood-app-shared
 pnpm exec vitest run firmware/test
 FLIGHTDECK_OTA_TRIAL="$PWD/firmware/.work/blood-app-ota" \
   pnpm exec vitest run firmware/test/device.test.ts -t 'trials the staged Blood'
-FLIGHTDECK_WALL_BUILD=blood-app pnpm exec vitest run firmware/test/device.test.ts \
-  -t 'prefers the strongest|rollback|rolls back|trial|signed firmware'
+FLIGHTDECK_WALL_BUILD=blood-app pnpm exec vitest run firmware/test/device.test.ts

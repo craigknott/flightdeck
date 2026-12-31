@@ -1645,7 +1645,7 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
   });
 
   if (trialFolder) {
-    it(`trials the staged ${prototype === 'rust' ? 'Rust' : 'Blood'} image and takes the stock image back over signed OTA`, async () => {
+    const installTrial = async () => {
       const candidate = new FirmwareStore(trialFolder).read();
       if (!candidate || candidate.offer.version !== newer) throw new Error('Wrong staged OTA firmware');
       const builtImage = join(import.meta.dirname, `../wall/.pio/build/${prototype}-shared/firmware`);
@@ -1674,7 +1674,12 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
       await pass(old, 10 * second);
       expect(old.left).toBe('restart');
       expect(flash().images[1]).toBe(candidate.offer.sha256);
-      const trial = await boot();
+      expect(wires.last('/firmware.bin')?.target).toContain('&sig=');
+      return { trial: await boot(), stock, stage };
+    };
+
+    it(`trials the staged ${prototype === 'rust' ? 'Rust' : 'Blood'} image and takes the stock image back over signed OTA`, async () => {
+      const { trial, stock, stage } = await installTrial();
       await pass(trial, 10 * second);
       const stripes = Uint8Array.from({ length: pictureBytes }, (_, i) => (i % 4 < 2 ? 0xff : 0));
       expect(smallestPictureMessage(green, stripes)?.[0]).toBe(70);
@@ -1701,6 +1706,34 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
       expect(first(home)).toMatchObject({ version: settled, secured: true, connected: true });
       expect(restored.state.panel).toBe(sum(green));
       expect(flash().records.some((record) => record.slot === 0 && record.state === 'valid')).toBe(true);
+    });
+
+    it(`trials the staged ${prototype === 'rust' ? 'Rust' : 'Blood'} image offline, rolls back and refuses it until a power cycle`, async () => {
+      const { trial } = await installTrial();
+      trial.order(`cut ${home.address} refused`);
+      await pass(trial, 359 * second);
+      expect(trial.left).toBeUndefined();
+      expect(flash().records[1]).toMatchObject({ state: 'pending', slot: 1 });
+      await pass(trial, 3 * second);
+      expect(trial.left).toBe('rollback');
+      expect(flash().records[1]).toMatchObject({ state: 'invalid', slot: 1 });
+
+      const returned = await boot();
+      await pass(returned, 20 * second);
+      expect(first(home)).toMatchObject({ version: settled, connected: true, secured: true, update: newer });
+      expect(flash()).toMatchObject({ slot: 0, reset: 3, kept: { bad: newer } });
+      expect(flash().kept).not.toHaveProperty('trying');
+      expect(returned.state.panel).toBe(sum(green));
+      expect(wires.paths().filter((p) => p === '/firmware.bin 200')).toHaveLength(1);
+      await returned.off();
+
+      const power = await boot(true);
+      await pass(power, 10 * second);
+      expect(power.left).toBe('restart');
+      expect(flash().kept).not.toHaveProperty('bad');
+      const downloads = wires.asked.filter(({ target }) => target.startsWith('/firmware.bin'));
+      expect(downloads).toHaveLength(2);
+      for (const request of downloads) expect(request.target).toContain('&sig=');
     });
   }
 

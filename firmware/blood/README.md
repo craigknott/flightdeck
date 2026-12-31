@@ -59,8 +59,9 @@ configurations can clean environments they do not contain.
    `firmware/.work/blood-ota/` or any running server's offer.
 5. `FLIGHTDECK_WALL_BUILD=blood-app-shared pnpm exec vitest run firmware/test`
    runs the firmware tests. The script then adds `FLIGHTDECK_OTA_TRIAL` pointing
-   to the private app staging directory for two signed round trips. It also
-   checks the unshared update and strongest-AP paths. Run `pnpm verify` separately
+   to the private app staging directory for signed round trips and failed trials
+   over HTTP and TLS. It also checks the unshared device loop, including updates
+   and strongest-AP selection. Run `pnpm verify` separately
    without either variable for the normal repository checks.
 
 For a shorter rebuild use the following after initial setup. The host tests
@@ -138,7 +139,7 @@ The application compiler accepts non-null C records by reference and calls
 between Blood functions and out to SDK functions. Use fixed storage only.
 The C caller owns zero-initialized records, gives each event producer its own
 record, and lends exclusive writable regions for the duration of each call.
-Entry checks reject null or overlapping arguments with zero. Internal assertion,
+Entry checks return zero for missing required pointers or mutable overlap. Internal assertion,
 bounds and arithmetic traps abort instead of continuing with partial state.
 [cross.py](cross.py) compiles Blood function, data and metadata shards and rejects
 unexpected imports, including dependencies on the hosted allocator and runtime.
@@ -202,7 +203,9 @@ The shared Arduino binary booted in QEMU with a fresh emulated flash and no
 network adapter through the reset-history read following the startup screen.
 The signed HTTP and TLS trials transfer the actual Xtensa bytes and match each
 boot by hash to a separately compiled host executable. Both accepted the trial
-and downloaded stock 0.6.1 again. Physical LED timing, RF, certificate
+and downloaded stock 0.6.1 again. Two further staged trials cut the connection
+after the signed upgrade. Both rolled back after six minutes, refused the failed
+version on a software reboot and retried it only after a simulated power cycle. Physical LED timing, RF, certificate
 negotiation on the chip, real flash rollback, worst-case stack and live free
 heap remain unmeasured.
 
