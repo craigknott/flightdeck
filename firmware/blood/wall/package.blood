@@ -1,0 +1,4 @@
+Package {
+    name: "wall"
+    ffi: Ffi { symbols: ["fd_blood_*"] }
+}

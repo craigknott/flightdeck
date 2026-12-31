@@ -63,8 +63,9 @@ vi.mock(import('../../packages/server/src/link.ts'), async (original) => {
 const id = 'a1b2c3';
 const settled = wallVersion();
 const trialFolder = process.env['FLIGHTDECK_OTA_TRIAL'];
+const prototype = process.env['FLIGHTDECK_WALL_BUILD'] === 'blood-shared' ? 'blood' : 'rust';
 const newer = trialFolder
-  ? readFileSync(join(import.meta.dirname, '../rust/VERSION'), 'utf8').trim()
+  ? readFileSync(join(import.meta.dirname, '..', prototype, 'VERSION'), 'utf8').trim()
   : `${settled}.1`;
 const second = 1000;
 const minute = 60 * second;
@@ -140,7 +141,8 @@ let programs = new Map<string, string>();
 beforeAll(async () => {
   built = mkdtempSync(join(tmpdir(), 'flightdeck-device-'));
   if (trialFolder) {
-    if (process.env['FLIGHTDECK_WALL_BUILD'] !== 'rust-shared') throw new Error('Expected rust-shared trial');
+    if (process.env['FLIGHTDECK_WALL_BUILD'] !== `${prototype}-shared` || newer === settled)
+      throw new Error('Expected a shared prototype with its own version');
     const stock = join(built, 'stock');
     mkdirSync(stock);
     programs = new Map([
@@ -1640,15 +1642,16 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
   });
 
   if (trialFolder) {
-    it('trials the staged Rust image and takes the stock image back over signed OTA', async () => {
+    it(`trials the staged ${prototype === 'blood' ? 'Blood' : 'Rust'} image and takes the stock image back over signed OTA`, async () => {
       const candidate = new FirmwareStore(trialFolder).read();
       if (!candidate || candidate.offer.version !== newer) throw new Error('Wrong staged OTA firmware');
-      const builtImage = join(import.meta.dirname, '../wall/.pio/build/rust-shared/firmware');
+      const builtImage = join(import.meta.dirname, `../wall/.pio/build/${prototype}-shared/firmware`);
       checkOta(
         readFileSync(builtImage + '.map', 'utf8'),
         readFileSync(builtImage + '.bin'),
         candidate.bytes,
         newer,
+        prototype,
       );
       const stock = readFileSync(join(import.meta.dirname, '../wall/.pio/build/wall/firmware.bin'));
       expect(stock.includes(Buffer.from(`Version ${settled}\0`))).toBe(true);

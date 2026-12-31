@@ -13,7 +13,16 @@
 
 constexpr size_t PIECE_HEAD = 8, PIECE_MOST = 2048;
 
-#ifdef FD_RUST_PICTURE
+#ifdef FD_BLOOD_PICTURE
+struct PictureCursor {
+  uint8_t row, at, run, op, low, packed, covered, last;
+};
+struct BloodPicture {
+  uint64_t mask, changed;
+  PictureCursor cursor;
+};
+static_assert(sizeof(BloodPicture) == 24 && sizeof(PictureCursor) == 8 && W == 128 && H == 64, "Blood picture layout");
+#elif defined(FD_RUST_PICTURE)
 struct PictureCursor {
   uint16_t at;
   uint8_t row, op, run, low;
@@ -71,7 +80,7 @@ struct Feed {
   uint8_t head[3], small[136], kind = 0;
   uint16_t length = 0, done = 0, have = 0;
   uint64_t mask = 0;
-#ifdef FD_RUST_PICTURE
+#if defined(FD_RUST_PICTURE) || defined(FD_BLOOD_PICTURE)
   PictureCursor cursor = {};
   uint8_t fade = 0;
 #else

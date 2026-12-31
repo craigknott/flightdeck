@@ -62,6 +62,7 @@ pnpm verify
 Additional targeted checks:
 
 - Rust RAM prototype: `node firmware/test/ram.ts` compares four ESP32-S3 builds. `pnpm verify` runs the map and staging checks with fixtures. The cross-build and signed OTA round trip require the tools in [firmware/rust/README.md](firmware/rust/README.md).
+- Blood prototype: `./firmware/blood/verify.sh` compares all six builds, checks the native decoder against stock on the host and in ESP32-S3 QEMU, boots the wall image offline and tests signed OTA both ways. See [firmware/blood/README.md](firmware/blood/README.md) for the private toolchain and staging paths.
 - ESP32-S3 cross-compile (not part of `pnpm verify`, needs PlatformIO): `./firmware/flash.sh --build-only`. CI runs it as the separate `firmware` job (`pio run -d firmware/wall -e wall`) and checks the image size and magic byte.
 - Firmware shell syntax: `for s in firmware/backup.sh firmware/flash.sh firmware/restore.sh; do bash -n "$s"; done`
 - Single plugin check + contact sheet: `pnpm check:plugin <id>`

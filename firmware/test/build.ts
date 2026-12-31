@@ -13,14 +13,19 @@ const frozen = [`-I${ours('legacy-0.1.7')}`, ...current];
 const sources = (...names: string[]) => names.map((name) => wall('src', `${name}.cpp`));
 const compile = promisify(execFile);
 const variant = process.env['FLIGHTDECK_WALL_BUILD'] ?? 'wall';
-if (!['wall', 'rust', 'shared', 'rust-shared'].includes(variant)) throw new Error('Unknown wall build');
+if (!['wall', 'rust', 'shared', 'rust-shared', 'blood', 'blood-shared'].includes(variant))
+  throw new Error('Unknown wall build');
 const rust = variant.startsWith('rust');
+const blood = variant.startsWith('blood');
+const bloodOut = join(firmware, '.work/blood');
 const defines = [
   ...(rust ? ['-DFD_RUST_PICTURE'] : []),
+  ...(blood ? ['-DFD_BLOOD_PICTURE', `-I${bloodOut}/include`] : []),
   ...(variant.endsWith('shared') ? ['-DFD_SHARED_TRANSFER'] : []),
 ];
 
 function pictureLibraries(): string[] {
+  if (blood) return [join(bloodOut, 'host.a')];
   if (!rust) return [];
   const cwd = join(firmware, 'rust');
   execFileSync('cargo', ['build', '--locked', '--release', '--target-dir', 'target'], { cwd });
@@ -37,7 +42,8 @@ function qrCode(folder: string): string {
 
 function build(folder: string, name: string, flags: readonly string[], files: readonly string[]): string {
   const program = join(folder, name);
-  const picture = files.includes(wall('src', 'feed.cpp'));
+  const picture =
+    files.includes(wall('src', 'feed.cpp')) || (blood && files.includes(wall('src', 'film.cpp')));
   execFileSync('c++', [
     '-std=c++17',
     ...checks,
@@ -152,6 +158,7 @@ export function checkDeviceSources(folder: string, sources = wall('src')): strin
     `-I${folder}`,
     `-I${sources}`,
     ...current,
+    ...defines,
     `-DFW_VERSION="${wallVersion()}"`,
     '-DSERVER_ADDRESS=""',
     '-DNO_GFX',

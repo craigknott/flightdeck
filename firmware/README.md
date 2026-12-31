@@ -5,7 +5,9 @@ This folder contains the thin ESP32-S3 display firmware (`firmware/wall`, versio
 flashing, and restoring your board. [wall/SOURCE.md](wall/SOURCE.md) lists what differs from upstream.
 
 The [Rust prototype](rust/README.md) compares four ESP32-S3 builds and describes how to test a
-signed update on the bench. The normal build and USB flashing still use the C++ firmware.
+signed update on the bench. The [Blood prototype](blood/README.md) adds two builds with native
+picture and theme code, checks them in QEMU and stages an update for the local bench.
+The normal build and USB flashing still use the C++ firmware.
 
 ## What 0.6.1 changes
 

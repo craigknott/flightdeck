@@ -20,7 +20,7 @@ function image(): Buffer {
 
 describe('wall RAM comparison', () => {
   it('counts static data separately from alignment and the instruction memory overlap', () => {
-    expect(measure(map, image(), true, true)).toEqual({
+    expect(measure(map, image(), 'rust', true)).toEqual({
       data: 22132,
       bss: 51280,
       noinit: 0,
@@ -31,12 +31,12 @@ describe('wall RAM comparison', () => {
   });
 
   it('rejects missing sections, the wrong experiment and a foreign image', () => {
-    expect(() => measure(map.replace('.dram0.bss', '.other'), image(), true, true)).toThrow('bss');
-    expect(() => measure(map, image(), false, true)).toThrow('fd_picture');
-    expect(() => measure(map, image(), true, false)).toThrow('wallTransfer');
+    expect(() => measure(map.replace('.dram0.bss', '.other'), image(), 'rust', true)).toThrow('bss');
+    expect(() => measure(map, image(), 'stock', true)).toThrow('fd_picture');
+    expect(() => measure(map, image(), 'rust', false)).toThrow('wallTransfer');
     const other = image();
     other[12] = 0;
-    expect(() => measure(map, other, true, true)).toThrow('ESP32-S3');
+    expect(() => measure(map, other, 'rust', true)).toThrow('ESP32-S3');
   });
 
   it('checks the staged bytes and full version before the manifest changes', () => {
@@ -45,5 +45,21 @@ describe('wall RAM comparison', () => {
     expect(() => checkOta(map, bytes, bytes, '0.6.0-rust.1')).toThrow('embedded version');
     expect(() => checkOta(map, bytes, image(), '0.6.0-rust.10')).toThrow('differs');
     checkOta(map, bytes, Buffer.from(bytes), '0.6.0-rust.10');
+  });
+
+  it('requires the Blood decoder and display exports together, with no Rust decoder', () => {
+    const symbols = ['begin', 'picture', 'frame', 'solid', 'compose', 'rgb888']
+      .map((name) => `0x42001000 fd_blood_${name}`)
+      .join('\n');
+    const linked = map.replace('0x42004a90  fd_picture', symbols);
+    const bytes = image();
+    bytes.write('Version 0.6.1-blood.1\0', 512);
+    checkOta(linked, bytes, Buffer.from(bytes), '0.6.1-blood.1', 'blood');
+    expect(() => measure(linked, bytes, 'stock', true)).toThrow('fd_blood_begin');
+    expect(() => measure(map + symbols, bytes, 'blood', true)).toThrow('fd_picture');
+    expect(() => measure(linked.replace('fd_blood_picture', 'other'), bytes, 'blood', true)).toThrow(
+      'fd_blood_picture',
+    );
+    expect(() => checkOta(linked, bytes, image(), '0.6.1-blood.1', 'blood')).toThrow('blood-shared');
   });
 });

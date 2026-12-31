@@ -1,5 +1,9 @@
 #include "film.h"
 #include <string.h>
+#ifdef FD_BLOOD_PICTURE
+#include <flight_blood.h>
+static_assert(BLACK_DOT == 1 && LOOSE_DOT == 32 && W == 128 && H == 64, "Blood theme layout");
+#endif
 
 constexpr size_t STILL_AT = 4, TABLE_AT = STILL_AT + W * H * 2;
 constexpr int FRAMES_MOST = 1000, RATE_MOST = 30;
@@ -9,6 +13,11 @@ static uint32_t u32(const uint8_t* p) { return u16(p) | (uint32_t)u16(p + 2) << 
 
 uint32_t filmId(const uint8_t* hash) { return (uint32_t)hash[0] << 24 | hash[1] << 16 | hash[2] << 8 | hash[3]; }
 
+#ifdef FD_BLOOD_PICTURE
+static bool readsWell(const uint8_t* at, const uint8_t* end) {
+  return fd_blood_frame(at, end - at);
+}
+#else
 static bool rising(const uint8_t* dots, int count) {
   for (int i = 0, last = -1; i < count; last = dots[i * 3], i++)
     if (dots[i * 3] >= W || dots[i * 3] <= last) return false;
@@ -27,6 +36,7 @@ static bool readsWell(const uint8_t* at, const uint8_t* end) {
   }
   return true;
 }
+#endif
 
 bool Film::read(const uint8_t* data, size_t size) {
   body = nullptr;
@@ -47,14 +57,20 @@ bool Film::read(const uint8_t* data, size_t size) {
 void Dress::solid(int y) {
   const uint16_t* dots = under->px[y];
   rows[2][0] = rows[2][1] = 0;
+#ifdef FD_BLOOD_PICTURE
+  fd_blood_solid((const uint8_t*)dots, sizeof under->px[y], drawn, (uint8_t*)&rows[2], sizeof rows[2]);
+#else
   for (int x = 0; x < W; x++) if (dots[x] && (drawn || !(dots[x] & LOOSE_DOT))) rows[2][x >> 6] |= 1ull << (x & 63);
+#endif
 }
 
+#ifndef FD_BLOOD_PICTURE
 static uint16_t shaded(uint16_t color) {
   int r = color >> 11, g = color >> 5 & 63, b = color & 31;
   r = r << 3 | r >> 2; g = g << 2 | g >> 4; b = b << 3 | b >> 2;
   return (r * 31 >> 11) << 11 | (g * 31 >> 10) << 5 | b * 31 >> 11;
 }
+#endif
 
 void Dress::open(const Canvas& page) {
   const uint8_t* table = film->body + TABLE_AT;
@@ -90,8 +106,12 @@ const uint16_t* Dress::row(int y) {
   uint64_t near[2] = {low | low << 1 | low >> 1 | high << 63, high | high << 1 | high >> 1 | low >> 63};
   const uint16_t* page = under->px[y];
   for (int x = 0; x < W; x++) {
+#ifdef FD_BLOOD_PICTURE
+    line[x] = fd_blood_compose(page[x], line[x], near[x >> 6] >> (x & 63) & 1);
+#else
     if (page[x]) line[x] = page[x] == BLACK_DOT ? 0 : page[x];
     else if (near[x >> 6] >> (x & 63) & 1) line[x] = shaded(line[x]);
+#endif
   }
   for (int i = 0; i < fronts + dims; i++) {
     const uint8_t* dot = i < fronts ? front + i * 3 : dim + (i - fronts) * 3;
