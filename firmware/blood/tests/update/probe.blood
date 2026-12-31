@@ -1,0 +1,64 @@
+namespace wall
+
+priv struct Shelves { priv slot: u32 }
+priv struct Panel { priv light: u32 }
+
+priv fn net_open(socket: u32, address: [u8], path: [u8], ms: u32, mut length: u32, stays: bool) -> i32 needs { Hw } {
+    if socket != 2 || ms != 10000 || stays { return -1 }
+    Hw.open(address, path, mut length)
+}
+
+priv fn screen_update(mut c: Canvas, percent: u32) { c.px[0] = percent.to_u8() }
+
+priv fn panel_show(mut p: Panel, mut c: Canvas, s: Shelves, slot: u32, frame_no: u32, bare: bool, drawn: bool) needs { Hw } {
+    Hw.screen(c.px[0].to_u32())
+}
+
+@export("fd_test_boot")
+pub fn boot_check(mut u: UpdateState, op: u32) -> u32 needs { Hw } {
+    if op == 0 { update_boot(mut u) }
+    if op == 1 { update_works(mut u) }
+    if op == 2 { update_mind(mut u) }
+    u.boot
+}
+
+@export("fd_test_lookup")
+pub fn lookup_check(lookup: u32, state: u32, record: u32) -> u32 {
+    boot_state(lookup, state, record)
+}
+
+@export("fd_test_record")
+pub fn record_check(first: [u8], second: [u8], packed: u32) -> u32 {
+    boot_record(first, second, packed >> 16, packed & 65535)
+}
+
+@export("fd_test_offer")
+pub fn offer_check(text: [u8]) -> u32 {
+    let o = Offer {}
+    if read_offer(text, mut o) { o.size } else { 0 }
+}
+
+@export("fd_test_wanted")
+pub fn wanted_check(u: UpdateState, text: [u8], at_saved: u32) -> u32 needs { Hw } {
+    if update_wanted(u, text, at_saved != 0) { 1 } else { 0 }
+}
+
+@export("fd_test_load")
+pub fn load_check(mut s: Saved, mode: u32, key: [u8]) -> u32 needs { Hw } {
+    if mode == 0 { store_load(mut s) }
+    if mode == 1 { store_save(s) }
+    if mode == 2 { return if third_start() { 1 } else { 0 } }
+    if mode == 3 { calm() }
+    if mode == 4 { return if set_key(mut s, key) { 1 } else { 0 } }
+    if mode == 5 { clear_key(mut s) }
+    if s.keyed { 1 } else { 0 }
+}
+
+@export("fd_test_install")
+pub fn install_check(mut u: UpdateState, text: [u8], mut buf: [u8]) -> u32 needs { Hw } {
+    let c = Canvas { px: [0u8; 16384], changed: 0 }
+    let p = Panel { light: 0 }
+    let s = Shelves { slot: 0 }
+    update_install(mut u, text, b"test"[..], b"/firmware.bin"[..], mut buf, mut c, mut p, s)
+    u.tries
+}

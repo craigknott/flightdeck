@@ -1,0 +1,211 @@
+namespace wall
+
+priv const UNKNOWN_LENGTH: u32 = 0xffffffff
+
+@overflow(wrap)
+priv fn net_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+@overflow(wrap)
+priv fn ascii_prefix(text: [u8], lower: [u8]) -> bool {
+    if text.len < lower.len { return false }
+    for i in 0..lower.len {
+        if net_lower(text[i]) != lower[i] { return false }
+    }
+    true
+}
+
+pub fn is_safe(address: [u8]) -> bool {
+    ascii_prefix(address, b"https://"[..])
+}
+
+pub fn bare_address(address: [u8], mut out: [u8]) {
+    if is_safe(address) { copy_text(mut out, address[8..]) }
+    else { copy_text(mut out, address) }
+}
+
+priv fn net_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@overflow(wrap)
+pub fn split_address(address: [u8], mut host: [u8], mut port: u32) -> bool {
+    let safe = is_safe(address)
+    let start = if safe { 8u64 } else { 0u64 }
+    let end = zlen(address)
+    let at = start
+    let dot = false
+    let named = false
+    while at < end && address[at] != ':' {
+        let c = net_lower(address[at])
+        if c == '.' {
+            dot = true
+            named = false
+        } else if !net_digit(c) {
+            if c != '-' && (c < 'a' || c > 'z') { return false }
+            named = dot
+        }
+        at += 1
+    }
+    if at == start || at - start > 64 || at - start >= host.len || (safe && !named) { return false }
+    copy_text(mut host, address[start..at])
+    port = if safe { 443 } else { 8770 }
+    if at == end { return true }
+    at += 1
+    if at == end || end - at > 5 { return false }
+    port = 0
+    while at < end {
+        let c = address[at]
+        if !net_digit(c) { return false }
+        port = port * 10 + c.to_u32() - 48
+        at += 1
+    }
+    port > 0 && port <= 65535
+}
+
+priv struct Reply {
+    priv code: i32 = 0
+    priv length: u32 = UNKNOWN_LENGTH
+    priv done: bool = false
+    priv bad: bool = false
+    priv line: [u8; 48] = [0u8; 48]
+    priv at: u64 = 0
+    priv lines: u32 = 0
+    priv total: u32 = 0
+    priv cut: bool = false
+}
+
+priv fn http_space(c: u8) -> bool { c == ' ' || c == '\t' }
+
+@overflow(wrap)
+priv fn http_status(line: [u8]) -> i32 {
+    if line.len < 12 || !same(line[..7], b"HTTP/1."[..]) || !net_digit(line[7]) || line[8] != ' ' { return -1 }
+    if line.len > 12 && line[12] != ' ' { return -1 }
+    let code = 0u32
+    for i in 9u64..12u64 {
+        if !net_digit(line[i]) { return -1 }
+        code = code * 10 + line[i].to_u32() - 48
+    }
+    code.to_i32()
+}
+
+@overflow(wrap)
+priv fn content_length(line: [u8]) -> u32 {
+    let at = 0u64
+    while at < line.len && http_space(line[at]) { at += 1 }
+    let start = at
+    let n = 0u32
+    while at < line.len && net_digit(line[at]) {
+        if at - start >= 9 { return UNKNOWN_LENGTH }
+        n = n * 10 + line[at].to_u32() - 48
+        at += 1
+    }
+    if at == start { return UNKNOWN_LENGTH }
+    while at < line.len && http_space(line[at]) { at += 1 }
+    if at != line.len && line[at] != 0 { return UNKNOWN_LENGTH }
+    n
+}
+
+@overflow(wrap)
+priv fn reply_line(mut reply: Reply) {
+    if reply.at > 0 && !reply.cut && reply.line[reply.at - 1] == '\r' { reply.at -= 1 }
+    if reply.lines == 0 {
+        let code = http_status(reply.line[..reply.at])
+        if code < 0 { reply.bad = true }
+        else { reply.code = code }
+    } else if reply.at == 0 && !reply.cut {
+        reply.done = true
+    } else if reply.lines >= 48 {
+        reply.bad = true
+    } else if ascii_prefix(reply.line[..reply.at], b"content-length:"[..]) {
+        let n = content_length(reply.line[15..reply.at])
+        if reply.cut || n == UNKNOWN_LENGTH || (reply.length != UNKNOWN_LENGTH && reply.length != n) {
+            reply.bad = true
+        } else {
+            reply.length = n
+        }
+    }
+    reply.lines += 1
+    reply.at = 0
+    reply.cut = false
+}
+
+@overflow(wrap)
+priv fn reply_take(mut reply: Reply, c: u8) {
+    reply.total += 1
+    if reply.total > 2048 { reply.bad = true }
+    else if c == '\n' { reply_line(mut reply) }
+    else if reply.at < 47 {
+        reply.line[reply.at] = c
+        reply.at += 1
+    } else { reply.cut = true }
+}
+
+priv fn net_connect(socket: u32, address: [u8], ms: u32) -> bool needs { Hw } {
+    let host = [0u8; 65]
+    let port = 0u32
+    Hw.close(socket)
+    if !split_address(address, mut host, mut port) { return false }
+    if !is_safe(address) { return Hw.tcp_connect(socket, host, port, ms) }
+    let ip = 0u32
+    if !Hw.host_by_name(host, mut ip) || !Hw.tls_begin(socket, 4, 6) { return false }
+    let open = Hw.tls_connect(socket, ip, host, port)
+    Hw.watchdog()
+    if !open { Hw.close(socket) }
+    open
+}
+
+priv fn ended(socket: u32) -> bool needs { Hw } {
+    !Hw.connected(socket) && Hw.available(socket) == 0
+}
+
+@overflow(wrap)
+pub fn net_open(socket: u32, address: [u8], path: [u8], ms: u32, mut length: u32, stays: bool) -> i32 needs { Hw } {
+    length = UNKNOWN_LENGTH
+    if socket > 2 || zlen(path) > 320 || !net_connect(socket, address, ms) { return -1 }
+    let request = [0u8; 464]
+    copy_text(mut request, b"GET "[..])
+    append(mut request, path)
+    if stays { append(mut request, b" HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: flightdeck-wall"[..]) }
+    else { append(mut request, b" HTTP/1.0"[..]) }
+    append(mut request, b"\r\nHost: "[..])
+    if is_safe(address) { append(mut request, address[8..]) }
+    else { append(mut request, address) }
+    append(mut request, b"\r\n\r\n"[..])
+    let _ = Hw.send(socket, request[..zlen(request)], ms)
+    let reply = Reply {}
+    let start = Hw.now()
+    while !reply.done && !reply.bad && Hw.now() - start < ms {
+        let c = Hw.read_byte(socket)
+        if c >= 0 { reply_take(mut reply, c.to_u8()); continue }
+        if ended(socket) { break }
+        Hw.delay(1)
+    }
+    if !reply.done { Hw.close(socket); return -1 }
+    length = reply.length
+    reply.code
+}
+
+@overflow(wrap)
+pub fn net_get(address: [u8], path: [u8], mut body: [u8], most: u32, ms: u32) -> i32 needs { Hw } {
+    let length = UNKNOWN_LENGTH
+    let code = net_open(2, address, path, ms, mut length, false)
+    if code == 200 && most > 0 {
+        let start = Hw.now()
+        let fits = length <= most && length.to_u64() < body.len
+        let at = 0u64
+        while fits && at < length.to_u64() && Hw.now() - start < ms {
+            let c = Hw.read_byte(2)
+            if c >= 0 {
+                body[at] = c.to_u8()
+                at += 1
+                continue
+            }
+            if ended(2) { break }
+            Hw.delay(1)
+        }
+        if at < body.len { body[at] = 0 }
+        if !fits || at != length.to_u64() || zlen(body) != at { code = -1 }
+    }
+    Hw.close(2)
+    code
+}

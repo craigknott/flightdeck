@@ -1,0 +1,2 @@
+    pub fn open(address: [u8], path: [u8], mut length: u32) -> i32 = "fd_hw_open";
+    pub fn screen(percent: u32) = "fd_hw_screen";

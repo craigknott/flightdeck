@@ -1,0 +1,17 @@
+    pub fn close(socket: u32) = "fd_hw_close";
+    pub fn connected(socket: u32) -> bool = "fd_hw_connected";
+    pub fn available(socket: u32) -> u32 = "fd_hw_available";
+    pub fn read(socket: u32, mut out: [u8]) -> i32 = "fd_hw_read";
+    pub fn read_byte(socket: u32) -> i32 = "fd_hw_read_byte";
+    pub fn send(socket: u32, data: [u8], ms: u32) -> bool = "fd_hw_send";
+    pub fn tcp_connect(socket: u32, host: [u8], port: u32, ms: u32) -> bool = "fd_hw_tcp_connect";
+    pub fn host_by_name(host: [u8], mut ip: u32) -> bool = "fd_hw_host_by_name";
+    pub fn tls_begin(socket: u32, knock: u32, shake: u32) -> bool = "fd_hw_tls_begin";
+    pub fn tls_connect(socket: u32, ip: u32, host: [u8], port: u32) -> bool = "fd_hw_tls_connect";
+    pub fn local_ip() -> u32 = "fd_hw_local_ip";
+    pub fn subnet_mask() -> u32 = "fd_hw_subnet_mask";
+    pub fn udp_begin(port: u32) -> bool = "fd_hw_udp_begin";
+    pub fn udp_stop() = "fd_hw_udp_stop";
+    pub fn udp_send(ip: u32, port: u32, data: [u8]) = "fd_hw_udp_send";
+    pub fn udp_pending() -> bool = "fd_hw_udp_pending";
+    pub fn udp_read(mut out: [u8], mut ip: u32) -> i32 = "fd_hw_udp_read";

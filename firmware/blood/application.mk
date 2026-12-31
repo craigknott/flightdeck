@@ -30,3 +30,11 @@ feed: setup $(APP_COMPILER)
 graphics: setup $(APP_COMPILER)
 	$(MAKE) -C tests/render qemu
 	$(MAKE) -C tests/panel host qemu
+
+.PHONY: services
+services: setup $(APP_COMPILER)
+	$(MAKE) -C tests/net qemu
+	$(MAKE) -C tests/portal qemu
+	$(MAKE) -C tests/update compare
+	"$(TOOLS)/venv/bin/python" cross.py "$(OUT)/update"
+	"$(TOOLS)/venv/bin/python" qemu.py update "$$(cat "$(OUT)/update/host.txt")"
