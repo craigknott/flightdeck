@@ -81,6 +81,28 @@ export {
   safeEqualText,
   type VerifiedIdToken,
 } from './oidc.ts';
+export {
+  assertValidSandboxPaths,
+  buildHomeCtlInvocation,
+  buildHomeServerArgs,
+  buildSystemdRunArgs,
+  createHomeCtlClient,
+  defaultHomeCtlPath,
+  type HomeCtlClient,
+  type HomeCtlClientOptions,
+  type HomeCtlConfig,
+  type HomeCtlInvocationOptions,
+  type HomeCtlRemoveResult,
+  type HomeCtlSandbox,
+  type HostIsolationOptions,
+  isolatedLauncher,
+  type IsolatedLauncherOptions,
+  loadHomeCtlConfig,
+  type LoadHomeCtlConfigOptions,
+  parseProcStatusUids,
+  validateHomeUidInRange,
+  verifyUnheldHomeLock,
+} from './isolation.ts';
 export type {
   Account,
   Admission,
@@ -94,7 +116,9 @@ export type {
   Launcher,
   Lookup,
   Person,
+  RetiredHome,
   Route,
   Sealer,
   TicketClaims,
+  UidRange,
 } from './types.ts';

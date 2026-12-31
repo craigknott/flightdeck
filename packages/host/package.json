@@ -7,7 +7,8 @@
     ".": "./src/index.ts"
   },
   "bin": {
-    "flightdeck-host": "./src/cli.ts"
+    "flightdeck-host": "./src/cli.ts",
+    "flightdeck-home-ctl": "./src/home-ctl.ts"
   },
   "dependencies": {
     "@flightdeck/server": "workspace:*",

@@ -1,5 +1,13 @@
 import { drawName, isName } from '../../src/names.ts';
-import type { Account, Admission, AdmissionLimits, Directory, Home, Person } from '../../src/types.ts';
+import type {
+  Account,
+  Admission,
+  AdmissionLimits,
+  Directory,
+  Home,
+  Person,
+  RetiredHome,
+} from '../../src/types.ts';
 
 function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
@@ -18,6 +26,7 @@ export class MemoryDirectory implements Directory {
   private readonly homesByName = new Map<string, Home>();
   private readonly accountHome = new Map<number, string>();
   private readonly retiredHomes = new Set<string>();
+  private readonly retiredRecords = new Map<string, RetiredHome>();
   private readonly plannedNames: string[];
   private nextId = 1;
   readonly admitCalls: Array<{ readonly person: Person; readonly now: number }> = [];
@@ -173,12 +182,36 @@ export class MemoryDirectory implements Directory {
     return this.retiredHomes.has(name);
   }
 
-  removeHome(name: string, _now: number): boolean {
-    if (!this.homesByName.has(name)) {
+  retiredHome(name: string): RetiredHome | undefined {
+    return this.retiredRecords.get(name);
+  }
+
+  unreleasedRetiredHomes(): readonly RetiredHome[] {
+    return [...this.retiredRecords.values()].filter((entry) => entry.uid !== undefined && !entry.uidReleased);
+  }
+
+  releaseRetiredUid(name: string): boolean {
+    const existing = this.retiredRecords.get(name);
+    if (!existing || existing.uidReleased) {
+      return false;
+    }
+    this.retiredRecords.set(name, { ...existing, uidReleased: true });
+    return true;
+  }
+
+  removeHome(name: string, now: number): boolean {
+    const home = this.homesByName.get(name);
+    if (!home) {
       return false;
     }
     this.homesByName.delete(name);
     this.retiredHomes.add(name);
+    this.retiredRecords.set(name, {
+      name,
+      retiredAt: now,
+      ...(home.uid !== undefined ? { uid: home.uid } : {}),
+      uidReleased: home.uid === undefined,
+    });
     for (const [accountId, homeName] of [...this.accountHome]) {
       if (homeName === name) {
         this.accountHome.delete(accountId);

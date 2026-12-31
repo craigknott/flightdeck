@@ -12,9 +12,22 @@ export interface Account extends Person {
   readonly lastUsedAt: number;
 }
 
+export interface UidRange {
+  readonly first: number;
+  readonly count: number;
+}
+
+export interface RetiredHome {
+  readonly name: string;
+  readonly retiredAt: number;
+  readonly uid?: number;
+  readonly uidReleased: boolean;
+}
+
 export interface Home {
   readonly name: string;
   readonly createdAt: number;
+  readonly uid?: number;
 }
 
 export interface Admission {
@@ -25,6 +38,7 @@ export interface Admission {
 
 export interface AdmissionLimits {
   readonly maxHomes?: number;
+  readonly uidRange?: UidRange;
 }
 
 export interface Directory {
@@ -39,6 +53,9 @@ export interface Directory {
   homes(): readonly Home[];
   home(name: string): Home | undefined;
   retired(name: string): boolean;
+  retiredHome(name: string): RetiredHome | undefined;
+  unreleasedRetiredHomes(): readonly RetiredHome[];
+  releaseRetiredUid(name: string): boolean;
   removeHome(name: string, now: number): boolean;
   close(): void;
 }
@@ -68,6 +85,7 @@ interface LaunchCommon {
   readonly origin: string;
   readonly frontDoor: string;
   readonly ticketKey: string;
+  readonly uid?: number;
 }
 
 export type Launch =

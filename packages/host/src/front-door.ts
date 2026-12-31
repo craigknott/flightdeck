@@ -31,7 +31,7 @@ import {
   hasSocketDestroyFailed,
   socketCloseFailure,
 } from './sockets.ts';
-import type { Account, Directory, Sealer } from './types.ts';
+import type { Account, Directory, Sealer, UidRange } from './types.ts';
 
 export interface FrontDoorRequestContext {
   readonly clientIp?: string;
@@ -56,6 +56,7 @@ export interface FrontDoorOptions {
   readonly ready?: (home: string) => Promise<boolean>;
   readonly readyTimeoutMs?: number;
   readonly maxHomes?: number;
+  readonly uidRange?: UidRange;
   readonly cookieKey?: Uint8Array;
   readonly maxExchanges?: number;
   readonly maxExchangesPerIp?: number;
@@ -422,6 +423,20 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
   const maxHomes = options.maxHomes;
   if (maxHomes !== undefined && (!Number.isSafeInteger(maxHomes) || maxHomes < 0)) {
     throw new Error('Invalid front door maxHomes');
+  }
+
+  const uidRange = options.uidRange;
+  if (
+    uidRange !== undefined &&
+    (!Number.isSafeInteger(uidRange.first) ||
+      uidRange.first < 1_000 ||
+      uidRange.first > 2_147_483_647 ||
+      !Number.isSafeInteger(uidRange.count) ||
+      uidRange.count < 1 ||
+      uidRange.count > 65_535 ||
+      uidRange.first + uidRange.count - 1 > 2_147_483_647)
+  ) {
+    throw new Error('Invalid front door uidRange');
   }
 
   const maxRememberedStates = options.maxRememberedStates ?? defaultMaxRememberedStates;
@@ -1211,9 +1226,12 @@ export function createFrontDoor(options: FrontDoorOptions): RunningFrontDoor {
         email: verified.email,
       };
       const admission =
-        maxHomes === undefined
+        maxHomes === undefined && uidRange === undefined
           ? directory.admit(person, admittedAt)
-          : directory.admit(person, admittedAt, { maxHomes });
+          : directory.admit(person, admittedAt, {
+              ...(maxHomes !== undefined ? { maxHomes } : {}),
+              ...(uidRange !== undefined ? { uidRange } : {}),
+            });
 
       if (admission === 'full') {
         return htmlResponse(503, noRoomPage(), { 'Set-Cookie': clearDoorCookieHeader });

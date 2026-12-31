@@ -37,6 +37,15 @@ import {
   serveFrontDoor,
 } from './front-door.ts';
 import { type HealthServer, serveHealthCheck } from './health.ts';
+import {
+  createHomeCtlClient,
+  type HomeCtlClient,
+  type HomeCtlConfig,
+  type HostIsolationOptions,
+  isolatedLauncher,
+  loadHomeCtlConfig,
+  validateHomeUidInRange,
+} from './isolation.ts';
 import { defaultGraceMs, defaultPostKillTimeoutMs, nodeLauncher } from './launcher.ts';
 import { isName } from './names.ts';
 import { closeRouter, createRouter, defaultRouterCloseTimeoutMs, isTrackedRouter } from './router.ts';
@@ -66,6 +75,17 @@ export interface LeaveRequestInput {
 }
 
 const signalCleanupListeners = new WeakMap<AbortSignal, () => void>();
+const pendingDeferredHostLocks = new Set<Promise<void>>();
+
+export function hasPendingDeferredHostLocks(): boolean {
+  return pendingDeferredHostLocks.size > 0;
+}
+
+export async function waitForPendingDeferredHostLocks(): Promise<void> {
+  while (pendingDeferredHostLocks.size > 0) {
+    await Promise.all([...pendingDeferredHostLocks]);
+  }
+}
 
 export function registerSignalCleanupStart(signal: AbortSignal, onCleanupStart: () => void): void {
   signalCleanupListeners.set(signal, onCleanupStart);
@@ -86,6 +106,7 @@ export interface HostOptions {
   readonly domain: string;
   readonly ports?: { readonly first: number; readonly count: number };
   readonly sockets?: { readonly dir: string; readonly maxHomes: number };
+  readonly isolation?: HostIsolationOptions;
   readonly oidc: HostOidcOptions;
   readonly listen?: number;
   readonly listenHost?: string;
@@ -1032,7 +1053,49 @@ export async function startHost(options: HostOptions): Promise<Host> {
   if (socketsConfig !== undefined && pathsOverlap(resolvedDataDir, socketsConfig.dir)) {
     throw new Error('Socket directory must not overlap the host data directory.');
   }
-  if (!existsSync(resolvedDataDir)) {
+
+  let homeCtlConfig: HomeCtlConfig | undefined;
+  let homeCtlClient: HomeCtlClient | undefined;
+  if (options.isolation !== undefined) {
+    if (socketsConfig === undefined) {
+      throw new Error('Isolation requires --socket-dir and --max-homes.');
+    }
+    homeCtlConfig = loadHomeCtlConfig(options.isolation.configPath, {
+      requireRootOwner:
+        options.isolation.verifyRootOwned ??
+        (options.isolation.useSudo === true || process.geteuid?.() === 0),
+    });
+    if (homeCtlConfig.dataDir !== resolvedDataDir) {
+      throw new Error('home-ctl config dataDir does not match --data.');
+    }
+    if (homeCtlConfig.socketDir !== socketsConfig.dir) {
+      throw new Error('home-ctl config socketDir does not match --socket-dir.');
+    }
+    if (homeCtlConfig.domain !== domain.toLowerCase()) {
+      throw new Error('home-ctl config domain does not match --domain.');
+    }
+    if (homeCtlConfig.frontDoor !== frontDoorOrigin) {
+      throw new Error('home-ctl config frontDoor does not match https://app.<domain>.');
+    }
+    if (socketsConfig.maxHomes > homeCtlConfig.uidCount) {
+      throw new Error('maxHomes exceeds the configured home-ctl UID range.');
+    }
+    if (options.isolation.enforceHostIdentity !== false) {
+      if (process.getuid?.() !== homeCtlConfig.hostUid || process.getgid?.() !== homeCtlConfig.hostGid) {
+        throw new Error('Host process UID/GID does not match home-ctl config hostUid/hostGid.');
+      }
+    }
+    homeCtlClient = createHomeCtlClient({
+      config: homeCtlConfig,
+      configPath: options.isolation.configPath,
+      homeCtlPath: options.isolation.homeCtlPath,
+      useSudo: options.isolation.useSudo,
+    });
+    await homeCtlClient.prepareRoots();
+    throwIfAborted();
+  }
+
+  if (homeCtlClient === undefined && !existsSync(resolvedDataDir)) {
     mkdirSync(resolvedDataDir, { recursive: true, mode: 0o700 });
   }
   const releaseLock = acquireHostLock(resolvedDataDir);
@@ -1040,7 +1103,13 @@ export async function startHost(options: HostOptions): Promise<Host> {
   let directory: Directory | undefined;
   let directoryClosed = false;
   let lockReleased = false;
+  let deferredLockReleaseScheduled = false;
   let supervisor: HomeSupervisor | undefined;
+  const releaseHostLockNow = (): void => {
+    if (lockReleased) return;
+    lockReleased = true;
+    releaseLock();
+  };
   let frontDoor: RunningFrontDoor | undefined;
   let frontDoorServer: FrontDoorServer | undefined;
   let healthServer: HealthServer | undefined;
@@ -1294,15 +1363,38 @@ export async function startHost(options: HostOptions): Promise<Host> {
       } finally {
         frontDoorPortIps.clear();
         if (!lockReleased) {
-          lockReleased = true;
-          try {
-            releaseLock();
-          } catch (cause) {
-            pushStickyFailure(cause);
+          if (homeCtlClient !== undefined && supervisor !== undefined && supervisor.hasUnsettledRuns()) {
+            if (!deferredLockReleaseScheduled) {
+              deferredLockReleaseScheduled = true;
+              const deferred: Promise<void> = supervisor.whenRunsSettled().then(() => {
+                try {
+                  releaseHostLockNow();
+                } catch (cause) {
+                  const flat: Error[] = [];
+                  flattenCloseErrors(cause, flat);
+                  for (const item of flat) {
+                    stickyCloseFailures.push(item);
+                  }
+                } finally {
+                  pendingDeferredHostLocks.delete(deferred);
+                }
+              });
+              pendingDeferredHostLocks.add(deferred);
+              void deferred;
+            }
+          } else {
+            try {
+              releaseHostLockNow();
+            } catch (cause) {
+              pushStickyFailure(cause);
+            }
           }
         }
       }
 
+      for (const item of stickyCloseFailures) {
+        pushFailure(item);
+      }
       for (const item of startupCleanupFailures) {
         pushFailure(item);
       }
@@ -1333,36 +1425,104 @@ export async function startHost(options: HostOptions): Promise<Host> {
     const activeDirectory = directory;
 
     throwIfAborted();
-    const homesDir = join(resolvedDataDir, 'homes');
-    const keptRetiredHomes = new Set<string>();
-    const startupEntries = assertPlainHomesFolder(resolvedDataDir) ? readdirSync(homesDir).sort() : [];
-    for (const entry of startupEntries) {
-      throwIfAborted();
-      if (activeDirectory.retired(entry)) {
-        if (!deleteHomeFolder(resolvedDataDir, entry, options.log)) {
-          keptRetiredHomes.add(entry);
+    for (const existingHome of activeDirectory.homes()) {
+      if (homeCtlConfig !== undefined) {
+        if (existingHome.uid === undefined) {
+          throw new Error(`Directory home "${existingHome.name}" has no assigned UID for isolated mode.`);
         }
+        validateHomeUidInRange(existingHome.uid, homeCtlConfig);
+      } else if (existingHome.uid !== undefined) {
+        throw new Error(
+          'Directory contains isolated homes with assigned UIDs; start with --home-ctl-config.',
+        );
       }
     }
-    if (socketsConfig !== undefined) {
-      const socketEntries = assertPlainSocketFolder(socketsConfig.dir)
-        ? readdirSync(socketsConfig.dir).sort()
-        : [];
-      for (const entry of socketEntries) {
+
+    const homesDir = join(resolvedDataDir, 'homes');
+    if (homeCtlClient !== undefined) {
+      const candidateEntries = new Set<string>();
+      for (const item of activeDirectory.unreleasedRetiredHomes()) {
+        candidateEntries.add(item.name);
+      }
+      if (assertPlainHomesFolder(resolvedDataDir)) {
+        for (const entry of readdirSync(homesDir)) {
+          candidateEntries.add(entry);
+        }
+      }
+      if (socketsConfig !== undefined && assertPlainSocketFolder(socketsConfig.dir)) {
+        for (const entry of readdirSync(socketsConfig.dir)) {
+          candidateEntries.add(entry);
+        }
+      }
+      for (const entry of [...candidateEntries].sort()) {
         throwIfAborted();
-        if (activeDirectory.retired(entry) && !keptRetiredHomes.has(entry)) {
-          await deleteHomeSocketFolder(socketsConfig.dir, entry, options.log);
+        const retired = activeDirectory.retiredHome(entry);
+        if (retired === undefined) continue;
+        if (retired.uid !== undefined) {
+          try {
+            const removed = await homeCtlClient.remove(entry, retired.uid);
+            if (removed.folderRemoved && removed.socketRemoved) {
+              activeDirectory.releaseRetiredUid(entry);
+            } else if (removed.note !== undefined) {
+              writeHostLog(options.log, entry, removed.note);
+            }
+          } catch (cause) {
+            writeHostLog(
+              options.log,
+              entry,
+              `failed to clean retired isolated home: ${cause instanceof Error ? cause.message : String(cause)}`,
+            );
+          }
+        } else {
+          const folderRemoved = deleteHomeFolder(resolvedDataDir, entry, options.log);
+          if (folderRemoved && socketsConfig !== undefined) {
+            await deleteHomeSocketFolder(socketsConfig.dir, entry, options.log);
+          }
+        }
+      }
+    } else {
+      const keptRetiredHomes = new Set<string>();
+      const startupEntries = assertPlainHomesFolder(resolvedDataDir) ? readdirSync(homesDir).sort() : [];
+      for (const entry of startupEntries) {
+        throwIfAborted();
+        if (activeDirectory.retired(entry)) {
+          if (!deleteHomeFolder(resolvedDataDir, entry, options.log)) {
+            keptRetiredHomes.add(entry);
+          }
+        }
+      }
+      if (socketsConfig !== undefined) {
+        const socketEntries = assertPlainSocketFolder(socketsConfig.dir)
+          ? readdirSync(socketsConfig.dir).sort()
+          : [];
+        for (const entry of socketEntries) {
+          throwIfAborted();
+          if (activeDirectory.retired(entry) && !keptRetiredHomes.has(entry)) {
+            await deleteHomeSocketFolder(socketsConfig.dir, entry, options.log);
+          }
         }
       }
     }
     throwIfAborted();
 
-    const launcher = nodeLauncher({
-      cli: serverCliPath,
-      graceMs: childStopGraceMs,
-      postKillTimeoutMs: childPostKillTimeoutMs,
-      log: options.log,
-    });
+    const launcher =
+      homeCtlClient !== undefined && homeCtlConfig !== undefined && options.isolation !== undefined
+        ? isolatedLauncher({
+            client: homeCtlClient,
+            config: homeCtlConfig,
+            configPath: options.isolation.configPath,
+            homeCtlPath: options.isolation.homeCtlPath,
+            useSudo: options.isolation.useSudo,
+            graceMs: childStopGraceMs,
+            postKillTimeoutMs: childPostKillTimeoutMs,
+            log: options.log,
+          })
+        : nodeLauncher({
+            cli: serverCliPath,
+            graceMs: childStopGraceMs,
+            postKillTimeoutMs: childPostKillTimeoutMs,
+            log: options.log,
+          });
 
     supervisor = createSupervisor({
       root: resolvedDataDir,
@@ -1371,6 +1531,12 @@ export async function startHost(options: HostOptions): Promise<Host> {
       ticketKey: publicTicketKey,
       launcher,
       ...(socketsConfig !== undefined ? { sockets: socketsConfig } : { ports: portRange! }),
+      ...(homeCtlConfig !== undefined
+        ? {
+            skipDirSetup: true,
+            uidOf: (name: string) => activeDirectory.home(name)?.uid,
+          }
+        : {}),
       startupTimeoutMs: options.startupTimeoutMs,
       closeTimeoutMs,
       log: options.log,
@@ -1381,7 +1547,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
       if (!isName(name) || draining || closing || deletingHomes.has(name)) {
         return false;
       }
-      if (activeDirectory.home(name) === undefined) {
+      const homeRecord = activeDirectory.home(name);
+      if (homeRecord === undefined) {
         return false;
       }
       if (account !== undefined) {
@@ -1462,6 +1629,31 @@ export async function startHost(options: HostOptions): Promise<Host> {
             return false;
           }
 
+          if (homeCtlClient !== undefined && homeRecord.uid !== undefined) {
+            let folderRemoved = false;
+            let socketRemoved = false;
+            let note: string | undefined;
+            try {
+              const removed = await homeCtlClient.remove(name, homeRecord.uid);
+              folderRemoved = removed.folderRemoved;
+              socketRemoved = removed.socketRemoved;
+              note = removed.note;
+            } catch (cause) {
+              note = cause instanceof Error ? cause.message : String(cause);
+            }
+            if (folderRemoved && socketRemoved) {
+              activeDirectory.releaseRetiredUid(name);
+            } else if (note !== undefined) {
+              writeHostLog(options.log, name, note);
+            }
+            writeHostLog(
+              options.log,
+              name,
+              `deleted home ${name} (folder ${folderRemoved ? 'removed' : 'not removed'})`,
+            );
+            return true;
+          }
+
           const folderRemoved = deleteHomeFolder(resolvedDataDir, name, options.log);
           if (folderRemoved && socketsConfig !== undefined) {
             await deleteHomeSocketFolder(socketsConfig.dir, name, options.log);
@@ -1493,6 +1685,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
       directory: activeDirectory,
       seal,
       maxHomes,
+      ...(homeCtlConfig !== undefined
+        ? { uidRange: { first: homeCtlConfig.uidFirst, count: homeCtlConfig.uidCount } }
+        : {}),
       maxExchangesPerIp,
       rateLimit: frontDoorRateLimit,
       readyTimeoutMs,

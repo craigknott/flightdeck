@@ -105,3 +105,44 @@ jobs:
           magic=$(head -c 1 "$bin" | od -An -tx1 | tr -d ' \n')
           echo "firmware.bin: $size bytes, first byte 0x$magic"
           [ "$size" -ge 100001 ] && [ "$size" -le 3342335 ] && [ "$magic" = e9 ]
+
+  isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build dashboard
+        run: pnpm build:dashboard
+
+      - name: Bind workspace outside /home for ProtectHome=yes
+        run: |
+          sudo mkdir -p /opt/flightdeck-ci
+          sudo mount --bind "$PWD" /opt/flightdeck-ci
+          sudo chmod 755 /opt/flightdeck-ci
+
+      - name: Run Linux multi-UID isolation test
+        working-directory: /opt/flightdeck-ci
+        env:
+          FLIGHTDECK_RUN_LINUX_ISOLATION_TESTS: '1'
+          FLIGHTDECK_REQUIRE_SYSTEMD_ISOLATION: '1'
+        run: pnpm vitest run packages/host/test/linux-isolation.test.ts
+
+      - name: Unmount bind directory
+        if: always()
+        run: |
+          if mountpoint -q /opt/flightdeck-ci; then
+            sudo umount /opt/flightdeck-ci
+          fi
