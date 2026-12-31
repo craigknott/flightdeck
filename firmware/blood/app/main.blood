@@ -1,0 +1,93 @@
+namespace wall
+
+@overflow(wrap)
+priv fn worn() -> u32 needs { Hw } {
+    let digits = [0u8; 9]
+    note(b"worn"[..], mut digits)
+    let id = 0u32
+    for i in 0..zlen(digits) {
+        let d = digits[i].to_u32()
+        if d >= 48 && d <= 57 { id = (id << 4) | (d - 48) }
+        else if (d | 32) >= 97 && (d | 32) <= 102 { id = (id << 4) | ((d | 32) - 87) }
+        else { break }
+    }
+    id
+}
+
+@overflow(wrap)
+priv fn reset_history() needs { Hw } {
+    let why = [0u8; 26]
+    note(b"why"[..], mut why)
+    hex_num(mut why, Hw.reset_reason() & 15, 1)
+    let n = zlen(why)
+    let from = if n > 24 { n - 24 } else { 0u64 }
+    let _ = set_note(b"why"[..], why[from..])
+}
+
+@export("fd_blood_setup")
+pub fn setup(mut w: Wall) -> u32 needs { Hw } {
+    Hw.serial(115200)
+    let _ = Hw.sample(17, 5000)
+    w.feed.light = 70
+    w.load.left = 3
+    store_load(mut w.saved)
+    update_boot(mut w.update)
+    let _ = shelf_start(mut w.shelves)
+    w.last_worn = worn()
+    let asked = third_start()
+    clear(mut w.canvas)
+    if !panel_start(mut w.panel) { Hw.log(b"the panel didn't start: not enough memory?"[..]) }
+    panel_light(mut w.panel, 30)
+    let version = [0u8; 24]
+    let line = [0u8; 80]
+    Hw.version(mut version)
+    copy_text(mut line, b"Version "[..])
+    append(mut line, version)
+    say(mut w, b"Starting"[..], b"\x00"[..], line, WHITE, 0)
+    reset_history()
+    Hw.arm(40)
+    Hw.radio(true, true)
+    copy_text(mut line, b"wall "[..])
+    append(mut line, version)
+    append(mut line, b", "[..])
+    decimal(mut line, Hw.heap(), 0)
+    append(mut line, b" bytes free"[..])
+    Hw.log(line)
+    if w.saved.ssid[0] == 0 { enter_setup(mut w, NEW) }
+    else if asked { enter_setup(mut w, ASKED) }
+    else { joining(mut w) }
+    1
+}
+
+priv fn watch_button(mut w: Wall) needs { Hw } {
+    let bits = Hw.buttons()
+    if (bits & 8) != 0 {
+        if w.mode != SETUP { enter_setup(mut w, ASKED) }
+    } else if w.mode == LIVE {
+        if (bits & 4) != 0 { w.pressed = 2 }
+        else if (bits & 2) != 0 { w.pressed = 1 }
+    }
+}
+
+@export("fd_blood_loop")
+@overflow(wrap)
+pub fn run(mut w: Wall, mut buf: [u8]) -> u32 needs { Hw } {
+    if buf.len != 2048 && buf.len != 6744 { return 0 }
+    Hw.watchdog()
+    keep(mut w.player, Hw.now())
+    allowance(mut w.load, Hw.now())
+    watch_button(mut w)
+    if !w.calm && Hw.now() > 10000 { w.calm = true; calm() }
+    update_mind(mut w.update)
+    portal_run()
+    if w.mode == LIVE { live(mut w, mut buf); return 1 }
+    if w.mode == SETUP { run_setup(mut w, mut buf); Hw.delay(2); return 1 }
+    if Hw.joined() && Hw.local_ip() != 0 { enter_live(mut w); return 1 }
+    if Hw.now() - w.since > 2 * MINUTE { enter_setup(mut w, NO_WIFI); return 1 }
+    if Hw.now() - w.last_try > 20000 {
+        w.last_try = Hw.now()
+        join_wifi(w.saved.ssid, w.saved.pass)
+    }
+    Hw.delay(20)
+    1
+}

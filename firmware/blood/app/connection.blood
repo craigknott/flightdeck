@@ -1,0 +1,219 @@
+namespace wall
+
+pub fn request(mut path: [u8], prefix: [u8]) needs { Hw } {
+    copy_text(mut path, prefix)
+    hex_num(mut path, Hw.chip() & 0xffffff, 6)
+}
+
+@overflow(wrap)
+pub fn sign_path(mut w: Wall, mut path: [u8]) -> bool needs { Hw } {
+    if !w.signed_in { return true }
+    w.counter += 1
+    append(mut path, b"&c="[..])
+    decimal(mut path, w.counter, 0)
+    sign_target(w.feed.session, mut path)
+}
+
+pub fn tell(mut w: Wall, mut path: [u8], ms: u32) -> bool needs { Hw } {
+    if !sign_path(mut w, mut path) { return false }
+    if !stream(w) {
+        let empty = [0u8; 1]
+        return net_get(w.serving, path, mut empty, 0, ms) == 200
+    }
+    append(mut path, b"\n"[..])
+    Hw.send(0, path[..zlen(path)], ms)
+}
+
+@overflow(wrap)
+priv fn signal(mut path: [u8]) needs { Hw } {
+    let rssi = Hw.signal()
+    append(mut path, b"&rssi="[..])
+    if rssi < 0 { append(mut path, b"-"[..]) }
+    decimal(mut path, if rssi < 0 { (0 - rssi).to_u32() } else { rssi.to_u32() }, 0)
+    append(mut path, b"&heap="[..])
+    decimal(mut path, Hw.heap(), 0)
+}
+
+pub fn report(mut w: Wall, ms: u32) needs { Hw } {
+    let path = [0u8; 320]
+    request(mut path, b"/alive?id="[..])
+    signal(mut path)
+    append(mut path, b"&low="[..])
+    decimal(mut path, Hw.low(), 0)
+    append(mut path, b"&blk="[..])
+    decimal(mut path, Hw.block(), 0)
+    append(mut path, b"&ch="[..])
+    decimal(mut path, Hw.channel(), 0)
+    append(mut path, b"&rc="[..])
+    let joins = Hw.rejoins()
+    decimal(mut path, if joins > 0 { joins - 1 } else { 0 }, 0)
+    append(mut path, b"&dr="[..])
+    decimal(mut path, Hw.reason(), 0)
+    append(mut path, b"&up="[..])
+    decimal(mut path, Hw.now() / 1000, 0)
+    if w.offered_shelves {
+        append(mut path, b"&slow="[..])
+        decimal(mut path, w.slowest, 0)
+        append(mut path, b"&film="[..])
+        append(mut path, w.shelves.list)
+    }
+    if !tell(mut w, mut path, ms) { return }
+    copy_text(mut w.told_films, w.shelves.list)
+    w.unsure_films = false
+    w.slowest = 0
+}
+
+pub fn tell_button(mut w: Wall, ms: u32) needs { Hw } {
+    if !w.signed_in || !w.feed.proven { return }
+    let path = [0u8; 320]
+    request(mut path, b"/button?id="[..])
+    append(mut path, b"&e="[..])
+    decimal(mut path, w.pressed, 0)
+    let _ = tell(mut w, mut path, ms)
+}
+
+@overflow(wrap)
+priv fn authenticate(mut w: Wall, address: [u8], mut path: [u8], began: u32, safe: bool,
+                     mut proof: [u8], mut session: [u8]) -> u32 needs { Hw } {
+    let nonce = [0u8; 33]
+    let ask = [0u8; 32]
+    request(mut ask, b"/challenge?id="[..])
+    let code = net_get(address, ask, mut nonce, 32, if safe { 4000 } else { 1500 })
+    if code == 404 { w.no_key_there = true; return UNPAIRED }
+    if code != 200 || !is_hex(nonce, 32) { return if code > 0 { REFUSED } else { UNREACHABLE } }
+    if safe && Hw.now() - began > 14000 { return UNREACHABLE }
+    Hw.watchdog()
+    let mine = [0u8; 17]
+    hex_num(mut mine, Hw.random(), 8)
+    hex_num(mut mine, Hw.random(), 8)
+    append(mut path, b"&n="[..])
+    append(mut path, nonce)
+    append(mut path, b"&wn="[..])
+    append(mut path, mine)
+    if !equal(address, w.saved.server) {
+        append(mut path, b"&at="[..])
+        append(mut path, address)
+    }
+    if !sign_target(w.saved.key, mut path) ||
+        !session_keys(w.saved.key, ask[14..], nonce, mine, mut proof, mut session) { return UNREACHABLE }
+    FINE
+}
+
+pub fn open_feed(mut w: Wall, address: [u8]) -> u32 needs { Hw } {
+    let keyed = w.saved.keyed
+    let safe = is_safe(address)
+    let began = Hw.now()
+    Hw.close(0)
+    w.no_key_there = false
+    let path = [0u8; 320]
+    let version = [0u8; 24]
+    let starts = [0u8; 25]
+    Hw.version(mut version)
+    note(b"why"[..], mut starts)
+    request(mut path, b"/wall?id="[..])
+    append(mut path, b"&v="[..])
+    append(mut path, version)
+    signal(mut path)
+    append(mut path, b"&starts="[..])
+    append(mut path, starts)
+    let offers = may_store(w, keyed)
+    copy_text(mut w.told_films, w.shelves.list)
+    if offers {
+        append(mut path, b"&caps=rle,state,btn,hmac,card,film,fade&film="[..])
+        append(mut path, w.told_films)
+    } else if keyed || w.update.boot == SETTLED {
+        append(mut path, b"&caps=rle,state,btn,hmac,card,fade"[..])
+    } else { append(mut path, b"&caps=rle,state,card,fade"[..]) }
+    let proof = [0u8; 32]
+    let session = [0u8; 32]
+    if keyed {
+        let result = authenticate(mut w, address, mut path, began, safe, mut proof, mut session)
+        if result != FINE { return result }
+    }
+    let length = 0u32
+    let code = net_open(0, address, path, 4000, mut length, safe)
+    if code != (if safe { 101 } else { 200 }) {
+        Hw.close(0)
+        if code <= 0 { return UNREACHABLE }
+        return if code == 503 { TOO_BUSY } else if code == 401 { UNPAIRED } else { REFUSED }
+    }
+    feed_restart(mut w.feed)
+    w.player.lag = 0
+    w.signed_in = keyed
+    w.counter = 0
+    w.offered_shelves = offers
+    w.unsure_films = false
+    w.asked_key = keyed || w.update.boot == SETTLED
+    if keyed { feed_expect(mut w.feed, proof, session) }
+    w.opened = Hw.now()
+    w.last_data = w.opened
+    w.last_word = w.opened
+    w.last_room = w.opened
+    w.last_told = 0
+    w.starts_told = false
+    FINE
+}
+
+pub fn keep_server(mut w: Wall) needs { Hw } {
+    if at_saved(w) && w.saved.proven { return }
+    copy_text(mut w.saved.server, w.serving)
+    w.saved.proven = true
+    store_save(w.saved)
+}
+
+priv fn seek(mut w: Wall, mut buf: [u8]) -> bool needs { Hw } {
+    let found = Found {}
+    find(mut found, mut buf)
+    let strange = false
+    for i in 0..found.count.to_u64() {
+        if equal(found.addresses[i], w.serving) { continue }
+        Hw.watchdog()
+        let result = open_feed(mut w, found.addresses[i])
+        if result == FINE {
+            copy_text(mut w.serving, found.addresses[i])
+            w.trouble = FINE
+            w.misses = 0
+            w.stranger = false
+            return true
+        }
+        if result == UNPAIRED && w.no_key_there { strange = true }
+    }
+    w.stranger = strange
+    false
+}
+
+@overflow(wrap)
+pub fn drop_feed(mut w: Wall) needs { Hw } {
+    Hw.close(0)
+    stop_carrying(mut w)
+    feed_cut(mut w.feed)
+    if w.signed_in && !w.feed.proven && w.misses < 1000 { w.misses += 1 }
+    w.signed_in = false
+    if !at_saved(w) { copy_text(mut w.serving, w.saved.server) }
+}
+
+@overflow(wrap)
+pub fn dial(mut w: Wall, now: u32, mut buf: [u8]) needs { Hw } {
+    let safe = stream(w)
+    let gap = if !safe { 3000u32 } else if w.misses < 3 { 10000u32 } else { 30000u32 }
+    let left = card_left(w.player, now)
+    if !Hw.joined() || (w.last_try != 0 && now - w.last_try <= gap) ||
+        left <= (if safe { 42u32 } else { 13u32 }) { return }
+    let found = false
+    if w.saved.keyed && !safe && left > 52 && (w.misses >= 6 || w.serving[0] == 0) &&
+        (w.last_seek == 0 || Hw.now() - w.last_seek > 30000) {
+        found = seek(mut w, mut buf)
+        w.last_seek = Hw.now()
+        if w.last_seek == 0 { w.last_seek = 1 }
+    }
+    if !found {
+        let address = w.serving
+        w.trouble = if address[0] == 0 { UNREACHABLE } else { open_feed(mut w, address) }
+        w.disowned = w.trouble == UNPAIRED && w.no_key_there
+        if w.disowned && at_saved(w) { update_works(mut w.update) }
+        if w.trouble == FINE {
+            if !w.saved.keyed { w.misses = 0 }
+        } else if w.misses < 1000 { w.misses += 1 }
+    }
+    w.last_try = Hw.now()
+}

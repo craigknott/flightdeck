@@ -1,0 +1,261 @@
+namespace wall
+
+priv const SETUP_LIGHT: u32 = 30
+
+pub fn say(mut w: Wall, title: [u8], a: [u8], b: [u8], color: u32, duration: u32) needs { Hw } {
+    screen_note(mut w.canvas, title, a, b, color)
+    lift(mut w)
+    plain(mut w)
+    w.note_at = Hw.now()
+    w.note_for = duration
+}
+
+pub fn join_wifi(ssid: [u8], pass: [u8]) needs { Hw } {
+    Hw.clear_reason()
+    Hw.wifi_stop()
+    Hw.wifi_begin(ssid, pass)
+}
+
+priv fn answers(address: [u8]) -> bool needs { Hw } {
+    let body = [0u8; 9]
+    net_get(address, b"/healthz"[..], mut body, 8, 4000) == 200 && equal(body, b"ok"[..])
+}
+
+priv fn find_server(mut address: [u8], mut buf: [u8]) needs { Hw } {
+    let found = Found {}
+    find(mut found, mut buf)
+    for i in 0..found.count.to_u64() {
+        Hw.watchdog()
+        if answers(found.addresses[i]) { copy_text(mut address, found.addresses[i]); return }
+    }
+}
+
+pub fn joining(mut w: Wall) needs { Hw } {
+    w.mode = JOINING
+    w.since = Hw.now()
+    w.last_try = w.since
+    portal_stop()
+    Hw.station()
+    let ssid = w.saved.ssid
+    say(mut w, b"Joining Wi-Fi"[..], ssid, b"\x00"[..], AMBER, 0)
+    join_wifi(w.saved.ssid, w.saved.pass)
+}
+
+priv fn draw_setup(mut w: Wall) needs { Hw } {
+    w.shown = portal_phone()
+    if w.shown == 0 {
+        let code = [0u8; 9]
+        portal_code(mut code)
+        let title = [0u8; 16]
+        if w.phone_left { copy_text(mut title, b"Scan again"[..]) }
+        else if w.why == NEW { copy_text(mut title, b"New here"[..]) }
+        else if w.why == ASKED { copy_text(mut title, b"Set me up"[..]) }
+        else if w.why == NO_WIFI { copy_text(mut title, b"No Wi-Fi"[..]) }
+        else { copy_text(mut title, b"No server"[..]) }
+        screen_setup(mut w.canvas, b"Flightdeck-Setup"[..], code, title)
+    } else { screen_phone(mut w.canvas, b"192.168.4.1"[..], w.shown == 2) }
+    w.phone_left = w.shown != 0
+    panel_light(mut w.panel, SETUP_LIGHT)
+    plain(mut w)
+    w.note_for = 0
+}
+
+pub fn enter_setup(mut w: Wall, why: u32) needs { Hw } {
+    let again = (w.trouble == UNPAIRED && w.disowned) || (w.stranger && w.trouble == UNREACHABLE)
+    stop_carrying(mut w)
+    Hw.close(0)
+    w.mode = SETUP
+    w.why = why
+    w.since = Hw.now()
+    w.last_try = w.since
+    feed_drop(mut w.feed)
+    covered(mut w.player)
+    w.phone_left = false
+    Hw.wifi_stop()
+    panel_light(mut w.panel, SETUP_LIGHT)
+    say(mut w, b"One moment"[..], b"Looking for Wi-Fi"[..], b"\x00"[..], AMBER, 0)
+    portal_start(again, w.saved.keyed, w.saved.server)
+    draw_setup(mut w)
+}
+
+pub fn enter_live(mut w: Wall) needs { Hw } {
+    portal_stop()
+    w.mode = LIVE
+    w.since = Hw.now()
+    w.last_wifi = w.since
+    w.last_data = w.since
+    w.last_good = w.since
+    w.last_try = 0
+    copy_text(mut w.serving, w.saved.server)
+    w.trouble = FINE
+    w.misses = 0
+    w.last_seek = 0
+    w.signed_in = false
+    w.disowned = false
+    w.stranger = false
+    w.pressed = 0
+    Hw.log(b"Wi-Fi joined"[..])
+}
+
+@overflow(wrap)
+priv fn wait_wifi(ms: u32) -> bool needs { Hw } {
+    let start = Hw.now()
+    while Hw.now() - start < ms {
+        Hw.watchdog()
+        portal_run()
+        if Hw.joined() && Hw.local_ip() != 0 { return true }
+        Hw.delay(5)
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn leave_page() needs { Hw } {
+    let start = Hw.now()
+    while Hw.now() - start < 5000 { portal_run(); Hw.watchdog(); Hw.delay(5) }
+}
+
+priv fn save_wish(mut saved: Saved, wish: Wish, proven: bool, replace: bool) needs { Hw } {
+    saved.ssid = wish.ssid
+    saved.pass = wish.pass
+    if replace { saved.server = wish.server }
+    saved.proven = proven
+    store_save(saved)
+}
+
+priv fn try_safe(mut w: Wall, wish: Wish) needs { Hw } {
+    let name = [0u8; 80]
+    bare_address(wish.server, mut name)
+    let text = [0u8; 320]
+    copy_text(mut text, b"The wall is on "[..])
+    append(mut text, wish.ssid)
+    append(mut text, b". It now closes this page and tries "[..])
+    append(mut text, name)
+    append(mut text, b". If that doesn't work, it shows the code for this page again."[..])
+    portal_say(b"done"[..], text)
+    say(mut w, b"Trying"[..], name, b"\x00"[..], AMBER, 0)
+    leave_page()
+    portal_stop()
+    let ok = wait_wifi(12000) && answers(wish.server)
+    if wish.fresh && ok { clear_key(mut w.saved) }
+    save_wish(mut w.saved, wish, ok, true)
+    if ok { enter_live(mut w) } else { enter_setup(mut w, NO_SERVER) }
+}
+
+priv fn join_failed(mut w: Wall, ssid: [u8]) needs { Hw } {
+    let reason = Hw.reason()
+    let wrong = reason == 15 || reason == 204 || reason == 202 || reason == 14
+    let text = [0u8; 160]
+    let title = [0u8; 24]
+    if wrong {
+        copy_text(mut title, b"Wrong password"[..])
+        copy_text(mut text, b"That password didn't work for "[..])
+        append(mut text, ssid)
+        append(mut text, b"."[..])
+    } else {
+        copy_text(mut title, b"Couldn't join"[..])
+        if reason == 201 {
+            copy_text(mut text, ssid)
+            append(mut text, b" wasn't found. The wall only sees 2.4 GHz networks."[..])
+        } else {
+            copy_text(mut text, b"Couldn't join "[..])
+            append(mut text, ssid)
+            append(mut text, b". Check the password and try again."[..])
+        }
+    }
+    Hw.wifi_stop()
+    portal_say(b"error"[..], text)
+    say(mut w, title, ssid, b"Try again on your phone"[..], RED, 8000)
+}
+
+priv fn try_wish(mut w: Wall, wish: Wish, mut buf: [u8]) needs { Hw } {
+    let joined = [0u8; 33]
+    Hw.ssid(mut joined)
+    if !(Hw.joined() && Hw.local_ip() != 0 && equal(joined, wish.ssid) &&
+        equal(w.saved.ssid, wish.ssid) && equal(w.saved.pass, wish.pass)) {
+        say(mut w, b"Joining"[..], wish.ssid, b"\x00"[..], AMBER, 0)
+        join_wifi(wish.ssid, wish.pass)
+        if !wait_wifi(25000) { join_failed(mut w, wish.ssid); return }
+    }
+    if is_safe(wish.server) { try_safe(mut w, wish); return }
+    let named = wish.server[0] != 0
+    let ok = named && answers(wish.server)
+    let found = [0u8; 80]
+    if !ok && (!named || equal(wish.server, w.saved.server)) {
+        let line = [0u8; 40]
+        copy_text(mut line, b"on "[..])
+        append(mut line, wish.ssid)
+        say(mut w, b"Looking"[..], b"for Flightdeck"[..], line, AMBER, 0)
+        find_server(mut found, mut buf)
+    }
+    if ok && wish.fresh { clear_key(mut w.saved) }
+    let prove = !ok && found[0] != 0 && w.saved.keyed && !wish.fresh
+    let replace = named || is_safe(w.saved.server)
+    save_wish(mut w.saved, wish, ok || prove, replace)
+    if !ok && !prove && found[0] != 0 {
+        portal_say(b"found"[..], found)
+        say(mut w, b"Found server"[..], found, b"Confirm on your phone"[..], AMBER, 60000)
+        return
+    }
+    let text = [0u8; 384]
+    let second = [0u8; 80]
+    if !ok && !prove {
+        copy_text(mut text, b"The wall joined "[..])
+        append(mut text, wish.ssid)
+        if named {
+            append(mut text, b", but the server didn't answer at "[..])
+            append(mut text, wish.server)
+            append(mut text, b". Check that address under More, or clear it to let the wall look for the server, and check that this network is allowed to reach it."[..])
+            copy_text(mut second, wish.server)
+        } else {
+            append(mut text, b", but found no Flightdeck server there. Start Flightdeck, or type its address under More."[..])
+            copy_text(mut second, wish.ssid)
+        }
+        portal_say(b"error"[..], text)
+        say(mut w, b"No server"[..], second, b"Check it on your phone"[..], RED, 8000)
+        w.why = NO_SERVER
+        return
+    }
+    copy_text(mut text, b"The wall is on "[..])
+    append(mut text, wish.ssid)
+    if prove {
+        append(mut text, b" and is looking for the Flightdeck server it was paired with. You can close this page."[..])
+        copy_text(mut second, b"Looking for Flightdeck"[..])
+    } else {
+        append(mut text, b" and uses Flightdeck at "[..])
+        append(mut text, wish.server)
+        append(mut text, b". You can close this page."[..])
+        copy_text(mut second, wish.server)
+    }
+    portal_say(b"done"[..], text)
+    say(mut w, b"Connected"[..], wish.ssid, second, GREEN, 0)
+    leave_page()
+    enter_live(mut w)
+}
+
+@overflow(wrap)
+pub fn run_setup(mut w: Wall, mut buf: [u8]) needs { Hw } {
+    let wish = Wish {}
+    if portal_wish(mut wish) {
+        try_wish(mut w, wish, mut buf)
+        if w.mode == SETUP { w.last_try = Hw.now() }
+        return
+    }
+    if (if w.note_for != 0 { Hw.now() - w.note_at > w.note_for } else { portal_phone() != w.shown }) {
+        draw_setup(mut w)
+    }
+    let unchecked = !w.saved.proven && is_safe(w.saved.server)
+    let pause = if w.why == ASKED || unchecked { 5 * MINUTE } else { MINUTE }
+    if w.saved.ssid[0] == 0 || w.shown != 0 || Hw.now() - w.last_try < pause { return }
+    w.last_try = Hw.now()
+    if !Hw.joined() {
+        if !portal_finds(w.saved.ssid) { return }
+        join_wifi(w.saved.ssid, w.saved.pass)
+    }
+    if wait_wifi(12000) && (w.saved.proven || unchecked || answers(w.saved.server)) {
+        enter_live(mut w)
+        return
+    }
+    Hw.wifi_stop()
+    w.last_try = Hw.now()
+}

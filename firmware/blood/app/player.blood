@@ -1,0 +1,115 @@
+namespace wall
+
+priv const NOTE: u32 = 0
+priv const PAGE: u32 = 1
+priv const OFFLINE: u32 = 2
+priv const HANDOVER: u32 = 2
+pub const SAME: u32 = 0
+pub const SERVED: u32 = 1
+pub const AWAY: u32 = 2
+
+@repr(C)
+pub struct Player {
+    pub knows: bool
+    pub expires: bool
+    pub late: bool
+    pub panel: u32
+    pub base: u32
+    pub at: u32
+    pub drawn: u32
+    pub lag: u32
+    pub lags_since: u32
+    pub pictures: u32
+    pub ends: u32
+    pub late_at: u32
+}
+
+@overflow(wrap)
+pub fn keep(mut p: Player, now: u32) {
+    let passed = (now - p.at) / 1000
+    p.base += passed
+    p.at += passed * 1000
+}
+
+@overflow(wrap)
+pub fn hear(mut p: Player, said: u32, now: u32) {
+    keep(mut p, now)
+    let behind = if p.knows && p.base > said { p.base - said } else { 0 }
+    if behind > 1 && behind <= 60 {
+        if p.lag == 0 { p.lags_since = now }
+        if p.lag == 0 || behind < p.lag { p.lag = behind }
+        if now - p.lags_since < 30000 { return }
+        p.base -= p.lag
+        p.lag = 0
+        return
+    }
+    p.lag = 0
+    if p.knows && p.base >= said && behind <= 1 { return }
+    p.base = said
+    p.at = now
+    p.knows = true
+}
+
+@overflow(wrap)
+pub fn epoch(p: Player, now: u32) -> u32 { p.base + (now - p.at) / 1000 }
+
+@overflow(wrap)
+pub fn local_time(w: Wall, now: u32) -> u32 { epoch(w.player, now) + w.feed.zone }
+
+@overflow(wrap)
+priv fn spent(p: Player, now: u32, linked: bool) -> bool {
+    let t = epoch(p, now)
+    let wait = if linked { HANDOVER } else { 0 }
+    (p.expires && p.knows && t >= p.ends && t - p.ends >= wait) ||
+        (p.late && now - p.late_at >= wait * 1000)
+}
+
+@overflow(wrap)
+pub fn card_left(p: Player, now: u32) -> u32 {
+    let t = epoch(p, now)
+    if !p.expires && !p.late { return 0xffffffff }
+    if !p.late && p.ends > t { p.ends - t } else { 0 }
+}
+
+pub fn overdue(w: Wall, now: u32) -> bool {
+    w.player.panel == PAGE && painting(w.feed) && spent(w.player, now, true)
+}
+
+priv fn put(mut p: Player, panel: u32) {
+    p.panel = panel
+    p.expires = false
+    p.late = false
+}
+
+pub fn covered(mut p: Player) { put(mut p, NOTE) }
+
+@overflow(wrap)
+pub fn look(mut p: Player, mut f: Feed, mut c: Canvas, now: u32, linked: bool, quiet: bool) -> u32 needs { Hw } {
+    if f.pictures != p.pictures { put(mut p, PAGE) }
+    p.pictures = f.pictures
+    if f.local && !p.knows { f.got_card = true; put(mut p, OFFLINE); return AWAY }
+    if f.local && f.got_card && epoch(p, now) >= f.card.until {
+        feed_refuse(mut f)
+        if !p.late || now - p.late_at >= HANDOVER * 1000 { p.late_at = now }
+        p.late = true
+    }
+    if f.local && (f.got_card || !spent(p, now, linked)) {
+        put(mut p, PAGE)
+        p.expires = true
+        p.ends = f.card.until
+        let t = epoch(p, now) + f.zone
+        let page = if f.card.kind != 1 { 0u32 } else if f.card.seconds { t } else { t / 60 }
+        if f.got_card || page != p.drawn {
+            f.got_card = false
+            p.drawn = page
+            draw_card(mut c, f.card, t)
+            f.torn = false
+        }
+        return SERVED
+    }
+    let gone = !painting(f) && spent(p, now, linked)
+    if !gone && !quiet && (p.panel != OFFLINE || painting(f)) { return SAME }
+    if gone { feed_drop(mut f) }
+    if gone || p.panel != OFFLINE { put(mut p, OFFLINE) }
+    AWAY
+}

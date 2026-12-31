@@ -1,0 +1,120 @@
+namespace wall
+
+@repr(C)
+pub struct Load {
+    pub carrying: bool
+    pub asked: bool
+    pub carried: u32
+    pub heard: u32
+    pub failed: u32
+    pub since: u32
+    pub left: u32
+}
+
+@overflow(wrap)
+pub fn allowance(mut load: Load, now: u32) {
+    while now - load.since >= 3600000 {
+        load.since += 3600000
+        if load.left < 4 { load.left += 1 }
+    }
+}
+
+pub fn stop_carrying(mut w: Wall) needs { Hw } {
+    if w.load.carrying { Hw.close(1) }
+    w.load.carrying = false
+    feed_unask(mut w.feed)
+}
+
+priv fn failed_load(mut w: Wall, now: u32) needs { Hw } {
+    stop_carrying(mut w)
+    w.load.failed = if now == 0 { 1 } else { now }
+}
+
+@overflow(wrap)
+priv fn begin_film(mut w: Wall) -> bool needs { Hw } {
+    if w.load.left == 0 { return false }
+    w.load.left -= 1
+    shelf_begin(mut w.shelves, w.feed.film_hash, w.feed.film_size, w.last_worn)
+}
+
+priv fn ask_film(mut w: Wall, ms: u32) -> i32 needs { Hw } {
+    let id = film_id(w.feed.film_hash)
+    let path = [0u8; 320]
+    request(mut path, b"/film?id="[..])
+    append(mut path, b"&f="[..])
+    hex_num(mut path, id, 8)
+    if stream(w) {
+        append(mut path, b"&from="[..])
+        decimal(mut path, w.load.carried, 0)
+        feed_ask(mut w.feed, id, w.load.carried)
+        return if tell(mut w, mut path, ms) { 200 } else { -1 }
+    }
+    if !sign_path(mut w, mut path) { return -1 }
+    let length = 0u32
+    let code = net_open(1, w.serving, path, ms, mut length, false)
+    if code == 200 && (length != w.feed.film_size || !begin_film(mut w)) { return -1 }
+    code
+}
+
+@overflow(wrap)
+priv fn next_part(mut w: Wall, mut buf: [u8]) -> i32 needs { Hw } {
+    if stream(w) {
+        if !w.feed.got_piece { return 0 }
+        w.feed.got_piece = false
+        let size = w.feed.piece_size.to_u64()
+        if size > buf.len || (w.load.carried == 0 && !begin_film(mut w)) { return -1 }
+        for i in 0..size { buf[i] = w.feed.piece[8 + i] }
+        return size.to_i32()
+    }
+    let room = Hw.available(1)
+    if room == 0 { return if Hw.connected(1) { 0 } else { -1 } }
+    if room > 1024 { room = 1024 }
+    if room > w.feed.film_size - w.load.carried { room = w.feed.film_size - w.load.carried }
+    let n = Hw.read(1, mut buf[..room.to_u64()])
+    if n > 0 { n } else { 0 }
+}
+
+priv fn ask_next(mut w: Wall, now: u32, ms: u32) needs { Hw } {
+    w.load.asked = ms > 0
+    if ms == 0 { return }
+    w.load.heard = now
+    if ask_film(mut w, ms) != 200 { failed_load(mut w, now) }
+}
+
+@overflow(wrap)
+pub fn carry_film(mut w: Wall, now: u32, mut buf: [u8], ms: u32) needs { Hw } {
+    if w.feed.got_film {
+        w.feed.got_film = false
+        stop_carrying(mut w)
+        w.load.failed = 0
+    }
+    if w.feed.film_size == 0 || !w.feed.proven || !w.offered_shelves || !may_store(w, w.signed_in) { return }
+    if !w.load.carrying {
+        if shelf_find(w.shelves, film_id(w.feed.film_hash)) != 0 { w.feed.film_size = 0; return }
+        if (w.load.failed != 0 && now - w.load.failed < MINUTE) || ms == 0 ||
+            w.feed.next.id != w.feed.worn.id || w.feed.film_size > FILM_MOST || w.load.left == 0 { return }
+        w.load.carrying = true
+        w.load.carried = 0
+        w.load.asked = true
+        w.load.heard = now
+        let code = ask_film(mut w, ms)
+        w.unsure_films = true
+        if code != 200 { failed_load(mut w, now) }
+        if code == 404 { w.feed.film_size = 0 }
+        return
+    }
+    if !w.load.asked { ask_next(mut w, now, ms); return }
+    let n = next_part(mut w, mut buf)
+    if n < 0 || (n == 0 && now - w.load.heard > 10000) { failed_load(mut w, now); return }
+    if n == 0 { return }
+    w.load.heard = now
+    w.load.carried += n.to_u32()
+    if !shelf_add(mut w.shelves, buf[..n.to_u64()]) { failed_load(mut w, now); return }
+    if w.load.carried < w.feed.film_size {
+        if stream(w) { ask_next(mut w, now, ms) }
+        return
+    }
+    stop_carrying(mut w)
+    if shelf_end(mut w.shelves) == DAMAGED { w.load.failed = if now == 0 { 1 } else { now } }
+    else { w.feed.film_size = 0 }
+}

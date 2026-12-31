@@ -1,0 +1,158 @@
+namespace wall
+
+priv fn retry(mut w: Wall) needs { Hw } {
+    drop_feed(mut w)
+    w.last_try = 0
+}
+
+priv fn install(mut w: Wall, mut buf: [u8]) needs { Hw } {
+    let path = [0u8; 320]
+    if w.signed_in { request(mut path, b"/firmware.bin?id="[..]) }
+    else { copy_text(mut path, b"/firmware.bin"[..]) }
+    let ok = sign_path(mut w, mut path)
+    lift(mut w)
+    Hw.close(0)
+    stop_carrying(mut w)
+    if ok {
+        let offset = if buf.len == 2048 { 0u64 } else { 2648u64 }
+        update_install(mut w.update, w.feed.offer, w.serving, path, mut buf[offset..], mut w.canvas, mut w.panel, w.shelves)
+    }
+    retry(mut w)
+    feed_drop(mut w.feed)
+    covered(mut w.player)
+    w.from_server = false
+}
+
+priv fn commands(mut w: Wall, mut buf: [u8]) -> bool needs { Hw } {
+    if (!w.signed_in && !w.asked_key && w.update.boot == SETTLED) ||
+        (w.feed.proven && !w.offered_shelves && may_store(w, w.signed_in)) {
+        retry(mut w)
+        return true
+    }
+    if w.feed.got_light {
+        w.feed.got_light = false
+        panel_light(mut w.panel, w.feed.light)
+    }
+    if w.feed.got_key && w.feed.forget {
+        w.feed.got_key = false
+        clear_key(mut w.saved)
+        retry(mut w)
+        return true
+    }
+    if w.feed.got_offer {
+        w.feed.got_offer = false
+        if update_wanted(w.update, w.feed.offer, at_saved(w)) {
+            install(mut w, mut buf)
+            return true
+        }
+    }
+    if w.feed.got_key {
+        w.feed.got_key = false
+        if !w.saved.keyed && w.update.boot == SETTLED && at_saved(w) && set_key(mut w.saved, w.feed.key) {
+            keep_server(mut w)
+            retry(mut w)
+            return true
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn consume(mut w: Wall, data: [u8], now: u32) -> bool needs { Hw } {
+    if data.len != 0 { w.last_data = now }
+    let pictured = false
+    let timed = false
+    let words = w.feed.words
+    let cards = w.feed.cards
+    let at = 0u64
+    while at < data.len {
+        let before = w.feed.pictures
+        let used = feed_take(mut w.feed, mut w.canvas, data[at..])
+        if used <= 0 {
+            Hw.log(b"the stream makes no sense, starting over"[..])
+            if w.signed_in && !w.feed.proven && at_saved(w) { w.trouble = UNPAIRED }
+            drop_feed(mut w)
+            return false
+        }
+        at += used.to_u64()
+        if w.feed.got_time {
+            w.feed.got_time = false
+            timed = true
+            hear(mut w.player, w.feed.epoch, now)
+        }
+        if w.feed.pictures != before { take_picture(mut w); pictured = true }
+        show_page(mut w, now, true, false)
+    }
+    if w.feed.cards != cards { pictured = true }
+    w.feed.got_style = false
+    if w.feed.words != words {
+        w.last_word = now
+        if !w.signed_in || w.feed.proven { w.last_good = now }
+    }
+    let approved = if w.feed.styled { (w.feed.style & 4) == 0 } else { pictured }
+    if (if w.signed_in { w.feed.proven } else { at_saved(w) && approved }) {
+        keep_server(mut w)
+        if !w.starts_told {
+            w.starts_told = true
+            let _ = set_note(b"why"[..], b"\x00"[..])
+        }
+    }
+    if w.signed_in && w.feed.proven { w.misses = 0; w.stranger = false }
+    if timed && w.from_server && at_saved(w) { update_works(mut w.update) }
+    true
+}
+
+@overflow(wrap)
+priv fn connected(mut w: Wall, now: u32, mut buf: [u8]) needs { Hw } {
+    if overdue(w, now) { retry(mut w); return }
+    run_veil(mut w)
+    if w.from_server || Hw.available(0) == 0 { show_page(mut w, now, true, false) }
+    let n = if Hw.available(0) != 0 { Hw.read(0, mut buf[..2048]) } else { 0i32 }
+    let count = if n > 0 { n.to_u64() } else { 0u64 }
+    if !consume(mut w, buf[..count], now) || commands(mut w, mut buf) { return }
+    let left = card_left(w.player, now)
+    if left > 1 { w.last_room = now }
+    let ms = if w.veil.stage != 0 { 0u32 } else if left > 1 { 1000u32 }
+        else if left != 0 && now - w.last_room > 5000 { 500u32 } else { 0u32 }
+    if w.pressed != 0 && ms != 0 { tell_button(mut w, ms); w.pressed = 0; return }
+    if now - w.last_data > 15000 || now - w.last_word > 60000 { drop_feed(mut w); return }
+    if w.signed_in && !w.feed.proven && now - w.opened > 6000 {
+        if at_saved(w) { w.trouble = UNPAIRED }
+        drop_feed(mut w)
+        return
+    }
+    let news = w.offered_shelves && (w.unsure_films || !equal(w.told_films, w.shelves.list))
+    let due = if w.last_told != 0 { now - w.last_told > (if news { 5000 } else { 5 * MINUTE }) }
+        else { now - w.opened > 3000 }
+    if ms != 0 && n == 0 && due && (if w.signed_in { w.feed.proven } else { !stream(w) }) {
+        w.last_told = if now == 0 { 1 } else { now }
+        report(mut w, ms)
+        return
+    }
+    if n == 0 {
+        carry_film(mut w, now, mut buf[..2048], ms)
+        Hw.delay(2)
+    }
+}
+
+@overflow(wrap)
+pub fn live(mut w: Wall, mut buf: [u8]) needs { Hw } {
+    let now = Hw.now()
+    if Hw.joined() { w.last_wifi = now }
+    else if now - w.last_wifi > 2 * MINUTE { enter_setup(mut w, NO_WIFI); return }
+    else if now - w.last_wifi > 15000 && now - w.last_try > 20000 {
+        w.last_try = now
+        join_wifi(w.saved.ssid, w.saved.pass)
+    }
+    if Hw.connected(0) || Hw.available(0) != 0 { connected(mut w, now, mut buf); return }
+    w.pressed = 0
+    if w.signed_in || !at_saved(w) { drop_feed(mut w) }
+    end_veil(mut w)
+    feed_cut(mut w.feed)
+    let quiet = now - w.last_good > 12000
+    if quiet && (w.trouble == REFUSED || w.trouble == TOO_BUSY || pair_hint(w)) { feed_drop(mut w.feed) }
+    show_page(mut w, now, false, quiet)
+    if quiet && !w.saved.proven && now - w.since > 2 * MINUTE { enter_setup(mut w, NO_SERVER); return }
+    dial(mut w, now, mut buf)
+    Hw.delay(5)
+}

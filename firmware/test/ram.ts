@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { maxFirmwareOfferBytes, minFirmwareOfferBytes } from '../../packages/server/src/firmware.ts';
 
-type Prototype = 'rust' | 'blood';
+type Prototype = 'rust' | 'blood' | 'blood-app';
 
 export function measure(map: string, image: Buffer, decoder: Prototype | 'stock', shared: boolean) {
   if (
@@ -28,6 +28,10 @@ export function measure(map: string, image: Buffer, decoder: Prototype | 'stock'
     throw new Error('Unexpected fd_picture linkage');
   for (const name of ['begin', 'picture', 'frame', 'solid', 'compose', 'rgb888']) {
     if (Boolean(symbol(`fd_blood_${name}`)) !== (decoder === 'blood'))
+      throw new Error(`Unexpected fd_blood_${name} linkage`);
+  }
+  for (const name of ['setup', 'loop', 'button', 'portal_request']) {
+    if (Boolean(symbol(`fd_blood_${name}`)) !== (decoder === 'blood-app'))
       throw new Error(`Unexpected fd_blood_${name} linkage`);
   }
   if (Boolean(symbol('wallTransfer')) !== shared) throw new Error('Unexpected wallTransfer linkage');
@@ -58,7 +62,7 @@ export function checkOta(
 
 const wall = join(import.meta.dirname, '../wall');
 
-function compile(prototype: Prototype, builds: string[]) {
+function compile(prototype: 'blood' | 'rust', builds: string[]) {
   const config = join(import.meta.dirname, '..', prototype, 'platformio.ini');
   execFileSync('pio', ['run', '-d', wall, '-c', config, ...builds.flatMap((build) => ['-e', build])], {
     stdio: 'inherit',
@@ -66,19 +70,23 @@ function compile(prototype: Prototype, builds: string[]) {
   });
 }
 
-if (import.meta.main && process.argv[2] === '--stage-blood') {
-  const version = readFileSync(join(wall, '../blood/VERSION'), 'utf8').trim();
+if (import.meta.main && ['--stage-blood', '--stage-app'].includes(process.argv[2] ?? '')) {
+  const app = process.argv[2] === '--stage-app';
+  const variant = app ? 'blood-app' : 'blood';
+  const version = readFileSync(join(wall, app ? '../blood/app/VERSION' : '../blood/VERSION'), 'utf8').trim();
+  if (app && version === readFileSync(join(wall, '../blood/VERSION'), 'utf8').trim())
+    throw new Error('The Blood application needs a new version');
   if (!/^[\w.-]{1,23}$/.test(version) || version === readFileSync(join(wall, 'VERSION'), 'utf8').trim())
     throw new Error('The Blood trial needs its own wall version');
-  const built = join(wall, '.pio/build/blood-shared/firmware');
+  const built = join(wall, `.pio/build/${variant}-shared/firmware`);
   const image = readFileSync(built + '.bin');
   const sha256 = createHash('sha256').update(image).digest('hex');
-  const stage = join(wall, '../.work/blood-ota');
+  const stage = join(wall, `../.work/${variant}-ota`);
   mkdirSync(stage, { recursive: true });
   const file = `firmware-${sha256.slice(0, 12)}.bin`;
   const temp = join(stage, `.${process.pid}.tmp`);
   writeFileSync(temp, image);
-  checkOta(readFileSync(built + '.map', 'utf8'), image, readFileSync(temp), version, 'blood');
+  checkOta(readFileSync(built + '.map', 'utf8'), image, readFileSync(temp), version, variant);
   renameSync(temp, join(stage, file));
   writeFileSync(temp, JSON.stringify({ version, file, sha256 }, null, 2) + '\n');
   renameSync(temp, join(stage, 'manifest.json'));
@@ -92,14 +100,22 @@ if (import.meta.main && process.argv[2] === '--stage-blood') {
   checkOta(readFileSync(file + '.map', 'utf8'), readFileSync(file + '.bin'), readFileSync(staged), version);
 } else if (import.meta.main) {
   const builds = ['wall', 'rust', 'shared', 'rust-shared'];
-  const blood = process.argv[2] === '--blood';
+  const app = process.argv[2] === '--app';
+  const blood = app || process.argv[2] === '--blood';
   if (blood) builds.push('blood', 'blood-shared');
+  if (app) builds.push('blood-app', 'blood-app-shared');
   compile(blood ? 'blood' : 'rust', builds);
   const results = builds.map((build) => {
     const file = join(wall, '.pio/build', build, 'firmware');
     const map = readFileSync(file + '.map', 'utf8');
     const image = readFileSync(file + '.bin');
-    const decoder = build.startsWith('rust') ? 'rust' : build.startsWith('blood') ? 'blood' : 'stock';
+    const decoder = build.startsWith('blood-app')
+      ? 'blood-app'
+      : build.startsWith('rust')
+        ? 'rust'
+        : build.startsWith('blood')
+          ? 'blood'
+          : 'stock';
     return { build, ...measure(map, image, decoder, build.endsWith('shared')) };
   });
   const [stock] = results;

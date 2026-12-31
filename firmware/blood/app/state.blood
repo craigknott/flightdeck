@@ -1,0 +1,82 @@
+namespace wall
+
+pub const JOINING: u32 = 0
+pub const LIVE: u32 = 1
+pub const SETUP: u32 = 2
+pub const NEW: u32 = 0
+pub const ASKED: u32 = 1
+pub const NO_WIFI: u32 = 2
+pub const NO_SERVER: u32 = 3
+
+pub const FINE: u32 = 0
+pub const UNREACHABLE: u32 = 1
+pub const TOO_BUSY: u32 = 2
+pub const REFUSED: u32 = 3
+pub const UNPAIRED: u32 = 4
+pub const MINUTE: u32 = 60000
+
+@repr(C)
+pub struct Wall {
+    pub canvas: Canvas
+    pub feed: Feed
+    pub player: Player
+    pub panel: Panel
+    pub shelves: Shelves
+    pub saved: Saved
+    pub update: UpdateState
+    pub dress: Dress
+    pub veil: Veil
+    pub load: Load
+    pub mode: u32
+    pub why: u32
+    pub since: u32
+    pub last_data: u32
+    pub last_good: u32
+    pub last_word: u32
+    pub last_room: u32
+    pub last_try: u32
+    pub last_wifi: u32
+    pub last_told: u32
+    pub last_seek: u32
+    pub note_at: u32
+    pub note_for: u32
+    pub shown: u32
+    pub phone_left: bool
+    pub from_server: bool
+    pub pressed: u32
+    pub serving: [u8; 80]
+    pub trouble: u32
+    pub misses: u32
+    pub counter: u32
+    pub opened: u32
+    pub signed_in: bool
+    pub asked_key: bool
+    pub no_key_there: bool
+    pub disowned: bool
+    pub stranger: bool
+    pub starts_told: bool
+    pub calm: bool
+    pub offered_shelves: bool
+    pub unsure_films: bool
+    pub told_films: [u8; 18]
+    pub last_worn: u32
+    pub slowest: u32
+    pub drawn: u32
+}
+
+pub fn at_saved(w: Wall) -> bool { equal(w.serving, w.saved.server) }
+
+pub fn may_store(w: Wall, keyed: bool) -> bool {
+    keyed && w.update.boot == SETTLED && w.shelves.ready
+}
+
+pub fn pair_hint(w: Wall) -> bool {
+    w.trouble == UNPAIRED || (w.stranger && w.trouble == UNREACHABLE)
+}
+
+pub fn stream(w: Wall) -> bool { is_safe(w.serving) }
+
+pub fn find(mut found: Found, mut buf: [u8]) needs { Hw } {
+    if buf.len == 2048 { net_find(mut found, mut buf) }
+    else { net_find(mut found, mut buf[2048..2648]) }
+}

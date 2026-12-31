@@ -16,9 +16,14 @@ bool panelStart() { return true; }
 
 void panelShow(Canvas& c, Dress* dress) {
   static uint16_t lamps[H][W];
+#ifdef FD_BLOOD_APP
+  if (dress || c.changed != ~0ull) bench::broken("expected a complete DMA buffer");
+  memcpy(lamps, c.px, sizeof lamps);
+#else
   if (!c.changed) return;
   if (dress) dress->open(c);
   for (int y = 0; y < H; y++) if (c.changed >> y & 1) memcpy(lamps[y], dress ? dress->row(y) : c.px[y], sizeof lamps[y]);
+#endif
   c.changed = 0;
   while (millis() - flipped < 12) delay(1);
   flipped = millis();

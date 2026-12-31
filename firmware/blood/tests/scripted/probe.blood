@@ -1,0 +1,25 @@
+namespace wall
+
+@export("fd_blood_script_setup")
+pub fn script_setup(mut w: Wall) -> u32 needs { Hw } {
+    if w.mode != SETUP { enter_setup(mut w, ASKED) }
+    if w.mode == SETUP { 1 } else { 0 }
+}
+
+@export("fd_blood_script_epoch")
+pub fn script_epoch(w: Wall, now: u32) -> u32 { epoch(w.player, now) }
+
+@export("fd_blood_script_card")
+pub fn script_card(w: Wall, mut c: Canvas, now: u32) -> u32 needs { Hw } {
+    if !w.from_server || w.feed.cards == 0 { return 0 }
+    draw_card(mut c, w.feed.card, local_time(w, now))
+    1
+}
+
+@export("fd_blood_script_hold")
+pub fn script_hold(mut w: Wall, body: [u8]) -> u32 needs { Hw } {
+    let hash = [0u8; 32]
+    if body.len > FILM_MOST.to_u64() || !Hw.sha(body, mut hash) { return 0 }
+    if !shelf_begin(mut w.shelves, hash, body.len.to_u32(), 0) || !shelf_add(mut w.shelves, body) { return 0 }
+    if shelf_end(mut w.shelves) == SHELVED { 1 } else { 0 }
+}
