@@ -1,0 +1,164 @@
+namespace wall
+
+priv const SECTOR: u32 = 4096
+priv const SHELF_BYTES: u32 = 768 * 1024
+pub const FILM_MOST: u32 = SHELF_BYTES - SECTOR
+pub const SHELVED: u32 = 0
+pub const DAMAGED: u32 = 1
+pub const UNREADABLE: u32 = 2
+
+@repr(C)
+pub struct Shelves {
+    pub ids: [u32; 2]
+    pub frames: [u32; 2]
+    pub rates: [u32; 2]
+    pub sizes: [u32; 2]
+    pub newest: u32
+    pub loading: u32
+    pub wanted: u32
+    pub got: u32
+    pub expected: [u8; 32]
+    pub list: [u8; 18]
+    pub ready: bool
+}
+
+@overflow(wrap)
+pub fn film_rate(s: Shelves, slot: u32) -> u32 {
+    if slot == 0 || slot > 2 { return 0 }
+    s.rates[(slot - 1).to_u64()]
+}
+
+@overflow(wrap)
+pub fn film_frames(s: Shelves, slot: u32) -> u32 {
+    if slot == 0 || slot > 2 { return 0 }
+    s.frames[(slot - 1).to_u64()]
+}
+
+@overflow(wrap)
+pub fn shelf_find(s: Shelves, id: u32) -> u32 {
+    for i in 0..2u64 {
+        if id != 0 && s.sizes[i] != 0 && s.ids[i] == id { return i.to_u32() + 1 }
+    }
+    0
+}
+
+priv fn forget_film(mut s: Shelves, i: u64) {
+    s.sizes[i] = 0
+    s.frames[i] = 0
+    s.rates[i] = 0
+}
+
+priv fn relist(mut s: Shelves) {
+    s.list[0] = 0
+    for i in 0..2u64 {
+        if s.sizes[i] != 0 {
+            if s.list[0] != 0 { append(mut s.list, b","[..]) }
+            hex_num(mut s.list, s.ids[i], 8)
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn film_offset(slot: u32) -> u32 {
+    (slot - 1) * SHELF_BYTES + SECTOR
+}
+
+@overflow(wrap)
+priv fn check_shelf(slot: u32, size: u32, hash: [u8]) -> u32 needs { Hw } {
+    let body = film_offset(slot)
+    let sum = [0u8; 32]
+    if size > FILM_MOST || !Hw.flash_hash(body, size, mut sum) || !same(hash, sum) { return DAMAGED }
+    if film_read(body, size) { SHELVED } else { UNREADABLE }
+}
+
+@overflow(wrap)
+priv fn look_shelf(mut s: Shelves, slot: u32) needs { Hw } {
+    let i = (slot - 1).to_u64()
+    forget_film(mut s, i)
+    let label = [0u8; 40]
+    let body = film_offset(slot)
+    if !Hw.flash_read(body - SECTOR, mut label) || !same(label[0..4], b"FDF1"[..]) { return }
+    let size = le32(label, 4)
+    if check_shelf(slot, size, label[8..40]) != SHELVED { return }
+    let header = [0u8; 4]
+    if !Hw.flash_read(body, mut header) { return }
+    s.ids[i] = film_id(label[8..40])
+    s.frames[i] = le16(header, 2)
+    s.rates[i] = header[1].to_u32()
+    s.sizes[i] = size
+}
+
+pub fn shelf_stop(mut s: Shelves) {
+    s.loading = 0
+    s.ready = false
+    for i in 0..2u64 { forget_film(mut s, i) }
+    relist(mut s)
+}
+
+pub fn shelf_start(mut s: Shelves) -> bool needs { Hw } {
+    shelf_stop(mut s)
+    let room = SHELF_BYTES * 2
+    if Hw.flash_partition() < room || Hw.flash_encrypted() || Hw.flash_address() % SECTOR != 0 || !Hw.flash_map(room) { return false }
+    s.ready = true
+    look_shelf(mut s, 1)
+    look_shelf(mut s, 2)
+    relist(mut s)
+    true
+}
+
+@overflow(wrap)
+pub fn shelf_begin(mut s: Shelves, hash: [u8], size: u32, keep: u32) -> bool needs { Hw } {
+    s.loading = 0
+    if !s.ready || hash.len != 32 || size == 0 || size > FILM_MOST { return false }
+    let i = (s.newest ^ 1).to_u64()
+    if s.sizes[i] != 0 && s.sizes[s.newest.to_u64()] == 0 { i = s.newest.to_u64() }
+    if s.sizes[i] != 0 && keep != 0 && s.ids[i] == keep { i ^= 1 }
+    forget_film(mut s, i)
+    relist(mut s)
+    if !Hw.flash_erase(i.to_u32() * SHELF_BYTES, SECTOR) { return false }
+    for at in 0..32u64 { s.expected[at] = hash[at] }
+    s.loading = i.to_u32() + 1
+    s.wanted = size
+    s.got = 0
+    true
+}
+
+@overflow(wrap)
+pub fn shelf_add(mut s: Shelves, data: [u8]) -> bool needs { Hw } {
+    if s.loading == 0 || data.len > (s.wanted - s.got).to_u64() { s.loading = 0; return false }
+    let pos = 0u64
+    while pos < data.len {
+        let offset = film_offset(s.loading) + s.got
+        let free = SECTOR - s.got % SECTOR
+        let stop = pos + free.to_u64()
+        if stop > data.len { stop = data.len }
+        if (free == SECTOR && !Hw.flash_erase(offset, SECTOR)) || !Hw.flash_write(offset, data[pos..stop]) {
+            s.loading = 0
+            return false
+        }
+        s.got += (stop - pos).to_u32()
+        pos = stop
+    }
+    true
+}
+
+@overflow(wrap)
+pub fn shelf_end(mut s: Shelves) -> u32 needs { Hw } {
+    let slot = s.loading
+    s.loading = 0
+    if slot == 0 || s.got != s.wanted { return DAMAGED }
+    let checked = check_shelf(slot, s.wanted, s.expected)
+    if checked != SHELVED { return checked }
+    let label = [0u8; 40]
+    let mark = b"FDF1"
+    for i in 0..4u64 {
+        label[i] = mark[i]
+        label[4 + i] = (s.wanted >> (8 * i.to_u32())).to_u8()
+    }
+    for i in 0..32u64 { label[8 + i] = s.expected[i] }
+    if !Hw.flash_write(film_offset(slot) - SECTOR, label) { return DAMAGED }
+    look_shelf(mut s, slot)
+    s.newest = slot - 1
+    relist(mut s)
+    if s.sizes[s.newest.to_u64()] == 0 { DAMAGED } else { SHELVED }
+}

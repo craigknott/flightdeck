@@ -1,0 +1,84 @@
+namespace wall
+
+@overflow(wrap)
+pub fn is_hex(s: [u8], n: u64) -> bool {
+    if zlen(s) != n { return false }
+    for i in 0..n {
+        let x = s[i]
+        if !(x >= '0' && x <= '9' || x >= 'a' && x <= 'f') { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+pub fn matches_tag(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let differ = 0u8
+    for i in 0..a.len { differ |= a[i] ^ b[i] }
+    differ == 0
+}
+
+@overflow(wrap)
+priv fn pad_key(mut padded: [u8], key: [u8]) {
+    for i in 0..32u64 { padded[i] ^= key[i] }
+}
+
+@overflow(wrap)
+pub fn mac_start(key: [u8], number: u32) -> bool needs { Hw } {
+    if key.len != 32 { return false }
+    let inner = [0x36u8; 64]
+    pad_key(mut inner, key)
+    let count = [number.to_u8(), (number >> 8).to_u8(), (number >> 16).to_u8(), (number >> 24).to_u8()]
+    Hw.sha_start() && Hw.sha_add(inner) && Hw.sha_add(count)
+}
+
+@overflow(wrap)
+pub fn mac_end(key: [u8], mut out: [u8]) -> bool needs { Hw } {
+    if key.len != 32 || out.len != 32 { return false }
+    let outer = [0x5cu8; 96]
+    pad_key(mut outer, key)
+    Hw.sha_end(mut outer[64..]) && Hw.sha(outer, mut out)
+}
+
+@overflow(wrap)
+pub fn hmac(key: [u8], text: [u8], mut out: [u8]) -> bool needs { Hw } {
+    if key.len != 32 || text.len > 320 || out.len != 32 { return false }
+    let inner = [0x36u8; 384]
+    let outer = [0x5cu8; 96]
+    pad_key(mut inner, key)
+    pad_key(mut outer, key)
+    for i in 0..text.len { inner[64 + i] = text[i] }
+    Hw.sha(inner[..64 + text.len], mut outer[64..]) && Hw.sha(outer, mut out)
+}
+
+@overflow(wrap)
+pub fn sign_target(key: [u8], mut path: [u8]) -> bool needs { Hw } {
+    let n = zlen(path)
+    let sum = [0u8; 32]
+    if n + 70 > path.len || !hmac(key, path[..n], mut sum) { return false }
+    append(mut path, b"&sig="[..])
+    let digits = b"0123456789abcdef"
+    for i in 0..32u64 {
+        path[n + 5 + i * 2] = digits[(sum[i] >> 4).to_u64()]
+        path[n + 6 + i * 2] = digits[(sum[i] & 15).to_u64()]
+    }
+    path[n + 69] = 0
+    true
+}
+
+priv fn derive_session(key: [u8], label: [u8], id: [u8], nonce: [u8], mine: [u8], mut out: [u8]) -> bool needs { Hw } {
+    let text = [0u8; 96]
+    copy_text(mut text, label)
+    append(mut text, id)
+    append(mut text, b"\n"[..])
+    append(mut text, nonce)
+    append(mut text, b"\n"[..])
+    append(mut text, mine)
+    hmac(key, text[..zlen(text)], mut out)
+}
+
+pub fn session_keys(key: [u8], id: [u8], nonce: [u8], mine: [u8], mut proof: [u8], mut session: [u8]) -> bool needs { Hw } {
+    if !is_hex(id, 6) || !is_hex(nonce, 32) || !is_hex(mine, 16) { return false }
+    derive_session(key, b"server\n"[..], id, nonce, mine, mut proof) &&
+        derive_session(key, b"session\n"[..], id, nonce, mine, mut session)
+}

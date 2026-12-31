@@ -1,0 +1,79 @@
+namespace wall
+
+priv const BRIGHTEST: u32 = 128
+priv const FLIP_GAP: u32 = 12
+
+@repr(C)
+pub struct Panel {
+    pub waiting: [u64; 2]
+    pub back: u64
+    pub last_flip: u32
+    pub light: u32
+    pub percent: u32
+    pub veil: u32
+}
+
+pub fn panel_start(mut p: Panel) -> bool needs { Hw } {
+    p.waiting[0] = 0xffffffffffffffff
+    p.waiting[1] = 0xffffffffffffffff
+    p.light = 0xffffffff
+    p.veil = 256
+    Hw.dma_start()
+}
+
+@overflow(wrap)
+priv fn glow(mut p: Panel) needs { Hw } {
+    let full = p.percent * BRIGHTEST / 100
+    if p.percent != 0 && full < 2 { full = 2 }
+    let value = full * p.veil / 256
+    Hw.dma_glow(value, p.light != value, p.percent, p.veil)
+    p.light = value
+}
+
+pub fn panel_light(mut p: Panel, percent: u32) needs { Hw } {
+    p.percent = percent
+    glow(mut p)
+}
+
+pub fn panel_veil(mut p: Panel, level: u32) needs { Hw } {
+    p.veil = if level > 256 { 256 } else { level }
+    glow(mut p)
+}
+
+@overflow(wrap)
+pub fn send_row(y: u32, line: [u8]) needs { Hw } {
+    let pixels = [0u8; 384]
+    for x in 0..128u64 {
+        let color = rgb888(le16(line, x * 2))
+        let at = x * 3
+        pixels[at] = (color >> 16).to_u8()
+        pixels[at + 1] = (color >> 8).to_u8()
+        pixels[at + 2] = color.to_u8()
+    }
+    Hw.dma_row(y, pixels)
+}
+
+@overflow(wrap)
+pub fn panel_show(mut p: Panel, mut c: Canvas, s: Shelves, slot: u32, frame_no: u32, bare: bool, drawn: bool) needs { Hw } {
+    if c.changed == 0 { return }
+    p.waiting[0] |= c.changed
+    p.waiting[1] |= c.changed
+    if Hw.dma_timed() {
+        while Hw.now() - p.last_flip < FLIP_GAP { Hw.delay(1) }
+    }
+    if slot != 0 {
+        if !film_draw(c.px, s, slot, frame_no, bare, drawn) { return }
+    } else {
+        for y in 0..64u64 {
+            if (p.waiting[p.back] >> y & 1) != 0 {
+                let at = y * 256
+                send_row(y.to_u32(), c.px[at..at + 256])
+            }
+        }
+    }
+    c.changed = 0
+    p.waiting[p.back] = 0
+    Hw.dma_flip()
+    p.back ^= 1
+    p.last_flip = Hw.now()
+}

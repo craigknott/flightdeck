@@ -19,3 +19,14 @@ abi: setup $(APP_COMPILER)
 	"$(ABI)/test"
 	"$(TOOLS)/venv/bin/python" cross.py "$(ABI)"
 	"$(TOOLS)/venv/bin/python" qemu.py abi 'Blood ABI OK 512 calls'
+
+.PHONY: feed
+feed: setup $(APP_COMPILER)
+	$(MAKE) -C tests/feed compare
+	"$(TOOLS)/venv/bin/python" cross.py "$(OUT)/feed"
+	"$(TOOLS)/venv/bin/python" qemu.py feed "$$(cat "$(OUT)/feed/host.txt")"
+
+.PHONY: graphics
+graphics: setup $(APP_COMPILER)
+	$(MAKE) -C tests/render qemu
+	$(MAKE) -C tests/panel host qemu

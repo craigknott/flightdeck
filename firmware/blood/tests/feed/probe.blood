@@ -1,0 +1,50 @@
+namespace wall
+
+@repr(C)
+pub struct Login {
+    pub key: [u8; 32]
+    pub id: [u8; 7]
+    pub nonce: [u8; 33]
+    pub mine: [u8; 17]
+    pub proof: [u8; 32]
+    pub secret: [u8; 32]
+}
+
+@export("fd_test_login")
+pub fn login(mut l: Login) -> u32 needs { Hw } {
+    if session_keys(l.key, l.id, l.nonce, l.mine, mut l.proof, mut l.secret) { 1 } else { 0 }
+}
+
+@export("fd_test_sign")
+pub fn sign(key: [u8], mut path: [u8]) -> u32 needs { Hw } {
+    if sign_target(key, mut path) { 1 } else { 0 }
+}
+
+@export("fd_test_restart")
+pub fn restart(mut f: Feed) -> u32 {
+    feed_restart(mut f)
+    1
+}
+
+@export("fd_test_expect")
+pub fn expect(mut f: Feed, proof: [u8], key: [u8]) -> u32 {
+    if proof.len != 32 || key.len != 32 { return 0 }
+    feed_expect(mut f, proof, key)
+    1
+}
+
+@export("fd_test_ask")
+pub fn ask(mut f: Feed, id: u32, at: u32) -> u32 {
+    feed_ask(mut f, id, at)
+    1
+}
+
+@export("fd_test_take")
+pub fn take(mut f: Feed, mut c: Canvas, data: [u8]) -> u32 needs { Hw } {
+    feed_take(mut f, mut c, data).to_u32()
+}
+
+@export("fd_test_painting")
+pub fn working(f: Feed) -> u32 {
+    if painting(f) { 1 } else { 0 }
+}

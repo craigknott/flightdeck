@@ -1,0 +1,97 @@
+namespace wall
+
+@overflow(wrap)
+pub fn screen_setup(mut c: Canvas, name: [u8], code: [u8], title: [u8]) needs { Hw } {
+    let s = [0u8; 64]
+    copy_text(mut s, b"WIFI:T:WPA;S:"[..])
+    append(mut s, name)
+    append(mut s, b";P:"[..])
+    append(mut s, code)
+    append(mut s, b";;"[..])
+    clear(mut c)
+    draw_qr(mut c, s)
+    let split = 0u64
+    if text_width(name, SMALL) > 60 {
+        for i in 0..zlen(name) {
+            if name[i] == '-' { split = i + 1 }
+        }
+        if split > 32 { split = 0 }
+    }
+    text_at(mut c, 68, 10, title, SMALL, AMBER, 60)
+    text_at(mut c, 68, 21, b"Scan, or join"[..], LIGHT, SOFT, 60)
+    if split > 0 { text_at(mut c, 68, 34, name[..split], SMALL, WHITE, 60) }
+    text_at(mut c, 68, if split > 0 { 45 } else { 40 }, name[split..], SMALL, WHITE, 60)
+    text_at(mut c, 68, 59, code, SMALL, WHITE, 60)
+}
+
+pub fn screen_phone(mut c: Canvas, page: [u8], reading: bool) needs { Hw } {
+    let s = [0u8; 64]
+    copy_text(mut s, b"http://"[..])
+    append(mut s, page)
+    clear(mut c)
+    draw_qr(mut c, s)
+    if reading {
+        text_at(mut c, 68, 12, b"Page open"[..], SMALL, GREEN, 60)
+        text_at(mut c, 68, 23, b"Pick your"[..], LIGHT, SOFT, 60)
+        text_at(mut c, 68, 33, b"Wi-Fi there"[..], LIGHT, SOFT, 60)
+        text_at(mut c, 68, 47, b"Lost it?"[..], LIGHT, SOFT, 60)
+    } else {
+        text_at(mut c, 68, 12, b"Phone is in"[..], SMALL, GREEN, 60)
+        text_at(mut c, 68, 23, b"Page opens"[..], LIGHT, SOFT, 60)
+        text_at(mut c, 68, 33, b"by itself."[..], LIGHT, SOFT, 60)
+        text_at(mut c, 68, 47, b"If not, scan"[..], LIGHT, SOFT, 60)
+    }
+    text_at(mut c, 68, 59, page, SMALL, WHITE, 60)
+}
+
+pub fn screen_note(mut c: Canvas, title: [u8], a: [u8], b: [u8], color: u32) needs { Hw } {
+    clear(mut c)
+    middle(mut c, 22, title, SEMI, color)
+    middle(mut c, 39, a, SMALL, WHITE)
+    middle(mut c, 53, b, LIGHT, SOFT)
+}
+
+@overflow(wrap)
+priv fn date_text(mut out: [u8], t: u32, day_first: bool) {
+    let days = t / 86400
+    let doe = (days + 719468) % 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let week = b"SunMonTueWedThuFriSat"
+    let months = b"MarAprMayJunJulAugSepOctNovDecJanFeb"
+    let name = ((days + 4) % 7 * 3).to_u64()
+    let month = (mp * 3).to_u64()
+    copy_text(mut out, week[name..name + 3])
+    append(mut out, b" "[..])
+    if day_first {
+        decimal(mut out, day, 0)
+        append(mut out, b" "[..])
+        append(mut out, months[month..month + 3])
+    } else {
+        append(mut out, months[month..month + 3])
+        append(mut out, b" "[..])
+        decimal(mut out, day, 0)
+    }
+}
+
+pub fn screen_away(mut c: Canvas, local: u32, known: bool, style: u32, status: [u8], a: [u8], b: [u8]) needs { Hw } {
+    if !known { screen_note(mut c, status, a, b, AMBER); return }
+    let s = [0u8; 24]
+    clear(mut c)
+    let hours24 = (style & 1) != 0
+    clock_text(mut s, local, hours24, hours24)
+    middle(mut c, 29, s, CLOCK, WHITE)
+    date_text(mut s, local, (style & 2) != 0)
+    middle(mut c, 44, s, SMALL, SOFT)
+    middle(mut c, 58, status, LIGHT, DIM)
+}
+
+pub fn screen_update(mut c: Canvas, percent: u32) needs { Hw } {
+    clear(mut c)
+    middle(mut c, 26, b"Updating"[..], SEMI, WHITE)
+    middle(mut c, 56, b"Leave it plugged in"[..], LIGHT, SOFT)
+    box(mut c, 14, 34, 100, 4, FAINT)
+    box(mut c, 14, 34, percent.to_i32(), 4, AMBER)
+}

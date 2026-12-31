@@ -1,0 +1,303 @@
+namespace wall
+
+@repr(C)
+pub struct Card {
+    pub kind: u8 = 0
+    pub look: u8 = 0
+    pub until: u32 = 0
+    pub text: u32 = 0
+    pub accent: u32 = 0
+    pub second: u32 = 0
+    pub soft: u32 = 0
+    pub hour12: bool = false
+    pub seconds: bool = false
+    pub feels: bool = false
+    pub range: bool = false
+    pub degrees: i32 = 0
+    pub feels_like: i32 = 0
+    pub high: i32 = 0
+    pub low: i32 = 0
+    pub left: [u8; 25] = [0u8; 25]
+    pub right: [u8; 25] = [0u8; 25]
+}
+
+priv const TIME_CARD: u8 = 1
+priv const WEATHER_CARD: u8 = 2
+
+priv const SUN: u8 = 0
+priv const MOON: u8 = 1
+priv const PARTLY_DAY: u8 = 2
+priv const PARTLY_NIGHT: u8 = 3
+priv const CLOUD: u8 = 4
+priv const FOG: u8 = 5
+priv const DRIZZLE: u8 = 6
+priv const RAIN: u8 = 7
+priv const SNOW: u8 = 8
+priv const STORM: u8 = 9
+priv const WIND: u8 = 10
+
+@overflow(wrap)
+priv fn read_label(data: [u8], mut at: u64, mut out: [u8]) -> bool {
+    for i in 0..out.len {
+        if at >= data.len { return false }
+        let ch = data[at]
+        at += 1
+        out[i] = ch
+        if ch == 0 { return true }
+        if ch < 32 || ch > 126 { return false }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn temperature(data: [u8], at: u64) -> i32 {
+    let t = le16(data, at).to_i32()
+    if t >= 32768 { t - 65536 } else { t }
+}
+
+pub fn read_card(data: [u8], mut card: Card) -> bool {
+    if data.len < 15 || data[0] != 1 { return false }
+    let next = Card {
+        kind: data[1], until: le32(data, 2),
+        text: le16(data, 6), accent: le16(data, 8), second: le16(data, 10), soft: le16(data, 12)
+    }
+    let at = 15u64
+    if next.kind == TIME_CARD {
+        next.hour12 = (data[14] & 1) != 0
+        next.seconds = (data[14] & 2) != 0
+    } else if next.kind == WEATHER_CARD {
+        if data.len < 24 || data[14] > WIND { return false }
+        next.look = data[14]
+        next.feels = (data[15] & 1) != 0
+        next.range = (data[15] & 2) != 0
+        next.degrees = temperature(data, 16)
+        next.feels_like = temperature(data, 18)
+        next.high = temperature(data, 20)
+        next.low = temperature(data, 22)
+        at = 24
+    } else { return false }
+    if !read_label(data, mut at, mut next.left) || !read_label(data, mut at, mut next.right) || at != data.len { return false }
+    card = next
+    true
+}
+
+priv const SUNLIGHT: u32 = 0xfe87
+priv const SUN_EDGE: u32 = 0xfce3
+priv const MOONLIGHT: u32 = 0xff76
+priv const PUFF: u32 = 0xd6dc
+priv const SHADE: u32 = 0x8cb5
+priv const DARK: u32 = 0x52cd
+priv const DROP: u32 = 0x6e1f
+priv const FLAKE: u32 = 0xf7df
+priv const BOLT: u32 = 0xff0a
+priv const WARM: u32 = 0xfc65
+priv const COOL: u32 = 0x5dbf
+
+@overflow(wrap)
+priv fn faded(color: u32, percent: u32) -> u32 {
+    let r = color >> 11
+    let g = (color >> 5) & 63
+    let b = color & 31
+    (r * percent / 100 << 11) | (g * percent / 100 << 5) | (b * percent / 100)
+}
+
+@overflow(wrap)
+priv fn disc(mut c: Canvas, x: i32, y: i32, radius: i32, color: u32) {
+    let edge = radius * radius + radius / 2
+    for j in -radius..(radius + 1) {
+        for i in -radius..(radius + 1) {
+            if i * i + j * j <= edge { dot(mut c, x + i, y + j, color) }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn slant(mut c: Canvas, x: i32, y: i32, length: i32) {
+    for i in 0..length { box(mut c, x - i / 2, y + i, 2, 1, DROP) }
+}
+
+@overflow(wrap)
+priv fn triangle(mut c: Canvas, x: i32, y: i32, up: bool, color: u32) {
+    for i in 0..3i32 {
+        let top = if up { y + i } else { y + 2 - i }
+        box(mut c, x + 2 - i, top, 1 + 2 * i, 1, color)
+    }
+}
+
+@overflow(wrap)
+priv fn draw_sun(mut c: Canvas, x: i32, y: i32, r: i32) {
+    let rays: [i32; 16] = [0, -10, 7, -7, 10, 0, 7, 7, 0, 10, -7, 7, -10, 0, -7, -7]
+    for i in 0..8u64 {
+        let left = x + rays[2 * i] * (r + 5) / 10 - 1
+        let top = y + rays[2 * i + 1] * (r + 5) / 10 - 1
+        box(mut c, left, top, 3, 3, SUN_EDGE)
+    }
+    disc(mut c, x, y, r + 1, 0)
+    disc(mut c, x, y, r, SUN_EDGE)
+    disc(mut c, x, y, r - 2, SUNLIGHT)
+}
+
+@overflow(wrap)
+priv fn draw_moon(mut c: Canvas, x: i32, y: i32, r: i32) {
+    disc(mut c, x, y, r, MOONLIGHT)
+    disc(mut c, x + r / 2, y - r / 3, r * 4 / 5, 0)
+}
+
+@overflow(wrap)
+priv fn draw_cloud(mut c: Canvas, x: i32, y: i32, color: u32, shade: u32) {
+    for layer in 0..2i32 {
+        let paint = if layer == 0 { shade } else { color }
+        let down = if layer == 0 { 2i32 } else { 0 }
+        disc(mut c, x + 8, y + 14 + down, 6, paint)
+        disc(mut c, x + 18, y + 9 + down, 9, paint)
+        disc(mut c, x + 30, y + 13 + down, 7, paint)
+        box(mut c, x + 8, y + 12 + down, 23, 9, paint)
+    }
+}
+
+@overflow(wrap)
+priv fn draw_look(mut c: Canvas, look: u8) {
+    if look == SUN { draw_sun(mut c, 25, 20, 11); return }
+    if look == MOON { draw_moon(mut c, 24, 20, 14); return }
+    if look == PARTLY_DAY || look == PARTLY_NIGHT {
+        if look == PARTLY_DAY { draw_sun(mut c, 32, 13, 7) } else { draw_moon(mut c, 34, 12, 9) }
+        draw_cloud(mut c, 5, 14, PUFF, SHADE)
+        return
+    }
+    if look == WIND {
+        box(mut c, 4, 13, 34, 2, PUFF)
+        box(mut c, 36, 8, 2, 6, PUFF)
+        box(mut c, 31, 7, 6, 2, PUFF)
+        box(mut c, 4, 20, 42, 2, SHADE)
+        box(mut c, 10, 27, 28, 2, PUFF)
+        box(mut c, 36, 28, 2, 6, PUFF)
+        box(mut c, 31, 33, 6, 2, PUFF)
+        return
+    }
+    if look == CLOUD { draw_cloud(mut c, 6, 8, PUFF, SHADE); return }
+    if look == STORM { draw_cloud(mut c, 6, 3, SHADE, DARK) } else { draw_cloud(mut c, 6, 3, PUFF, SHADE) }
+    if look == FOG {
+        for i in 0..3i32 {
+            let paint = if i % 2 != 0 { SHADE } else { PUFF }
+            box(mut c, 6 + i % 2 * 4, 28 + i * 4, 34, 2, paint)
+        }
+    }
+    if look == DRIZZLE {
+        for i in 0..4i32 { slant(mut c, 13 + i * 8, 29 + i % 2 * 4, 3) }
+    }
+    if look == RAIN {
+        for i in 0..5i32 { slant(mut c, 12 + i * 7, 28 + i % 2 * 3, 7) }
+    }
+    if look == SNOW {
+        for i in 0..4i32 {
+            let x = 9 + i * 9
+            let y = 28 + i % 2 * 5
+            box(mut c, x, y + 2, 5, 1, FLAKE)
+            box(mut c, x + 2, y, 1, 5, FLAKE)
+        }
+    }
+    if look == STORM {
+        let bolt: [i32; 26] = [25, 5, 24, 5, 23, 5, 22, 5, 21, 5, 20, 9, 20, 8, 24, 3, 23, 3, 22, 3, 21, 3, 21, 2, 20, 2]
+        for i in 0..13i32 {
+            let at = (i * 2).to_u64()
+            box(mut c, bolt[at], 24 + i, bolt[at + 1], 1, BOLT)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn magnitude(value: i32) -> u32 {
+    if value < 0 { (-value).to_u32() } else { value.to_u32() }
+}
+
+@overflow(wrap)
+priv fn degrees_width(value: i32, font: u32) -> i32 needs { Hw } {
+    let s = [0u8; 8]
+    decimal(mut s, magnitude(value), 0)
+    let big = font == CLOCK
+    let width = text_width(s, font) + if big { 7 } else { 4 }
+    if value >= 0 { return width }
+    if big { width + 10 } else { width + 5 }
+}
+
+@overflow(wrap)
+priv fn draw_degrees(mut c: Canvas, x: i32, y: i32, value: i32, font: u32, color: u32) -> i32 needs { Hw } {
+    let s = [0u8; 8]
+    decimal(mut s, magnitude(value), 0)
+    let big = font == CLOCK
+    let pen = x
+    if value < 0 {
+        if big { box(mut c, x, y - 13, 8, 3, color); pen += 10 }
+        else { box(mut c, x, y - 4, 4, 1, color); pen += 5 }
+    }
+    text_at(mut c, pen, y, s, font, color, 128)
+    pen += text_width(s, font)
+    let size = if big { 6i32 } else { 3 }
+    let top = if big { y - 24 } else { y - 8 }
+    let edge = if big { 2i32 } else { 1 }
+    box(mut c, pen, top, size, size, color)
+    box(mut c, pen + edge, top + edge, size - 2 * edge, size - 2 * edge, 0)
+    for corner in 0..4i32 {
+        dot(mut c, pen + corner % 2 * (size - 1), top + corner / 2 * (size - 1), 0)
+    }
+    pen + size - x
+}
+
+@overflow(wrap)
+priv fn clock_text(mut out: [u8], t: u32, hours24: bool, pad: bool) {
+    let hour = t / 3600 % 24
+    let shown = if hours24 { hour } else { (hour + 11) % 12 + 1 }
+    decimal(mut out, shown, if pad { 2 } else { 0 })
+    append(mut out, b":"[..])
+    decimal(mut out, t / 60 % 60, 2)
+}
+
+@overflow(wrap)
+priv fn draw_time(mut c: Canvas, card: Card, t: u32) needs { Hw } {
+    let date = text_width(card.right, SMALL)
+    text_at(mut c, 125 - date, 11, card.right, SMALL, card.soft, 128)
+    if date < 118 { text_at(mut c, 3, 11, card.left, SMALL, card.accent, 118 - date) }
+    let s = [0u8; 8]
+    clock_text(mut s, t, !card.hour12, false)
+    let half: [u8; 2] = if t / 3600 % 24 < 12 { b"AM" } else { b"PM" }
+    let width = text_width(s, CLOCK)
+    let mark = if card.hour12 { text_width(half, SMALL) + 4 } else { 0 }
+    let left = (128 - width - mark) / 2
+    text_at(mut c, left, 44, s, CLOCK, card.text, 128)
+    if card.hour12 { text_at(mut c, left + width + 4, 28, half, SMALL, card.second, 128) }
+    if !card.seconds { return }
+    let second = (t % 60).to_i32()
+    box(mut c, 4, 57, 120, 2, faded(card.accent, 22))
+    box(mut c, 4, 57, if second == 0 { 1 } else { second * 2 }, 2, card.accent)
+}
+
+@overflow(wrap)
+priv fn draw_weather(mut c: Canvas, card: Card) needs { Hw } {
+    draw_look(mut c, card.look)
+    let left = 127 - degrees_width(card.degrees, CLOCK)
+    let _ = draw_degrees(mut c, left, 27, card.degrees, CLOCK, card.text)
+    if card.feels {
+        let at = 127 - degrees_width(card.feels_like, SMALL)
+        text_at(mut c, at - text_width(b"FEELS "[..], SMALL), 39, b"FEELS"[..], SMALL, card.soft, 128)
+        let _ = draw_degrees(mut c, at, 39, card.feels_like, SMALL, card.soft)
+    }
+    text_at(mut c, 3, 50, card.left, SMALL, card.accent, 122)
+    let x = 3i32
+    if card.range {
+        triangle(mut c, x, 57, true, WARM)
+        x += 9 + draw_degrees(mut c, x + 7, 62, card.high, LIGHT, card.text)
+        triangle(mut c, x, 57, false, COOL)
+        x += 8 + draw_degrees(mut c, x + 7, 62, card.low, LIGHT, card.soft)
+    }
+    let width = text_width(card.right, LIGHT)
+    let room = 126 - x
+    if room > 12 {
+        text_at(mut c, if width < room { 126 - width } else { x }, 62, card.right, LIGHT, card.soft, room)
+    }
+}
+
+pub fn draw_card(mut c: Canvas, card: Card, local: u32) needs { Hw } {
+    clear(mut c)
+    if card.kind == TIME_CARD { draw_time(mut c, card, local) }
+    if card.kind == WEATHER_CARD { draw_weather(mut c, card) }
+}

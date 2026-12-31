@@ -1,0 +1,35 @@
+namespace wall
+
+@repr(C)
+pub struct Display {
+    pub panel: Panel
+    pub canvas: Canvas
+    pub shelves: Shelves
+}
+
+@export("fd_test_load")
+@overflow(wrap)
+pub fn load(mut d: Display, data: [u8], hash: [u8]) -> u32 needs { Hw } {
+    if !shelf_start(mut d.shelves) || !shelf_begin(mut d.shelves, hash, data.len.to_u32(), 0) { return 0 }
+    if !shelf_add(mut d.shelves, data) { return 0 }
+    1 + shelf_end(mut d.shelves)
+}
+
+@export("fd_test_open")
+pub fn open_display(mut d: Display, id: u32) -> u32 needs { Hw } {
+    if !panel_start(mut d.panel) || !shelf_start(mut d.shelves) { return 0 }
+    shelf_find(d.shelves, id)
+}
+
+@export("fd_test_show")
+pub fn show(mut d: Display, slot: u32, style: u32) -> u32 needs { Hw } {
+    panel_show(mut d.panel, mut d.canvas, d.shelves, slot, style >> 2, (style & 1) != 0, (style & 2) != 0)
+    if d.canvas.changed == 0 { 1 } else { 0 }
+}
+
+@export("fd_test_glow")
+pub fn brightness(mut d: Display, percent: u32, veil: u32) -> u32 needs { Hw } {
+    panel_light(mut d.panel, percent)
+    panel_veil(mut d.panel, veil)
+    d.panel.light
+}
