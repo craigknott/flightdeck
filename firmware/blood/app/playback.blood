@@ -1,0 +1,203 @@
+namespace wall
+
+@repr(C)
+pub struct Dress {
+    pub slot: u32
+    pub frame: u32
+    pub last: u32
+    pub running: bool
+}
+
+@repr(C)
+pub struct Veil {
+    pub stage: u32
+    pub since: u32
+    pub half: u32
+    pub ended: bool
+}
+
+priv const CLEAR: u32 = 0
+priv const OUT: u32 = 1
+priv const VEIL_DARK: u32 = 2
+priv const IN: u32 = 3
+
+pub fn lift(mut w: Wall) needs { Hw } {
+    if w.veil.stage != CLEAR {
+        w.veil.stage = CLEAR
+        w.veil.since = Hw.now()
+        w.veil.ended = true
+    }
+    panel_veil(mut w.panel, 256)
+}
+
+pub fn plain(mut w: Wall) needs { Hw } {
+    panel_show(mut w.panel, mut w.canvas, w.shelves, 0, 0, false, false)
+    w.from_server = false
+}
+
+priv fn wearable(mut w: Wall) -> u32 needs { Hw } {
+    let id = w.feed.worn.id
+    let slot = shelf_find(w.shelves, id)
+    if slot == 0 || id == w.last_worn { return slot }
+    let name = [0u8; 9]
+    hex_num(mut name, id, 0)
+    if set_note(b"worn"[..], name) { w.last_worn = id; return slot }
+    stop_carrying(mut w)
+    shelf_stop(mut w.shelves)
+    0
+}
+
+priv fn dress_page(mut w: Wall) -> bool needs { Hw } {
+    let slot = wearable(mut w)
+    if w.dress.slot != slot {
+        w.dress.slot = slot
+        w.dress.frame = 0
+        w.dress.running = false
+        w.canvas.changed = 0xffffffffffffffff
+    }
+    if slot == 0 && w.feed.worn.id != 0 { w.unsure_films = true }
+    slot != 0
+}
+
+@overflow(wrap)
+priv fn show_dressed(mut w: Wall) needs { Hw } {
+    let over = dress_page(mut w)
+    if w.canvas.changed == 0 { return }
+    if over { w.canvas.changed = 0xffffffffffffffff }
+    let began = Hw.now()
+    panel_show(mut w.panel, mut w.canvas, w.shelves, w.dress.slot, w.dress.frame, w.feed.worn.bare, w.feed.worn.drawn)
+    let elapsed = Hw.now() - began
+    if over && elapsed > w.slowest { w.slowest = elapsed }
+}
+
+priv fn served(mut w: Wall) needs { Hw } {
+    if !w.from_server {
+        w.from_server = true
+        panel_light(mut w.panel, w.feed.light)
+    }
+    show_dressed(mut w)
+}
+
+pub fn end_veil(mut w: Wall) needs { Hw } {
+    let whole = w.veil.stage != CLEAR && w.from_server && !w.feed.torn
+    lift(mut w)
+    if whole { served(mut w) }
+}
+
+@overflow(wrap)
+pub fn take_picture(mut w: Wall) needs { Hw } {
+    let fade = w.feed.fading
+    w.feed.fading = 0
+    if w.veil.stage != CLEAR { return }
+    let now = Hw.now()
+    if fade == 0 || !w.from_server || (w.veil.ended && now - w.veil.since < 1000) {
+        served(mut w)
+        return
+    }
+    w.veil.half = if fade > 100 { 500 } else { fade * 5 }
+    w.veil.stage = OUT
+    w.veil.since = now
+}
+
+@overflow(wrap)
+priv fn level(v: Veil, now: u32) -> u32 {
+    if v.stage == CLEAR { return 256 }
+    if v.stage == VEIL_DARK { return 0 }
+    let elapsed = now - v.since
+    if elapsed >= v.half { return if v.stage == OUT { 0 } else { 256 } }
+    let part = (elapsed - elapsed % 16) * 256 / v.half
+    if v.stage == OUT { 256 - part } else { part }
+}
+
+@overflow(wrap)
+pub fn run_veil(mut w: Wall) needs { Hw } {
+    if w.veil.stage == CLEAR { return }
+    let whole = w.from_server && !w.feed.torn
+    let now = Hw.now()
+    if w.veil.stage == OUT && now - w.veil.since >= w.veil.half {
+        w.veil.stage = VEIL_DARK
+        w.veil.since = now
+    }
+    if w.veil.stage == VEIL_DARK && (whole || now - w.veil.since >= 2000) {
+        w.veil.stage = IN
+        w.veil.since = now
+        if whole {
+            panel_veil(mut w.panel, 0)
+            served(mut w)
+            w.veil.since = Hw.now()
+        }
+    } else if w.veil.stage == IN && now - w.veil.since >= w.veil.half {
+        w.veil.stage = CLEAR
+        w.veil.since = now
+        w.veil.ended = true
+    }
+    panel_veil(mut w.panel, level(w.veil, Hw.now()))
+    if w.veil.stage == CLEAR && whole { served(mut w) }
+}
+
+@overflow(wrap)
+priv fn play(mut w: Wall, now: u32) needs { Hw } {
+    if !w.from_server || w.feed.torn || w.veil.stage != CLEAR || !dress_page(mut w) { return }
+    let gap = 1000 / film_rate(w.shelves, w.dress.slot)
+    let elapsed = now - w.dress.last
+    if w.dress.running && elapsed < gap { return }
+    w.dress.last = if w.dress.running && elapsed < 4 * gap { w.dress.last + gap } else { now }
+    w.dress.running = true
+    w.dress.frame = (w.dress.frame + 1) % film_frames(w.shelves, w.dress.slot)
+    w.canvas.changed = 0xffffffffffffffff
+    show_dressed(mut w)
+}
+
+priv fn away(mut w: Wall, now: u32) needs { Hw } {
+    let wifi = Hw.joined()
+    let waiting = (w.trouble == TOO_BUSY || w.trouble == REFUSED) && (w.feed.style & 4) != 0
+    let known = w.player.knows
+    let hint = pair_hint(w)
+    let status = [0u8; 32]
+    let first = [0u8; 80]
+    let second = [0u8; 32]
+    if !wifi {
+        copy_text(mut status, b"Wi-Fi down"[..])
+        copy_text(mut first, w.saved.ssid)
+        let r = Hw.reason()
+        if r == 2 || r == 14 || r == 15 || r == 202 || r == 204 { copy_text(mut second, b"Check the password"[..]) }
+        else if r == 201 { copy_text(mut second, b"Network not found"[..]) }
+        else if r == 200 { copy_text(mut second, b"Signal lost"[..]) }
+        else { copy_text(mut second, b"Joining again"[..]) }
+    } else if hint {
+        if w.trouble == UNPAIRED {
+            if known { copy_text(mut status, b"Not paired: hold button"[..]) }
+            else { copy_text(mut status, b"Not paired"[..]) }
+        } else if known { copy_text(mut status, b"New server: hold button"[..]) }
+        else { copy_text(mut status, b"New server found"[..]) }
+        copy_text(mut first, b"Hold the button 3 s"[..])
+        copy_text(mut second, b"to pair it again"[..])
+    } else if waiting {
+        if known { copy_text(mut status, b"Waiting for approval"[..]) }
+        else { copy_text(mut status, b"Not approved"[..]) }
+        copy_text(mut first, b"Approve this wall"[..])
+        copy_text(mut second, b"in Flightdeck"[..])
+    } else {
+        if w.trouble == TOO_BUSY { copy_text(mut status, b"Server busy"[..]) }
+        else if w.trouble == REFUSED { copy_text(mut status, b"Server refused"[..]) }
+        else if known { copy_text(mut status, b"Server unreachable"[..]) }
+        else { copy_text(mut status, b"No server"[..]) }
+        bare_address(w.serving, mut first)
+        copy_text(mut second, b"Looking for Flightdeck"[..])
+    }
+    let seconds = local_time(w, now)
+    screen_away(mut w.canvas, seconds, known, w.feed.style, status, first, second)
+    plain(mut w)
+}
+
+@overflow(wrap)
+pub fn show_page(mut w: Wall, now: u32, linked: bool, quiet: bool) needs { Hw } {
+    let view = look(mut w.player, mut w.feed, mut w.canvas, now, linked, quiet)
+    if view != SAME { lift(mut w) }
+    if view == SERVED { served(mut w) }
+    if view == AWAY && (w.from_server || now - w.drawn > 1000) {
+        w.drawn = now
+        away(mut w, now)
+    }
+    play(mut w, now)
+}

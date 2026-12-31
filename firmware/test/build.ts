@@ -11,18 +11,25 @@ const checks = ['-g', '-O1', '-fsanitize=address,undefined', '-fno-sanitize-reco
 const current = [`-I${wall('src')}`, `-I${wall('lib', 'qrcodegen')}`];
 const frozen = [`-I${ours('legacy-0.1.7')}`, ...current];
 const sources = (...names: string[]) => names.map((name) => wall('src', `${name}.cpp`));
+const bindings = (...names: string[]) =>
+  names.map((name) => join(firmware, 'blood', 'bindings', `${name}.cpp`));
+const bloodTest = (...path: string[]) => join(firmware, 'blood', 'tests', ...path);
 const compile = promisify(execFile);
 const variant = process.env['FLIGHTDECK_WALL_BUILD'] ?? 'wall';
-if (!['wall', 'rust', 'shared', 'rust-shared', 'blood', 'blood-shared'].includes(variant))
+const application = variant === 'blood-app' || variant === 'blood-app-shared';
+if (!application && !['wall', 'rust', 'shared', 'rust-shared', 'blood', 'blood-shared'].includes(variant))
   throw new Error('Unknown wall build');
 const rust = variant.startsWith('rust');
-const blood = variant.startsWith('blood');
+const blood = variant === 'blood' || variant === 'blood-shared';
 const bloodOut = join(firmware, '.work/blood');
+const appOut = join(bloodOut, 'app');
+const sharedFlags = variant.endsWith('shared') ? ['-DFD_SHARED_TRANSFER'] : [];
 const defines = [
   ...(rust ? ['-DFD_RUST_PICTURE'] : []),
   ...(blood ? ['-DFD_BLOOD_PICTURE', `-I${bloodOut}/include`] : []),
-  ...(variant.endsWith('shared') ? ['-DFD_SHARED_TRANSFER'] : []),
+  ...(application ? [] : sharedFlags),
 ];
+const appFlags = (out: string) => ['-DFD_BLOOD_APP', '-DFD_BLOOD_BENCH', `-I${out}`, ...sharedFlags];
 
 function pictureLibraries(): string[] {
   if (blood) return [join(bloodOut, 'host.a')];
@@ -96,6 +103,24 @@ export function buildUpstreamChecks(folder: string): string {
 
 export function buildScriptedWall(folder: string): string {
   const flags = [`-I${ours('device')}`, ...current, '-DSERVER_ADDRESS=""', '-DFW_VERSION="0.0.0-test"'];
+  if (application) {
+    const out = join(bloodOut, 'scripted');
+    return build(
+      folder,
+      'scripted',
+      [...flags, ...appFlags(out), '-DFD_SCRIPTED'],
+      [
+        bloodTest('scripted', 'wall.cpp'),
+        bloodTest('scripted', 'net.cpp'),
+        ...bindings('board', 'crypto', 'render', 'panel', 'portal'),
+        ours('device', 'board.cpp'),
+        ours('device', 'cellar.cpp'),
+        ours('sha256.cpp'),
+        qrCode(folder),
+        join(out, 'host.a'),
+      ],
+    );
+  }
   const files = [
     ours('wall.cpp'),
     ours('device', 'board.cpp'),
@@ -107,13 +132,30 @@ export function buildScriptedWall(folder: string): string {
 }
 
 export function buildFilmBench(folder: string): string {
+  const flags = [`-I${ours('device')}`, ...current];
+  if (application) {
+    const out = join(appOut, 'films');
+    return build(
+      folder,
+      'films',
+      [...flags, `-I${out}`, '-DFD_BLOOD_BENCH', '-DFD_FILM_BENCH'],
+      [
+        ours('films.cpp'),
+        ours('device', 'cellar.cpp'),
+        ours('sha256.cpp'),
+        ...bindings('panel'),
+        bloodTest('panel', 'films.cpp'),
+        join(out, 'host.a'),
+      ],
+    );
+  }
   const files = [
     ours('films.cpp'),
     ours('device', 'cellar.cpp'),
     ...sources('film', 'shelf', 'sign'),
     ours('sha256.cpp'),
   ];
-  return build(folder, 'films', [`-I${ours('device')}`, ...current], files);
+  return build(folder, 'films', flags, files);
 }
 
 export function wallVersion(): string {
@@ -197,22 +239,30 @@ export async function buildDevice(
   versions: readonly string[],
   stock = false,
 ): Promise<Map<string, string>> {
+  const app = application && !stock;
   const flags = [
     '-std=gnu++11',
     ...checks,
     `-I${ours('device')}`,
     ...current,
-    ...(stock ? [] : defines),
+    ...(stock ? [] : app ? appFlags(appOut) : defines),
     '-DSERVER_ADDRESS=""',
   ];
   const isSource = (name: string) => name.endsWith('.cpp');
+  const implementation = app
+    ? [
+        ...bindings('board', 'update', 'render', 'portal', 'panel', 'crypto', 'net'),
+        ...sources('canvas', 'screens', 'words'),
+        ours('sha256.cpp'),
+      ]
+    : readdirSync(wall('src'))
+        .filter((name) => isSource(name) && !chipOnly.includes(name))
+        .map((name) => wall('src', name));
   const files = [
     ...readdirSync(ours('device'))
       .filter(isSource)
       .map((name) => ({ file: ours('device', name), object: `bench-${basename(name, '.cpp')}` })),
-    ...readdirSync(wall('src'))
-      .filter((name) => isSource(name) && !chipOnly.includes(name))
-      .map((name) => ({ file: wall('src', name), object: basename(name, '.cpp') })),
+    ...implementation.map((file) => ({ file, object: basename(file, '.cpp') })),
   ];
   const shared = [qrCode(folder)];
   const own = new Map(versions.map((version) => [version, [] as string[]]));
@@ -227,7 +277,7 @@ export async function buildDevice(
     }
   }
   await together(jobs);
-  const libraries = stock ? [] : pictureLibraries();
+  const libraries = stock ? [] : app ? [join(appOut, 'host.a')] : pictureLibraries();
   const programs = new Map<string, string>();
   await together(
     versions.map((version) => async () => {

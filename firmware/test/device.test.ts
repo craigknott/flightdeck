@@ -63,9 +63,12 @@ vi.mock(import('../../packages/server/src/link.ts'), async (original) => {
 const id = 'a1b2c3';
 const settled = wallVersion();
 const trialFolder = process.env['FLIGHTDECK_OTA_TRIAL'];
-const prototype = process.env['FLIGHTDECK_WALL_BUILD'] === 'blood-shared' ? 'blood' : 'rust';
+const variant = process.env['FLIGHTDECK_WALL_BUILD'];
+const prototype =
+  variant === 'blood-app-shared' ? 'blood-app' : variant === 'blood-shared' ? 'blood' : 'rust';
+const versionFolder = prototype === 'blood-app' ? 'blood/app' : prototype;
 const newer = trialFolder
-  ? readFileSync(join(import.meta.dirname, '..', prototype, 'VERSION'), 'utf8').trim()
+  ? readFileSync(join(import.meta.dirname, '..', versionFolder, 'VERSION'), 'utf8').trim()
   : `${settled}.1`;
 const second = 1000;
 const minute = 60 * second;
@@ -141,7 +144,7 @@ let programs = new Map<string, string>();
 beforeAll(async () => {
   built = mkdtempSync(join(tmpdir(), 'flightdeck-device-'));
   if (trialFolder) {
-    if (process.env['FLIGHTDECK_WALL_BUILD'] !== `${prototype}-shared` || newer === settled)
+    if (variant !== `${prototype}-shared` || newer === settled)
       throw new Error('Expected a shared prototype with its own version');
     const stock = join(built, 'stock');
     mkdirSync(stock);
@@ -1642,7 +1645,7 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
   });
 
   if (trialFolder) {
-    it(`trials the staged ${prototype === 'blood' ? 'Blood' : 'Rust'} image and takes the stock image back over signed OTA`, async () => {
+    it(`trials the staged ${prototype === 'rust' ? 'Rust' : 'Blood'} image and takes the stock image back over signed OTA`, async () => {
       const candidate = new FirmwareStore(trialFolder).read();
       if (!candidate || candidate.offer.version !== newer) throw new Error('Wrong staged OTA firmware');
       const builtImage = join(import.meta.dirname, `../wall/.pio/build/${prototype}-shared/firmware`);

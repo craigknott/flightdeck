@@ -38,3 +38,18 @@ services: setup $(APP_COMPILER)
 	$(MAKE) -C tests/update compare
 	"$(TOOLS)/venv/bin/python" cross.py "$(OUT)/update"
 	"$(TOOLS)/venv/bin/python" qemu.py update "$$(cat "$(OUT)/update/host.txt")"
+
+.PHONY: app-host scripted app-library
+app-host scripted: setup
+	set -e; target="$(OUT)/$(if $(filter scripted,$@),scripted,app)"; \
+	rm -rf "$$target/wall"; mkdir -p "$$target"/{wall,std}; \
+	cp workspace.blood "$$target"; cp std/*.blood "$$target/std/"; cp app/*.blood "$$target/wall/"; \
+	if test "$@" = scripted; then rm "$$target/wall/ota.blood"; cp tests/scripted/*.blood "$$target/wall/"; fi; \
+	for name in display picture; do sed '/^@export/d' "wall/$$name.blood" > "$$target/wall/$$name.blood"; done; \
+	echo 'Package { name: "wall", ffi: Ffi { symbols: ["fd_hw_*", "fd_blood_*"] } }' > "$$target/wall/package.blood"; \
+	{ echo 'namespace wall'; echo 'pub extern service Hw {'; cat app/*.ffi; echo '}'; } > "$$target/wall/hw.blood"; \
+	cd "$$target"; "$(TOOLS)/blood" check wall/; "$(TOOLS)/blood" lint wall/; \
+	"$(TOOLS)/blood" build --emit staticlib wall --emit-header flight_app.h -o host.a
+
+app-library: app-host $(APP_COMPILER)
+	"$(TOOLS)/venv/bin/python" cross.py "$(APP)"

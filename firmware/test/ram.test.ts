@@ -63,3 +63,23 @@ describe('wall RAM comparison', () => {
     expect(() => checkOta(linked, bytes, image(), '0.6.1-blood.1', 'blood')).toThrow('blood-shared');
   });
 });
+
+it('requires application callbacks, a distinct build and the complete application version', () => {
+  const symbols = ['setup', 'loop', 'button', 'portal_request']
+    .map((name) => `0x42000800 fd_blood_${name}`)
+    .join('\n');
+  const app = map.replace('0x42004a90  fd_picture', symbols);
+  const bytes = image();
+  bytes.write('Version 0.6.1-blood.20\0', 512);
+  expect(() => checkOta(app, bytes, bytes, '0.6.1-blood.2', 'blood-app')).toThrow('embedded version');
+  checkOta(app, bytes, bytes, '0.6.1-blood.20', 'blood-app');
+  for (const name of ['setup', 'loop', 'button', 'portal_request']) {
+    expect(() => measure(app.replace(`fd_blood_${name}`, 'other'), bytes, 'blood-app', true)).toThrow(
+      `fd_blood_${name}`,
+    );
+  }
+  expect(() => measure(app, bytes, 'stock', true)).toThrow('fd_blood_setup');
+  expect(() => measure(app + '\n0x42010000 fd_blood_picture', bytes, 'blood-app', true)).toThrow(
+    'fd_blood_picture',
+  );
+});

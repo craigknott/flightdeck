@@ -1,0 +1,48 @@
+namespace wall
+
+@repr(C)
+pub struct Saved {
+    pub ssid: [u8; 33]
+    pub pass: [u8; 64]
+    pub server: [u8; 80]
+    pub proven: bool
+    pub key: [u8; 32]
+    pub keyed: bool
+}
+
+pub fn store_load(mut s: Saved) {
+    copy_text(mut s.ssid, b"Home"[..])
+    copy_text(mut s.server, b"192.168.7.2:8770"[..])
+    s.proven = true
+}
+
+pub fn note(_key: [u8], mut out: [u8]) { out[0] = 0 }
+pub fn set_note(_key: [u8], _value: [u8]) -> bool { true }
+pub fn store_save(_s: Saved) {}
+pub fn third_start() -> bool { false }
+pub fn calm() {}
+pub fn clear_key(mut _s: Saved) {}
+pub fn set_key(mut _s: Saved, _key: [u8]) -> bool { false }
+
+pub const SETTLED: u32 = 0
+pub const TRYING: u32 = 1
+pub const UNSURE: u32 = 2
+
+@repr(C)
+pub struct UpdateState {
+    pub boot: u32
+    pub credits: u32
+}
+
+pub fn update_boot(mut u: UpdateState) { u.boot = SETTLED }
+pub fn update_mind(mut _u: UpdateState) {}
+pub fn update_wanted(_u: UpdateState, _offer: [u8], _at_saved: bool) -> bool { true }
+
+@overflow(wrap)
+pub fn update_works(mut u: UpdateState) { u.credits += 1 }
+
+pub fn update_install(mut _u: UpdateState, _offer: [u8], _address: [u8], _path: [u8], mut _buf: [u8],
+                      mut c: Canvas, mut p: Panel, s: Shelves) needs { Hw } {
+    screen_update(mut c, 50)
+    panel_show(mut p, mut c, s, 0, 0, false, false)
+}

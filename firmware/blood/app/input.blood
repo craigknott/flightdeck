@@ -1,0 +1,46 @@
+namespace wall
+
+@repr(C)
+pub struct Button {
+    pub works: bool
+    pub raw: bool
+    pub held: bool
+    pub fired: bool
+    pub clicked: bool
+    pub changed: u32
+    pub down_at: u32
+    pub up_at: u32
+}
+
+@export("fd_blood_button")
+@overflow(wrap)
+pub fn button_step(mut b: Button, pressed: u32, now: u32) -> u32 {
+    let down = pressed != 0
+    if !down { b.works = true }
+    if !b.works { return 0 }
+    if down != b.raw {
+        b.raw = down
+        b.changed = now
+    }
+    if b.raw != b.held && now - b.changed >= 30 {
+        b.held = b.raw
+        if b.held {
+            b.down_at = now
+            b.fired = false
+        } else if !b.fired {
+            if now - b.down_at > 800 { b.clicked = false }
+            else if b.clicked { b.clicked = false; return 4 }
+            else { b.clicked = true; b.up_at = now }
+        }
+    }
+    if b.held && !b.fired && now - b.down_at >= 3000 {
+        b.fired = true
+        b.clicked = false
+        return 8
+    }
+    if !b.held && b.clicked && now - b.up_at >= 350 {
+        b.clicked = false
+        return 2
+    }
+    0
+}
