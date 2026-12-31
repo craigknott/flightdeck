@@ -1,0 +1,37 @@
+namespace wall
+
+@repr(C)
+pub struct Ring {
+    pub sequence: u32
+    pub samples: [u8; 32]
+    pub active: bool
+}
+
+@repr(C)
+pub struct State {
+    pub ring: Ring
+    pub rows: u64
+}
+
+pub extern service Hw {
+    pub fn write(data: [u8], shift: u32, mut out: [u8], token: u32) -> u32 = "fd_hw_write";
+}
+
+@overflow(wrap)
+priv fn publish(mut r: Ring, src: [u8], mut dst: [u8]) -> u32 needs { Hw } {
+    let token = r.sequence + 0x10000
+    let value = Hw.write(src, r.sequence, mut dst, token)
+    if value != token { return 0 }
+    r.samples[(r.sequence % 32).to_u64()] = dst[0]
+    r.sequence += 1
+    r.active = true
+    r.sequence
+}
+
+@export("fd_blood_sample")
+@overflow(wrap)
+pub fn sample(mut state: State, src: [u8], mut dst: [u8]) -> u32 needs { Hw } {
+    if src.len != 4 || dst.len != 4 { return 0 }
+    state.rows |= 1u64 << (state.ring.sequence & 63).to_u64()
+    publish(mut state.ring, src, mut dst)
+}

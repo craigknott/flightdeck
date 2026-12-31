@@ -65,3 +65,5 @@ idf: library
 .PHONY: qemu
 qemu: compare idf
 	"$(TOOLS)/venv/bin/python" check.py $(CHECK_FLAGS)
+
+include application.mk

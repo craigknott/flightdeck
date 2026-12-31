@@ -165,3 +165,22 @@ live under `$BLOOD_S3/build/flight/`. The local offer's `manifest.json` records 
 SHA-256 of the exact staged image. Two runs here produced
 `1d86441800572ebc528047e7c00d522b1dff27a141c6eda1df99ac5ac6ead335`.
 A rebuild can change that digest.
+
+## Application ABI
+
+The separate `make -C firmware/blood abi` check builds a second compiler in the
+private tools folder with [application.patch](application.patch) after the slice
+patch. The original decoder compiler and its refusal tests remain unchanged.
+The application compiler accepts non-null C records by reference and calls
+between Blood functions and out to SDK functions. Use fixed storage only.
+The C caller owns zero-initialized records, gives each event producer its own
+record, and lends exclusive writable regions for the duration of each call.
+Entry checks reject null or overlapping arguments with zero. Internal assertion,
+bounds and arithmetic traps abort instead of continuing with partial state.
+[cross.py](cross.py) compiles Blood function, data and metadata shards and rejects
+unexpected imports, including dependencies on the hosted allocator and runtime.
+
+The host and offline ESP32-S3 run the same [ABI exercise](tests/abi/main/abi.cpp).
+512 calls check state persistence, register six in an outbound call, return values,
+a 64-bit mask, and rejected record and slice aliases. Changing the sixth argument
+check by one stopped the test on its first call.

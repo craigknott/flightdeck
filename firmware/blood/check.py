@@ -5,7 +5,7 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
+from qemu import emulate
 
 from elftools.elf.elffile import ELFFile
 
@@ -73,35 +73,11 @@ def check(path, wall=False):
                     "Frame pointer overwrites the sixth argument")
 
 
-def emulate(image, name, marker):
-    log = out / name
-    command = [
-        "qemu-system-xtensa", "-M", "esp32s3", "-m", "32M", "-display", "none",
-        "-serial", f"file:{log}", "-monitor", "none", "-nic", "none", "-no-reboot",
-        "-drive", f"file={image},if=mtd,format=raw",
-        "-global", "driver=timer.esp32s3.timg,property=wdt_disable,value=true",
-    ]
-    log.write_bytes(b"")
-    with subprocess.Popen(command) as process:
-        try:
-            deadline = time.monotonic() + 30
-            while process.poll() is None and time.monotonic() < deadline:
-                text = log.read_text(errors="replace")
-                if marker in text:
-                    return text
-                if "abort()" in text or "Guru Meditation" in text:
-                    break
-                time.sleep(0.1)
-            raise SystemExit(f"ESP32-S3 did not reach {marker}, see {log}")
-        finally:
-            process.terminate()
-
-
 refusals()
 check(out / "wall.o")
 check(idf / "flight.elf")
 expected = (out / "host.txt").read_text().strip()
-result = emulate(idf / "qemu.bin", "uart.log", "Returned from app_main()")
+result = emulate(idf / "qemu.bin", out / "uart.log", "Returned from app_main()")
 require(expected.startswith("Blood OK ") and expected in result.splitlines(), "QEMU differs from host")
 print("ESP32-S3 QEMU and host:", expected)
 
@@ -118,6 +94,6 @@ if "--wall" in sys.argv:
                     "-o", flash, "--fill-flash-size", "8MB", "0", "bootloader.bin",
                     "0x8000", "partitions.bin", "0x10000", "firmware.bin"],
                    cwd=build / "blood-shared", check=True)
-    boot = emulate(flash, "boot.log", "why NOT_FOUND")
+    boot = emulate(flash, out / "boot.log", "why NOT_FOUND")
     require("the panel didn't start" not in boot, "Panel initialization failed during boot")
     print("Wall boot reached the reset history read after the startup screen in offline QEMU")

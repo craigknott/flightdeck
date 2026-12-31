@@ -1,0 +1,23 @@
+--- a/compiler/llvm/unit/export.blood
++++ b/compiler/llvm/unit/export.blood
+@@ -1183,11 +1183,8 @@
+             if param is .Slice && c_slice_elem(m, f.params[i].ty) is .Some(elem)
+                 && m.types[elem.to_u64()] is .Scalar { scalar: .U8 } { continue }
+-            if !(param is .Scalar { scalar: .U32 }) {
+-                fail BodyGap { reason: "esp32s3 exports require u32 arguments or byte slices" }
++            if !(param is .Scalar { scalar: .U32 }) && !(param is .StructPtr { nullable: false, .. }) {
++                fail BodyGap { reason: "esp32s3 exports require u32 arguments, records by reference or byte slices" }
+             }
+         }
+-        if !export_is_trap_free_leaf_opt(m, mut e.memo.abi, ctx.leaves, f, target, ctx.steps) {
+-            fail BodyGap { reason: "esp32s3 requires a trap-free leaf export without a runtime" }
+-        }
+     }
+     let strip_blame = e.md.mode is LocateMode.Strip
+@@ -1209,5 +1206,5 @@
+     }
+     let bare_hook: Option<BareRuntimeHook> = bare_runtime_export_hook(syms.c_name, ctx.rt_mode, target, f.signal_safe)
+-    let lean_uncounted: bool = (ctx.need is ExportFrameNeed.Lean) && (ctx.steps is StepCount.Off)
++    let lean_uncounted: bool = ((ctx.need is ExportFrameNeed.Lean) || target is .Esp32s3) && (ctx.steps is StepCount.Off)
+     let is_framed: bool = (bare_hook is Option.None) && !f.signal_safe && !pure_leaf && !lean_uncounted
+     let firewall: bool = cdylib_firewall(ctx.rt_mode, target)
