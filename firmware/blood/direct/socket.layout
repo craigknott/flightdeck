@@ -1,0 +1,59 @@
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/poll.h>
+#include <lwip/sockets.h>
+#include <lwip/netdb.h>
+#include <esp_tls.h>
+SOCKET_AF_INET = AF_INET
+SOCKET_SOCK_STREAM = SOCK_STREAM
+SOCKET_SOCK_DGRAM = SOCK_DGRAM
+SOCKET_SOL_SOCKET = SOL_SOCKET
+SOCKET_SO_REUSEADDR = SO_REUSEADDR
+SOCKET_SO_ERROR = SO_ERROR
+SOCKET_IPPROTO_TCP = IPPROTO_TCP
+SOCKET_TCP_NODELAY = TCP_NODELAY
+SOCKET_F_GETFL = F_GETFL
+SOCKET_F_SETFL = F_SETFL
+SOCKET_O_NONBLOCK = O_NONBLOCK
+SOCKET_FIONREAD = FIONREAD
+SOCKET_MSG_PEEK = MSG_PEEK
+SOCKET_MSG_DONTWAIT = MSG_DONTWAIT
+SOCKET_EAGAIN = EAGAIN
+SOCKET_EWOULDBLOCK = EWOULDBLOCK
+SOCKET_EINPROGRESS = EINPROGRESS
+SOCKET_EINTR = EINTR
+SOCKET_POLLIN = POLLIN
+SOCKET_POLLOUT = POLLOUT
+SOCKET_POLLERR = POLLERR
+SOCKET_POLLHUP = POLLHUP
+SOCKET_POLLNVAL = POLLNVAL
+SOCKET_POLLFD_SIZE = sizeof(struct pollfd)
+SOCKET_POLLFD_FD = offsetof(struct pollfd, fd)
+SOCKET_POLLFD_EVENTS = offsetof(struct pollfd, events)
+SOCKET_POLLFD_REVENTS = offsetof(struct pollfd, revents)
+SOCKET_SIN_SIZE = sizeof(struct sockaddr_in)
+SOCKET_SIN_FAMILY = offsetof(struct sockaddr_in, sin_family)
+SOCKET_SIN_FAMILY_SIZE = sizeof(sa_family_t)
+SOCKET_SIN_PORT = offsetof(struct sockaddr_in, sin_port)
+SOCKET_SIN_ADDR = offsetof(struct sockaddr_in, sin_addr)
+SOCKET_AI_SIZE = sizeof(struct addrinfo)
+SOCKET_AI_FAMILY = offsetof(struct addrinfo, ai_family)
+SOCKET_AI_SOCKTYPE = offsetof(struct addrinfo, ai_socktype)
+SOCKET_AI_ADDRLEN = offsetof(struct addrinfo, ai_addrlen)
+SOCKET_AI_ADDR = offsetof(struct addrinfo, ai_addr)
+SOCKET_AI_NEXT = offsetof(struct addrinfo, ai_next)
+SOCKET_ADDR_SCRATCH = sizeof(struct addrinfo) > sizeof(struct sockaddr_in) ? sizeof(struct addrinfo) : sizeof(struct sockaddr_in)
+SOCKET_TLS_CFG_SIZE = sizeof(esp_tls_cfg_t)
+SOCKET_TLS_CFG_CACERT_BUF = offsetof(esp_tls_cfg_t, cacert_buf)
+SOCKET_TLS_CFG_CACERT_BYTES = offsetof(esp_tls_cfg_t, cacert_bytes)
+SOCKET_TLS_CFG_NON_BLOCK = offsetof(esp_tls_cfg_t, non_block)
+SOCKET_TLS_CFG_TIMEOUT_MS = offsetof(esp_tls_cfg_t, timeout_ms)
+SOCKET_TLS_CFG_COMMON_NAME = offsetof(esp_tls_cfg_t, common_name)
+SOCKET_TLS_CFG_ADDR_FAMILY = offsetof(esp_tls_cfg_t, addr_family)
+SOCKET_TLS_ADDR_FAMILY_SIZE = sizeof(esp_tls_addr_family_t)
+SOCKET_TLS_STATE_SIZE = sizeof(esp_tls_conn_state_t)
+SOCKET_TLS_AF_INET = ESP_TLS_AF_INET
+SOCKET_TLS_STATE_HANDSHAKE = ESP_TLS_HANDSHAKE
+SOCKET_TLS_STATE_DONE = ESP_TLS_DONE
+SOCKET_TLS_WANT_READ = (uint32_t)(int32_t)(ESP_TLS_ERR_SSL_WANT_READ)
+SOCKET_TLS_WANT_WRITE = (uint32_t)(int32_t)(ESP_TLS_ERR_SSL_WANT_WRITE)

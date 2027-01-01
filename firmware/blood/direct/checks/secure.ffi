@@ -1,0 +1,7 @@
+    pub fn secure_listen(fd: i32, backlog: i32) -> i32 = "lwip_listen";
+    pub fn secure_accept(fd: i32, addr: u32, len: u32) -> i32 = "lwip_accept";
+    pub fn secure_getsockname(fd: i32, addr: u32, len: u32) -> i32 = "lwip_getsockname";
+    pub fn secure_tls_server_create(cfg: u32, sockfd: i32, tls: u32) -> i32 = "esp_tls_server_session_create";
+    pub fn secure_tls_server_delete(tls: u32) = "esp_tls_server_session_delete";
+    pub fn secure_task_create(entry: u32, name: u32, stack: u32, arg: u32, prio: u32, handle: u32, core: i32) -> i32 = "xTaskCreatePinnedToCore";
+    pub fn secure_task_delete(handle: u32) = "vTaskDelete";

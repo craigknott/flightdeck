@@ -1,0 +1,649 @@
+namespace wall
+
+priv const SOCK_SLOTS: u32 = 3
+priv const SOCK_TLS_IDLE: u32 = 0
+priv const SOCK_TLS_RESERVED: u32 = 1
+priv const SOCK_TLS_OPEN: u32 = 2
+priv const SOCK_TLS_CLOSED: u32 = 3
+
+priv const SOCK_OFF_TLS_STATE: u32 = 24
+priv const SOCK_OFF_TLS_OWNER: u32 = 28
+priv const SOCK_OFF_TLS_HANDLE: u32 = 32
+priv const SOCK_OFF_TLS_SOCKFD: u32 = 36
+priv const SOCK_OFF_TLS_KNOCK: u32 = 40
+priv const SOCK_OFF_TLS_SHAKE: u32 = 44
+priv const SOCK_OFF_TLS_PEEK_VALID: u32 = 48
+priv const SOCK_OFF_TLS_PEEK_BYTE: u32 = 52
+priv const SOCK_OFF_UDP_FD: u32 = 56
+
+priv fn sock_st_get(off: u32) -> u32 needs { Sdk } {
+    Sdk.get32(Sdk.socket_state() + off)
+}
+
+priv fn sock_st_set(off: u32, v: u32) needs { Sdk } {
+    Sdk.set32(Sdk.socket_state() + off, v)
+}
+
+priv fn sock_plain_fd_off(slot: u32) -> u32 { slot * 8 }
+priv fn sock_plain_eof_off(slot: u32) -> u32 { slot * 8 + 4 }
+
+priv fn sock_errno() -> i32 needs { Sdk } {
+    let p = Sdk.socket_errno()
+    if p == 0 { return 0 }
+    Sdk.get32(p).to_i32()
+}
+
+priv fn sock_would_block(err: i32) -> bool {
+    err == SOCKET_EAGAIN.to_i32() || err == SOCKET_EWOULDBLOCK.to_i32() || err == SOCKET_EINTR.to_i32()
+}
+
+priv fn sock_set_enum(addr: u32, size: u32, v: u32) needs { Sdk } {
+    if size == 1 { Sdk.set8(addr, v.to_u8()) }
+    else if size == 2 { Sdk.set16(addr, v) }
+    else { Sdk.set32(addr, v) }
+}
+
+priv fn sock_get_enum(addr: u32, size: u32) -> u32 needs { Sdk } {
+    if size == 1 { Sdk.get8(addr).to_u32() }
+    else if size == 2 { Sdk.get16(addr) }
+    else { Sdk.get32(addr) }
+}
+
+priv fn sock_fill_addr(addr: u32, ip: u32, port: u32) needs { Sdk } {
+    Sdk.zero(addr, SOCKET_SIN_SIZE)
+    sock_set_enum(addr + SOCKET_SIN_FAMILY, SOCKET_SIN_FAMILY_SIZE, SOCKET_AF_INET)
+    Sdk.set8(addr + SOCKET_SIN_PORT, ((port >> 8) & 255).to_u8())
+    Sdk.set8(addr + SOCKET_SIN_PORT + 1, (port & 255).to_u8())
+    Sdk.set32(addr + SOCKET_SIN_ADDR, ip)
+}
+
+priv fn sock_set_nonblock(fd: i32) -> bool needs { Sdk } {
+    let flags = Sdk.socket_fcntl(fd, SOCKET_F_GETFL.to_i32(), 0)
+    if flags < 0 { return false }
+    Sdk.socket_fcntl(fd, SOCKET_F_SETFL.to_i32(), flags | SOCKET_O_NONBLOCK.to_i32()) >= 0
+}
+
+priv fn sock_set_nodelay(fd: i32) needs { Sdk } {
+    let w = Sdk.socket_word()
+    Sdk.set32(w, 1)
+    let _ = Sdk.socket_setsockopt(fd, SOCKET_IPPROTO_TCP.to_i32(), SOCKET_TCP_NODELAY.to_i32(), w, 4)
+}
+
+priv fn sock_poll_fd(fd: i32, events: u32, timeout_ms: u32, mut revents: u32) -> i32 needs { Sdk } {
+    revents = 0
+    if fd < 0 { return -1 }
+    let p = Sdk.socket_poll_record()
+    Sdk.zero(p, SOCKET_POLLFD_SIZE)
+    Sdk.set32(p + SOCKET_POLLFD_FD, fd.to_u32())
+    Sdk.set16(p + SOCKET_POLLFD_EVENTS, events)
+    let rc = Sdk.socket_poll(p, 1, timeout_ms.to_i32())
+    if rc > 0 { revents = Sdk.get16(p + SOCKET_POLLFD_REVENTS) }
+    rc
+}
+
+priv fn sock_tls_owns(slot: u32) -> bool needs { Sdk } {
+    sock_st_get(SOCK_OFF_TLS_STATE) != SOCK_TLS_IDLE && sock_st_get(SOCK_OFF_TLS_OWNER) == slot
+}
+
+priv fn sock_tls_release() needs { Sdk } {
+    let h = sock_st_get(SOCK_OFF_TLS_HANDLE)
+    if h != 0 { let _ = Sdk.socket_tls_destroy(h) }
+    sock_st_set(SOCK_OFF_TLS_HANDLE, 0)
+    sock_st_set(SOCK_OFF_TLS_SOCKFD, 0)
+    sock_st_set(SOCK_OFF_TLS_STATE, SOCK_TLS_IDLE)
+    sock_st_set(SOCK_OFF_TLS_OWNER, 0)
+    sock_st_set(SOCK_OFF_TLS_KNOCK, 0)
+    sock_st_set(SOCK_OFF_TLS_SHAKE, 0)
+    sock_st_set(SOCK_OFF_TLS_PEEK_VALID, 0)
+    sock_st_set(SOCK_OFF_TLS_PEEK_BYTE, 0)
+}
+
+priv fn sock_tls_mark_closed() needs { Sdk } {
+    if sock_st_get(SOCK_OFF_TLS_STATE) == SOCK_TLS_OPEN {
+        sock_st_set(SOCK_OFF_TLS_STATE, SOCK_TLS_CLOSED)
+    }
+}
+
+priv fn sock_tls_get_fd(h: u32) -> i32 needs { Sdk } {
+    let w = Sdk.socket_word()
+    Sdk.set32(w, 0xffffffff)
+    if Sdk.socket_tls_sockfd(h, w) != 0 { return -1 }
+    Sdk.get32(w).to_i32()
+}
+
+priv fn sock_tls_get_state(h: u32) -> u32 needs { Sdk } {
+    let w = Sdk.socket_word()
+    Sdk.set32(w, 0xffffffff)
+    if Sdk.socket_tls_state(h, w) != 0 { return 0xffffffff }
+    sock_get_enum(w, SOCKET_TLS_STATE_SIZE)
+}
+
+priv fn sock_tls_progress() needs { Sdk } {
+    if sock_st_get(SOCK_OFF_TLS_STATE) != SOCK_TLS_OPEN { return }
+    let h = sock_st_get(SOCK_OFF_TLS_HANDLE)
+    if h == 0 {
+        sock_tls_mark_closed()
+        return
+    }
+    if sock_st_get(SOCK_OFF_TLS_PEEK_VALID) != 0 { return }
+    if Sdk.socket_tls_avail(h) > 0 { return }
+    let b = Sdk.socket_word()
+    let r = Sdk.socket_tls_read(h, b, 1)
+    if r == 1 {
+        sock_st_set(SOCK_OFF_TLS_PEEK_BYTE, Sdk.get8(b).to_u32())
+        sock_st_set(SOCK_OFF_TLS_PEEK_VALID, 1)
+        return
+    }
+    if r == SOCKET_TLS_WANT_READ.to_i32() || r == SOCKET_TLS_WANT_WRITE.to_i32() { return }
+    sock_tls_mark_closed()
+}
+
+priv fn sock_plain_close(slot: u32) needs { Sdk } {
+    let v = sock_st_get(sock_plain_fd_off(slot))
+    if v != 0 {
+        let _ = Sdk.socket_close((v - 1).to_i32())
+        sock_st_set(sock_plain_fd_off(slot), 0)
+    }
+    sock_st_set(sock_plain_eof_off(slot), 0)
+}
+
+@overflow(wrap)
+priv fn sock_ip_text(ip: u32, mut out: [u8]) {
+    out[0] = 0
+    for i in 0..4u32 {
+        if i > 0 { append(mut out, b"."[..]) }
+        decimal(mut out, (ip >> (i * 8)) & 255, 0)
+    }
+}
+
+pub fn hw_close(socket: u32) needs { Sdk } {
+    if socket >= SOCK_SLOTS { return }
+    if sock_tls_owns(socket) { sock_tls_release() }
+    sock_plain_close(socket)
+}
+
+pub fn hw_connected(socket: u32) -> bool needs { Sdk } {
+    if socket >= SOCK_SLOTS { return false }
+    if sock_tls_owns(socket) {
+        if sock_st_get(SOCK_OFF_TLS_STATE) != SOCK_TLS_OPEN || sock_st_get(SOCK_OFF_TLS_HANDLE) == 0 { return false }
+        sock_tls_progress()
+        return sock_st_get(SOCK_OFF_TLS_STATE) == SOCK_TLS_OPEN
+    }
+    let v = sock_st_get(sock_plain_fd_off(socket))
+    if v == 0 || sock_st_get(sock_plain_eof_off(socket)) != 0 { return false }
+    let fd = (v - 1).to_i32()
+    let b = Sdk.socket_word()
+    let r = Sdk.socket_recv(fd, b, 1, SOCKET_MSG_PEEK.to_i32() | SOCKET_MSG_DONTWAIT.to_i32())
+    if r > 0 { return true }
+    if r == 0 {
+        sock_st_set(sock_plain_eof_off(socket), 1)
+        return false
+    }
+    if sock_would_block(sock_errno()) { return true }
+    sock_st_set(sock_plain_eof_off(socket), 1)
+    false
+}
+
+@overflow(wrap)
+pub fn hw_available(socket: u32) -> u32 needs { Sdk } {
+    if socket >= SOCK_SLOTS { return 0 }
+    if sock_tls_owns(socket) {
+        if sock_st_get(SOCK_OFF_TLS_STATE) == SOCK_TLS_OPEN && sock_st_get(SOCK_OFF_TLS_HANDLE) != 0 {
+            sock_tls_progress()
+        }
+        let peek = sock_st_get(SOCK_OFF_TLS_PEEK_VALID)
+        let pending = 0u32
+        if sock_st_get(SOCK_OFF_TLS_STATE) == SOCK_TLS_OPEN {
+            let h = sock_st_get(SOCK_OFF_TLS_HANDLE)
+            if h != 0 {
+                let a = Sdk.socket_tls_avail(h)
+                if a > 0 { pending = a.to_u32() }
+            }
+        }
+        return peek + pending
+    }
+    let v = sock_st_get(sock_plain_fd_off(socket))
+    if v == 0 || sock_st_get(sock_plain_eof_off(socket)) != 0 { return 0 }
+    let fd = (v - 1).to_i32()
+    let w = Sdk.socket_word()
+    Sdk.set32(w, 0)
+    if Sdk.socket_ioctl(fd, SOCKET_FIONREAD, w) < 0 { return 0 }
+    let n = Sdk.get32(w).to_i32()
+    if n > 0 { n.to_u32() } else { 0u32 }
+}
+
+@overflow(wrap)
+pub fn hw_read(socket: u32, mut out: [u8]) -> i32 needs { Sdk } {
+    if socket >= SOCK_SLOTS { return -1 }
+    if out.len == 0 { return 0 }
+    if sock_tls_owns(socket) {
+        let got = 0u64
+        if sock_st_get(SOCK_OFF_TLS_PEEK_VALID) != 0 {
+            out[0] = sock_st_get(SOCK_OFF_TLS_PEEK_BYTE).to_u8()
+            sock_st_set(SOCK_OFF_TLS_PEEK_VALID, 0)
+            got = 1
+            if out.len == 1 { return 1 }
+        }
+        let h = sock_st_get(SOCK_OFF_TLS_HANDLE)
+        if sock_st_get(SOCK_OFF_TLS_STATE) != SOCK_TLS_OPEN || h == 0 {
+            return if got > 0 { got.to_i32() } else { -1i32 }
+        }
+        let want = out.len - got
+        let r = Sdk.socket_tls_read(h, Sdk.buf(mut out[got..]), want.to_u32())
+        if r > 0 { return (got + r.to_u64()).to_i32() }
+        if r == SOCKET_TLS_WANT_READ.to_i32() || r == SOCKET_TLS_WANT_WRITE.to_i32() {
+            return got.to_i32()
+        }
+        sock_tls_mark_closed()
+        return if got > 0 { got.to_i32() } else { -1i32 }
+    }
+    let v = sock_st_get(sock_plain_fd_off(socket))
+    if v == 0 || sock_st_get(sock_plain_eof_off(socket)) != 0 { return -1 }
+    let fd = (v - 1).to_i32()
+    let r = Sdk.socket_recv(fd, Sdk.buf(mut out), out.len.to_u32(), SOCKET_MSG_DONTWAIT.to_i32())
+    if r > 0 { return r }
+    if r == 0 {
+        sock_st_set(sock_plain_eof_off(socket), 1)
+        return -1
+    }
+    if sock_would_block(sock_errno()) { return 0 }
+    sock_st_set(sock_plain_eof_off(socket), 1)
+    -1
+}
+
+pub fn hw_read_byte(socket: u32) -> i32 needs { Sdk } {
+    if socket >= SOCK_SLOTS { return -1 }
+    if sock_tls_owns(socket) {
+        if sock_st_get(SOCK_OFF_TLS_PEEK_VALID) != 0 {
+            let byte = sock_st_get(SOCK_OFF_TLS_PEEK_BYTE)
+            sock_st_set(SOCK_OFF_TLS_PEEK_VALID, 0)
+            return byte.to_i32()
+        }
+        let h = sock_st_get(SOCK_OFF_TLS_HANDLE)
+        if sock_st_get(SOCK_OFF_TLS_STATE) != SOCK_TLS_OPEN || h == 0 { return -1 }
+        let b = Sdk.socket_word()
+        let r = Sdk.socket_tls_read(h, b, 1)
+        if r == 1 { return Sdk.get8(b).to_i32() }
+        if r == SOCKET_TLS_WANT_READ.to_i32() || r == SOCKET_TLS_WANT_WRITE.to_i32() { return -1 }
+        sock_tls_mark_closed()
+        return -1
+    }
+    let v = sock_st_get(sock_plain_fd_off(socket))
+    if v == 0 || sock_st_get(sock_plain_eof_off(socket)) != 0 { return -1 }
+    let fd = (v - 1).to_i32()
+    let b = Sdk.socket_word()
+    let r = Sdk.socket_recv(fd, b, 1, SOCKET_MSG_DONTWAIT.to_i32())
+    if r == 1 { return Sdk.get8(b).to_i32() }
+    if r == 0 || !sock_would_block(sock_errno()) {
+        sock_st_set(sock_plain_eof_off(socket), 1)
+    }
+    -1
+}
+
+@overflow(wrap)
+pub fn hw_send(socket: u32, data: [u8], ms: u32) -> bool needs { Sdk } {
+    if socket >= SOCK_SLOTS { return false }
+    if sock_tls_owns(socket) {
+        let h = sock_st_get(SOCK_OFF_TLS_HANDLE)
+        if sock_st_get(SOCK_OFF_TLS_STATE) != SOCK_TLS_OPEN || h == 0 { return false }
+        if data.len == 0 { return true }
+        let fd_plus = sock_st_get(SOCK_OFF_TLS_SOCKFD)
+        let fd = if fd_plus != 0 { (fd_plus - 1).to_i32() } else { -1i32 }
+        let sent = 0u64
+        let start = hw_now()
+        while sent < data.len {
+            let left_bytes = data.len - sent
+            let r = Sdk.socket_tls_write(h, Sdk.ptr(data[sent..]), left_bytes.to_u32())
+            if r > 0 {
+                sent += r.to_u64()
+                continue
+            }
+            if r == SOCKET_TLS_WANT_READ.to_i32() || r == SOCKET_TLS_WANT_WRITE.to_i32() {
+                let elapsed = hw_now() - start
+                if elapsed >= ms { return false }
+                let rem = ms - elapsed
+                let step = if rem > 50 { 50u32 } else { rem }
+                if fd >= 0 {
+                    let ev = if r == SOCKET_TLS_WANT_READ.to_i32() { SOCKET_POLLIN } else { SOCKET_POLLOUT }
+                    let rev = 0u32
+                    let pr = sock_poll_fd(fd, ev, step, mut rev)
+                    if pr < 0 && sock_errno() != SOCKET_EINTR.to_i32() {
+                        sock_tls_mark_closed()
+                        return false
+                    }
+                } else {
+                    hw_delay(if step > 2 { 2u32 } else { step })
+                }
+                continue
+            }
+            sock_tls_mark_closed()
+            return false
+        }
+        return true
+    }
+    let v = sock_st_get(sock_plain_fd_off(socket))
+    if v == 0 || sock_st_get(sock_plain_eof_off(socket)) != 0 { return false }
+    if data.len == 0 { return true }
+    let fd = (v - 1).to_i32()
+    let sent = 0u64
+    let start = hw_now()
+    while sent < data.len {
+        let left_bytes = data.len - sent
+        let r = Sdk.socket_send(fd, Sdk.ptr(data[sent..]), left_bytes.to_u32(), SOCKET_MSG_DONTWAIT.to_i32())
+        if r > 0 {
+            sent += r.to_u64()
+            continue
+        }
+        if r == 0 || !sock_would_block(sock_errno()) {
+            sock_st_set(sock_plain_eof_off(socket), 1)
+            return false
+        }
+        let elapsed = hw_now() - start
+        if elapsed >= ms { return false }
+        let rem = ms - elapsed
+        let step = if rem > 50 { 50u32 } else { rem }
+        let rev = 0u32
+        let pr = sock_poll_fd(fd, SOCKET_POLLOUT, step, mut rev)
+        if pr < 0 {
+            if sock_errno() != SOCKET_EINTR.to_i32() {
+                sock_st_set(sock_plain_eof_off(socket), 1)
+                return false
+            }
+        } else if pr > 0 && (rev & (SOCKET_POLLERR | SOCKET_POLLHUP | SOCKET_POLLNVAL)) != 0
+            && (rev & SOCKET_POLLOUT) == 0 {
+            sock_st_set(sock_plain_eof_off(socket), 1)
+            return false
+        }
+    }
+    true
+}
+
+pub fn hw_host_by_name(host: [u8], mut ip: u32) -> bool needs { Sdk } {
+    ip = 0
+    let n = zlen(host)
+    if n == 0 || n >= host.len { return false }
+    let w = Sdk.socket_word()
+    Sdk.set32(w, 0)
+    if Sdk.socket_inet_pton(SOCKET_AF_INET.to_i32(), Sdk.ptr(host), w) == 1 {
+        ip = Sdk.get32(w)
+        return true
+    }
+    let hints = Sdk.socket_addr()
+    Sdk.zero(hints, SOCKET_AI_SIZE)
+    Sdk.set32(hints + SOCKET_AI_FAMILY, SOCKET_AF_INET)
+    Sdk.set32(hints + SOCKET_AI_SOCKTYPE, SOCKET_SOCK_STREAM)
+    Sdk.set32(w, 0)
+    let rc = Sdk.socket_getaddrinfo(Sdk.ptr(host), 0, hints, w)
+    let res = Sdk.get32(w)
+    if rc != 0 || res == 0 {
+        if res != 0 { Sdk.socket_freeaddrinfo(res) }
+        return false
+    }
+    let cur = res
+    while cur != 0 {
+        let fam = Sdk.get32(cur + SOCKET_AI_FAMILY)
+        let alen = Sdk.get32(cur + SOCKET_AI_ADDRLEN)
+        let sa = Sdk.get32(cur + SOCKET_AI_ADDR)
+        if fam == SOCKET_AF_INET && sa != 0 && alen >= SOCKET_SIN_SIZE {
+            ip = Sdk.get32(sa + SOCKET_SIN_ADDR)
+            Sdk.socket_freeaddrinfo(res)
+            return true
+        }
+        cur = Sdk.get32(cur + SOCKET_AI_NEXT)
+    }
+    Sdk.socket_freeaddrinfo(res)
+    false
+}
+
+@overflow(wrap)
+pub fn hw_tcp_connect(socket: u32, host: [u8], port: u32, ms: u32) -> bool needs { Sdk } {
+    if socket >= SOCK_SLOTS || port == 0 || port > 65535 { return false }
+    hw_close(socket)
+    let ip = 0u32
+    if !hw_host_by_name(host, mut ip) { return false }
+    let fd = Sdk.socket_open(SOCKET_AF_INET.to_i32(), SOCKET_SOCK_STREAM.to_i32(), 0)
+    if fd < 0 { return false }
+    if !sock_set_nonblock(fd) {
+        let _ = Sdk.socket_close(fd)
+        return false
+    }
+    let sa = Sdk.socket_addr()
+    sock_fill_addr(sa, ip, port)
+    let rc = Sdk.socket_connect(fd, sa, SOCKET_SIN_SIZE)
+    if rc < 0 {
+        if sock_errno() != SOCKET_EINPROGRESS.to_i32() {
+            let _ = Sdk.socket_close(fd)
+            return false
+        }
+        let start = hw_now()
+        let ready = false
+        while !ready {
+            let elapsed = hw_now() - start
+            if elapsed >= ms {
+                let _ = Sdk.socket_close(fd)
+                return false
+            }
+            let rem = ms - elapsed
+            let step = if rem > 200 { 200u32 } else { rem }
+            let rev = 0u32
+            let pr = sock_poll_fd(fd, SOCKET_POLLOUT, step, mut rev)
+            if pr < 0 {
+                if sock_errno() != SOCKET_EINTR.to_i32() {
+                    let _ = Sdk.socket_close(fd)
+                    return false
+                }
+            } else if pr > 0 {
+                ready = true
+            }
+        }
+        let w = Sdk.socket_word()
+        Sdk.set32(w, 0)
+        Sdk.set32(w + 4, 4)
+        if Sdk.socket_getsockopt(fd, SOCKET_SOL_SOCKET.to_i32(), SOCKET_SO_ERROR.to_i32(), w, w + 4) < 0
+            || Sdk.get32(w) != 0 {
+            let _ = Sdk.socket_close(fd)
+            return false
+        }
+    }
+    sock_set_nodelay(fd)
+    sock_st_set(sock_plain_fd_off(socket), (fd + 1).to_u32())
+    sock_st_set(sock_plain_eof_off(socket), 0)
+    true
+}
+
+pub fn hw_tls_begin(socket: u32, knock: u32, shake: u32) -> bool needs { Sdk } {
+    if socket >= SOCK_SLOTS || sock_st_get(SOCK_OFF_TLS_STATE) != SOCK_TLS_IDLE { return false }
+    sock_plain_close(socket)
+    let h = Sdk.socket_tls_init()
+    if h == 0 { return false }
+    sock_st_set(SOCK_OFF_TLS_HANDLE, h)
+    sock_st_set(SOCK_OFF_TLS_OWNER, socket)
+    sock_st_set(SOCK_OFF_TLS_STATE, SOCK_TLS_RESERVED)
+    sock_st_set(SOCK_OFF_TLS_SOCKFD, 0)
+    sock_st_set(SOCK_OFF_TLS_KNOCK, knock)
+    sock_st_set(SOCK_OFF_TLS_SHAKE, shake)
+    sock_st_set(SOCK_OFF_TLS_PEEK_VALID, 0)
+    sock_st_set(SOCK_OFF_TLS_PEEK_BYTE, 0)
+    true
+}
+
+@overflow(wrap)
+pub fn hw_tls_connect(socket: u32, ip: u32, host: [u8], port: u32) -> bool needs { Sdk } {
+    if socket >= SOCK_SLOTS || ip == 0 || port == 0 || port > 65535 { return false }
+    let h = sock_st_get(SOCK_OFF_TLS_HANDLE)
+    if sock_st_get(SOCK_OFF_TLS_STATE) != SOCK_TLS_RESERVED
+        || sock_st_get(SOCK_OFF_TLS_OWNER) != socket || h == 0 {
+        return false
+    }
+    let n = zlen(host)
+    let roots = Sdk.roots()
+    if n == 0 || n >= host.len || roots == 0 || ROOTS_BYTES <= 1 {
+        sock_tls_release()
+        return false
+    }
+    let ip_text = [0u8; 16]
+    sock_ip_text(ip, mut ip_text)
+    let ip_len = zlen(ip_text).to_i32()
+    if ip_len <= 0 {
+        sock_tls_release()
+        return false
+    }
+    let knock = sock_st_get(SOCK_OFF_TLS_KNOCK)
+    let shake = sock_st_get(SOCK_OFF_TLS_SHAKE)
+    let knock_ms = if knock == 0 { 4000u32 } else if knock > 30 { 30000u32 } else { knock * 1000 }
+    let shake_ms = if shake == 0 { 6000u32 } else if shake > 30 { 30000u32 } else { shake * 1000 }
+    let cfg = Sdk.socket_tls_cfg()
+    Sdk.zero(cfg, SOCKET_TLS_CFG_SIZE)
+    Sdk.set32(cfg + SOCKET_TLS_CFG_CACERT_BUF, roots)
+    Sdk.set32(cfg + SOCKET_TLS_CFG_CACERT_BYTES, ROOTS_BYTES)
+    Sdk.set32(cfg + SOCKET_TLS_CFG_COMMON_NAME, Sdk.ptr(host))
+    Sdk.set8(cfg + SOCKET_TLS_CFG_NON_BLOCK, 1)
+    Sdk.set32(cfg + SOCKET_TLS_CFG_TIMEOUT_MS, knock_ms)
+    sock_set_enum(cfg + SOCKET_TLS_CFG_ADDR_FAMILY, SOCKET_TLS_ADDR_FAMILY_SIZE, SOCKET_TLS_AF_INET)
+    let rc = Sdk.socket_tls_connect(Sdk.ptr(ip_text), ip_len, port.to_i32(), cfg, h)
+    if rc < 0 {
+        sock_tls_release()
+        return false
+    }
+    if rc == 0 {
+        if sock_tls_get_state(h) != SOCKET_TLS_STATE_HANDSHAKE {
+            sock_tls_release()
+            return false
+        }
+        let fd = sock_tls_get_fd(h)
+        let start = hw_now()
+        while rc == 0 {
+            let elapsed = hw_now() - start
+            if elapsed >= shake_ms {
+                sock_tls_release()
+                return false
+            }
+            let rem = shake_ms - elapsed
+            let step = if rem > 20 { 20u32 } else { rem }
+            if fd >= 0 {
+                let rev = 0u32
+                let pr = sock_poll_fd(fd, SOCKET_POLLIN, step, mut rev)
+                if pr < 0 && sock_errno() != SOCKET_EINTR.to_i32() {
+                    sock_tls_release()
+                    return false
+                }
+            } else {
+                hw_delay(if step > 5 { 5u32 } else { step })
+            }
+            rc = Sdk.socket_tls_connect(Sdk.ptr(ip_text), ip_len, port.to_i32(), cfg, h)
+        }
+    }
+    if rc != 1 || sock_tls_get_state(h) != SOCKET_TLS_STATE_DONE {
+        sock_tls_release()
+        return false
+    }
+    let fd = sock_tls_get_fd(h)
+    if fd < 0 || !sock_set_nonblock(fd) {
+        sock_tls_release()
+        return false
+    }
+    sock_set_nodelay(fd)
+    sock_st_set(SOCK_OFF_TLS_SOCKFD, (fd + 1).to_u32())
+    sock_st_set(SOCK_OFF_TLS_STATE, SOCK_TLS_OPEN)
+    sock_st_set(SOCK_OFF_TLS_PEEK_VALID, 0)
+    true
+}
+
+pub fn udp_open_fd(port: u32) -> i32 needs { Sdk } {
+    if port > 65535 { return -1 }
+    let fd = Sdk.socket_open(SOCKET_AF_INET.to_i32(), SOCKET_SOCK_DGRAM.to_i32(), 0)
+    if fd < 0 { return -1 }
+    let w = Sdk.socket_word()
+    Sdk.set32(w, 1)
+    if Sdk.socket_setsockopt(fd, SOCKET_SOL_SOCKET.to_i32(), SOCKET_SO_REUSEADDR.to_i32(), w, 4) < 0 {
+        let _ = Sdk.socket_close(fd)
+        return -1
+    }
+    if !sock_set_nonblock(fd) {
+        let _ = Sdk.socket_close(fd)
+        return -1
+    }
+    let sa = Sdk.socket_addr()
+    sock_fill_addr(sa, 0, port)
+    if Sdk.socket_bind(fd, sa, SOCKET_SIN_SIZE) < 0 {
+        let _ = Sdk.socket_close(fd)
+        return -1
+    }
+    fd
+}
+
+pub fn udp_close_fd(fd: i32) needs { Sdk } {
+    if fd >= 0 { let _ = Sdk.socket_close(fd) }
+}
+
+pub fn udp_send_fd(fd: i32, ip: u32, port: u32, data: [u8]) -> bool needs { Sdk } {
+    if fd < 0 || port == 0 || port > 65535 || data.len == 0 { return false }
+    let sa = Sdk.socket_addr()
+    sock_fill_addr(sa, ip, port)
+    let n = Sdk.socket_sendto(fd, Sdk.ptr(data), data.len.to_u32(), SOCKET_MSG_DONTWAIT.to_i32(), sa, SOCKET_SIN_SIZE)
+    n == data.len.to_i32()
+}
+
+pub fn udp_pending_fd(fd: i32) -> bool needs { Sdk } {
+    if fd < 0 { return false }
+    let rev = 0u32
+    let rc = sock_poll_fd(fd, SOCKET_POLLIN, 0, mut rev)
+    rc > 0 && (rev & SOCKET_POLLIN) != 0
+}
+
+@overflow(wrap)
+pub fn udp_recv_fd(fd: i32, mut out: [u8], mut ip: u32, mut port: u32) -> i32 needs { Sdk } {
+    ip = 0
+    port = 0
+    if fd < 0 || out.len == 0 { return -1 }
+    let sa = Sdk.socket_addr()
+    Sdk.zero(sa, SOCKET_SIN_SIZE)
+    let w = Sdk.socket_word()
+    Sdk.set32(w, SOCKET_SIN_SIZE)
+    let n = Sdk.socket_recvfrom(fd, Sdk.buf(mut out), out.len.to_u32(), SOCKET_MSG_DONTWAIT.to_i32(), sa, w)
+    if n < 0 {
+        return if sock_would_block(sock_errno()) { 0i32 } else { -1i32 }
+    }
+    if Sdk.get32(w) >= SOCKET_SIN_SIZE
+        && sock_get_enum(sa + SOCKET_SIN_FAMILY, SOCKET_SIN_FAMILY_SIZE) == SOCKET_AF_INET {
+        ip = Sdk.get32(sa + SOCKET_SIN_ADDR)
+        port = (Sdk.get8(sa + SOCKET_SIN_PORT).to_u32() << 8) | Sdk.get8(sa + SOCKET_SIN_PORT + 1).to_u32()
+    }
+    n
+}
+
+pub fn hw_udp_begin(port: u32) -> bool needs { Sdk } {
+    hw_udp_stop()
+    let fd = udp_open_fd(port)
+    if fd < 0 { return false }
+    sock_st_set(SOCK_OFF_UDP_FD, (fd + 1).to_u32())
+    true
+}
+
+pub fn hw_udp_stop() needs { Sdk } {
+    let v = sock_st_get(SOCK_OFF_UDP_FD)
+    if v != 0 {
+        udp_close_fd((v - 1).to_i32())
+        sock_st_set(SOCK_OFF_UDP_FD, 0)
+    }
+}
+
+pub fn hw_udp_send(ip: u32, port: u32, data: [u8]) needs { Sdk } {
+    let v = sock_st_get(SOCK_OFF_UDP_FD)
+    if v == 0 { return }
+    let _ = udp_send_fd((v - 1).to_i32(), ip, port, data)
+}
+
+pub fn hw_udp_pending() -> bool needs { Sdk } {
+    let v = sock_st_get(SOCK_OFF_UDP_FD)
+    if v == 0 { return false }
+    udp_pending_fd((v - 1).to_i32())
+}
+
+pub fn hw_udp_read(mut out: [u8], mut ip: u32) -> i32 needs { Sdk } {
+    ip = 0
+    let v = sock_st_get(SOCK_OFF_UDP_FD)
+    if v == 0 { return -1 }
+    let port = 0u32
+    udp_recv_fd((v - 1).to_i32(), mut out, mut ip, mut port)
+}
