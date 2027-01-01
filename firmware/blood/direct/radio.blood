@@ -1,0 +1,591 @@
+namespace wall
+
+priv const RADIO_ST_INIT: u32 = 0
+priv const RADIO_ST_STA_NETIF: u32 = 4
+priv const RADIO_ST_AP_NETIF: u32 = 8
+priv const RADIO_ST_SCAN_METHOD: u32 = 12
+priv const RADIO_ST_SORT_METHOD: u32 = 16
+priv const RADIO_ST_AUTO_RECONNECT: u32 = 20
+priv const RADIO_ST_JOINED: u32 = 24
+priv const RADIO_ST_REASON: u32 = 28
+priv const RADIO_ST_REJOINS: u32 = 32
+priv const RADIO_ST_HAS_CRED: u32 = 36
+priv const RADIO_ST_SCAN_STATE: u32 = 40
+priv const RADIO_ST_SCAN_STARTED: u32 = 44
+priv const RADIO_ST_SCAN_TIMEOUT: u32 = 48
+priv const RADIO_ST_SCAN_PTR: u32 = 52
+priv const RADIO_ST_SCAN_COUNT: u32 = 56
+
+priv const RADIO_SCAN_IDLE: u32 = 0
+priv const RADIO_SCAN_RUNNING: u32 = 1
+priv const RADIO_SCAN_READY: u32 = 2
+priv const RADIO_SCAN_FAILED: u32 = 3
+priv const RADIO_SCAN_CACHED: u32 = 4
+
+priv const RADIO_PORTAL_NAME: [u8; 17] = b"Flightdeck-Setup\x00"
+priv const RADIO_HOSTNAME: [u8; 16] = b"flightdeck-wall\x00"
+priv const RADIO_LOG_TAG: [u8; 5] = b"wifi\x00"
+
+@overflow(wrap)
+priv fn radio_align4(addr: u32) -> u32 {
+    (addr + 3) & 0xfffffffc
+}
+
+priv fn radio_sign_i8(b: u8) -> i32 {
+    let v = b.to_i32()
+    if v >= 128 { v - 256 } else { v }
+}
+
+@overflow(wrap)
+priv fn radio_copy_cstr(addr: u32, max_src: u64, mut out: [u8]) needs { Sdk } {
+    if out.len == 0 { return }
+    let limit = out.len - 1
+    if max_src < limit { limit = max_src }
+    let i = 0u64
+    while i < limit {
+        let c = Sdk.get8(addr + i.to_u32())
+        if c == 0 { break }
+        out[i] = c
+        i += 1
+    }
+    out[i] = 0
+}
+
+priv fn radio_reconnectable(r: u32) -> bool {
+    r == 0
+        || r == RADIO_REASON_UNSPECIFIED
+        || r == RADIO_REASON_AUTH_EXPIRE
+        || r == RADIO_REASON_AUTH_LEAVE
+        || r == RADIO_REASON_ASSOC_EXPIRE
+        || r == RADIO_REASON_ASSOC_TOOMANY
+        || r == RADIO_REASON_NOT_AUTHED
+        || r == RADIO_REASON_NOT_ASSOCED
+        || r == RADIO_REASON_ASSOC_NOT_AUTHED
+        || r == RADIO_REASON_MIC_FAILURE
+        || r == RADIO_REASON_4WAY_TIMEOUT
+        || r == RADIO_REASON_GROUP_TIMEOUT
+        || r == RADIO_REASON_IE_DIFFERS
+        || r == RADIO_REASON_802_1X_FAILED
+        || r == RADIO_REASON_INVALID_PMKID
+        || r == RADIO_REASON_BEACON_TIMEOUT
+        || r == RADIO_REASON_NO_AP_FOUND
+        || r == RADIO_REASON_ASSOC_FAIL
+        || r == RADIO_REASON_HANDSHAKE_TIMEOUT
+        || r == RADIO_REASON_CONNECTION_FAIL
+        || r == RADIO_REASON_AP_TSF_RESET
+        || r == RADIO_REASON_ROAMING
+}
+
+@overflow(wrap)
+priv fn radio_apply_hostname(st: u32) needs { Sdk } {
+    let sta = Sdk.load_reg(st + RADIO_ST_STA_NETIF)
+    if sta != 0 {
+        let _ = Sdk.radio_set_hostname(sta, Sdk.ptr(RADIO_HOSTNAME))
+    }
+}
+
+priv fn radio_current_mode() -> u32 needs { Sdk } {
+    let mode = RADIO_MODE_NULL
+    if Sdk.radio_get_mode(mut mode) != 0 { return RADIO_MODE_NULL }
+    mode
+}
+
+@overflow(wrap)
+priv fn radio_set_mode_to(target: u32) needs { Sdk } {
+    let st = Sdk.radio_state()
+    if Sdk.load_reg(st + RADIO_ST_INIT) == 0 { return }
+    if radio_current_mode() == target { return }
+    if (target & RADIO_MODE_STA) != 0 { radio_apply_hostname(st) }
+    let _ = Sdk.radio_set_mode(target)
+    if (target & RADIO_MODE_STA) != 0 {
+        radio_apply_hostname(st)
+        let _ = Sdk.radio_set_ps(RADIO_PS_NONE)
+    }
+}
+
+@overflow(wrap)
+priv fn radio_ensure_sta() needs { Sdk } {
+    let st = Sdk.radio_state()
+    if Sdk.load_reg(st + RADIO_ST_INIT) == 0 { return }
+    let cur = radio_current_mode()
+    if (cur & RADIO_MODE_STA) != 0 { return }
+    let next = if (cur & RADIO_MODE_AP) != 0 { RADIO_MODE_APSTA } else { RADIO_MODE_STA }
+    radio_set_mode_to(next)
+}
+
+@overflow(wrap)
+priv fn radio_ensure_ap() needs { Sdk } {
+    let st = Sdk.radio_state()
+    if Sdk.load_reg(st + RADIO_ST_INIT) == 0 { return }
+    let cur = radio_current_mode()
+    if (cur & RADIO_MODE_AP) != 0 { return }
+    radio_set_mode_to(RADIO_MODE_APSTA)
+}
+
+@overflow(wrap)
+priv fn radio_rejoin(st: u32) needs { Sdk } {
+    if RADIO_WIFI_CONFIG_SIZE <= 256 {
+        let cfg = Sdk.radio_rejoin_cfg()
+        Sdk.zero(cfg, RADIO_WIFI_CONFIG_SIZE)
+        if Sdk.radio_get_config(RADIO_IF_STA, cfg) == 0 && Sdk.get8(cfg + RADIO_STA_SSID) != 0 {
+            Sdk.set32(cfg + RADIO_STA_SCAN_METHOD, Sdk.load_reg(st + RADIO_ST_SCAN_METHOD))
+            Sdk.set32(cfg + RADIO_STA_SORT_METHOD, Sdk.load_reg(st + RADIO_ST_SORT_METHOD))
+            Sdk.set8(cfg + RADIO_STA_BSSID_SET, 0)
+            Sdk.set8(cfg + RADIO_STA_CHANNEL, 0)
+            let _ = Sdk.radio_set_config(RADIO_IF_STA, cfg)
+        }
+    }
+    let _ = Sdk.radio_wifi_connect()
+}
+
+@export("fd_blood_radio_event")
+@overflow(wrap)
+pub fn radio_event(arg: u32, base: u32, id: u32, data: u32) needs { Sdk } {
+    let _ = base
+    let st = Sdk.radio_state()
+    if arg == 1 {
+        if id == RADIO_EVT_STA_START {
+            let _ = Sdk.radio_set_ps(RADIO_PS_NONE)
+            radio_apply_hostname(st)
+        } else if id == RADIO_EVT_STA_STOP {
+            Sdk.store_reg(st + RADIO_ST_JOINED, 0)
+        } else if id == RADIO_EVT_STA_DISCONNECTED {
+            Sdk.store_reg(st + RADIO_ST_JOINED, 0)
+            let r = if data != 0 { Sdk.get8(data + RADIO_DISCONN_REASON).to_u32() } else { 0u32 }
+            if r != RADIO_REASON_ASSOC_LEAVE {
+                Sdk.store_reg(st + RADIO_ST_REASON, r)
+            }
+            if r != RADIO_REASON_ASSOC_LEAVE
+                && Sdk.load_reg(st + RADIO_ST_HAS_CRED) != 0
+                && Sdk.load_reg(st + RADIO_ST_AUTO_RECONNECT) != 0
+                && radio_reconnectable(r) {
+                radio_rejoin(st)
+            }
+        } else if id == RADIO_EVT_SCAN_DONE {
+            if Sdk.load_reg(st + RADIO_ST_SCAN_STATE) == RADIO_SCAN_RUNNING {
+                let status = if data != 0 { Sdk.get32(data + RADIO_SCAN_DONE_STATUS) } else { 1u32 }
+                Sdk.store_reg(st + RADIO_ST_SCAN_STATE, if status == 0 { RADIO_SCAN_READY } else { RADIO_SCAN_FAILED })
+            }
+        }
+    } else if arg == 2 {
+        if id == RADIO_EVT_GOT_IP {
+            Sdk.store_reg(st + RADIO_ST_JOINED, 1)
+            let joins = Sdk.load_reg(st + RADIO_ST_REJOINS) + 1
+            Sdk.store_reg(st + RADIO_ST_REJOINS, joins)
+        } else if id == RADIO_EVT_LOST_IP {
+            Sdk.store_reg(st + RADIO_ST_JOINED, 0)
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn radio_prepare(all_channels: bool, by_signal: bool) -> bool needs { Sdk } {
+    let st = Sdk.radio_state()
+    Sdk.store_reg(st + RADIO_ST_SCAN_METHOD, if all_channels { RADIO_ALL_CHANNEL_SCAN } else { RADIO_FAST_SCAN })
+    Sdk.store_reg(st + RADIO_ST_SORT_METHOD, if by_signal { RADIO_SORT_SIGNAL } else { RADIO_SORT_SECURITY })
+    if Sdk.load_reg(st + RADIO_ST_INIT) != 0 { return true }
+    Sdk.store_reg(st + RADIO_ST_AUTO_RECONNECT, 1)
+    let sta = Sdk.radio_create_sta()
+    let ap = Sdk.radio_create_ap()
+    Sdk.store_reg(st + RADIO_ST_STA_NETIF, sta)
+    Sdk.store_reg(st + RADIO_ST_AP_NETIF, ap)
+    if sta == 0 || ap == 0 || Sdk.radio_wifi_init(Sdk.radio_defaults()) != 0 { return false }
+    if Sdk.radio_set_storage(RADIO_STORAGE_RAM) != 0 { return false }
+    let wifi_base = Sdk.get32(Sdk.radio_wifi_event_base())
+    let ip_base = Sdk.get32(Sdk.radio_ip_event_base())
+    let cb = Sdk.radio_event_cb()
+    if Sdk.radio_event_register(wifi_base, RADIO_EVENT_ANY_ID.to_i32(), cb, 1) != 0 { return false }
+    if Sdk.radio_event_register(ip_base, RADIO_EVENT_ANY_ID.to_i32(), cb, 2) != 0 { return false }
+    radio_apply_hostname(st)
+    if Sdk.radio_set_mode(RADIO_MODE_STA) != 0 { return false }
+    Sdk.store_reg(st + RADIO_ST_INIT, 1)
+    true
+}
+
+pub fn hw_radio(all_channels: bool, by_signal: bool) needs { Sdk } {
+    if Sdk.radio_netif_init() != 0 || Sdk.radio_event_loop() != 0
+        || !radio_prepare(all_channels, by_signal) || Sdk.radio_wifi_start() != 0 {
+        hw_log(b"Wi-Fi initialization failed"[..])
+        Sdk.stop()
+        return
+    }
+    let _ = Sdk.radio_set_ps(RADIO_PS_NONE)
+    Sdk.radio_log_level(Sdk.ptr(RADIO_LOG_TAG), RADIO_LOG_INFO)
+}
+
+@overflow(wrap)
+pub fn hw_wifi_begin(ssid: [u8], password: [u8]) needs { Sdk } {
+    let st = Sdk.radio_state()
+    if Sdk.load_reg(st + RADIO_ST_INIT) == 0 { return }
+    let n = zlen(ssid)
+    let m = zlen(password)
+    if n == 0 || n > 32 || m > 64 || RADIO_WIFI_CONFIG_SIZE + 3 > 256 { return }
+    radio_ensure_sta()
+    let raw = [0u8; 256]
+    let cfg = radio_align4(Sdk.buf(mut raw))
+    Sdk.zero(cfg, RADIO_WIFI_CONFIG_SIZE)
+    Sdk.copy(cfg + RADIO_STA_SSID, Sdk.ptr(ssid), n.to_u32())
+    if m > 0 {
+        Sdk.copy(cfg + RADIO_STA_PASSWORD, Sdk.ptr(password), m.to_u32())
+    }
+    Sdk.set32(cfg + RADIO_STA_SCAN_METHOD, Sdk.load_reg(st + RADIO_ST_SCAN_METHOD))
+    Sdk.set32(cfg + RADIO_STA_SORT_METHOD, Sdk.load_reg(st + RADIO_ST_SORT_METHOD))
+    Sdk.set8(cfg + RADIO_STA_BSSID_SET, 0)
+    Sdk.set8(cfg + RADIO_STA_CHANNEL, 0)
+    Sdk.set8(cfg + RADIO_STA_THRESHOLD_RSSI, 0x81u8)
+    Sdk.set32(cfg + RADIO_STA_THRESHOLD_AUTHMODE, if m > 0 { RADIO_AUTH_WPA2_PSK } else { RADIO_AUTH_OPEN })
+    Sdk.set8(cfg + RADIO_STA_PMF_CAPABLE, 1)
+    Sdk.set8(cfg + RADIO_STA_PMF_REQUIRED, 0)
+    Sdk.store_reg(st + RADIO_ST_HAS_CRED, 0)
+    Sdk.store_reg(st + RADIO_ST_JOINED, 0)
+    if Sdk.load_reg(st + RADIO_ST_SCAN_STATE) == RADIO_SCAN_RUNNING {
+        Sdk.store_reg(st + RADIO_ST_SCAN_STATE, RADIO_SCAN_FAILED)
+        let _ = Sdk.radio_scan_stop()
+        let _ = Sdk.radio_clear_ap_list()
+    }
+    let _ = Sdk.radio_wifi_disconnect()
+    if Sdk.radio_set_config(RADIO_IF_STA, cfg) != 0 { return }
+    Sdk.store_reg(st + RADIO_ST_HAS_CRED, 1)
+    let _ = Sdk.radio_wifi_connect()
+}
+
+@overflow(wrap)
+pub fn hw_wifi_stop() needs { Sdk } {
+    let st = Sdk.radio_state()
+    Sdk.store_reg(st + RADIO_ST_HAS_CRED, 0)
+    Sdk.store_reg(st + RADIO_ST_JOINED, 0)
+    if Sdk.load_reg(st + RADIO_ST_INIT) == 0 { return }
+    let _ = Sdk.radio_wifi_disconnect()
+}
+
+pub fn hw_station() needs { Sdk } {
+    radio_set_mode_to(RADIO_MODE_STA)
+}
+
+@overflow(wrap)
+pub fn hw_ssid(mut out: [u8]) needs { Sdk } {
+    if out.len == 0 { return }
+    out[0] = 0
+    let st = Sdk.radio_state()
+    if Sdk.load_reg(st + RADIO_ST_INIT) == 0 || RADIO_AP_RECORD_SIZE + 3 > 128 { return }
+    let raw = [0u8; 128]
+    let rec = radio_align4(Sdk.buf(mut raw))
+    Sdk.zero(rec, RADIO_AP_RECORD_SIZE)
+    if Sdk.radio_sta_ap_info(rec) == 0 {
+        radio_copy_cstr(rec + RADIO_AP_RECORD_SSID, 32, mut out)
+    }
+}
+
+@overflow(wrap)
+pub fn hw_joined() -> bool needs { Sdk } {
+    Sdk.load_reg(Sdk.radio_state() + RADIO_ST_JOINED) != 0
+}
+
+@overflow(wrap)
+pub fn hw_signal() -> i32 needs { Sdk } {
+    let st = Sdk.radio_state()
+    if Sdk.load_reg(st + RADIO_ST_INIT) == 0 || RADIO_AP_RECORD_SIZE + 3 > 128 { return 0 }
+    let raw = [0u8; 128]
+    let rec = radio_align4(Sdk.buf(mut raw))
+    Sdk.zero(rec, RADIO_AP_RECORD_SIZE)
+    if Sdk.radio_sta_ap_info(rec) != 0 { return 0 }
+    radio_sign_i8(Sdk.get8(rec + RADIO_AP_RECORD_RSSI))
+}
+
+@overflow(wrap)
+pub fn hw_channel() -> u32 needs { Sdk } {
+    let st = Sdk.radio_state()
+    if Sdk.load_reg(st + RADIO_ST_INIT) == 0 { return 0 }
+    let primary = 0u32
+    let second = 0u32
+    if Sdk.radio_get_channel(mut primary, mut second) != 0 { return 0 }
+    primary & 0xff
+}
+
+@overflow(wrap)
+pub fn hw_reason() -> u32 needs { Sdk } {
+    Sdk.load_reg(Sdk.radio_state() + RADIO_ST_REASON)
+}
+
+@overflow(wrap)
+pub fn hw_rejoins() -> u32 needs { Sdk } {
+    Sdk.load_reg(Sdk.radio_state() + RADIO_ST_REJOINS)
+}
+
+@overflow(wrap)
+pub fn hw_clear_reason() needs { Sdk } {
+    Sdk.store_reg(Sdk.radio_state() + RADIO_ST_REASON, 0)
+}
+
+@overflow(wrap)
+pub fn hw_chip() -> u32 needs { Sdk } {
+    let mac = [0u8; 8]
+    if Sdk.radio_efuse_mac(Sdk.buf(mut mac)) != 0 { return 0 }
+    mac[3].to_u32() | (mac[4].to_u32() << 8) | (mac[5].to_u32() << 16)
+}
+
+@overflow(wrap)
+priv fn radio_netif_field(netif: u32, offset: u32) -> u32 needs { Sdk } {
+    if netif == 0 || RADIO_IP_INFO_SIZE + 3 > 20 { return 0 }
+    let raw = [0u8; 20]
+    let info = radio_align4(Sdk.buf(mut raw))
+    Sdk.zero(info, RADIO_IP_INFO_SIZE)
+    if Sdk.radio_netif_ip_info(netif, info) != 0 { return 0 }
+    Sdk.get32(info + offset)
+}
+
+@overflow(wrap)
+pub fn hw_local_ip() -> u32 needs { Sdk } {
+    let st = Sdk.radio_state()
+    if Sdk.load_reg(st + RADIO_ST_INIT) == 0 { return 0 }
+    radio_netif_field(Sdk.load_reg(st + RADIO_ST_STA_NETIF), RADIO_IP_INFO_IP)
+}
+
+@overflow(wrap)
+pub fn hw_subnet_mask() -> u32 needs { Sdk } {
+    let st = Sdk.radio_state()
+    if Sdk.load_reg(st + RADIO_ST_INIT) == 0 { return 0 }
+    radio_netif_field(Sdk.load_reg(st + RADIO_ST_STA_NETIF), RADIO_IP_INFO_NETMASK)
+}
+
+@overflow(wrap)
+pub fn radio_ap_ip() -> u32 needs { Sdk } {
+    let st = Sdk.radio_state()
+    if Sdk.load_reg(st + RADIO_ST_INIT) == 0 { return 0 }
+    radio_netif_field(Sdk.load_reg(st + RADIO_ST_AP_NETIF), RADIO_IP_INFO_IP)
+}
+
+@overflow(wrap)
+pub fn radio_ap_stop() needs { Sdk } {
+    let st = Sdk.radio_state()
+    if Sdk.load_reg(st + RADIO_ST_INIT) == 0 { return }
+    let cur = radio_current_mode()
+    if (cur & RADIO_MODE_AP) == 0 { return }
+    if RADIO_WIFI_CONFIG_SIZE + 3 <= 256 {
+        let raw = [0u8; 256]
+        let cfg = radio_align4(Sdk.buf(mut raw))
+        Sdk.zero(cfg, RADIO_WIFI_CONFIG_SIZE)
+        Sdk.set8(cfg + RADIO_AP_CHANNEL, 6)
+        Sdk.set32(cfg + RADIO_AP_AUTHMODE, RADIO_AUTH_OPEN)
+        Sdk.set8(cfg + RADIO_AP_MAX_CONN, 4)
+        Sdk.set16(cfg + RADIO_AP_BEACON_INTERVAL, 100)
+        let _ = Sdk.radio_set_config(RADIO_IF_AP, cfg)
+    }
+    radio_set_mode_to(RADIO_MODE_STA)
+}
+
+pub fn hw_portal_radio(ap: bool) needs { Sdk } {
+    radio_set_mode_to(if ap { RADIO_MODE_APSTA } else { RADIO_MODE_STA })
+}
+
+@overflow(wrap)
+pub fn hw_portal_reconnect(on: bool) needs { Sdk } {
+    Sdk.store_reg(Sdk.radio_state() + RADIO_ST_AUTO_RECONNECT, if on { 1 } else { 0 })
+}
+
+@overflow(wrap)
+pub fn hw_portal_ap(code: [u8], again: bool) needs { Sdk } {
+    let _ = again
+    let st = Sdk.radio_state()
+    if Sdk.load_reg(st + RADIO_ST_INIT) == 0 || RADIO_WIFI_CONFIG_SIZE + 3 > 256 { return }
+    let pass_len = zlen(code)
+    if pass_len != 0 && (pass_len < 8 || pass_len > 63) { return }
+    radio_ensure_ap()
+    let raw = [0u8; 256]
+    let cfg = radio_align4(Sdk.buf(mut raw))
+    Sdk.zero(cfg, RADIO_WIFI_CONFIG_SIZE)
+    Sdk.copy(cfg + RADIO_AP_SSID, Sdk.ptr(RADIO_PORTAL_NAME), 16)
+    Sdk.set8(cfg + RADIO_AP_SSID_LEN, 16)
+    Sdk.set8(cfg + RADIO_AP_CHANNEL, 6)
+    Sdk.set8(cfg + RADIO_AP_SSID_HIDDEN, 0)
+    Sdk.set8(cfg + RADIO_AP_MAX_CONN, 4)
+    Sdk.set16(cfg + RADIO_AP_BEACON_INTERVAL, 100)
+    Sdk.set8(cfg + RADIO_AP_FTM_RESPONDER, 0)
+    if pass_len > 0 {
+        Sdk.copy(cfg + RADIO_AP_PASSWORD, Sdk.ptr(code), pass_len.to_u32())
+        Sdk.set32(cfg + RADIO_AP_AUTHMODE, RADIO_AUTH_WPA2_PSK)
+        Sdk.set32(cfg + RADIO_AP_PAIRWISE_CIPHER, RADIO_CIPHER_CCMP)
+    } else {
+        Sdk.set32(cfg + RADIO_AP_AUTHMODE, RADIO_AUTH_OPEN)
+    }
+    let _ = Sdk.radio_set_config(RADIO_IF_AP, cfg)
+}
+
+@overflow(wrap)
+pub fn hw_portal_clients() -> bool needs { Sdk } {
+    let st = Sdk.radio_state()
+    if Sdk.load_reg(st + RADIO_ST_INIT) == 0 || RADIO_STA_LIST_SIZE + 3 > 224 { return false }
+    if (radio_current_mode() & RADIO_MODE_AP) == 0 { return false }
+    let raw = [0u8; 224]
+    let list = radio_align4(Sdk.buf(mut raw))
+    Sdk.zero(list, RADIO_STA_LIST_SIZE)
+    if Sdk.radio_ap_sta_list(list) != 0 { return false }
+    Sdk.get32(list + RADIO_STA_LIST_NUM).to_i32() > 0
+}
+
+@overflow(wrap)
+priv fn radio_free_scan(st: u32) needs { Sdk } {
+    let ptr = Sdk.get32(st + RADIO_ST_SCAN_PTR)
+    if ptr != 0 {
+        Sdk.release(ptr)
+        Sdk.set32(st + RADIO_ST_SCAN_PTR, 0)
+    }
+    Sdk.set32(st + RADIO_ST_SCAN_COUNT, 0)
+}
+
+@overflow(wrap)
+pub fn hw_portal_discard() needs { Sdk } {
+    let st = Sdk.radio_state()
+    let state = Sdk.load_reg(st + RADIO_ST_SCAN_STATE)
+    Sdk.store_reg(st + RADIO_ST_SCAN_STATE, RADIO_SCAN_IDLE)
+    if Sdk.load_reg(st + RADIO_ST_INIT) != 0 {
+        if state == RADIO_SCAN_RUNNING {
+            let _ = Sdk.radio_scan_stop()
+        }
+        let _ = Sdk.radio_clear_ap_list()
+    }
+    radio_free_scan(st)
+}
+
+@overflow(wrap)
+pub fn hw_portal_probe(ssid: [u8], ms: u32) -> bool needs { Sdk } {
+    let st = Sdk.radio_state()
+    if Sdk.load_reg(st + RADIO_ST_INIT) == 0 || RADIO_SCAN_CONFIG_SIZE + 3 > 64 { return false }
+    if Sdk.load_reg(st + RADIO_ST_SCAN_STATE) == RADIO_SCAN_RUNNING { return false }
+    let n = zlen(ssid)
+    if n == 0 || n > 32 { return false }
+    let target = [0u8; 33]
+    for i in 0..n { target[i] = ssid[i] }
+    target[n] = 0
+    radio_ensure_sta()
+    hw_portal_discard()
+    let raw = [0u8; 64]
+    let cfg = radio_align4(Sdk.buf(mut raw))
+    Sdk.zero(cfg, RADIO_SCAN_CONFIG_SIZE)
+    Sdk.set32(cfg + RADIO_SCAN_SSID, Sdk.ptr(target))
+    Sdk.set32(cfg + RADIO_SCAN_BSSID, 0)
+    Sdk.set8(cfg + RADIO_SCAN_CHANNEL, 0)
+    Sdk.set8(cfg + RADIO_SCAN_SHOW_HIDDEN, 1)
+    Sdk.set32(cfg + RADIO_SCAN_TYPE, RADIO_SCAN_TYPE_ACTIVE)
+    Sdk.set32(cfg + RADIO_SCAN_ACTIVE_MIN, if ms < 100 { ms } else { 100 })
+    Sdk.set32(cfg + RADIO_SCAN_ACTIVE_MAX, ms)
+    if Sdk.radio_scan_start(cfg, true) != 0 {
+        let _ = Sdk.radio_clear_ap_list()
+        return false
+    }
+    let num = 0u32
+    let ok = Sdk.radio_scan_num(mut num) == 0
+    let _ = Sdk.radio_clear_ap_list()
+    ok && (num & 0xffff) > 0
+}
+
+@overflow(wrap)
+pub fn hw_portal_scan(ms: u32) needs { Sdk } {
+    let st = Sdk.radio_state()
+    if Sdk.load_reg(st + RADIO_ST_INIT) == 0 || RADIO_SCAN_CONFIG_SIZE + 3 > 64 { return }
+    if Sdk.load_reg(st + RADIO_ST_SCAN_STATE) == RADIO_SCAN_RUNNING { return }
+    radio_ensure_sta()
+    hw_portal_discard()
+    let raw = [0u8; 64]
+    let cfg = radio_align4(Sdk.buf(mut raw))
+    Sdk.zero(cfg, RADIO_SCAN_CONFIG_SIZE)
+    Sdk.set32(cfg + RADIO_SCAN_SSID, 0)
+    Sdk.set32(cfg + RADIO_SCAN_BSSID, 0)
+    Sdk.set8(cfg + RADIO_SCAN_CHANNEL, 0)
+    Sdk.set8(cfg + RADIO_SCAN_SHOW_HIDDEN, 0)
+    Sdk.set32(cfg + RADIO_SCAN_TYPE, RADIO_SCAN_TYPE_ACTIVE)
+    Sdk.set32(cfg + RADIO_SCAN_ACTIVE_MIN, if ms < 100 { ms } else { 100 })
+    Sdk.set32(cfg + RADIO_SCAN_ACTIVE_MAX, ms)
+    let timeout = if ms == 0 { 2400u32 } else if ms > 1500 { 30000u32 } else { ms * 20 }
+    Sdk.set32(st + RADIO_ST_SCAN_STARTED, hw_now())
+    Sdk.set32(st + RADIO_ST_SCAN_TIMEOUT, timeout)
+    Sdk.store_reg(st + RADIO_ST_SCAN_STATE, RADIO_SCAN_RUNNING)
+    if Sdk.radio_scan_start(cfg, false) != 0 {
+        Sdk.store_reg(st + RADIO_ST_SCAN_STATE, RADIO_SCAN_FAILED)
+    }
+}
+
+@overflow(wrap)
+pub fn hw_portal_count() -> i32 needs { Sdk } {
+    let st = Sdk.radio_state()
+    let state = Sdk.load_reg(st + RADIO_ST_SCAN_STATE)
+    if state == RADIO_SCAN_CACHED {
+        return Sdk.get32(st + RADIO_ST_SCAN_COUNT).to_i32()
+    }
+    if state == RADIO_SCAN_READY {
+        radio_free_scan(st)
+        let num = 0u32
+        if Sdk.radio_scan_num(mut num) != 0 {
+            let _ = Sdk.radio_clear_ap_list()
+            Sdk.store_reg(st + RADIO_ST_SCAN_STATE, RADIO_SCAN_FAILED)
+            return -2
+        }
+        let count = num & 0xffff
+        if count > 0 {
+            let bytes = count * RADIO_AP_RECORD_SIZE
+            let buf = Sdk.alloc(bytes, RADIO_MALLOC_CAP_8BIT)
+            if buf == 0 {
+                let _ = Sdk.radio_clear_ap_list()
+                Sdk.store_reg(st + RADIO_ST_SCAN_STATE, RADIO_SCAN_FAILED)
+                return -2
+            }
+            if Sdk.radio_scan_records(mut num, buf) != 0 {
+                Sdk.release(buf)
+                let _ = Sdk.radio_clear_ap_list()
+                Sdk.store_reg(st + RADIO_ST_SCAN_STATE, RADIO_SCAN_FAILED)
+                return -2
+            }
+            count = num & 0xffff
+            Sdk.set32(st + RADIO_ST_SCAN_PTR, buf)
+            Sdk.set32(st + RADIO_ST_SCAN_COUNT, count)
+        } else {
+            let _ = Sdk.radio_clear_ap_list()
+        }
+        Sdk.store_reg(st + RADIO_ST_SCAN_STATE, RADIO_SCAN_CACHED)
+        return count.to_i32()
+    }
+    if state == RADIO_SCAN_RUNNING {
+        let started = Sdk.get32(st + RADIO_ST_SCAN_STARTED)
+        let timeout = Sdk.get32(st + RADIO_ST_SCAN_TIMEOUT)
+        if hw_now() - started > timeout {
+            Sdk.store_reg(st + RADIO_ST_SCAN_STATE, RADIO_SCAN_FAILED)
+            let _ = Sdk.radio_scan_stop()
+            let _ = Sdk.radio_clear_ap_list()
+            return -2
+        }
+        return -1
+    }
+    -2
+}
+
+@overflow(wrap)
+priv fn radio_scan_entry(index: u32) -> u32 needs { Sdk } {
+    let st = Sdk.radio_state()
+    let ptr = Sdk.get32(st + RADIO_ST_SCAN_PTR)
+    let count = Sdk.get32(st + RADIO_ST_SCAN_COUNT)
+    if ptr == 0 || index >= count { return 0 }
+    ptr + index * RADIO_AP_RECORD_SIZE
+}
+
+@overflow(wrap)
+pub fn hw_portal_name(index: u32, mut name: [u8]) needs { Sdk } {
+    if name.len == 0 { return }
+    name[0] = 0
+    let rec = radio_scan_entry(index)
+    if rec == 0 { return }
+    radio_copy_cstr(rec + RADIO_AP_RECORD_SSID, 32, mut name)
+}
+
+@overflow(wrap)
+pub fn hw_portal_signal(index: u32) -> i32 needs { Sdk } {
+    let rec = radio_scan_entry(index)
+    if rec == 0 { return 0 }
+    radio_sign_i8(Sdk.get8(rec + RADIO_AP_RECORD_RSSI))
+}
+
+@overflow(wrap)
+pub fn hw_portal_unlocked(index: u32) -> bool needs { Sdk } {
+    let rec = radio_scan_entry(index)
+    if rec == 0 { return false }
+    Sdk.get32(rec + RADIO_AP_RECORD_AUTHMODE) == RADIO_AUTH_OPEN
+}
