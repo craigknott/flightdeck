@@ -1,0 +1,580 @@
+namespace wall
+
+priv const MC_WIDTH: u32 = 128
+priv const MC_HEIGHT: u32 = 64
+priv const MC_ROWS: u32 = 32
+priv const MC_DEPTH: u32 = 8
+priv const MC_PLANE_BYTES: u32 = 256
+priv const MC_ROW_BYTES: u32 = 2048
+priv const MC_DESCS: u32 = 1024
+priv const MC_DESC_BYTES: u32 = 12288
+
+priv const MC_ST_INIT: u32 = 0
+priv const MC_ST_BACK: u32 = 4
+priv const MC_ST_BRIGHT: u32 = 8
+priv const MC_ST_TRANS: u32 = 12
+priv const MC_ST_DESCS: u32 = 16
+priv const MC_ST_DESC_A: u32 = 20
+priv const MC_ST_DESC_B: u32 = 24
+priv const MC_ST_CHAN: u32 = 28
+
+priv const MC_CRC_INIT: u32 = 0xa3bfe6da
+priv const MC_FNV_INIT: u64 = 0xcca4affdf0663a25
+priv const MC_CRC_PAT_A: u32 = 0x48bd129e
+priv const MC_FNV_PAT_A: u64 = 0x03bbf31e34e78f55
+priv const MC_CRC_PAT_B_TOP: u32 = 0x07446ef8
+priv const MC_FNV_PAT_B_TOP: u64 = 0x6ff1b2ff400756e1
+priv const MC_CRC_PAT_B_FULL: u32 = 0xd8c1a2a0
+priv const MC_FNV_PAT_B_FULL: u64 = 0x303b4a66d9943fb1
+priv const MC_CRC_PAT_C: u32 = 0x329ad1e9
+priv const MC_FNV_PAT_C: u64 = 0x86a73fede17f750d
+
+priv const MC_CRC_B0_BRT_0: u32 = 0x0073799a
+priv const MC_FNV_B0_BRT_0: u64 = 0x41834d69f4449cb1
+priv const MC_CRC_B1_BRT_0: u32 = 0xea280ad3
+priv const MC_FNV_B1_BRT_0: u64 = 0xb59ee4d1f17b9d0d
+priv const MC_CRC_B0_BRT_1: u32 = 0x8e3189d9
+priv const MC_FNV_B0_BRT_1: u64 = 0x5359b55cb993c0b1
+priv const MC_CRC_B1_BRT_1: u32 = 0x646afa90
+priv const MC_FNV_B1_BRT_1: u64 = 0xf91a1b1098c3c50d
+priv const MC_CRC_B0_BRT_2: u32 = 0x8e3189d9
+priv const MC_FNV_B0_BRT_2: u64 = 0x5359b55cb993c0b1
+priv const MC_CRC_B1_BRT_2: u32 = 0x646afa90
+priv const MC_FNV_B1_BRT_2: u64 = 0xf91a1b1098c3c50d
+priv const MC_CRC_B0_BRT_16: u32 = 0xa73714f8
+priv const MC_FNV_B0_BRT_16: u64 = 0xe943b10bef9662b1
+priv const MC_CRC_B1_BRT_16: u32 = 0x4d6c67b1
+priv const MC_FNV_B1_BRT_16: u64 = 0x85c732c349a14c0d
+priv const MC_CRC_B0_BRT_64: u32 = 0x5d1d06bb
+priv const MC_FNV_B0_BRT_64: u64 = 0xbfc543007e1213b1
+priv const MC_CRC_B1_BRT_64: u32 = 0xb74675f2
+priv const MC_FNV_B1_BRT_64: u64 = 0x0a54280cd12cf90d
+priv const MC_CRC_B0_BRT_192: u32 = 0x9108ffa7
+priv const MC_FNV_B0_BRT_192: u64 = 0x66cade7f86e065b1
+priv const MC_CRC_B1_BRT_192: u32 = 0x7b538cee
+priv const MC_FNV_B1_BRT_192: u64 = 0xef4d54ab64ffb90d
+priv const MC_CRC_B0_BRT_255: u32 = 0x7f6a3a0b
+priv const MC_FNV_B0_BRT_255: u64 = 0x73889f2d370030b1
+priv const MC_CRC_B1_BRT_255: u32 = 0x95314942
+priv const MC_FNV_B1_BRT_255: u64 = 0xa352abb06181400d
+
+priv const MC_CRC_NIB: [u32; 16] = [
+    0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac,
+    0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
+    0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c,
+    0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c
+]
+
+priv const MC_OE_MIN: [u32; 64] = [
+    64, 64, 64, 64, 64, 64, 64, 64,
+    63, 63, 63, 63, 63, 63, 63, 63,
+    63, 63, 63, 63, 63, 63, 63, 63,
+    60, 63, 63, 62, 60, 60, 60, 60,
+    48, 62, 60, 56, 48, 48, 48, 48,
+    33, 60, 56, 48, 33, 33, 33, 33,
+    17, 58, 52, 41, 17, 17, 17, 17,
+    2, 57, 49, 33, 2, 2, 2, 2
+]
+
+priv const MC_OE_MAX: [u32; 64] = [
+    64, 64, 64, 64, 64, 64, 64, 64,
+    65, 65, 65, 65, 65, 65, 65, 65,
+    65, 65, 65, 65, 65, 65, 65, 65,
+    68, 65, 65, 66, 68, 68, 68, 68,
+    80, 66, 68, 72, 80, 80, 80, 80,
+    95, 68, 72, 80, 95, 95, 95, 95,
+    111, 70, 76, 87, 111, 111, 111, 111,
+    126, 71, 79, 95, 126, 126, 126, 126
+]
+
+@overflow(wrap)
+priv fn mc_row_ptr(buff: u32, row: u32) -> u32 needs { Sdk } {
+    Sdk.get32(Sdk.dma_rows() + (buff * MC_ROWS + row) * 4)
+}
+
+@overflow(wrap)
+priv fn mc_check_layout_consts() -> bool {
+    if DMA_CAP_INTERNAL != 2048 || DMA_CAP_DMA != 8 { return false }
+    if DMA_PERIPH_LCD_CAM != 9 || DMA_LCD_DATA_OUT0 != 133 || DMA_LCD_PCLK != 154 { return false }
+    if DMA_PIN_FUNC_GPIO != 1 || DMA_GPIO_DRIVE_3 != 3 { return false }
+    if DMA_REG_LCD_CLOCK != 0x60041000 || DMA_REG_LCD_RGB_YUV != 0x60041010 { return false }
+    if DMA_REG_LCD_USER != 0x60041014 || DMA_REG_LCD_MISC != 0x60041018 { return false }
+    if DMA_REG_LCD_CTRL != 0x6004101c || DMA_REG_LCD_DATA_DOUT_MODE != 0x60041038 { return false }
+    if DMA_CLK_SEL_M != 0x60000000 || DMA_CLK_SEL_S != 29 { return false }
+    if DMA_CK_OUT_EDGE_M != 0x100 || DMA_CK_IDLE_EDGE_M != 0x80 { return false }
+    if DMA_CLKCNT_N_M != 0x3f || DMA_CLKCNT_N_S != 0 || DMA_CLK_EQU_SYSCLK_M != 0x40 { return false }
+    if DMA_CLKM_DIV_NUM_M != 0x1fe00 || DMA_CLKM_DIV_NUM_S != 9 { return false }
+    if DMA_CLKM_DIV_A_M != 0x1f800000 || DMA_CLKM_DIV_A_S != 23 { return false }
+    if DMA_CLKM_DIV_B_M != 0x007e0000 || DMA_CLKM_DIV_B_S != 17 { return false }
+    if DMA_RGB_MODE_EN_M != 0x80000000 || DMA_CONV_BYPASS_M != 0x80000000 { return false }
+    if DMA_NEXT_FRAME_EN_M != 0x02000000 || DMA_BK_EN_M != 0x04000000 || DMA_AFIFO_RESET_M != 0x08000000 { return false }
+    if DMA_ALWAYS_OUT_EN_M != 0x2000 || DMA_8BITS_ORDER_M != 0x80000 || DMA_UPDATE_M != 0x100000 { return false }
+    if DMA_BIT_ORDER_M != 0x200000 || DMA_BYTE_ORDER_M != 0x400000 || DMA_2BYTE_EN_M != 0x800000 { return false }
+    if DMA_DOUT_M != 0x1000000 || DMA_DUMMY_M != 0x2000000 || DMA_CMD_M != 0x4000000 { return false }
+    if DMA_START_M != 0x8000000 || DMA_RESET_M != 0x10000000 { return false }
+    if DMA_DUMMY_CYCLELEN_M != 0x60000000 || DMA_DUMMY_CYCLELEN_S != 29 { return false }
+    if DMA_GDMA_DIR_TX != 0 || DMA_GDMA_TRIG_LCD != 8 || DMA_GDMA_TRIG_LCD0 != 5 || DMA_GDMA_TRIG_LCD0_BUS != 0 { return false }
+    if DMA_GDMA_ALLOC_SIZE != 12 || DMA_GDMA_ALLOC_DIR_OFF != 4 { return false }
+    if DMA_GDMA_STRAT_SIZE != 3 || DMA_GDMA_XFER_SIZE != 8 || DMA_GDMA_XFER_BURST_OFF != 0 { return false }
+    if DMA_DESC_SIZE != 12 || DMA_DESC_DW0_OFF != 0 || DMA_DESC_BUF_OFF != 4 || DMA_DESC_NEXT_OFF != 8 { return false }
+    if DMA_DESC_OWNER_DMA != 1 { return false }
+    true
+}
+
+@overflow(wrap)
+priv fn mc_state_hash() -> u64 needs { Sdk } {
+    let h = 0xcbf29ce484222325u64
+    let st = Sdk.dma_state()
+    for i in 0..32u32 {
+        h = (h ^ Sdk.get8(st + i).to_u64()) * 0x100000001b3u64
+    }
+    let rows = Sdk.dma_rows()
+    for i in 0..256u32 {
+        h = (h ^ Sdk.get8(rows + i).to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn mc_non_overlap(a: u32, sa: u32, b: u32, sb: u32) -> bool {
+    if a == b { return false }
+    if a < b { b - a >= sa } else { a - b >= sb }
+}
+
+@overflow(wrap)
+priv fn mc_check_allocs() -> bool needs { Sdk } {
+    let st = Sdk.dma_state()
+    if Sdk.get32(st + MC_ST_INIT) != 1 { return false }
+    if Sdk.get32(st + MC_ST_BACK) != 1 { return false }
+    if Sdk.get32(st + MC_ST_BRIGHT) != 128 { return false }
+    if Sdk.get32(st + MC_ST_TRANS) != 2 { return false }
+    if Sdk.get32(st + MC_ST_DESCS) != MC_DESCS { return false }
+    let desc_a = Sdk.get32(st + MC_ST_DESC_A)
+    let desc_b = Sdk.get32(st + MC_ST_DESC_B)
+    let chan = Sdk.get32(st + MC_ST_CHAN)
+    if desc_a == 0 || desc_b == 0 || chan == 0 { return false }
+    if (desc_a & 3) != 0 || (desc_b & 3) != 0 { return false }
+    if !mc_non_overlap(desc_a, MC_DESC_BYTES, desc_b, MC_DESC_BYTES) { return false }
+    let rows = Sdk.dma_rows()
+    for i in 0..64u32 {
+        let p = Sdk.get32(rows + i * 4)
+        if p == 0 || (p & 3) != 0 { return false }
+        if !mc_non_overlap(p, MC_ROW_BYTES, desc_a, MC_DESC_BYTES) { return false }
+        if !mc_non_overlap(p, MC_ROW_BYTES, desc_b, MC_DESC_BYTES) { return false }
+        for j in (i + 1)..64u32 {
+            let q = Sdk.get32(rows + j * 4)
+            if !mc_non_overlap(p, MC_ROW_BYTES, q, MC_ROW_BYTES) { return false }
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn mc_check_desc_chain(buff: u32, base: u32, tail_next: u32) -> bool needs { Sdk } {
+    let idx = 0u32
+    for row in 0..MC_ROWS {
+        let row_base = mc_row_ptr(buff, row)
+        let d0 = base + idx * DMA_DESC_SIZE
+        let dw0 = Sdk.get32(d0 + DMA_DESC_DW0_OFF)
+        let buf0 = Sdk.get32(d0 + DMA_DESC_BUF_OFF)
+        let nxt0 = Sdk.get32(d0 + DMA_DESC_NEXT_OFF)
+        if dw0 != 0x80800800 || buf0 != row_base || nxt0 != base + (idx + 1) * DMA_DESC_SIZE {
+            return false
+        }
+        idx += 1
+        for plane in 3..MC_DEPTH {
+            let repeats = 1u32 << (plane - 3)
+            let plane_ptr = row_base + plane * MC_PLANE_BYTES
+            for _ in 0..repeats {
+                let d = base + idx * DMA_DESC_SIZE
+                let is_last = idx + 1 == MC_DESCS
+                let want_dw0 = if is_last { 0xc0100100u32 } else { 0x80100100u32 }
+                let want_nxt = if is_last { tail_next } else { base + (idx + 1) * DMA_DESC_SIZE }
+                if Sdk.get32(d + DMA_DESC_DW0_OFF) != want_dw0 { return false }
+                if Sdk.get32(d + DMA_DESC_BUF_OFF) != plane_ptr { return false }
+                if Sdk.get32(d + DMA_DESC_NEXT_OFF) != want_nxt { return false }
+                idx += 1
+            }
+        }
+    }
+    idx == MC_DESCS
+}
+
+@overflow(wrap)
+priv fn mc_check_descs(want_back: u32, tail_is_b: bool) -> bool needs { Sdk } {
+    let st = Sdk.dma_state()
+    if Sdk.get32(st + MC_ST_BACK) != want_back { return false }
+    let desc_a = Sdk.get32(st + MC_ST_DESC_A)
+    let desc_b = Sdk.get32(st + MC_ST_DESC_B)
+    let tail = if tail_is_b { desc_b } else { desc_a }
+    if !mc_check_desc_chain(0, desc_a, tail) { return false }
+    if !mc_check_desc_chain(1, desc_b, tail) { return false }
+    true
+}
+
+@overflow(wrap)
+priv fn mc_crc_byte(crc: u32, b: u32) -> u32 {
+    let c = crc ^ (b & 0xff)
+    c = (c >> 4) ^ MC_CRC_NIB[(c & 15).to_u64()]
+    (c >> 4) ^ MC_CRC_NIB[(c & 15).to_u64()]
+}
+
+@overflow(wrap)
+priv fn mc_check_digest(buff: u32, want_crc: u32, want_fnv: u64) -> bool needs { Sdk } {
+    let crc = 0xffffffffu32
+    let fnv = 0xcbf29ce484222325u64
+    for row in 0..MC_ROWS {
+        let base = mc_row_ptr(buff, row)
+        for i in 0..512u32 {
+            let w = Sdk.get32(base + i * 4)
+            let b0 = w & 0xff
+            let b1 = (w >> 8) & 0xff
+            let b2 = (w >> 16) & 0xff
+            let b3 = (w >> 24) & 0xff
+            crc = mc_crc_byte(crc, b0)
+            crc = mc_crc_byte(crc, b1)
+            crc = mc_crc_byte(crc, b2)
+            crc = mc_crc_byte(crc, b3)
+            fnv = (fnv ^ b0.to_u64()) * 0x100000001b3u64
+            fnv = (fnv ^ b1.to_u64()) * 0x100000001b3u64
+            fnv = (fnv ^ b2.to_u64()) * 0x100000001b3u64
+            fnv = (fnv ^ b3.to_u64()) * 0x100000001b3u64
+        }
+    }
+    (crc ^ 0xffffffffu32) == want_crc && fnv == want_fnv
+}
+
+@overflow(wrap)
+priv fn mc_check_row_structure(buff: u32, row: u32, brt_slot: u32, expect_rgb_zero: bool, expect_rgb2_zero: bool) -> bool needs { Sdk } {
+    let row_base = mc_row_ptr(buff, row)
+    let prev = if row == 0 { MC_ROWS - 1 } else { row - 1 }
+    for plane in 0..MC_DEPTH {
+        let slot = (brt_slot * 8 + plane).to_u64()
+        let x_min = MC_OE_MIN[slot]
+        let x_max = MC_OE_MAX[slot]
+        let want_addr = if plane == 0 { prev } else { row }
+        let plane_base = row_base + plane * MC_PLANE_BYTES
+        for x in 0..MC_WIDTH {
+            let v = Sdk.get16(plane_base + x * 2)
+            if (v & 0xe000) != 0 { return false }
+            if ((v >> 8) & 0x1f) != want_addr { return false }
+            let lat = (v >> 6) & 1
+            let want_lat = if x == MC_WIDTH - 1 { 1u32 } else { 0u32 }
+            if lat != want_lat { return false }
+            let oe = (v >> 7) & 1
+            let want_oe = if x >= x_min && x < x_max { 0u32 } else { 1u32 }
+            if oe != want_oe { return false }
+            if brt_slot == 0 && oe != 1 { return false }
+            if (x < 2 || x >= 126) && oe != 1 { return false }
+            if brt_slot <= 5 && (x < 4 || x >= 124) && oe != 1 { return false }
+            if expect_rgb_zero && (v & 0x3f) != 0 { return false }
+            if expect_rgb2_zero && (v & 0x38) != 0 { return false }
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn mc_check_full_structure(buff: u32, brt_slot: u32, expect_rgb_zero: bool, expect_rgb2_zero: bool) -> bool needs { Sdk } {
+    for row in 0..MC_ROWS {
+        if !mc_check_row_structure(buff, row, brt_slot, expect_rgb_zero, expect_rgb2_zero) {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn mc_decode_channel(buff: u32, row: u32, x: u32, bit: u32) -> u32 needs { Sdk } {
+    let row_base = mc_row_ptr(buff, row)
+    let out = 0u32
+    for plane in 0..MC_DEPTH {
+        let v = Sdk.get16(row_base + plane * MC_PLANE_BYTES + x * 2)
+        if ((v >> bit) & 1) != 0 {
+            out |= 1u32 << plane
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn mc_draw_pattern_a() needs { Sdk } {
+    let line = [0u8; 384]
+    for y in 0..MC_HEIGHT {
+        for x in 0..MC_WIDTH {
+            let idx = (x * 2 + (y & 1)) & 0xff
+            let at = (x * 3).to_u64()
+            line[at] = idx.to_u8()
+            line[at + 1] = ((idx * 3 + y * 5 + 17) & 0xff).to_u8()
+            line[at + 2] = (((255 - idx) + y * 11) & 0xff).to_u8()
+        }
+        hw_dma_row(y, line)
+    }
+}
+
+@overflow(wrap)
+priv fn mc_check_planes_pat_a(buff: u32) -> bool needs { Sdk } {
+    let prev_top = 0u32
+    let prev_bot = 0u32
+    for idx in 0..256u32 {
+        let x = idx >> 1
+        let row = idx & 1
+        let r_top = mc_decode_channel(buff, row, x, 0)
+        let r_bot = mc_decode_channel(buff, row, x, 3)
+        if r_top != r_bot { return false }
+        if idx > 0 && (r_top < prev_top || r_bot < prev_bot) { return false }
+        prev_top = r_top
+        prev_bot = r_bot
+        if idx == 0 && r_top != 0 { return false }
+        if idx == 4 && r_top != 0 { return false }
+        if idx == 5 && r_top != 1 { return false }
+        if idx == 14 && r_top != 2 { return false }
+        if idx == 64 && r_top != 11 { return false }
+        if idx == 128 && r_top != 47 { return false }
+        if idx == 192 && r_top != 124 { return false }
+        if idx == 254 && r_top != 252 { return false }
+        if idx == 255 && r_top != 255 { return false }
+    }
+    let g_top = mc_decode_channel(buff, 0, 0, 1)
+    let g_bot = mc_decode_channel(buff, 0, 0, 4)
+    if g_top != 2 || g_bot != 102 { return false }
+    let b_top = mc_decode_channel(buff, 0, 0, 2)
+    let b_bot = mc_decode_channel(buff, 0, 0, 5)
+    if b_top != 255 || b_bot != 25 { return false }
+    true
+}
+
+@overflow(wrap)
+priv fn mc_draw_pattern_b(y_start: u32, y_end: u32) needs { Sdk } {
+    let line = [0u8; 384]
+    for y in y_start..y_end {
+        let edge = y == 0 || y == 31 || y == 32 || y == 63
+        for x in 0..MC_WIDTH {
+            let r = 0u32
+            let g = 0u32
+            let b = 0u32
+            if edge {
+                if x == 0 {
+                    r = 255
+                } else if x == 1 {
+                    g = 255
+                } else if x == 2 {
+                    b = 255
+                } else if x == 125 {
+                    r = 255
+                    g = 255
+                } else if x == 126 {
+                    g = 255
+                    b = 255
+                } else if x == 127 {
+                    r = 255
+                    b = 255
+                } else if ((x ^ y) & 1) != 0 {
+                    r = 255
+                    g = 255
+                    b = 255
+                }
+            } else {
+                let band = x >> 5
+                if band == 0 {
+                    r = (x * 7 + y * 3) & 0xff
+                } else if band == 1 {
+                    g = (x * 5 + y * 7) & 0xff
+                } else if band == 2 {
+                    b = (x * 11 + y * 13) & 0xff
+                } else {
+                    r = (x + y * 4) & 0xff
+                    g = (255 - x - y * 2) & 0xff
+                    b = ((x ^ y) * 9) & 0xff
+                }
+            }
+            let at = (x * 3).to_u64()
+            line[at] = r.to_u8()
+            line[at + 1] = g.to_u8()
+            line[at + 2] = b.to_u8()
+        }
+        hw_dma_row(y, line)
+    }
+}
+
+@overflow(wrap)
+priv fn mc_check_pat_b_corners(buff: u32) -> bool needs { Sdk } {
+    for i in 0..2u32 {
+        let row = if i == 0 { 0u32 } else { 31u32 }
+        for half in 0..2u32 {
+            let base = half * 3
+            if mc_decode_channel(buff, row, 0, base) != 255 { return false }
+            if mc_decode_channel(buff, row, 0, base + 1) != 0 { return false }
+            if mc_decode_channel(buff, row, 0, base + 2) != 0 { return false }
+            if mc_decode_channel(buff, row, 1, base) != 0 { return false }
+            if mc_decode_channel(buff, row, 1, base + 1) != 255 { return false }
+            if mc_decode_channel(buff, row, 1, base + 2) != 0 { return false }
+            if mc_decode_channel(buff, row, 2, base) != 0 { return false }
+            if mc_decode_channel(buff, row, 2, base + 1) != 0 { return false }
+            if mc_decode_channel(buff, row, 2, base + 2) != 255 { return false }
+            if mc_decode_channel(buff, row, 125, base) != 255 { return false }
+            if mc_decode_channel(buff, row, 125, base + 1) != 255 { return false }
+            if mc_decode_channel(buff, row, 125, base + 2) != 0 { return false }
+            if mc_decode_channel(buff, row, 126, base) != 0 { return false }
+            if mc_decode_channel(buff, row, 126, base + 1) != 255 { return false }
+            if mc_decode_channel(buff, row, 126, base + 2) != 255 { return false }
+            if mc_decode_channel(buff, row, 127, base) != 255 { return false }
+            if mc_decode_channel(buff, row, 127, base + 1) != 0 { return false }
+            if mc_decode_channel(buff, row, 127, base + 2) != 255 { return false }
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn mc_draw_pattern_c() needs { Sdk } {
+    let line = [0u8; 384]
+    for y in 0..MC_HEIGHT {
+        for x in 0..MC_WIDTH {
+            let sel = (x + y) & 3
+            let r = 0u32
+            let g = 0u32
+            let b = 0u32
+            if sel == 1 {
+                r = 255
+                g = 255
+                b = 255
+            } else if sel == 2 {
+                r = (y * 4) & 0xff
+                g = (x * 2) & 0xff
+            } else if sel == 3 {
+                g = ((63 - y) * 4) & 0xff
+                b = ((127 - x) * 2) & 0xff
+            }
+            let at = (x * 3).to_u64()
+            line[at] = r.to_u8()
+            line[at + 1] = g.to_u8()
+            line[at + 2] = b.to_u8()
+        }
+        hw_dma_row(y, line)
+    }
+}
+
+@overflow(wrap)
+priv fn mc_check_pat_c_clear(buff: u32) -> bool needs { Sdk } {
+    for row in 0..MC_ROWS {
+        for x in 0..MC_WIDTH {
+            let sel = (x + row) & 3
+            if sel == 0 {
+                if mc_decode_channel(buff, row, x, 0) != 0 { return false }
+                if mc_decode_channel(buff, row, x, 1) != 0 { return false }
+                if mc_decode_channel(buff, row, x, 2) != 0 { return false }
+                if mc_decode_channel(buff, row, x, 3) != 0 { return false }
+                if mc_decode_channel(buff, row, x, 4) != 0 { return false }
+                if mc_decode_channel(buff, row, x, 5) != 0 { return false }
+            } else if sel == 1 {
+                if mc_decode_channel(buff, row, x, 0) != 255 { return false }
+                if mc_decode_channel(buff, row, x, 1) != 255 { return false }
+                if mc_decode_channel(buff, row, x, 2) != 255 { return false }
+                if mc_decode_channel(buff, row, x, 3) != 255 { return false }
+                if mc_decode_channel(buff, row, x, 4) != 255 { return false }
+                if mc_decode_channel(buff, row, x, 5) != 255 { return false }
+            }
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn mc_check_oob_guards() needs { Sdk } {
+    let line = [0xffu8; 384]
+    hw_dma_row(64, line)
+    hw_dma_row(100, line)
+    hw_dma_row(0, line[..383])
+    hw_dma_row(0, line[..0])
+}
+
+@overflow(wrap)
+priv fn mc_check_glow_step(brt: u32, brt_slot: u32, crc0: u32, fnv0: u64, crc1: u32, fnv1: u64) -> bool needs { Sdk } {
+    hw_dma_glow(brt, true, 50, 256)
+    if Sdk.get32(Sdk.dma_state() + MC_ST_BRIGHT) != (brt & 0xff) { return false }
+    if !mc_check_row_structure(0, 0, brt_slot, false, false) { return false }
+    if !mc_check_row_structure(0, 31, brt_slot, false, false) { return false }
+    if !mc_check_row_structure(1, 0, brt_slot, false, false) { return false }
+    if !mc_check_row_structure(1, 31, brt_slot, false, false) { return false }
+    if !mc_check_digest(0, crc0, fnv0) { return false }
+    if !mc_check_digest(1, crc1, fnv1) { return false }
+    true
+}
+
+@overflow(wrap)
+pub fn matrix_check() -> bool needs { Sdk } {
+    if !mc_check_layout_consts() { return false }
+    if !hw_dma_timed() { return false }
+    let st = Sdk.dma_state()
+    if Sdk.get32(st + MC_ST_INIT) != 0 { return false }
+    let pre = [0xaau8; 384]
+    hw_dma_row(0, pre)
+    hw_dma_flip()
+    hw_dma_glow(0, true, 0, 0)
+    if Sdk.get32(st + MC_ST_INIT) != 0 { return false }
+
+    if !hw_dma_start() { return false }
+    if !mc_check_allocs() { return false }
+    let h_before = mc_state_hash()
+    if !hw_dma_start() { return false }
+    if mc_state_hash() != h_before { return false }
+
+    if !mc_check_descs(1, false) { return false }
+    if !mc_check_full_structure(0, 5, true, true) { return false }
+    if !mc_check_full_structure(1, 5, true, true) { return false }
+    if !mc_check_digest(0, MC_CRC_INIT, MC_FNV_INIT) { return false }
+    if !mc_check_digest(1, MC_CRC_INIT, MC_FNV_INIT) { return false }
+
+    mc_draw_pattern_a()
+    mc_check_oob_guards()
+    if !mc_check_digest(0, MC_CRC_INIT, MC_FNV_INIT) { return false }
+    if !mc_check_full_structure(1, 5, false, false) { return false }
+    if !mc_check_planes_pat_a(1) { return false }
+    if !mc_check_digest(1, MC_CRC_PAT_A, MC_FNV_PAT_A) { return false }
+
+    hw_dma_flip()
+    if !mc_check_descs(0, true) { return false }
+    if !mc_check_digest(0, MC_CRC_INIT, MC_FNV_INIT) { return false }
+    if !mc_check_digest(1, MC_CRC_PAT_A, MC_FNV_PAT_A) { return false }
+
+    mc_draw_pattern_b(0, MC_ROWS)
+    if !mc_check_full_structure(0, 5, false, true) { return false }
+    if !mc_check_digest(0, MC_CRC_PAT_B_TOP, MC_FNV_PAT_B_TOP) { return false }
+    if !mc_check_digest(1, MC_CRC_PAT_A, MC_FNV_PAT_A) { return false }
+
+    mc_draw_pattern_b(MC_ROWS, MC_HEIGHT)
+    if !mc_check_full_structure(0, 5, false, false) { return false }
+    if !mc_check_pat_b_corners(0) { return false }
+    if !mc_check_digest(0, MC_CRC_PAT_B_FULL, MC_FNV_PAT_B_FULL) { return false }
+    if !mc_check_digest(1, MC_CRC_PAT_A, MC_FNV_PAT_A) { return false }
+
+    hw_dma_flip()
+    if !mc_check_descs(1, false) { return false }
+    mc_draw_pattern_c()
+    if !mc_check_digest(0, MC_CRC_PAT_B_FULL, MC_FNV_PAT_B_FULL) { return false }
+    if !mc_check_full_structure(1, 5, false, false) { return false }
+    if !mc_check_pat_c_clear(1) { return false }
+    if !mc_check_digest(1, MC_CRC_PAT_C, MC_FNV_PAT_C) { return false }
+
+    hw_dma_glow(0, false, 0, 0)
+    hw_dma_glow(255, false, 100, 256)
+    if Sdk.get32(st + MC_ST_BRIGHT) != 128 { return false }
+    if !mc_check_digest(0, MC_CRC_PAT_B_FULL, MC_FNV_PAT_B_FULL) { return false }
+    if !mc_check_digest(1, MC_CRC_PAT_C, MC_FNV_PAT_C) { return false }
+
+    if !mc_check_glow_step(0, 0, MC_CRC_B0_BRT_0, MC_FNV_B0_BRT_0, MC_CRC_B1_BRT_0, MC_FNV_B1_BRT_0) { return false }
+    if !mc_check_glow_step(1, 1, MC_CRC_B0_BRT_1, MC_FNV_B0_BRT_1, MC_CRC_B1_BRT_1, MC_FNV_B1_BRT_1) { return false }
+    if !mc_check_glow_step(2, 2, MC_CRC_B0_BRT_2, MC_FNV_B0_BRT_2, MC_CRC_B1_BRT_2, MC_FNV_B1_BRT_2) { return false }
+    if !mc_check_glow_step(16, 3, MC_CRC_B0_BRT_16, MC_FNV_B0_BRT_16, MC_CRC_B1_BRT_16, MC_FNV_B1_BRT_16) { return false }
+    if !mc_check_glow_step(64, 4, MC_CRC_B0_BRT_64, MC_FNV_B0_BRT_64, MC_CRC_B1_BRT_64, MC_FNV_B1_BRT_64) { return false }
+    if !mc_check_glow_step(192, 6, MC_CRC_B0_BRT_192, MC_FNV_B0_BRT_192, MC_CRC_B1_BRT_192, MC_FNV_B1_BRT_192) { return false }
+    if !mc_check_glow_step(255, 7, MC_CRC_B0_BRT_255, MC_FNV_B0_BRT_255, MC_CRC_B1_BRT_255, MC_FNV_B1_BRT_255) { return false }
+    if !mc_check_glow_step(384, 5, MC_CRC_PAT_B_FULL, MC_FNV_PAT_B_FULL, MC_CRC_PAT_C, MC_FNV_PAT_C) { return false }
+
+    hw_dma_flip()
+    if !mc_check_descs(0, true) { return false }
+    hw_dma_flip()
+    if !mc_check_descs(1, false) { return false }
+    true
+}
