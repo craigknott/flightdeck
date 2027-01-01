@@ -16,7 +16,8 @@ const bindings = (...names: string[]) =>
 const bloodTest = (...path: string[]) => join(firmware, 'blood', 'tests', ...path);
 const compile = promisify(execFile);
 const variant = process.env['FLIGHTDECK_WALL_BUILD'] ?? 'wall';
-const application = variant === 'blood-app' || variant === 'blood-app-shared';
+const application =
+  variant === 'blood-app' || variant === 'blood-app-shared' || variant === 'blood-direct-shared';
 if (!application && !['wall', 'rust', 'shared', 'rust-shared', 'blood', 'blood-shared'].includes(variant))
   throw new Error('Unknown wall build');
 const rust = variant.startsWith('rust');

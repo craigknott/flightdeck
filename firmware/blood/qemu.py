@@ -5,9 +5,9 @@ import sys
 import time
 
 
-def emulate(image, log, marker, timeout=60):
+def emulate(image, log, marker, timeout=60, *, extra=()):
     command = [
-        "qemu-system-xtensa", "-M", "esp32s3", "-m", "32M", "-display", "none",
+        "qemu-system-xtensa", *extra, "-M", "esp32s3", "-m", "32M", "-display", "none",
         "-serial", f"file:{log}", "-monitor", "none", "-nic", "none", "-no-reboot",
         "-drive", f"file={image},if=mtd,format=raw",
         "-global", "driver=timer.esp32s3.timg,property=wdt_disable,value=true",

@@ -83,3 +83,34 @@ it('requires application callbacks, a distinct build and the complete applicatio
     'fd_blood_picture',
   );
 });
+
+it('refuses Arduino bindings, missing SDK callbacks and test images in a direct Blood trial', () => {
+  const callbacks = [
+    'setup',
+    'loop',
+    'button',
+    'portal_request',
+    'radio_event',
+    'sample',
+    'http_state',
+    'http_join',
+    'http_scan',
+    'http_page',
+  ];
+  const symbols = ['app_main', ...callbacks.map((name) => 'fd_blood_' + name)];
+  const linked = map.replace(
+    '0x42004a90  fd_picture',
+    symbols.map((name) => '0x42000800 ' + name).join('\n'),
+  );
+  const bytes = image();
+  bytes.write('Version 0.6.1-blood.3\0', 512);
+  checkOta(linked, bytes, bytes, '0.6.1-blood.3', 'blood-direct');
+  for (const name of symbols) {
+    expect(() => measure(linked.replace(name, 'other'), bytes, 'blood-direct', true)).toThrow(name);
+  }
+  expect(() => measure(linked + '\n0x42000400 fd_hw_now', bytes, 'blood-direct', true)).toThrow('binding');
+  expect(() => measure(linked + '\n0x42000010 fd_check_main', bytes, 'blood-direct', true)).toThrow(
+    'binding',
+  );
+  expect(() => measure(linked, bytes, 'blood-app', true)).toThrow('radio_event');
+});
