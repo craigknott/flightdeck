@@ -1,0 +1,398 @@
+namespace wall
+
+priv const DMA_WIDTH: u32 = 128
+priv const DMA_HEIGHT: u32 = 64
+priv const DMA_ROWS: u32 = 32
+priv const DMA_DEPTH: u32 = 8
+priv const DMA_ROW_PLANE_BYTES: u32 = 256
+priv const DMA_ROW_BYTES: u32 = 2048
+priv const DMA_MAX_BYTES: u32 = 4092
+priv const DMA_BUS_FREQ: u32 = 16000000
+priv const DMA_MIN_REFRESH: u32 = 90
+priv const DMA_LATCH_BLANK: u32 = 4
+priv const DMA_INIT_BRIGHTNESS: u32 = 128
+priv const DMA_CLK_PIN: u32 = 34
+priv const DMA_CLK_DIV_16M: u32 = 10
+
+priv const DMA_BIT_LAT: u32 = 64
+priv const DMA_BIT_OE: u32 = 128
+priv const DMA_MASK_RGB1_CLEAR: u32 = 0xfff8
+priv const DMA_MASK_RGB2_CLEAR: u32 = 0xffc7
+priv const DMA_MASK_OE_CLEAR32: u32 = 0xff7fff7f
+
+priv const DMA_STATE_INIT: u32 = 0
+priv const DMA_STATE_BACK: u32 = 4
+priv const DMA_STATE_BRIGHT: u32 = 8
+priv const DMA_STATE_TRANS: u32 = 12
+priv const DMA_STATE_DESCS: u32 = 16
+priv const DMA_STATE_DESC_A: u32 = 20
+priv const DMA_STATE_DESC_B: u32 = 24
+priv const DMA_STATE_CHAN: u32 = 28
+
+priv const DMA_DATA_PINS: [u32; 13] = [
+    2, 6, 10, 3, 7, 11, 33, 35, 39, 38, 37, 36, 21
+]
+
+priv const DMA_CIE: [u8; 256] = [
+    0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 4,
+    4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 7,
+    7, 7, 7, 8, 8, 8, 8, 9, 9, 9, 10, 10, 10, 10, 11, 11,
+    11, 12, 12, 12, 13, 13, 13, 14, 14, 15, 15, 15, 16, 16, 17, 17,
+    17, 18, 18, 19, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 24, 25,
+    25, 26, 26, 27, 28, 28, 29, 29, 30, 31, 31, 32, 32, 33, 34, 34,
+    35, 36, 37, 37, 38, 39, 39, 40, 41, 42, 43, 43, 44, 45, 46, 47,
+    47, 48, 49, 50, 51, 52, 53, 54, 54, 55, 56, 57, 58, 59, 60, 61,
+    62, 63, 64, 65, 66, 67, 68, 70, 71, 72, 73, 74, 75, 76, 77, 79,
+    80, 81, 82, 83, 85, 86, 87, 88, 90, 91, 92, 94, 95, 96, 98, 99,
+    100, 102, 103, 105, 106, 108, 109, 110, 112, 113, 115, 116, 118, 120, 121, 123,
+    124, 126, 128, 129, 131, 132, 134, 136, 138, 139, 141, 143, 145, 146, 148, 150,
+    152, 154, 155, 157, 159, 161, 163, 165, 167, 169, 171, 173, 175, 177, 179, 181,
+    183, 185, 187, 189, 191, 193, 196, 198, 200, 202, 204, 207, 209, 211, 214, 216,
+    218, 220, 223, 225, 228, 230, 232, 235, 237, 240, 242, 245, 247, 250, 252, 255
+]
+
+@overflow(wrap)
+priv fn dma_row_ptr(buff: u32, row: u32) -> u32 needs { Sdk } {
+    Sdk.get32(Sdk.dma_rows() + (buff * DMA_ROWS + row) * 4)
+}
+
+@overflow(wrap)
+priv fn dma_transition_bit() -> u32 {
+    let bit = 0u32
+    let ps_per_clk = 1000000000u32 / (DMA_BUS_FREQ / 1000u32)
+    let ns_per_latch = (DMA_WIDTH * ps_per_clk) / 1000u32
+    while bit < DMA_DEPTH - 1 {
+        let ns_per_row = DMA_DEPTH * ns_per_latch
+        let i = bit + 1
+        while i < DMA_DEPTH {
+            ns_per_row += (1u32 << (i - bit - 1)) * ns_per_latch
+            i += 1
+        }
+        let ns_per_frame = ns_per_row * DMA_ROWS
+        let rate = 1000000000u32 / ns_per_frame
+        if rate >= DMA_MIN_REFRESH { break }
+        bit += 1
+    }
+    bit
+}
+
+@overflow(wrap)
+priv fn dma_write_desc(base: u32, idx: u32, count: u32, data_ptr: u32, size: u32) needs { Sdk } {
+    let len = if size > DMA_MAX_BYTES { DMA_MAX_BYTES } else { size }
+    let is_last = idx + 1 == count
+    let dw0 = (len & 0xfff) | ((len & 0xfff) << 12) | (if is_last { 1u32 << 30 } else { 0u32 }) | (DMA_DESC_OWNER_DMA << 31)
+    let next_idx = if is_last { 0u32 } else { idx + 1 }
+    let desc = base + idx * DMA_DESC_SIZE
+    Sdk.set32(desc + DMA_DESC_DW0_OFF, dw0)
+    Sdk.set32(desc + DMA_DESC_BUF_OFF, data_ptr)
+    Sdk.set32(desc + DMA_DESC_NEXT_OFF, base + next_idx * DMA_DESC_SIZE)
+}
+
+@overflow(wrap)
+priv fn dma_link_buffer(buff: u32, desc_base: u32, count: u32, trans: u32) needs { Sdk } {
+    let idx = 0u32
+    for row in 0..DMA_ROWS {
+        let row_base = dma_row_ptr(buff, row)
+        dma_write_desc(desc_base, idx, count, row_base, DMA_ROW_BYTES)
+        idx += 1
+        let plane = trans + 1
+        while plane < DMA_DEPTH {
+            let repeats = 1u32 << (plane - trans - 1)
+            let plane_ptr = row_base + plane * DMA_ROW_PLANE_BYTES
+            for _ in 0..repeats {
+                dma_write_desc(desc_base, idx, count, plane_ptr, DMA_ROW_PLANE_BYTES)
+                idx += 1
+            }
+            plane += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn dma_clear_buffer(buff: u32) needs { Sdk } {
+    for row in 0..DMA_ROWS {
+        let row_base = dma_row_ptr(buff, row)
+        let prev = if row == 0 { DMA_ROWS - 1 } else { row - 1 }
+        let prev_word = (prev << 8) | (prev << 24)
+        let cur_word = (row << 8) | (row << 24)
+        for p in 0..64u32 {
+            Sdk.set32(row_base + p * 4, prev_word)
+        }
+        for plane in 1..DMA_DEPTH {
+            let plane_base = row_base + plane * DMA_ROW_PLANE_BYTES
+            for p in 0..64u32 {
+                Sdk.set32(plane_base + p * 4, cur_word)
+            }
+        }
+        for plane in 0..DMA_DEPTH {
+            let plane_base = row_base + plane * DMA_ROW_PLANE_BYTES
+            let last_addr = plane_base + (DMA_WIDTH - 1) * 2
+            Sdk.set16(last_addr, Sdk.get16(last_addr) | DMA_BIT_LAT | DMA_BIT_OE)
+            for b in 0..DMA_LATCH_BLANK {
+                let head_addr = plane_base + b * 2
+                Sdk.set16(head_addr, Sdk.get16(head_addr) | DMA_BIT_OE)
+                let tail_addr = plane_base + (DMA_WIDTH - 1 - b) * 2
+                Sdk.set16(tail_addr, Sdk.get16(tail_addr) | DMA_BIT_OE)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn dma_set_brightness_oe(brt: u32, buff: u32) needs { Sdk } {
+    let trans = Sdk.get32(Sdk.dma_state() + DMA_STATE_TRANS)
+    let depth = DMA_DEPTH.to_i32()
+    let width = DMA_WIDTH.to_i32()
+    let blank = DMA_LATCH_BLANK.to_i32()
+    let bitshift = (depth - trans.to_i32() - 1) >> 1
+    let brt_i = (brt & 0xff).to_i32()
+    for plane in 0..DMA_DEPTH {
+        let bitplane = (2 * depth - plane.to_i32()) % depth
+        let diff = bitplane - bitshift - 2
+        let rightshift = if diff > 0 { diff } else { 0i32 }
+        let max_px = (width - blank) >> rightshift
+        let on_px = (max_px * brt_i) >> 8
+        if brt_i > 0 && on_px == 0 { on_px = 1 }
+        if on_px > max_px - 1 { on_px = max_px - 1 }
+        let x_max = (width + on_px + 1) >> 1
+        let x_min = (width - on_px) >> 1
+        let plane_off = plane * DMA_ROW_PLANE_BYTES
+        for row in 0..DMA_ROWS {
+            let plane_base = dma_row_ptr(buff, row) + plane_off
+            for pair in 0..64u32 {
+                let x0 = (pair * 2).to_i32()
+                let x1 = x0 + 1
+                let oe0 = if x0 >= x_min && x0 < x_max { 0u32 } else { DMA_BIT_OE }
+                let oe1 = if x1 >= x_min && x1 < x_max { 0u32 } else { DMA_BIT_OE }
+                let addr = plane_base + pair * 4
+                Sdk.set32(addr, (Sdk.get32(addr) & DMA_MASK_OE_CLEAR32) | oe0 | (oe1 << 16))
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn dma_flip_buffers() needs { Sdk } {
+    let st = Sdk.dma_state()
+    let back = Sdk.get32(st + DMA_STATE_BACK)
+    let last_off = (Sdk.get32(st + DMA_STATE_DESCS) - 1) * DMA_DESC_SIZE + DMA_DESC_NEXT_OFF
+    let desc_a = Sdk.get32(st + DMA_STATE_DESC_A)
+    let desc_b = Sdk.get32(st + DMA_STATE_DESC_B)
+    if back == 1 {
+        Sdk.store_reg(desc_b + last_off, desc_b)
+        Sdk.store_reg(desc_a + last_off, desc_b)
+    } else {
+        Sdk.store_reg(desc_a + last_off, desc_a)
+        Sdk.store_reg(desc_b + last_off, desc_a)
+    }
+    Sdk.set32(st + DMA_STATE_BACK, back ^ 1)
+}
+
+@overflow(wrap)
+priv fn dma_cleanup(connected: bool) needs { Sdk } {
+    let st = Sdk.dma_state()
+    let chan = Sdk.get32(st + DMA_STATE_CHAN)
+    if chan != 0 {
+        if connected { let _ = Sdk.dma_gdma_disconnect(chan) }
+        let _ = Sdk.dma_gdma_del_channel(chan)
+        Sdk.set32(st + DMA_STATE_CHAN, 0)
+    }
+    let desc_a = Sdk.get32(st + DMA_STATE_DESC_A)
+    if desc_a != 0 {
+        Sdk.release(desc_a)
+        Sdk.set32(st + DMA_STATE_DESC_A, 0)
+    }
+    let desc_b = Sdk.get32(st + DMA_STATE_DESC_B)
+    if desc_b != 0 {
+        Sdk.release(desc_b)
+        Sdk.set32(st + DMA_STATE_DESC_B, 0)
+    }
+    let rows = Sdk.dma_rows()
+    for i in 0..64u32 {
+        let p = Sdk.get32(rows + i * 4)
+        if p != 0 {
+            Sdk.release(p)
+            Sdk.set32(rows + i * 4, 0)
+        }
+    }
+    Sdk.set32(st + DMA_STATE_INIT, 0)
+}
+
+@overflow(wrap)
+priv fn dma_init_bus() -> bool needs { Sdk } {
+    Sdk.dma_periph_enable(DMA_PERIPH_LCD_CAM.to_i32())
+    Sdk.dma_periph_reset(DMA_PERIPH_LCD_CAM.to_i32())
+    Sdk.store_reg(DMA_REG_LCD_USER, Sdk.load_reg(DMA_REG_LCD_USER) | DMA_RESET_M)
+    Sdk.wait_us(1000)
+
+    let clk_mask = DMA_CLK_SEL_M | DMA_CK_OUT_EDGE_M | DMA_CK_IDLE_EDGE_M | DMA_CLKCNT_N_M | DMA_CLK_EQU_SYSCLK_M | DMA_CLKM_DIV_NUM_M | DMA_CLKM_DIV_A_M | DMA_CLKM_DIV_B_M
+    let clk_val = (3u32 << DMA_CLK_SEL_S) | (1u32 << DMA_CLKCNT_N_S) | DMA_CLK_EQU_SYSCLK_M | (DMA_CLK_DIV_16M << DMA_CLKM_DIV_NUM_S) | (1u32 << DMA_CLKM_DIV_A_S)
+    Sdk.store_reg(DMA_REG_LCD_CLOCK, (Sdk.load_reg(DMA_REG_LCD_CLOCK) & (0xffffffffu32 ^ clk_mask)) | clk_val)
+
+    Sdk.store_reg(DMA_REG_LCD_CTRL, Sdk.load_reg(DMA_REG_LCD_CTRL) & (0xffffffffu32 ^ DMA_RGB_MODE_EN_M))
+    Sdk.store_reg(DMA_REG_LCD_RGB_YUV, Sdk.load_reg(DMA_REG_LCD_RGB_YUV) & (0xffffffffu32 ^ DMA_CONV_BYPASS_M))
+    Sdk.store_reg(DMA_REG_LCD_MISC, (Sdk.load_reg(DMA_REG_LCD_MISC) & (0xffffffffu32 ^ DMA_NEXT_FRAME_EN_M)) | DMA_BK_EN_M)
+    Sdk.store_reg(DMA_REG_LCD_DATA_DOUT_MODE, 0)
+
+    let user_mask = DMA_ALWAYS_OUT_EN_M | DMA_8BITS_ORDER_M | DMA_BIT_ORDER_M | DMA_BYTE_ORDER_M | DMA_2BYTE_EN_M | DMA_DUMMY_M | DMA_DUMMY_CYCLELEN_M | DMA_CMD_M
+    let user_val = DMA_ALWAYS_OUT_EN_M | DMA_2BYTE_EN_M | DMA_DUMMY_M | (1u32 << DMA_DUMMY_CYCLELEN_S)
+    Sdk.store_reg(DMA_REG_LCD_USER, (Sdk.load_reg(DMA_REG_LCD_USER) & (0xffffffffu32 ^ user_mask)) | user_val)
+
+    for i in 0..13u64 {
+        let pin = DMA_DATA_PINS[i]
+        Sdk.dma_gpio_out_signal(pin, DMA_LCD_DATA_OUT0 + i.to_u32(), false, false)
+        let _ = Sdk.dma_gpio_func_sel(pin.to_i32(), DMA_PIN_FUNC_GPIO)
+        let _ = Sdk.dma_gpio_set_drive_cap(pin.to_i32(), DMA_GPIO_DRIVE_3.to_i32())
+    }
+    Sdk.dma_gpio_out_signal(DMA_CLK_PIN, DMA_LCD_PCLK, false, false)
+    let _ = Sdk.dma_gpio_func_sel(DMA_CLK_PIN.to_i32(), DMA_PIN_FUNC_GPIO)
+    let _ = Sdk.dma_gpio_set_drive_cap(DMA_CLK_PIN.to_i32(), DMA_GPIO_DRIVE_3.to_i32())
+
+    let st = Sdk.dma_state()
+    let cfg = Sdk.dma_cfg_buf()
+    Sdk.zero(cfg, DMA_GDMA_ALLOC_SIZE)
+    Sdk.set32(cfg + DMA_GDMA_ALLOC_DIR_OFF, DMA_GDMA_DIR_TX)
+    let chan_slot = st + DMA_STATE_CHAN
+    Sdk.set32(chan_slot, 0)
+    if Sdk.dma_gdma_new_ahb_channel(cfg, chan_slot) != 0 {
+        dma_cleanup(false)
+        return false
+    }
+    let chan = Sdk.get32(chan_slot)
+    if chan == 0 {
+        dma_cleanup(false)
+        return false
+    }
+    if Sdk.dma_gdma_connect(chan, DMA_GDMA_TRIG_LCD.to_i32(), DMA_GDMA_TRIG_LCD0.to_i32(), DMA_GDMA_TRIG_LCD0_BUS.to_i32()) != 0 {
+        dma_cleanup(false)
+        return false
+    }
+    Sdk.zero(cfg, DMA_GDMA_STRAT_SIZE)
+    if Sdk.dma_gdma_apply_strategy(chan, cfg) != 0 {
+        dma_cleanup(true)
+        return false
+    }
+    Sdk.zero(cfg, DMA_GDMA_XFER_SIZE)
+    Sdk.set32(cfg + DMA_GDMA_XFER_BURST_OFF, 32)
+    if Sdk.dma_gdma_config_transfer(chan, cfg) != 0 {
+        dma_cleanup(true)
+        return false
+    }
+    while (Sdk.load_reg(DMA_REG_LCD_USER) & DMA_START_M) != 0 {}
+    let _ = Sdk.dma_gdma_reset(chan)
+    Sdk.wait_us(1000)
+    Sdk.store_reg(DMA_REG_LCD_USER, Sdk.load_reg(DMA_REG_LCD_USER) | DMA_DOUT_M)
+    Sdk.store_reg(DMA_REG_LCD_USER, Sdk.load_reg(DMA_REG_LCD_USER) | DMA_UPDATE_M)
+    Sdk.store_reg(DMA_REG_LCD_MISC, Sdk.load_reg(DMA_REG_LCD_MISC) | DMA_AFIFO_RESET_M)
+    let desc_a = Sdk.get32(st + DMA_STATE_DESC_A)
+    if Sdk.dma_gdma_start(chan, desc_a) != 0 {
+        dma_cleanup(true)
+        return false
+    }
+    Sdk.wait_us(100)
+    Sdk.store_reg(DMA_REG_LCD_USER, Sdk.load_reg(DMA_REG_LCD_USER) | DMA_START_M)
+    true
+}
+
+@overflow(wrap)
+pub fn hw_dma_start() -> bool needs { Sdk } {
+    let st = Sdk.dma_state()
+    if Sdk.get32(st + DMA_STATE_INIT) != 0 { return true }
+    let rows = Sdk.dma_rows()
+    let row_caps = DMA_CAP_INTERNAL | DMA_CAP_DMA
+    for i in 0..64u32 {
+        let p = Sdk.alloc(DMA_ROW_BYTES, row_caps)
+        if p == 0 {
+            dma_cleanup(false)
+            return false
+        }
+        Sdk.set32(rows + i * 4, p)
+    }
+    let trans = dma_transition_bit()
+    let descs_per_row = 1u32
+    let plane = trans + 1
+    while plane < DMA_DEPTH {
+        descs_per_row += 1u32 << (plane - trans - 1)
+        plane += 1
+    }
+    let desc_count = descs_per_row * DMA_ROWS
+    let desc_bytes = desc_count * DMA_DESC_SIZE
+    let desc_a = Sdk.alloc(desc_bytes, DMA_CAP_DMA)
+    if desc_a == 0 {
+        dma_cleanup(false)
+        return false
+    }
+    Sdk.set32(st + DMA_STATE_DESC_A, desc_a)
+    let desc_b = Sdk.alloc(desc_bytes, DMA_CAP_DMA)
+    if desc_b == 0 {
+        dma_cleanup(false)
+        return false
+    }
+    Sdk.set32(st + DMA_STATE_DESC_B, desc_b)
+    Sdk.set32(st + DMA_STATE_TRANS, trans)
+    Sdk.set32(st + DMA_STATE_DESCS, desc_count)
+    Sdk.set32(st + DMA_STATE_BACK, 0)
+    Sdk.set32(st + DMA_STATE_BRIGHT, DMA_INIT_BRIGHTNESS)
+    dma_link_buffer(0, desc_a, desc_count, trans)
+    dma_link_buffer(1, desc_b, desc_count, trans)
+    dma_clear_buffer(0)
+    dma_set_brightness_oe(DMA_INIT_BRIGHTNESS, 0)
+    dma_clear_buffer(1)
+    dma_set_brightness_oe(DMA_INIT_BRIGHTNESS, 1)
+    dma_flip_buffers()
+    if !dma_init_bus() { return false }
+    Sdk.set32(st + DMA_STATE_INIT, 1)
+    true
+}
+
+pub fn hw_dma_timed() -> bool needs { Sdk } {
+    true
+}
+
+@overflow(wrap)
+pub fn hw_dma_row(y: u32, pixels: [u8]) needs { Sdk } {
+    let st = Sdk.dma_state()
+    if Sdk.get32(st + DMA_STATE_INIT) == 0 || pixels.len != 384 || y >= DMA_HEIGHT { return }
+    let bottom = y >= DMA_ROWS
+    let row = if bottom { y - DMA_ROWS } else { y }
+    let shift = if bottom { 3u32 } else { 0u32 }
+    let clear16 = if bottom { DMA_MASK_RGB2_CLEAR } else { DMA_MASK_RGB1_CLEAR }
+    let clear32 = clear16 | (clear16 << 16)
+    let back = Sdk.get32(st + DMA_STATE_BACK)
+    let row_base = dma_row_ptr(back, row)
+    for pair in 0..64u64 {
+        let p0 = pair * 6
+        let r0 = DMA_CIE[pixels[p0].to_u64()].to_u32()
+        let g0 = DMA_CIE[pixels[p0 + 1].to_u64()].to_u32()
+        let b0 = DMA_CIE[pixels[p0 + 2].to_u64()].to_u32()
+        let r1 = DMA_CIE[pixels[p0 + 3].to_u64()].to_u32()
+        let g1 = DMA_CIE[pixels[p0 + 4].to_u64()].to_u32()
+        let b1 = DMA_CIE[pixels[p0 + 5].to_u64()].to_u32()
+        let col_off = pair.to_u32() * 4
+        for plane in 0..DMA_DEPTH {
+            let rgb0 = (((r0 >> plane) & 1) | (((g0 >> plane) & 1) << 1) | (((b0 >> plane) & 1) << 2)) << shift
+            let rgb1 = (((r1 >> plane) & 1) | (((g1 >> plane) & 1) << 1) | (((b1 >> plane) & 1) << 2)) << shift
+            let addr = row_base + plane * DMA_ROW_PLANE_BYTES + col_off
+            Sdk.set32(addr, (Sdk.get32(addr) & clear32) | rgb0 | (rgb1 << 16))
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn hw_dma_flip() needs { Sdk } {
+    if Sdk.get32(Sdk.dma_state() + DMA_STATE_INIT) == 0 { return }
+    dma_flip_buffers()
+}
+
+@overflow(wrap)
+pub fn hw_dma_glow(value: u32, changed: bool, percent: u32, veil: u32) needs { Sdk } {
+    let _ = percent
+    let _ = veil
+    let st = Sdk.dma_state()
+    if !changed || Sdk.get32(st + DMA_STATE_INIT) == 0 { return }
+    let b = value & 0xff
+    Sdk.set32(st + DMA_STATE_BRIGHT, b)
+    dma_set_brightness_oe(b, 0)
+    dma_set_brightness_oe(b, 1)
+}
