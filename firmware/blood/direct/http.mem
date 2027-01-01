@@ -1,4 +1,4 @@
-http_record 768
+http_record PORTAL_BYTES
 http_mutex_buf 160
 http_state 64
 http_dns_peer 32

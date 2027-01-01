@@ -2,6 +2,7 @@
 #include <sys/time.h>
 #include <lwip/sockets.h>
 #include <esp_tls.h>
+SECURE_TIMEVAL_SEC_SIZE = sizeof(((struct timeval*)0)->tv_sec)
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 SECURE_SO_RCVTIMEO = SO_RCVTIMEO

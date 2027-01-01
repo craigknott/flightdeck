@@ -1,6 +1,5 @@
 namespace wall
 
-priv const HTTP_RECORD_CAP: u32 = 768
 priv const HTTP_MUTEX_CAP: u32 = 160
 priv const HTTP_CFG_CAP: u32 = 192
 priv const HTTP_URI_CAP: u32 = 64
@@ -37,9 +36,8 @@ priv fn http_ensure_lock() -> u32 needs { Sdk } {
 
 priv fn http_lock() needs { Sdk } {
     let handle = http_ensure_lock()
-    if handle != 0 {
-        while Sdk.http_mutex_take(handle, HTTP_PORT_MAX_DELAY) == 0 {}
-    }
+    if handle == 0 { Sdk.stop(); return }
+    while Sdk.http_mutex_take(handle, HTTP_PORT_MAX_DELAY) == 0 {}
 }
 
 @overflow(wrap)
@@ -256,16 +254,14 @@ priv fn http_dns_open(port: u32) needs { Sdk } {
 pub fn hw_portal_acquire(mut p: Portal, poll: bool) needs { Sdk } {
     let _ = poll
     http_lock()
-    let n = if PORTAL_BYTES <= HTTP_RECORD_CAP { PORTAL_BYTES } else { HTTP_RECORD_CAP }
-    Sdk.copy(Sdk.portal_buf(mut p), Sdk.http_record(), n)
+    Sdk.copy(Sdk.portal_buf(mut p), Sdk.http_record(), PORTAL_BYTES)
 }
 
 @overflow(wrap)
 pub fn hw_portal_release(p: Portal, notify: bool) needs { Sdk } {
     let _ = notify
     let st = Sdk.http_state()
-    let n = if PORTAL_BYTES <= HTTP_RECORD_CAP { PORTAL_BYTES } else { HTTP_RECORD_CAP }
-    Sdk.copy(Sdk.http_record(), Sdk.portal_ptr(p), n)
+    Sdk.copy(Sdk.http_record(), Sdk.portal_ptr(p), PORTAL_BYTES)
     let was_active = Sdk.get32(st + HTTP_ST_ACTIVE)
     if was_active != 0 && !p.active {
         Sdk.set32(st + HTTP_ST_STOPPING, 1)
@@ -303,7 +299,14 @@ pub fn hw_portal_cached() needs { Sdk } {
 }
 
 @overflow(wrap)
+pub fn http_portal_open() -> bool needs { Sdk } {
+    let st = Sdk.http_state()
+    Sdk.get32(st + HTTP_ST_WEB) != 0 || Sdk.get32(st + HTTP_ST_DNS_FD) != 0 || Sdk.get32(st + HTTP_ST_ACTIVE) != 0
+}
+
+@overflow(wrap)
 pub fn hw_portal_serve(port: u32) needs { Sdk } {
+    if sock_tls_active() { return }
     let st = Sdk.http_state()
     http_lock()
     let prev = Sdk.get32(st + HTTP_ST_WEB)

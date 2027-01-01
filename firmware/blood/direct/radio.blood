@@ -16,6 +16,9 @@ priv const RADIO_ST_SCAN_TIMEOUT: u32 = 48
 priv const RADIO_ST_SCAN_PTR: u32 = 52
 priv const RADIO_ST_SCAN_COUNT: u32 = 56
 
+priv const RADIO_ST_PENDING: u32 = 60
+priv const RADIO_ST_GENERATION: u32 = 64
+
 priv const RADIO_SCAN_IDLE: u32 = 0
 priv const RADIO_SCAN_RUNNING: u32 = 1
 priv const RADIO_SCAN_READY: u32 = 2
@@ -123,19 +126,13 @@ priv fn radio_ensure_ap() needs { Sdk } {
 }
 
 @overflow(wrap)
-priv fn radio_rejoin(st: u32) needs { Sdk } {
-    if RADIO_WIFI_CONFIG_SIZE <= 256 {
-        let cfg = Sdk.radio_rejoin_cfg()
-        Sdk.zero(cfg, RADIO_WIFI_CONFIG_SIZE)
-        if Sdk.radio_get_config(RADIO_IF_STA, cfg) == 0 && Sdk.get8(cfg + RADIO_STA_SSID) != 0 {
-            Sdk.set32(cfg + RADIO_STA_SCAN_METHOD, Sdk.load_reg(st + RADIO_ST_SCAN_METHOD))
-            Sdk.set32(cfg + RADIO_STA_SORT_METHOD, Sdk.load_reg(st + RADIO_ST_SORT_METHOD))
-            Sdk.set8(cfg + RADIO_STA_BSSID_SET, 0)
-            Sdk.set8(cfg + RADIO_STA_CHANNEL, 0)
-            let _ = Sdk.radio_set_config(RADIO_IF_STA, cfg)
-        }
-    }
-    let _ = Sdk.radio_wifi_connect()
+pub fn radio_take_rejoin() -> bool needs { Sdk } {
+    let st = Sdk.radio_state()
+    let pending = Sdk.atomic_exchange(st + RADIO_ST_PENDING, 0)
+    pending != 0 && pending == Sdk.load_reg(st + RADIO_ST_HAS_CRED)
+        && Sdk.load_reg(st + RADIO_ST_AUTO_RECONNECT) != 0
+        && Sdk.load_reg(st + RADIO_ST_JOINED) == 0
+        && Sdk.load_reg(st + RADIO_ST_SCAN_STATE) != RADIO_SCAN_RUNNING
 }
 
 @export("fd_blood_radio_event")
@@ -155,11 +152,12 @@ pub fn radio_event(arg: u32, base: u32, id: u32, data: u32) needs { Sdk } {
             if r != RADIO_REASON_ASSOC_LEAVE {
                 Sdk.store_reg(st + RADIO_ST_REASON, r)
             }
+            let generation = Sdk.load_reg(st + RADIO_ST_HAS_CRED)
             if r != RADIO_REASON_ASSOC_LEAVE
-                && Sdk.load_reg(st + RADIO_ST_HAS_CRED) != 0
+                && generation != 0
                 && Sdk.load_reg(st + RADIO_ST_AUTO_RECONNECT) != 0
                 && radio_reconnectable(r) {
-                radio_rejoin(st)
+                let _ = Sdk.atomic_exchange(st + RADIO_ST_PENDING, generation)
             }
         } else if id == RADIO_EVT_SCAN_DONE {
             if Sdk.load_reg(st + RADIO_ST_SCAN_STATE) == RADIO_SCAN_RUNNING {
@@ -198,7 +196,6 @@ pub fn radio_prepare(all_channels: bool, by_signal: bool) -> bool needs { Sdk } 
     if Sdk.radio_event_register(ip_base, RADIO_EVENT_ANY_ID.to_i32(), cb, 2) != 0 { return false }
     radio_apply_hostname(st)
     if Sdk.radio_set_mode(RADIO_MODE_STA) != 0 { return false }
-    Sdk.store_reg(st + RADIO_ST_INIT, 1)
     true
 }
 
@@ -209,6 +206,7 @@ pub fn hw_radio(all_channels: bool, by_signal: bool) needs { Sdk } {
         Sdk.stop()
         return
     }
+    Sdk.store_reg(Sdk.radio_state() + RADIO_ST_INIT, 1)
     let _ = Sdk.radio_set_ps(RADIO_PS_NONE)
     Sdk.radio_log_level(Sdk.ptr(RADIO_LOG_TAG), RADIO_LOG_INFO)
 }
@@ -244,8 +242,13 @@ pub fn hw_wifi_begin(ssid: [u8], password: [u8]) needs { Sdk } {
         let _ = Sdk.radio_clear_ap_list()
     }
     let _ = Sdk.radio_wifi_disconnect()
-    if Sdk.radio_set_config(RADIO_IF_STA, cfg) != 0 { return }
-    Sdk.store_reg(st + RADIO_ST_HAS_CRED, 1)
+    let result = Sdk.radio_set_config(RADIO_IF_STA, cfg)
+    Sdk.wipe(cfg, RADIO_WIFI_CONFIG_SIZE)
+    if result != 0 { return }
+    let generation = Sdk.load_reg(st + RADIO_ST_GENERATION) + 1
+    if generation == 0 { generation = 1 }
+    Sdk.store_reg(st + RADIO_ST_GENERATION, generation)
+    Sdk.store_reg(st + RADIO_ST_HAS_CRED, generation)
     let _ = Sdk.radio_wifi_connect()
 }
 
@@ -278,6 +281,7 @@ pub fn hw_ssid(mut out: [u8]) needs { Sdk } {
 
 @overflow(wrap)
 pub fn hw_joined() -> bool needs { Sdk } {
+    if radio_take_rejoin() { let _ = Sdk.radio_wifi_connect() }
     Sdk.load_reg(Sdk.radio_state() + RADIO_ST_JOINED) != 0
 }
 
@@ -381,6 +385,7 @@ pub fn hw_portal_radio(ap: bool) needs { Sdk } {
 @overflow(wrap)
 pub fn hw_portal_reconnect(on: bool) needs { Sdk } {
     Sdk.store_reg(Sdk.radio_state() + RADIO_ST_AUTO_RECONNECT, if on { 1 } else { 0 })
+    if !on { let _ = Sdk.atomic_exchange(Sdk.radio_state() + RADIO_ST_PENDING, 0) }
 }
 
 @overflow(wrap)
@@ -409,6 +414,7 @@ pub fn hw_portal_ap(code: [u8], again: bool) needs { Sdk } {
         Sdk.set32(cfg + RADIO_AP_AUTHMODE, RADIO_AUTH_OPEN)
     }
     let _ = Sdk.radio_set_config(RADIO_IF_AP, cfg)
+    Sdk.wipe(cfg, RADIO_WIFI_CONFIG_SIZE)
 }
 
 @overflow(wrap)
