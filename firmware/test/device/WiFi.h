@@ -35,7 +35,10 @@ typedef enum {
   ARDUINO_EVENT_MAX
 } arduino_event_id_t;
 typedef union { struct { uint8_t reason; } wifi_sta_disconnected; } arduino_event_info_t;
-typedef void (*WiFiEventSysCb)(arduino_event_id_t event, arduino_event_info_t info);
+struct arduino_event_t { arduino_event_id_t event_id; arduino_event_info_t event_info; };
+typedef void (*WiFiEventSysCb)(arduino_event_t*);
+typedef void (*WiFiEventFuncCb)(arduino_event_id_t, arduino_event_info_t);
+enum { WIFI_AUTH_OPEN = 0 };
 
 struct Wire;
 
@@ -77,11 +80,23 @@ class WiFiClass {
   void persistent(bool on);
   bool setHostname(const char* name);
   bool setSleep(bool on);
+  int onEvent(WiFiEventFuncCb callback, arduino_event_id_t event = ARDUINO_EVENT_MAX);
   int onEvent(WiFiEventSysCb callback, arduino_event_id_t event = ARDUINO_EVENT_MAX);
   int hostByName(const char* name, IPAddress& address);
   IPAddress localIP();
   IPAddress subnetMask();
   String SSID();
+  void setAutoReconnect(bool);
+  void scanDelete();
+  int scanNetworks(bool, bool, bool, uint32_t, uint8_t, const char*);
+  int scanComplete() { return 2; }
+  String SSID(int i);
+  int RSSI(int i) { return i ? -61 : -47; }
+  int encryptionType(int i) { return i ? 3 : WIFI_AUTH_OPEN; }
+  void softAP(const char*, const char*, uint8_t, uint8_t, uint8_t);
+  void softAPdisconnect(bool);
+  IPAddress softAPIP() { return IPAddress(192, 168, 4, 1); }
+  uint8_t softAPgetStationNum();
   int8_t RSSI();
   int32_t channel();
 };

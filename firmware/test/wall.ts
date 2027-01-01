@@ -161,7 +161,11 @@ export class LiveWall {
 
 export class VirtualWall {
   private readonly folder = mkdtempSync(join(tmpdir(), 'flightdeck-virtual-wall-'));
-  private readonly program = buildScriptedWall(this.folder);
+  private readonly program: string;
+
+  constructor(reference = false) {
+    this.program = buildScriptedWall(this.folder, reference);
+  }
   private started = 0;
 
   play(script: Script, paired = false): Seen[] {

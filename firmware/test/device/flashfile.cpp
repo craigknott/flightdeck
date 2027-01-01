@@ -180,7 +180,7 @@ bool Preferences::begin(const char* name, bool readOnly) {
 bool Preferences::isKey(const char* key) { return started && key && flash::has(entry(space, key)); }
 
 bool Preferences::remove(const char* key) {
-  if (!started || !key || locked || !flash::has(entry(space, key))) return false;
+  if (!started || !key || locked || flash::refuses(std::string("remove-") + key) || !flash::has(entry(space, key))) return false;
   flash::drop(entry(space, key));
   return true;
 }
@@ -203,7 +203,7 @@ uint8_t Preferences::getUChar(const char* key, uint8_t fallback) {
 }
 
 size_t Preferences::putUChar(const char* key, uint8_t value) {
-  if (!started || !key || locked) return 0;
+  if (!started || !key || locked || flash::refuses(key)) return 0;
   flash::set(entry(space, key), "u" + std::to_string(value));
   return 1;
 }
@@ -227,12 +227,13 @@ size_t Preferences::getBytes(const char* key, void* buffer, size_t most) {
 }
 
 size_t Preferences::putBytes(const char* key, const void* value, size_t size) {
-  if (!started || !key || !value || !size || locked) return 0;
+  if (!started || !key || !value || !size || locked || flash::refuses(key)) return 0;
   flash::set(entry(space, key), "b" + bench::hex((const uint8_t*)value, size));
+  if (flash::refuses(std::string("commit-") + key)) return 0;
   return size;
 }
 
-enum Fault { NO_FAULT, BAD_SIZE, BAD_START, NO_ROOM, GIVEN_UP };
+enum Fault { NO_FAULT, BAD_SIZE, BAD_START, NO_ROOM, GIVEN_UP, ACTIVATE_FAILED };
 
 static struct {
   bool open;
@@ -258,6 +259,10 @@ size_t UpdateClass::write(uint8_t* data, size_t size) {
   if (!incoming.open || incoming.fault != NO_FAULT || !size) return 0;
   if (size > incoming.size - incoming.done) { incoming.fault = NO_ROOM; incoming.open = false; return 0; }
   if (!incoming.done && data[0] != 0xE9) { incoming.fault = BAD_START; incoming.open = false; return 0; }
+  if (incoming.done >= 8192) {
+    if (flash::refuses("ota-write")) return size - 1;
+    if (flash::refuses("ota-power")) bench::leave("off", bench::LEFT_OFF);
+  }
   incoming.hash.add(data, size);
   incoming.done += size;
   return size;
@@ -274,6 +279,7 @@ bool UpdateClass::end(bool evenIfRemaining) {
   incoming.open = false;
   uint8_t sum[32];
   incoming.hash.end(sum);
+  if (flash::refuses("ota-activate")) { incoming.fault = ACTIVATE_FAILED; return false; }
   int slot = (flash::running() + 1) % flash::SLOTS;
   flash::set("image" + std::to_string(slot), bench::hex(sum, sizeof sum));
   flash::point(slot);
@@ -281,7 +287,7 @@ bool UpdateClass::end(bool evenIfRemaining) {
 }
 
 const char* UpdateClass::errorString() {
-  static const char* const WORDS[] = {"No Error", "Bad Size Given", "Wrong Magic Byte", "Not Enough Space", "Aborted"};
+  static const char* const WORDS[] = {"No Error", "Bad Size Given", "Wrong Magic Byte", "Not Enough Space", "Aborted", "Could Not Activate The Firmware"};
   return WORDS[incoming.fault];
 }
 
@@ -295,6 +301,7 @@ const esp_partition_t* esp_ota_get_running_partition() { return &apps[flash::run
 uint8_t esp_ota_get_app_partition_count() { return flash::SLOTS; }
 
 esp_err_t esp_ota_get_state_partition(const esp_partition_t* partition, esp_ota_img_states_t* state) {
+  if (flash::refuses("ota-lookup")) return ESP_FAIL;
   if (!partition || !state) return ESP_ERR_INVALID_ARG;
   if (partition != &apps[0] && partition != &apps[1]) return ESP_ERR_NOT_SUPPORTED;
   int wanted = (int)partition->subtype - ESP_PARTITION_SUBTYPE_APP_OTA_MIN;
@@ -309,7 +316,7 @@ esp_err_t esp_ota_get_state_partition(const esp_partition_t* partition, esp_ota_
 
 esp_err_t esp_ota_mark_app_valid_cancel_rollback() {
   int at = flash::active();
-  if (at < 0) return ESP_FAIL;
+  if (at < 0 || flash::refuses("ota-state")) return ESP_FAIL;
   flash::Record ours = flash::record(at);
   if (ours.state != flash::IMG_VALID) { ours.state = flash::IMG_VALID; flash::write(at, ours); }
   return ESP_OK;
@@ -317,7 +324,7 @@ esp_err_t esp_ota_mark_app_valid_cancel_rollback() {
 
 esp_err_t esp_ota_mark_app_invalid_rollback_and_reboot() {
   int at = flash::active();
-  if (at < 0) return ESP_FAIL;
+  if (at < 0 || flash::refuses("ota-state")) return ESP_FAIL;
   if (flash::get("image" + std::to_string(flash::running() ^ 1)).empty()) return ESP_ERR_OTA_ROLLBACK_FAILED;
   flash::Record ours = flash::record(at);
   ours.state = flash::IMG_INVALID;
@@ -339,6 +346,7 @@ esp_err_t esp_partition_read(const esp_partition_t* partition, size_t offset, vo
   uint8_t* out = (uint8_t*)dst;
   memset(out, 0xFF, size);
   if (partition != &records) return ESP_OK;
+  if (flash::refuses("ota-record")) return ESP_FAIL;
   for (int sector = 0; sector < 2; sector++) {
     uint8_t raw[32];
     flash::bytes(sector, raw);

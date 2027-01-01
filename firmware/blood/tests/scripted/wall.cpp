@@ -43,6 +43,7 @@ const esp_partition_t* esp_partition_find_first(esp_partition_type_t, esp_partit
 }
 
 namespace flash {
+bool refuses(const std::string&) { return false; }
 std::string get(const std::string&, const std::string& otherwise) { return otherwise; }
 void set(const std::string&, const std::string&) {}
 }
@@ -61,7 +62,7 @@ bool WiFiClass::mode(wifi_mode_t) { return true; }
 void WiFiClass::persistent(bool) {}
 bool WiFiClass::setHostname(const char*) { return true; }
 bool WiFiClass::setSleep(bool) { return true; }
-int WiFiClass::onEvent(WiFiEventSysCb, arduino_event_id_t) { return 1; }
+int WiFiClass::onEvent(WiFiEventFuncCb, arduino_event_id_t) { return 1; }
 IPAddress WiFiClass::localIP() { return IPAddress(192, 168, 7, 20); }
 String WiFiClass::SSID() { return "Home"; }
 int8_t WiFiClass::RSSI() { return -60; }

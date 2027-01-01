@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { checkFresh, checkBindings, codeSize, checkRoots, inspectFull } from './stage.ts';
 import { describe, expect, it } from 'vitest';
 import { checkOta, measure, trialBuild } from './ram.ts';
 
@@ -171,3 +172,100 @@ it.runIf(process.env.FLIGHTDECK_WALL_BUILD === 'blood-direct-shared')(
     expect(() => candidate(release, release, readFileSync(test + '.elf'))).toThrow('ELF');
   },
 );
+
+describe('Rust application ownership', () => {
+  it('rejects devices built before edits or an interrupted rebuild', () => {
+    checkFresh([1, 2], 3, 2, 4, 5);
+    expect(() => checkFresh([1, 6], 3, 2, 4, 5)).toThrow('Stale');
+    expect(() => checkFresh([1, 2], 3, 6, 4, 5)).toThrow('Stale');
+    expect(() => checkFresh([1, 2], 6, 2, 4, 5)).toThrow('Stale');
+    expect(() => checkFresh([1, 2], 3, 2, 6, 5)).toThrow('Stale');
+  });
+  it('requires the entire NUL terminated trust store', () => {
+    const header = 'R"PEM(first\nsecond\n)PEM"';
+    checkRoots(Buffer.from('123first\nsecond\n\0'), header);
+    expect(() => checkRoots(Buffer.from('first\nsecond\n'), header)).toThrow('roots');
+    expect(() => checkRoots(Buffer.from('first\n\0'), header)).toThrow('roots');
+  });
+  it('separates generated vendor bindings from Rust, SDK code and discarded sections', () => {
+    const fixture = [
+      ' 0x0 0x888 target/libwall_picture.a(dead.o)',
+      '.iram0.vectors 0x0 0x10',
+      '.iram0.text 0x10 0x40',
+      ' .text.rom 0x10 0x40 libhal.a(rom.o)',
+      '.flash.text 0x4000 0x80',
+      ' 0x4000 0x30 target/libwall_picture.a(wall_picture-0.o)',
+      ' .literal 0x4030 0x10 .pio/build/rust-full/src/vendor.cpp.o',
+      '.flash.rodata 0x8000 0x90',
+      ' 0x8000 0x90 target/libwall_picture.a(data.o)',
+    ].join('\n');
+    expect(codeSize(fixture)).toEqual({ total: 208, rust: 48, bindings: 16, other: 144 });
+    expect(() => codeSize(fixture.replace('vendor.cpp.o', 'foreign.cpp.o'))).toThrow('attribution');
+    expect(() => codeSize(fixture.replace('wall_picture-0.o', 'legacy.cpp.o'))).toThrow('native object');
+    const symbols = '0 4 T vendor_pixel\n0 4 T vendor_tls_connect';
+    checkBindings(symbols);
+    expect(() => checkBindings(symbols + '\n0 4 B state')).toThrow('state');
+    expect(() => checkBindings(symbols + '\n0 4 T setup')).toThrow('code');
+  });
+  const names = ['_Z5setupv', '_Z4loopv', 'fd_http', 'fd_event', 'verifyRollbackLater'];
+  const rustMap = [
+    map.slice(0, map.indexOf('  0x42004a90')),
+    'LOAD .pio/build/rust-full/src/vendor.cpp.o',
+    ...[
+      ...names,
+      '_Z27getArduinoLoopTaskStackSizev',
+      'fd_transfer',
+      'fd_wifi',
+      'fd_tls',
+      'fd_ota_state',
+      'fd_panel',
+      'fd_http_start',
+      'fd_hash_start',
+      'fd_partition',
+    ].map((name) => name + '   target/libwall_picture.a(wall_picture-0.o)'),
+  ].join('\n');
+  it('rejects a stock object or override, hybrid image, wrong version or wrong staged bytes', () => {
+    const bytes = image();
+    const v = '0.6.1-rust.5';
+    bytes.write('Version ' + v + '\0', 512);
+    const staged = (text: string, version = v, copy = bytes) =>
+      checkOta(text, bytes, copy, version, 'rust-full');
+    staged(rustMap);
+    expect(() => staged(rustMap.replace('vendor.cpp.o', 'sdk.cpp.o'))).toThrow('application objects');
+    expect(() => staged(rustMap + '\nLOAD .pio/build/rust-full/libbad/libstock.a')).toThrow('archive');
+    expect(() => staged(rustMap + '\nfd_connect    .pio/build/rust-full/src/vendor.cpp.o')).toThrow(
+      'non-Rust',
+    );
+    expect(() => staged(rustMap.replace('fd_ota_state', 'other'))).toThrow('Rust owner');
+    expect(() => staged(rustMap + '\nLOAD .pio/build/rust-full/src/main.cpp.o')).toThrow(
+      'application objects',
+    );
+    expect(() => staged(rustMap.replace('verifyRollbackLater', 'other'))).toThrow('Rust owner');
+    expect(() => staged(map)).toThrow('application objects');
+    expect(() => staged(rustMap, '0.6.1')).toThrow('embedded version');
+    expect(() => staged(rustMap, v, image())).toThrow('differs');
+  });
+  it('checks strong startup definitions, Rust modules and both image digests', () => {
+    const bytes = image();
+    const elf = Buffer.from('example');
+    const digest = (b: Buffer) => createHash('sha256').update(b).digest();
+    bytes[23] = 1;
+    digest(elf).copy(bytes, 176);
+    digest(bytes.subarray(0, -32)).copy(bytes, bytes.length - 32);
+    const syms = [
+      ...[...names, '_Z27getArduinoLoopTaskStackSizev'].map((n) => '42000000 00000004 T ' + n),
+      '3fc00000 00000800 B fd_transfer',
+      ...['3app', '4feed', '3net', '5panel', '5shelf', '3ota', '6portal', '4auth', '6canvas'].map(
+        (n) => 'wall_picture4full' + n,
+      ),
+    ].join('\n');
+    inspectFull(syms, elf, bytes);
+    expect(() =>
+      inspectFull(syms.replace('T verifyRollbackLater', 'W verifyRollbackLater'), elf, bytes),
+    ).toThrow('strong');
+    expect(() => inspectFull(syms.replace('4feed', 'none'), elf, bytes)).toThrow('module');
+    expect(() => inspectFull(syms, bytes, bytes)).toThrow('ELF');
+    bytes[9000] = 1;
+    expect(() => inspectFull(syms, elf, bytes)).toThrow('image digest');
+  });
+});

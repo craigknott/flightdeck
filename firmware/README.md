@@ -4,8 +4,8 @@ This folder contains the thin ESP32-S3 display firmware (`firmware/wall`, versio
 [pbarcio/flightwall-mini](https://github.com/pbarcio/flightwall-mini) v0.1.7) and safe USB scripts for backing up,
 flashing, and restoring your board. [wall/SOURCE.md](wall/SOURCE.md) lists what differs from upstream.
 
-The [Rust prototype](rust/README.md) compares four ESP32-S3 builds and describes how to test a
-signed update on the bench. The [Blood port](blood/README.md) adds the native ESP32-S3 application, keeps the
+The [Rust application and decoder builds](rust/README.md) include five ESP32-S3 comparisons and a
+signed update test on the bench. The [Blood port](blood/README.md) adds the native ESP32-S3 application, keeps the
 earlier decoder builds for comparison and checks signed updates locally. Its private
 verification script builds eight images and runs the Blood loop in offline QEMU.
 The normal build and USB flashing still use the C++ firmware.

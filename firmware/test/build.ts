@@ -16,11 +16,16 @@ const bindings = (...names: string[]) =>
 const bloodTest = (...path: string[]) => join(firmware, 'blood', 'tests', ...path);
 const compile = promisify(execFile);
 const variant = process.env['FLIGHTDECK_WALL_BUILD'] ?? 'wall';
+const full = variant === 'rust-full';
 const application =
   variant === 'blood-app' || variant === 'blood-app-shared' || variant === 'blood-direct-shared';
-if (!application && !['wall', 'rust', 'shared', 'rust-shared', 'blood', 'blood-shared'].includes(variant))
+if (
+  !full &&
+  !application &&
+  !['wall', 'rust', 'shared', 'rust-shared', 'blood', 'blood-shared'].includes(variant)
+)
   throw new Error('Unknown wall build');
-const rust = variant.startsWith('rust');
+const rust = !full && variant.startsWith('rust');
 const blood = variant === 'blood' || variant === 'blood-shared';
 const bloodOut = join(firmware, '.work/blood');
 const appOut = join(bloodOut, 'app');
@@ -32,12 +37,16 @@ const defines = [
 ];
 const appFlags = (out: string) => ['-DFD_BLOOD_APP', '-DFD_BLOOD_BENCH', `-I${out}`, ...sharedFlags];
 
-function pictureLibraries(): string[] {
+const rustTarget = (folder: string) => join(folder, 'cargo');
+
+function pictureLibraries(folder: string, rustApp = false): string[] {
+  if (rustApp) return [join(rustTarget(folder), 'release/libwall_picture.a')];
   if (blood) return [join(bloodOut, 'host.a')];
   if (!rust) return [];
+  const out = rustTarget(folder);
   const cwd = join(firmware, 'rust');
-  execFileSync('cargo', ['build', '--locked', '--release', '--target-dir', 'target'], { cwd });
-  return [join(cwd, 'target/release/libwall_picture.a')];
+  execFileSync('cargo', ['build', '--locked', '--release', '--target-dir', out], { cwd });
+  return [join(out, 'release/libwall_picture.a')];
 }
 
 const chipOnly = ['panel.cpp', 'portal.cpp'];
@@ -58,14 +67,70 @@ function build(folder: string, name: string, flags: readonly string[], files: re
     ...flags,
     ...(picture ? defines : []),
     ...files,
-    ...(picture ? pictureLibraries() : []),
+    ...(picture ? pictureLibraries(folder) : []),
     '-o',
     program,
   ]);
   return program;
 }
 
+function applicationFiles(folder: string): string[] {
+  const output = execFileSync(
+    'cargo',
+    [
+      'build',
+      '--locked',
+      '--release',
+      '--target-dir',
+      rustTarget(folder),
+      '--features',
+      'bench',
+      '--message-format=json-render-diagnostics',
+    ],
+    { cwd: join(firmware, 'rust'), encoding: 'utf8' },
+  );
+  const scripts = output
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as { reason: string; package_id: string; out_dir: string })
+    .filter((msg) => msg.reason === 'build-script-executed' && msg.package_id.includes('wall-picture'));
+  const directory = scripts[0]?.out_dir;
+  if (!directory || scripts.length !== 1) throw new Error('Missing Rust vendor bindings');
+  return [
+    ...readdirSync(ours('device'))
+      .filter((name) => name.endsWith('.cpp') && name !== 'parts.cpp')
+      .map((name) => ours('device', name)),
+    join(directory, 'abi/vendor.cpp'),
+    join(firmware, 'rust/bench/host.cpp'),
+  ];
+}
+
+function fullBench(folder: string, name: string): string {
+  const program = join(folder, name);
+  execFileSync('c++', [
+    '-std=c++17',
+    ...checks,
+    ...current,
+    `-I${ours('device')}`,
+    '-DFD_BENCH',
+    `-I${join(firmware, 'rust/bench')}`,
+    '-DSERVER_ADDRESS=""',
+    '-DFW_VERSION="0.0.0-test"',
+    ...applicationFiles(folder),
+    qrCode(folder),
+    ...pictureLibraries(folder, true),
+    '-o',
+    program,
+  ]);
+  return program;
+}
+
+export function buildRustTools(folder: string): string {
+  return fullBench(folder, 'rust-tools');
+}
+
 export function buildPictureReader(folder: string): string {
+  if (full) return fullBench(folder, 'pictures');
   const files = [
     ours('pictures.cpp'),
     ...sources('canvas', 'card', 'feed', 'film', 'words', 'sign'),
@@ -102,7 +167,8 @@ export function buildUpstreamChecks(folder: string): string {
   return build(folder, 'host', current, [...files, qrCode(folder)]);
 }
 
-export function buildScriptedWall(folder: string): string {
+export function buildScriptedWall(folder: string, reference = false): string {
+  if (full && !reference) return fullBench(folder, 'scripted');
   const flags = [`-I${ours('device')}`, ...current, '-DSERVER_ADDRESS=""', '-DFW_VERSION="0.0.0-test"'];
   if (application) {
     const out = join(bloodOut, 'scripted');
@@ -133,6 +199,7 @@ export function buildScriptedWall(folder: string): string {
 }
 
 export function buildFilmBench(folder: string): string {
+  if (full) return fullBench(folder, 'films');
   const flags = [`-I${ours('device')}`, ...current];
   if (application) {
     const out = join(appOut, 'films');
@@ -239,11 +306,19 @@ export async function buildDevice(
   folder: string,
   versions: readonly string[],
   stock = false,
+  certificate?: string,
 ): Promise<Map<string, string>> {
+  const rustApp = full && !stock;
+  const prefix = process.env['OPENSSL_PREFIX'];
+  const tlsFlags = certificate
+    ? [`-DFD_TEST_CERT=${JSON.stringify(certificate)}`, ...(prefix ? ['-I' + join(prefix, 'include')] : [])]
+    : [];
   const app = application && !stock;
   const flags = [
     '-std=gnu++11',
     ...checks,
+    ...(rustApp ? ['-DFD_BENCH', `-I${join(firmware, 'rust/bench')}`] : []),
+    ...tlsFlags,
     `-I${ours('device')}`,
     ...current,
     ...(stock ? [] : app ? appFlags(appOut) : defines),
@@ -259,12 +334,14 @@ export async function buildDevice(
     : readdirSync(wall('src'))
         .filter((name) => isSource(name) && !chipOnly.includes(name))
         .map((name) => wall('src', name));
-  const files = [
-    ...readdirSync(ours('device'))
-      .filter(isSource)
-      .map((name) => ({ file: ours('device', name), object: `bench-${basename(name, '.cpp')}` })),
-    ...implementation.map((file) => ({ file, object: basename(file, '.cpp') })),
-  ];
+  const files = rustApp
+    ? applicationFiles(folder).map((file) => ({ file, object: basename(file, '.cpp') }))
+    : [
+        ...readdirSync(ours('device'))
+          .filter(isSource)
+          .map((name) => ({ file: ours('device', name), object: `bench-${basename(name, '.cpp')}` })),
+        ...implementation.map((file) => ({ file, object: basename(file, '.cpp') })),
+      ];
   const shared = [qrCode(folder)];
   const own = new Map(versions.map((version) => [version, [] as string[]]));
   const jobs: (() => Promise<unknown>)[] = [];
@@ -278,7 +355,8 @@ export async function buildDevice(
     }
   }
   await together(jobs);
-  const libraries = stock ? [] : app ? [join(appOut, 'host.a')] : pictureLibraries();
+  const libraries = stock ? [] : app ? [join(appOut, 'host.a')] : pictureLibraries(folder, rustApp);
+  if (certificate) libraries.push(...(prefix ? ['-L' + join(prefix, 'lib')] : []), '-lssl', '-lcrypto');
   const programs = new Map<string, string>();
   await together(
     versions.map((version) => async () => {

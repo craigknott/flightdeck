@@ -10,8 +10,8 @@ typedef enum {
   ESP_OTA_IMG_ABORTED = 4,
   ESP_OTA_IMG_UNDEFINED = -1
 } esp_ota_img_states_t;
-const esp_partition_t* esp_ota_get_running_partition();
-uint8_t esp_ota_get_app_partition_count();
-esp_err_t esp_ota_get_state_partition(const esp_partition_t* partition, esp_ota_img_states_t* state);
-esp_err_t esp_ota_mark_app_valid_cancel_rollback();
-esp_err_t esp_ota_mark_app_invalid_rollback_and_reboot();
+extern "C" const esp_partition_t* esp_ota_get_running_partition();
+extern "C" uint8_t esp_ota_get_app_partition_count();
+extern "C" esp_err_t esp_ota_get_state_partition(const esp_partition_t* partition, esp_ota_img_states_t* state);
+extern "C" esp_err_t esp_ota_mark_app_valid_cancel_rollback();
+extern "C" esp_err_t esp_ota_mark_app_invalid_rollback_and_reboot();

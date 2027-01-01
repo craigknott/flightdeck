@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import {
@@ -21,6 +21,7 @@ import { pairingPicture, waitingPicture, WallHub } from '../../packages/server/s
 import { buildReply, parseQuery } from '../../packages/server/src/mdns.ts';
 import { NumberBook } from '../../packages/server/src/numbers.ts';
 import { Vault } from '../../packages/server/src/vault.ts';
+import { seal, sessionKeys, streamTag } from '../../packages/server/src/wall-auth.ts';
 import { createWallServer } from '../../packages/server/src/wall-server.ts';
 import {
   cardMessage,
@@ -30,6 +31,9 @@ import {
   offerMessage,
   pictureBytes,
   pictureMessage,
+  proofMessage,
+  sealedMessage,
+  tagMessage,
   smallestPictureMessage,
   timeMessage,
 } from '../../packages/server/src/wire.ts';
@@ -74,8 +78,13 @@ const prototype =
         : 'rust';
 const versionFolder =
   prototype === 'blood-direct' ? 'blood/direct' : prototype === 'blood-app' ? 'blood/app' : prototype;
+const fullRust = variant === 'rust-full';
+const trialTarget = fullRust ? 'rust-full' : `${prototype}-shared`;
 const newer = trialFolder
-  ? readFileSync(join(import.meta.dirname, '..', versionFolder, 'VERSION'), 'utf8').trim()
+  ? readFileSync(
+      join(import.meta.dirname, '..', versionFolder, fullRust ? 'FULL_VERSION' : 'VERSION'),
+      'utf8',
+    ).trim()
   : `${settled}.1`;
 const second = 1000;
 const minute = 60 * second;
@@ -145,19 +154,52 @@ interface Station extends Door {
   readonly files: string;
 }
 
+let identity: { cert: Buffer; key: Buffer } | undefined;
+function stagedCertificate(folder: string) {
+  const cert = join(folder, 'loopback.pem');
+  const key = join(folder, 'loopback-key.pem');
+  const prefix = process.env['OPENSSL_PREFIX'];
+  execFileSync(
+    prefix ? join(prefix, 'bin', 'openssl') : 'openssl',
+    [
+      'req',
+      '-new',
+      '-x509',
+      '-newkey',
+      'ec',
+      '-pkeyopt',
+      'ec_paramgen_curve:prime256v1',
+      '-nodes',
+      '-days',
+      '1',
+      '-subj',
+      '/CN=' + safeName,
+      '-addext',
+      'subjectAltName=DNS:' + safeName,
+      '-keyout',
+      key,
+      '-out',
+      cert,
+    ],
+    { stdio: 'pipe' },
+  );
+  identity = { cert: readFileSync(cert), key: readFileSync(key) };
+  return cert;
+}
 let built = '';
 let programs = new Map<string, string>();
 
 beforeAll(async () => {
   built = mkdtempSync(join(tmpdir(), 'flightdeck-device-'));
   if (trialFolder) {
-    if (variant !== `${prototype}-shared` || newer === settled)
-      throw new Error('Expected a shared prototype with its own version');
+    if (variant !== trialTarget || newer === settled)
+      throw new Error('Expected a prototype with its own version');
     const stock = join(built, 'stock');
     mkdirSync(stock);
+    const certificate = fullRust ? stagedCertificate(built) : undefined;
     programs = new Map([
-      ...(await buildDevice(stock, [settled], true)),
-      ...(await buildDevice(built, [newer])),
+      ...(await buildDevice(stock, [settled], true, certificate)),
+      ...(await buildDevice(built, [newer], false, certificate)),
     ]);
   } else programs = await buildDevice(built, [settled, newer]);
 }, 120_000);
@@ -210,7 +252,7 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
       return new Promise<void>((resolve) => server.close(() => resolve()));
     });
     if (isSafe) {
-      const front = wires.safeDoor(server, safeName, () => isTrusted);
+      const front = wires.safeDoor(server, safeName, () => isTrusted, identity);
       await new Promise<void>((resolve) => front.listen(0, '127.0.0.1', resolve));
       closers.push(() => new Promise<void>((resolve) => front.close(() => resolve())));
       const { port } = front.address() as AddressInfo;
@@ -1651,17 +1693,130 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
     );
   });
 
+  describe.each(['ota-lookup', 'ota-record'])('when %s fails', (fault) => {
+    it.each([true, false])(
+      'restricts storage, enrollment and updates until OTA status recovers, keyed %s',
+      async (keyed) => {
+        if (keyed) paired(home, home.address);
+        else plain();
+        home.hub.show(green);
+        const wall = await boot(true);
+        wall.order('refuse ' + fault);
+        await pass(wall, 5 * second);
+        expect(first(home)?.caps).toEqual(
+          keyed ? ['rle', 'state', 'btn', 'hmac', 'card', 'fade'] : ['rle', 'state', 'card', 'fade'],
+        );
+        if (!keyed) {
+          const bytes = offer(home, newer, 0x55);
+          wires
+            .last('/wall')
+            ?.write(
+              Buffer.concat([
+                keyMessage(Buffer.alloc(32, 23)),
+                offerMessage({ version: newer, sha256: sum(bytes), size: bytes.length }),
+              ]),
+            );
+        }
+        await pass(wall, 10 * second);
+        expect(wall.left).toBeUndefined();
+        expect(flash().kept.key !== undefined).toBe(keyed);
+        expect(wires.paths().some((path) => path.startsWith('/firmware.bin'))).toBe(false);
+        expect(first(home)?.caps).not.toContain('film');
+        wall.order('refuse none');
+        await pass(wall, 18 * second);
+        expect(first(home)?.caps).toContain(keyed ? 'film' : 'hmac');
+      },
+    );
+  });
+
+  describe.skipIf(!fullRust)('authenticated removal', () => {
+    it.each(['bad header', 'next read', 'trial confirmation'])(
+      'commits the forget instruction before a %s',
+      async (scenario) => {
+        const trial = scenario === 'trial confirmation';
+        if (trial) await install();
+        const nonce = '0123456789abcdef'.repeat(2);
+        let key = '';
+        let session = Buffer.alloc(0) as Buffer;
+        let number = 0;
+        const signed = (message: Buffer) =>
+          Buffer.concat([message, tagMessage(streamTag(session, number++, message))]);
+        const tick = () => signed(timeMessage(clock, 'America/Chicago'));
+        const fake = await listen((request, response) => {
+          const url = new URL(request.url ?? '/', 'http://wall.test');
+          response.useChunkedEncodingByDefault = false;
+          if (url.pathname === '/challenge') {
+            response.writeHead(200, { 'Content-Length': String(nonce.length), Connection: 'close' });
+            response.end(nonce);
+            return;
+          }
+          if (url.pathname !== '/wall') {
+            response.writeHead(200, { 'Content-Length': '0', Connection: 'close' });
+            response.end();
+            return;
+          }
+          response.writeHead(200, { Connection: 'close' });
+          const wn = url.searchParams.get('wn');
+          if (!wn) {
+            response.write(timeMessage(clock, 'America/Chicago'));
+            return;
+          }
+          const locked = sessionKeys(Buffer.from(key, 'hex'), id, nonce, wn);
+          session = locked.session;
+          number = 0;
+          response.write(
+            Buffer.concat([
+              proofMessage(locked.proof),
+              tick(),
+              signed(smallestPictureMessage(undefined, green)!),
+            ]),
+          );
+        });
+        key = paired(home, fake.address);
+        const wall = await boot(!trial);
+        await pass(wall, 5 * second);
+        expect(wall.state.panel).toBe(sum(green));
+        if (trial) {
+          for (let i = 0; i < 30; i++) {
+            wires.last('/wall')?.write(tick());
+            await pass(wall, 10 * second);
+          }
+          expect(flash().records[1]?.state).toBe('pending');
+        }
+        const dark = signed(lightMessage(0));
+        const batch: Buffer[] = [];
+        if (scenario === 'next read') {
+          wires.last('/wall')?.write(dark);
+          await pass(wall, second);
+        } else batch.push(dark);
+        if (trial) batch.push(tick());
+        batch.push(signed(sealedMessage(seal(session, 'K', Buffer.alloc(0)))));
+        const malformed = Buffer.from([0, 0, 0]);
+        if (scenario === 'bad header') batch.push(malformed);
+        wires.last('/wall')?.write(Buffer.concat(batch));
+        await pass(wall, second);
+        if (scenario === 'next read') {
+          wires.last('/wall')?.write(malformed);
+          await pass(wall, second);
+        }
+        expect(flash().kept).not.toHaveProperty('key');
+        expect(wall.state.light).toBe(0);
+        if (trial) expect(flash().records[1]?.state).toBe('valid');
+      },
+    );
+  });
+
   if (trialFolder) {
     const installTrial = async () => {
       const candidate = new FirmwareStore(trialFolder).read();
       if (!candidate || candidate.offer.version !== newer) throw new Error('Wrong staged OTA firmware');
-      const builtImage = trialBuild(prototype);
+      const builtImage = trialBuild(fullRust ? 'rust-full' : prototype);
       checkOta(
         readFileSync(builtImage + '.map', 'utf8'),
         readFileSync(builtImage + '.bin'),
         candidate.bytes,
         newer,
-        prototype,
+        fullRust ? 'rust-full' : prototype,
         prototype === 'blood-direct' ? readFileSync(builtImage + '.elf') : undefined,
       );
       const stock = readFileSync(join(import.meta.dirname, '../wall/.pio/build/wall/firmware.bin'));
@@ -1708,7 +1863,10 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
       expect(flash().images[0]).toBe(sum(stock));
       const downloads = wires.asked.filter(({ target }) => target.startsWith('/firmware.bin'));
       expect(downloads).toHaveLength(2);
-      for (const request of downloads) expect(request.target).toContain('&sig=');
+      for (const request of downloads) {
+        expect(request.target).toContain('&sig=');
+        if (fullRust) expect(request.encrypted).toBe(isSafe);
+      }
       const restored = await boot();
       await pass(restored, 315 * second);
       expect(first(home)).toMatchObject({ version: settled, secured: true, connected: true });
@@ -1744,6 +1902,70 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
       for (const request of downloads) expect(request.target).toContain('&sig=');
     });
   }
+
+  it.each(['power', 'write', 'digest', 'magic', 'length', 'activate'])(
+    'keeps the old slot through a signed OTA %s failure and accepts a clean retry',
+    async (fault) => {
+      paired(home, home.address);
+      const bytes = offer(home, newer, 0x44);
+      home.hub.show(green);
+      home.access.changeWall(id, { update: newer });
+      const read = home.firmware.read.bind(home.firmware);
+      const spoil = vi.spyOn(home.firmware, 'read').mockImplementation(() => {
+        const bundle = read();
+        if (!bundle) throw new Error('Missing image');
+        if (fault === 'length') return { ...bundle, bytes: bundle.bytes.subarray(0, 2048) };
+        if (fault === 'digest' || fault === 'magic') bundle.bytes[fault === 'magic' ? 0 : 9001] = 0;
+        return bundle;
+      });
+      const wall = await boot(true);
+      wall.order('refuse ota-' + fault);
+      await pass(wall, 7 * second);
+      expect(
+        wires.asked.some(({ target }) => target.startsWith('/firmware.bin') && target.includes('&sig=')),
+      ).toBe(true);
+      expect(wall.left).toBe(fault === 'power' ? 'off' : undefined);
+      if (fault === 'activate') expect(wall.said).toContain('update failed: Could Not Activate The Firmware');
+      expect(flash()).toMatchObject({ slot: 0, images: ['usb', ''] });
+      expect(flash().kept).not.toHaveProperty('trying');
+      if (!wall.left) await wall.off();
+      spoil.mockRestore();
+      const again = await boot(true);
+      await pass(again, 7 * second);
+      expect(again.left).toBe('restart');
+      expect(flash()).toMatchObject({ images: ['usb', sum(bytes)], kept: { trying: newer } });
+    },
+  );
+
+  it.each(['confirm', 'rollback'])(
+    'retries a failed bootloader %s without declaring the trial settled',
+    async (action) => {
+      await install();
+      const trial = await boot();
+      if (action === 'rollback') trial.order(`cut ${home.address} refused`);
+      trial.order('refuse ota-state');
+      await pass(trial, action === 'confirm' ? 320 * second : 365 * second);
+      expect(trial.left).toBeUndefined();
+      expect(flash().records[1]?.state).toBe('pending');
+      expect(flash().kept).toMatchObject({ trying: newer });
+      expect(flash().kept).not.toHaveProperty('key');
+      trial.order('refuse none');
+      await pass(trial, 20 * second);
+      if (action === 'confirm') expect(flash().records[1]?.state).toBe('valid');
+      else expect(trial.left).toBe('rollback');
+    },
+  );
+
+  it('polls the button when its sampling timer cannot start', async () => {
+    plain();
+    home.hub.show(green);
+    const wall = await boot(true);
+    wall.order('refuse button-timer');
+    await pass(wall, 6 * second);
+    wall.order('button down');
+    await pass(wall, 4 * second);
+    expect(wall.state.setup).toBe(true);
+  });
 
   it('installs an update from its saved server, keeps it after five minutes of hearing that server, and takes a key only then', async () => {
     const bytes = await install();

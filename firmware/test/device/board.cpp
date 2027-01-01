@@ -95,6 +95,7 @@ struct esp_timer { esp_timer_cb_t call; void* with; };
 static std::deque<esp_timer> timers;
 
 esp_err_t esp_timer_create(const esp_timer_create_args_t* args, esp_timer_handle_t* handle) {
+  if (flash::refuses("button-timer")) return ESP_FAIL;
   timers.push_back({args->callback, args->arg});
   *handle = &timers.back();
   return ESP_OK;

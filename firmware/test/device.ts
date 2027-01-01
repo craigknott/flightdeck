@@ -1,6 +1,7 @@
 import { type ChildProcessWithoutNullStreams, execFileSync, spawn } from 'node:child_process';
 import type { Server, ServerResponse } from 'node:http';
 import { createServer as createPlainServer, type Server as PlainServer, type Socket } from 'node:net';
+import { createServer as createTlsServer, TLSSocket } from 'node:tls';
 
 const patience = 10_000;
 const leftOff = 0;
@@ -27,6 +28,7 @@ export async function until(done: () => boolean, what: string): Promise<void> {
 export interface Asked {
   readonly at: number;
   readonly target: string;
+  readonly encrypted?: boolean;
   readonly status: number;
   readonly write: (bytes: Uint8Array) => void;
 }
@@ -67,6 +69,7 @@ export class Wires {
       if (line) line.response = response;
       this.asked.push({
         at: request.socket.localPort ?? 0,
+        encrypted: request.socket instanceof TLSSocket,
         target: request.url ?? '',
         get status() {
           return response.statusCode;
@@ -78,7 +81,12 @@ export class Wires {
     });
   }
 
-  safeDoor(server: Server, name: string, isTrusted: () => boolean): PlainServer {
+  safeDoor(
+    server: Server,
+    name: string,
+    isTrusted: () => boolean,
+    certificate?: { cert: Buffer; key: Buffer },
+  ): PlainServer {
     server.prependListener('upgrade', (request, socket) => {
       let status = 0;
       const read =
@@ -97,6 +105,7 @@ export class Wires {
       });
       this.asked.push({
         at,
+        encrypted: request.socket instanceof TLSSocket,
         target: request.url ?? '',
         get status() {
           return status === 101 ? 200 : status;
@@ -106,6 +115,13 @@ export class Wires {
         },
       });
     });
+    if (certificate)
+      return createTlsServer({ ...certificate, minVersion: 'TLSv1.2' }, (socket) => {
+        this.add(socket, true);
+        socket.on('error', () => undefined);
+        if (!isTrusted() || socket.servername !== name) return socket.destroy();
+        server.emit('connection', socket);
+      });
     const door = createPlainServer((socket) => {
       const line = this.add(socket, true);
       socket.on('error', () => undefined);
