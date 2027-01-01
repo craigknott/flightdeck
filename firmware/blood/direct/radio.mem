@@ -1,0 +1,5 @@
+radio_state 64
+radio_rejoin_cfg 256
+radio_wifi_event_base &WIFI_EVENT
+radio_ip_event_base &IP_EVENT
+radio_event_cb &fd_blood_radio_event
