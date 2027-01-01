@@ -1,0 +1,18 @@
+--- a/compiler/llvm/unit/export.blood
++++ b/compiler/llvm/unit/export.blood
+@@ -1175,10 +1175,13 @@
+ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarget, f: BirFunction, abi: FnAbi, plan: ExportSigPlan, syms: ExportWrapperSyms, ctx: ExportWrapperCtx) -> str fails { BodyGap } {
+     require_target_ptr_width(e.memo.abi.ptr, target, "export wrapper ABI memo")?
+     if target is .Esp32s3 {
+-        if !(plan.ret is .Scalar { scalar: .U32 }) || plan.params.len() > 3 {
+-            fail BodyGap { reason: "esp32s3 exports require a u32 result and at most three arguments" }
++        if (!(plan.ret is .Scalar { scalar: .U32 }) && !(plan.ret is ExportRet.Void)) || plan.params.len() > 4 {
++            fail BodyGap { reason: "esp32s3 exports require a u32 or void result and at most four arguments" }
+         }
+         for i in 0..plan.params.len() {
+             let param = plan.params[i]
++            if plan.ret is ExportRet.Void && !(param is .Scalar { scalar: .U32 }) {
++                fail BodyGap { reason: "esp32s3 void callbacks require u32 arguments" }
++            }
+             if param is .Slice && c_slice_elem(m, f.params[i].ty) is .Some(elem)
+                 && m.types[elem.to_u64()] is .Scalar { scalar: .U8 } { continue }

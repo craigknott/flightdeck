@@ -1,0 +1,41 @@
+namespace wall
+
+pub fn hw_font_span(font: u32) -> u32 needs { Sdk } {
+    if font >= 4 { return 0 }
+    Sdk.get16(Sdk.faces() + font * 12)
+}
+
+priv fn metric(font: u32, index: u32) -> u32 needs { Sdk } {
+    if index >= (hw_font_span(font) >> 8) { return 0 }
+    Sdk.faces() + Sdk.get32(Sdk.faces() + font * 12 + 4) + index * 8
+}
+
+@overflow(wrap)
+pub fn hw_font_glyph(font: u32, index: u32) -> u32 needs { Sdk } {
+    let at = metric(font, index)
+    if at == 0 { return 0 }
+    let w = Sdk.get8(at).to_u32()
+    let h = Sdk.get8(at + 1).to_u32()
+    let x = (Sdk.get8(at + 2).to_u32() + 64) & 127
+    let y = (Sdk.get8(at + 3).to_u32() + 64) & 127
+    Sdk.get8(at + 4).to_u32() | (w << 6) | (h << 12) | (x << 18) | (y << 25)
+}
+
+pub fn hw_font_row(font: u32, index: u32, row: u32) -> u32 needs { Sdk } {
+    let at = metric(font, index)
+    if at == 0 || row >= Sdk.get8(at + 1).to_u32() { return 0 }
+    let rows = Sdk.faces() + Sdk.get32(Sdk.faces() + font * 12 + 8)
+    Sdk.get32(rows + (Sdk.get16(at + 6) + row) * 4)
+}
+
+pub fn hw_qr_encode(text: [u8], mut code: [u8]) -> u32 needs { Sdk } {
+    if code.len < QR_BYTES.to_u64() || zlen(text) == text.len { return 0 }
+    let work = [0u8; 107]
+    if !Sdk.encode(Sdk.ptr(text), Sdk.buf(mut work), Sdk.buf(mut code), 0, 3, 3, -1, true) { return 0 }
+    code[0].to_u32()
+}
+
+pub fn hw_qr_module(code: [u8], x: u32, y: u32) -> u32 needs { Sdk } {
+    if code.len < QR_BYTES.to_u64() || code[0] != 29 { return 0 }
+    if Sdk.qr_pixel(Sdk.ptr(code), x, y) { 1 } else { 0 }
+}
