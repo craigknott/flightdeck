@@ -1662,6 +1662,7 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
         candidate.bytes,
         newer,
         prototype,
+        prototype === 'blood-direct' ? readFileSync(builtImage + '.elf') : undefined,
       );
       const stock = readFileSync(join(import.meta.dirname, '../wall/.pio/build/wall/firmware.bin'));
       expect(stock.includes(Buffer.from(`Version ${settled}\0`))).toBe(true);

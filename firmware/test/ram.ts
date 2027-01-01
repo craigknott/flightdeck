@@ -41,9 +41,11 @@ export function measure(map: string, image: Buffer, decoder: Prototype | 'stock'
   }
   if (direct) {
     if (!symbol('app_main')) throw new Error('Missing native app_main');
+    if (!map.includes('blood$wall_wall.start_wall$')) throw new Error('Missing start_wall');
     if (
-      /\bfd_(?:(?:hw|check)_\w+|blood_secure_server\b)/.test(map) ||
-      image.includes(Buffer.from('Direct SDK test'))
+      /\bfd_(?:(?:hw|check)_\w+|blood_secure_server\b)|wall_data_secure_|wall_wall\.(?:test_wall|loader_check|matrix_check|secure_check)\$/.test(
+        map,
+      )
     )
       throw new Error('Unexpected device binding or test image');
   }
@@ -67,8 +69,27 @@ export function checkOta(
   staged: Buffer,
   version: string,
   decoder: Prototype = 'rust',
+  elf?: Buffer,
 ) {
   measure(map, image, decoder, true);
+  if (decoder === 'blood-direct') {
+    const field = (offset: number) =>
+      image
+        .subarray(offset, offset + 32)
+        .toString('utf8')
+        .split('\0')[0];
+    if (image.readUInt32LE(32) !== 0xabcd5432 || field(48) !== version || field(80) !== 'flightwall')
+      throw new Error('Unexpected direct image descriptor');
+    const roots = /R"PEM\(([\s\S]+?)\)PEM"/.exec(readFileSync(join(wall, 'src/roots.h'), 'utf8'))?.[1];
+    if (!roots || !image.includes(Buffer.from(roots + '\0'))) throw new Error('Missing production roots');
+    if (!elf || !image.subarray(176, 208).equals(createHash('sha256').update(elf).digest()))
+      throw new Error('Release ELF mismatch');
+    if (
+      image[23] !== 1 ||
+      !image.subarray(-32).equals(createHash('sha256').update(image.subarray(0, -32)).digest())
+    )
+      throw new Error('Wrong image digest');
+  }
   if (!image.equals(staged)) throw new Error(`Staged image differs from ${decoder}-shared`);
   if (!image.includes(Buffer.from(`Version ${version}\0`))) throw new Error('Wrong embedded version');
 }
@@ -108,7 +129,14 @@ if (import.meta.main && ['--stage-blood', '--stage-app', '--stage-direct'].inclu
   const file = `firmware-${sha256.slice(0, 12)}.bin`;
   const temp = join(stage, `.${process.pid}.tmp`);
   writeFileSync(temp, image);
-  checkOta(readFileSync(built + '.map', 'utf8'), image, readFileSync(temp), version, variant);
+  checkOta(
+    readFileSync(built + '.map', 'utf8'),
+    image,
+    readFileSync(temp),
+    version,
+    variant,
+    direct ? readFileSync(built + '.elf') : undefined,
+  );
   renameSync(temp, join(stage, file));
   writeFileSync(temp, JSON.stringify({ version, file, sha256 }, null, 2) + '\n');
   renameSync(temp, join(stage, 'manifest.json'));

@@ -31,8 +31,38 @@ def graph(path):
     return edges, frames
 
 
+def check_stacks(edges, frames):
+    def height(root, target=None):
+        cached = {}
+
+        def visit(name, chain):
+            require(name not in chain, f"Recursive Blood stack: {chain} -> {name}")
+            if name == target:
+                return 0
+            if name not in frames:
+                return None if target else 0
+            if name not in cached:
+                children = [visit(child, chain + [name]) for child in edges[name]]
+                depth = max((n for n in children if n is not None), default=None if target else 0)
+                cached[name] = frames[name] + depth if depth is not None else None
+            return cached[name]
+
+        return visit(root, [])
+
+    limits = {"app_main": 8192, "fd_blood_sample": 1024, "fd_blood_radio_event": 1024}
+    limits.update({"fd_blood_http_" + handler: 4096 for handler in ("join", "state", "scan", "page")})
+    for root, limit in limits.items():
+        size = height(root)
+        require(size and size <= limit, f"{root} Blood frames {size} exceed budget {limit}")
+        print(f"{root} cumulative Blood frames {size} bytes, budget {limit}")
+    tls = height("app_main", "esp_tls_conn_new_async")
+    require(tls and tls <= 4608, f"TLS caller stack {tls} exceeds 4608 bytes")
+    print(f"Blood frames before ESP-TLS {tls} bytes")
+
+
 def paths(out, table, linked):
     edges, frames = graph(out / "build/flightwall.elf")
+    check_stacks(edges, frames)
     checks = {
         "main_task": "app_main",
         "app_main": "start_wall nvs_flash_init fd_blood_setup fd_blood_loop",
@@ -67,7 +97,6 @@ def paths(out, table, linked):
     require(len(native) > 200, "Missing Blood application")
     print(f"{len(native)} reachable Blood functions, {sum(native.values())} bytes excluding ABI wrappers and assets")
     print(f"Largest individual Blood stack frame {max(frames.values())} bytes")
-    require(b"Direct SDK test" not in (out / "build/flightwall.bin").read_bytes(), "Offline code in device image")
 
 
 def check_records(out):
@@ -92,12 +121,16 @@ def check(out, test):
     config = (build / "sdkconfig").read_text()
     for setting in ("CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y", "CONFIG_LWIP_SO_RCVBUF=y",
                     "CONFIG_FREERTOS_HZ=1000", "CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=240",
-                    "CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096", "CONFIG_ESP_MAIN_TASK_STACK_SIZE=12288", "CONFIG_ESP_TASK_WDT_TIMEOUT_S=40",
+                    "CONFIG_ESP_TIMER_TASK_STACK_SIZE=4096", "CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096", "CONFIG_ESP_MAIN_TASK_STACK_SIZE=12288", "CONFIG_ESP_TASK_WDT_TIMEOUT_S=40",
                     "CONFIG_ESP_TASK_WDT_PANIC=y", "CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y"):
         require(setting in config.splitlines(), "Missing " + setting)
     require("CONFIG_ESP_TLS_INSECURE=y" not in config, "Insecure TLS")
     require(image[:1] == b"\xe9" and image[2:4] == b"\x02\x3f" and image[12:14] == b"\x09\x00", "Unexpected image header")
     require(100001 <= len(image) <= 3342335, "Image outside the offer limits")
+    version = Path("VERSION").read_bytes().strip()
+    descriptor = b"offline-" + version if test else version
+    require(image[32:36] == b"\x32\x54\xcd\xab" and image[48:80].split(b"\0")[0] == descriptor
+            and image[80:112].split(b"\0")[0] == b"flightwall", "Bad application descriptor")
     require(image[176:208] == sha256(path.read_bytes()).digest(), "ELF mismatch")
     require(image[-32:] == sha256(image[:-32]).digest(), "Image checksum")
     require(b"Version " + Path("VERSION").read_bytes().strip() + b"\0" in image, "Version label")
@@ -123,7 +156,11 @@ def check(out, test):
     require(members and all(re.fullmatch(r"\d+-(?:(?:const_)?shard_\d+|library_metadata)\.o|data\.o", m)
                             for m in members), "Unexpected archive members")
     if not test:
-        require("fd_blood_secure_server" not in linked, "Test TLS server in device")
+        require(not re.search(r"fd_blood_secure_server|wall_data_secure_|wall_wall\.(?:test_wall|loader_check|matrix_check|secure_check)\$", linked),
+                "Offline code in device")
+        data = Path("../../wall/src/roots.h").read_bytes()
+        roots = re.search(rb'R"PEM\((.*?)\)PEM"', data, re.S)[1]
+        require(roots + b"\0" in image, "Missing production certificate roots")
         require(json.loads((out / "layout.json").read_text())["DEFAULT_BYTES"] == 1, "Embedded trial server")
         paths(out, table, linked)
         require(Path("../../wall/src/page.html").read_bytes() + b"\0" in image, "Missing setup page")

@@ -35,11 +35,15 @@ export WALL_OUT="$out/$target"
 build="$WALL_OUT/build"
 mkdir -p "$build"
 defaults="$PWD/sdkconfig.defaults"
-if [[ "$target" = test ]]; then defaults="$defaults;$PWD/checks/sdkconfig.defaults"; fi
+version="$(cat VERSION)"
+if [[ "$target" = test ]]; then
+    defaults="$defaults;$PWD/checks/sdkconfig.defaults"
+    version="offline-$version"
+fi
 if [[ sdkconfig.defaults -nt "$build/sdkconfig" || ( "$target" = test && checks/sdkconfig.defaults -nt "$build/sdkconfig" ) ]]; then
     rm -f "$build/sdkconfig"
 fi
-cmake -S . -B "$build" -DSDKCONFIG_DEFAULTS="$defaults" -G Ninja -DIDF_TARGET=esp32s3 -DSDKCONFIG="$build/sdkconfig" -DPYTHON="$TOOLS/venv/bin/python" -DPROJECT_VER="$(cat VERSION)"
+cmake -S . -B "$build" -DSDKCONFIG_DEFAULTS="$defaults" -G Ninja -DIDF_TARGET=esp32s3 -DSDKCONFIG="$build/sdkconfig" -DPYTHON="$TOOLS/venv/bin/python" -DPROJECT_VER="$version"
 if [[ ! -s "$out/../app/flight_app.h" ]] || find ../app -type f -newer "$out/../app/flight_app.h" | grep -q .; then
     make -C .. app-host
 fi

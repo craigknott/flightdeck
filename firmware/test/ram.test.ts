@@ -1,5 +1,8 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { checkOta, measure } from './ram.ts';
+import { checkOta, measure, trialBuild } from './ram.ts';
 
 const map = `
 .dram0.dummy    0x3fc88000  0xc31c
@@ -97,16 +100,48 @@ it('refuses Arduino bindings, missing SDK callbacks and test images in a direct 
     'http_scan',
     'http_page',
   ];
-  const symbols = ['app_main', ...callbacks.map((name) => 'fd_blood_' + name)];
+  const symbols = ['app_main', 'start_wall', ...callbacks.map((name) => 'fd_blood_' + name)];
   const linked = map.replace(
     '0x42004a90  fd_picture',
-    symbols.map((name) => '0x42000800 ' + name).join('\n'),
+    symbols
+      .map((name) => '0x42000800 ' + (name === 'start_wall' ? 'blood$wall_wall.start_wall$abcd' : name))
+      .join('\n'),
   );
   const bytes = image();
+  const elf = Buffer.from('release');
+  bytes.writeUInt32LE(0xabcd5432, 32);
+  bytes.write('0.6.1-blood.3\0', 48);
+  bytes.write('flightwall\0', 80);
+  bytes[23] = 1;
+  createHash('sha256').update(elf).digest().copy(bytes, 176);
   bytes.write('Version 0.6.1-blood.3\0', 512);
-  checkOta(linked, bytes, bytes, '0.6.1-blood.3', 'blood-direct');
+  const header = readFileSync(new URL('../wall/src/roots.h', import.meta.url), 'utf8');
+  const roots = header.split('R"PEM(')[1]?.split(')PEM"')[0];
+  if (!roots) throw new Error('Missing roots fixture');
+  bytes.write(roots + '\0', 1024);
+  createHash('sha256')
+    .update(bytes.subarray(0, -32))
+    .digest()
+    .copy(bytes, bytes.length - 32);
+  const trial = (candidate: Buffer, target?: Buffer) =>
+    checkOta(linked, candidate, candidate, '0.6.1-blood.3', 'blood-direct', target);
+  expect(() => trial(bytes)).toThrow('ELF');
+  expect(() => trial(bytes, Buffer.from('test'))).toThrow('ELF');
+  const missing = Buffer.from(bytes);
+  missing[1024] = 0;
+  expect(() => trial(missing, elf)).toThrow('production roots');
+  const damaged = Buffer.from(bytes);
+  damaged[700] = 1;
+  expect(() => trial(damaged, elf)).toThrow('digest');
+  const offline = Buffer.from(bytes);
+  offline.write('offline-0.6.1-blood.3\0', 48);
+  expect(() => trial(offline, elf)).toThrow('descriptor');
+  trial(bytes, elf);
   for (const name of symbols) {
     expect(() => measure(linked.replace(name, 'other'), bytes, 'blood-direct', true)).toThrow(name);
+  }
+  for (const name of ['wall_data_secure_server_cert', 'blood$wall_wall.test_wall$abcd']) {
+    expect(() => measure(linked + '\n0x42000400 ' + name, bytes, 'blood-direct', true)).toThrow('binding');
   }
   expect(() => measure(linked + '\n0x42000400 fd_blood_secure_server', bytes, 'blood-direct', true)).toThrow(
     'binding',
@@ -117,3 +152,22 @@ it('refuses Arduino bindings, missing SDK callbacks and test images in a direct 
   );
   expect(() => measure(linked, bytes, 'blood-app', true)).toThrow('radio_event');
 });
+
+it.runIf(process.env.FLIGHTDECK_WALL_BUILD === 'blood-direct-shared')(
+  'rejects a real offline image even with the release map',
+  () => {
+    const device = trialBuild('blood-direct');
+    const test = join(device, '../../../test/build/flightwall');
+    const version = readFileSync(new URL('../blood/direct/VERSION', import.meta.url), 'utf8').trim();
+    const linked = readFileSync(device + '.map', 'utf8');
+    const release = readFileSync(device + '.bin');
+    const offline = readFileSync(test + '.bin');
+    const elf = readFileSync(device + '.elf');
+    const candidate = (bytes: Buffer, staged: Buffer, target: Buffer) =>
+      checkOta(linked, bytes, staged, version, 'blood-direct', target);
+    candidate(release, release, elf);
+    expect(() => candidate(offline, offline, elf)).toThrow('descriptor');
+    expect(() => candidate(release, offline, elf)).toThrow('Staged image differs');
+    expect(() => candidate(release, release, readFileSync(test + '.elf'))).toThrow('ELF');
+  },
+);
