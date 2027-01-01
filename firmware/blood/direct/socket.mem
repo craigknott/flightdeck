@@ -1,0 +1,5 @@
+socket_state 64
+socket_tls_cfg SOCKET_TLS_CFG_SIZE
+socket_addr SOCKET_ADDR_SCRATCH
+socket_poll_record SOCKET_POLLFD_SIZE
+socket_word 16
