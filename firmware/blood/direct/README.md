@@ -127,10 +127,13 @@ changes all contribute. The sample ELF has 206 reachable Blood functions
 occupying 145,027 bytes, excluding ABI wrappers, literals, assets and SDK code.
 
 The ELF audit rejects recursion in Blood and checks cumulative stack use.
-The longest application path uses 7,328 bytes of Blood frames, and
-the path to ESP-TLS uses 3,968 bytes. The HTTP join handler uses 2,784 bytes.
+The longest application path uses 7,328 bytes of Blood frames. Before
+entering ESP-TLS, connection setup uses 3,968 bytes, reads use 4,032 bytes
+and writes use 4,064 bytes. The HTTP join handler uses 2,784 bytes.
 The event and timer callbacks use 96 bytes each. These calculations exclude
-SDK frames and interrupt overhead.
+SDK frames and interrupt overhead. The audit treats function addresses loaded
+in indirect callers as potential targets even when the compiler moves the
+address between registers. Registered callbacks have separate task budgets.
 
 In a separate emulated run with the panel buffers allocated and the Wi-Fi
 driver initialized, the test image reported 100,968 free internal bytes before

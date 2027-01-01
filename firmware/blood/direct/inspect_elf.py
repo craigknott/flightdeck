@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path("..").resolve()))
 from audit import reachable, require, short
 
 
-def graph(path):
+def graph(path, functions):
     asm = subprocess.check_output(["xtensa-esp-elf-objdump", "-d", path], text=True)
     edges, frames = {}, {}
     for part in re.split(r"^[0-9a-f]+ <", asm, flags=re.M)[1:]:
@@ -27,7 +27,8 @@ def graph(path):
         indirect = re.findall(r"\bl32r\s+(a\d+), .+?\([0-9a-f]+ <([^>]+)>\)", body)
         calls = set(re.findall(r"\bcallx8\s+(a\d+)", body))
         edges[key] = {short(t) for t in direct}
-        edges[key].update(short(t) for reg, t in indirect if reg in calls or t.startswith("fd_blood_") or (calls and t.startswith("blood$wall_wall.")))
+        edges[key].update(short(t) for reg, t in indirect
+                          if reg in calls or t.startswith("fd_blood_") or (calls and t in functions))
     return edges, frames
 
 
@@ -55,14 +56,17 @@ def check_stacks(edges, frames):
         size = height(root)
         require(size and size <= limit, f"{root} Blood frames {size} exceed budget {limit}")
         print(f"{root} cumulative Blood frames {size} bytes, budget {limit}")
-    tls = height("app_main", "esp_tls_conn_new_async")
-    require(tls and tls <= 4608, f"TLS caller stack {tls} exceeds 4608 bytes")
-    print(f"Blood frames before ESP-TLS {tls} bytes")
+    for function in ("esp_tls_conn_new_async", "esp_tls_conn_read", "esp_tls_conn_write"):
+        tls = height("app_main", function)
+        require(tls and tls <= 4608, f"Missing or oversized {function} caller stack: {tls}")
+        print(f"Blood frames before {function} {tls} bytes, budget 4608")
 
 
 def paths(out, table, linked):
-    edges, frames = graph(out / "build/flightwall.elf")
-    check_stacks(edges, frames)
+    edges, frames = graph(out / "build/flightwall.elf", table)
+    dispatched = {name for name in edges if name.startswith("fd_blood_http_")}
+    dispatched.update(("fd_blood_sample", "fd_blood_radio_event"))
+    check_stacks({caller: targets - dispatched for caller, targets in edges.items()}, frames)
     checks = {
         "main_task": "app_main",
         "app_main": "start_wall nvs_flash_init fd_blood_setup fd_blood_loop",
