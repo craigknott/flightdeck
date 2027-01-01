@@ -2,13 +2,15 @@
 
 The opt-in **0.6.1-blood.3** image starts in Blood at `app_main`. All
 FlightWall application and board-specific executable code in this target is
-Blood. The percentage is 100% under that definition. The complete binary also
+Blood. That covers 100% of the FlightWall-owned device logic. The complete binary also
 contains third-party code.
 
 - The compiler builds the same application as [blood.2](../README.md). In an
   isolated package, `assemble.py` resolves calls on the old `Hw` interface to
   Blood functions named `hw_*`. Its replacements cover all 108 interface
-  methods. Unused functions do not count towards the linked result.
+  methods. The build compares call sites and signatures before compiling,
+  then checks record sizes and alignments against the Xtensa IR. The linked
+  result counts only functions reachable from the entry point and callbacks.
 - Blood configures the HD-WF2 GPIO pins, LCD_CAM and GDMA, constructs the
   descriptor rings and bitplanes, samples the button and handles radio events,
   TCP, TLS, UDP, HTTP and DNS. It owns the NVS and flash bindings, checks
@@ -43,8 +45,8 @@ pnpm verify
 
 Preparation fetches the missing pinned Wi-Fi, PHY, coexistence and lwIP
 submodules into a separate SDK under the private support folder. The build and
-emulation steps use no physical board. Use `WALL_SERVER='' ./firmware/blood/direct/build.sh device`
-to build just the application with an empty default server.
+emulation steps use no physical board. Use `./firmware/blood/direct/build.sh device`
+to build the release alone. The direct build always clears the default server.
 The result is `firmware/.work/blood/direct/device/build/flightwall.bin`.
 Only the release image is staged, under `firmware/.work/blood-direct-ota/`.
 The regular build, earlier trial directories and any live offer remain separate.
@@ -57,11 +59,24 @@ shared buffer and Xtensa call paths. The release image boots on trial from
 slot 1 through the existing Arduino bootloader and reaches PHY calibration.
 QEMU has no physical Wi-Fi or panel. A separate test entry point runs against
 the real SDK using emulated flash, an offline loopback interface and ephemeral
-test certificates. It exercises the application loop, interrupts delivered by
+test certificates. It exercises the application loop, callbacks delivered by
 the timer task, storage, SHA, font access, QR, Wi-Fi configuration and events,
 HTTP forms, UDP, verified TLS, buffered reads and rejection of a wrong name
 or issuer. The test image contains destructive flash fixtures and must stay
 in the emulator.
+
+Station disconnects queue a reconnect for the current join attempt. Only the
+application task may reconnect. The driver tests deliver a disconnect before a
+new join and before a stop, then check that neither stale request survives.
+They exercise both orders of the TLS and setup exclusion rule.
+
+The stock-loader tests seed a full NVS and an unsupported NVS version. On
+trial, both errors trigger explicit rollback and the NVS bytes stay intact.
+Only a settled image on a power-on reset may follow the Arduino recovery
+path for those two errors. **Recovery erases unreadable NVS, including any
+stored credentials, and initializes it again.** A software reset or uncertain
+trial state cannot authorize erasure. Other initialization errors leave the
+radio off and report a storage failure on the console.
 
 The panel oracle runs the installed 3.0.14 driver against host stand-ins and
 compares its buffers with the Blood checks on Xtensa. These cover both buffers,
@@ -94,13 +109,19 @@ buffers. Heap start is a linker address. Neither measures live free heap.
 | Rust shared | 68,708 | 0x3fca4f88 | 1,008,080 |
 | Blood .2 | 73,716 | 0x3fca6318 | 1,054,688 |
 | Blood .2 shared | 69,020 | 0x3fca50c0 | 1,054,704 |
-| Blood .3 direct shared | 60,808 | 0x3fca7890 | 1,015,808 |
+| Blood .3 direct shared | 60,472 | 0x3fca7740 | 1,017,472 |
 
 Sharing the transfer buffer saves 4,696 static bytes in each paired build.
-Compared with Blood .2 shared, the direct build uses 8,212 fewer static bytes
-and its heap starts 10,192 bytes higher. SDK, configuration, driver and linker
-changes all contribute. The sample ELF has 207 reachable Blood functions
-occupying 143,932 bytes, excluding ABI wrappers, literals, assets and SDK code.
+Compared with Blood .2 shared, the direct build uses 8,548 fewer static bytes
+and its heap starts 9,856 bytes higher. SDK, configuration, driver and linker
+changes all contribute. The sample ELF has 206 reachable Blood functions
+occupying 145,027 bytes, excluding ABI wrappers, literals, assets and SDK code.
+
+In a separate emulated run with the panel buffers allocated and the Wi-Fi
+driver initialized, the test image reported 101,104 free internal bytes before
+loopback TLS. After the TLS cases, 91,764 bytes were free and the minimum
+observed was 65,516 bytes. These figures include running the test server on
+the same chip. RF was off. They do not predict free memory on a physical wall.
 
 Physical RF selection, panel output and timing, live heap under TLS and DMA
 load, power interruption and a physical update are unverified. This is a
