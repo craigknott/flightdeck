@@ -270,7 +270,18 @@ static int draw(int count, char** words) {
   return 0;
 }
 
+#ifdef FD_BENCH
+extern "C" int fd_bench(int, char**);
+int runScript(int, char**);
+#endif
+
 int main(int count, char** words) {
+#ifdef FD_BENCH
+  std::string path = words[0];
+  std::string name = path.substr(path.find_last_of('/') + 1);
+  if (name == "pictures" || name == "films" || name == "rust-tools") return fd_bench(count, words);
+  if (name == "scripted") return runScript(count, words);
+#endif
   std::string mode = count > 1 ? words[1] : "";
   if (mode == "screen") return draw(count, words);
   if (count < 3) return 2;
@@ -290,6 +301,7 @@ int main(int count, char** words) {
   bench::seed = ((uint32_t)bench::chip * 2654435761u ^ (uint32_t)strtoul(flash::get("boots", "0").c_str(), nullptr, 10) * 40503u) | 1;
   bench::pause();
   setup();
+  if (!bench::watched) bench::broken("watchdog is not armed");
   uint64_t before = bench::ticks;
   for (unsigned still = 0;;) {
     loop();

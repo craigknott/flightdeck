@@ -61,7 +61,7 @@ pnpm verify
 
 Additional targeted checks:
 
-- Rust RAM prototype: `node firmware/test/ram.ts` compares four ESP32-S3 builds. `pnpm verify` runs the map and staging checks with fixtures. The cross-build and signed OTA round trip require the tools in [firmware/rust/README.md](firmware/rust/README.md).
+- Rust firmware under `firmware/rust/` uses `FLIGHTDECK_WALL_BUILD=rust-full pnpm exec vitest run firmware/test` for the application bench. `node firmware/test/ram.ts --full` adds it to the four stock and decoder comparisons. `node firmware/test/stage.ts` checks Rust symbol ownership, the stateless generated vendor object, TLS roots, the ELF and the manifest, reports linked code sizes, and stages only under `firmware/.work/rust-full-ota`. See [firmware/rust/README.md](firmware/rust/README.md) for the tools and signed OTA round trip. `pnpm verify` uses fixtures and the stock wall.
 - Blood application: `./firmware/blood/verify.sh` compares all eight builds, checks native modules and the application loop on the host and in ESP32-S3 QEMU, boots the Arduino image offline and tests signed OTA both ways. See [firmware/blood/README.md](firmware/blood/README.md) for the private toolchain and staging paths.
 - Direct Blood firmware: after the earlier Blood builds, run `./firmware/blood/direct/prepare.sh` once for the private SDK, then `./firmware/blood/direct/verify.sh` for the ELF audit, stock-loader OTA cases, native ESP32-S3 driver tests and host suite. See [firmware/blood/direct/README.md](firmware/blood/direct/README.md).
 - ESP32-S3 cross-compile (not part of `pnpm verify`, needs PlatformIO): `./firmware/flash.sh --build-only`. CI runs it as the separate `firmware` job (`pio run -d firmware/wall -e wall`) and checks the image size and magic byte.

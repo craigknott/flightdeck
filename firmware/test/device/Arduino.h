@@ -100,8 +100,8 @@ typedef int esp_err_t;
 #define ESP_ERR_NOT_FOUND 0x105
 #define ESP_ERR_NOT_SUPPORTED 0x106
 
-esp_reset_reason_t esp_reset_reason();
-uint32_t esp_random();
+extern "C" esp_reset_reason_t esp_reset_reason();
+extern "C" uint32_t esp_random();
 unsigned long millis();
 void delay(uint32_t ms);
 void pinMode(uint8_t pin, uint8_t mode);

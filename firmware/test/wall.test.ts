@@ -24,6 +24,7 @@ import {
 } from '../../packages/server/src/wall-auth.ts';
 import { pictureBytes } from '../../packages/server/src/wire.ts';
 import {
+  buildRustTools,
   buildUpstreamChecks,
   buildWallTools,
   checkDeviceSources,
@@ -37,11 +38,13 @@ import { runWith } from './run.ts';
 
 let folder = '';
 let tools = '';
+let rustTools = '';
 let upstream = '';
 
 beforeAll(() => {
   folder = mkdtempSync(join(tmpdir(), 'flightdeck-tools-'));
   tools = buildWallTools(folder);
+  if (process.env['FLIGHTDECK_WALL_BUILD'] === 'rust-full') rustTools = buildRustTools(folder);
   upstream = buildUpstreamChecks(folder);
 }, 120_000);
 afterAll(() => {
@@ -412,12 +415,50 @@ describe('what the wall writes by itself', () => {
       expect(Number(run(['width', 'small', text]))).toBeLessThanOrEqual(60);
   });
 
+  it.skipIf(process.env['FLIGHTDECK_WALL_BUILD'] !== 'rust-full')(
+    'preserves the result of failed NVS key, commit, erase and counter writes after reopening the namespace',
+    () => {
+      expect(
+        execFileSync(rustTools, ['nvs', join(folder, 'nvs.data')], {
+          timeout: 5000,
+          encoding: 'utf8',
+        }).trim(),
+      ).toBe('ok');
+    },
+  );
+  it.skipIf(process.env['FLIGHTDECK_WALL_BUILD'] !== 'rust-full')(
+    'releases the Rust TLS slot after a refused connection or constructor allocation failure',
+    () => {
+      for (const fault of ['refused', 'allocation'])
+        expect(execFileSync(rustTools, ['tls', fault], { timeout: 5000, encoding: 'utf8' }).trim()).toBe(
+          'ok',
+        );
+    },
+  );
+  it.skipIf(process.env['FLIGHTDECK_WALL_BUILD'] !== 'rust-full')(
+    'drains the Rust portal during a slow form upload or a pending reply',
+    () => {
+      for (const mode of ['slow', 'reply'])
+        expect(execFileSync(rustTools, ['portal', mode], { timeout: 5000, encoding: 'utf8' }).trim()).toBe(
+          'ok',
+        );
+    },
+  );
+
   it('draws all of its screens, each one different, the clock in both styles', () => {
     const out = join(folder, 'screens');
     execFileSync('mkdir', ['-p', out]);
     run(['screens', out]);
     const names = readdirSync(out).sort();
     expect(names).toHaveLength(14);
+    if (rustTools) {
+      const other = join(folder, 'rust-screens');
+      mkdirSync(other);
+      runWith('', rustTools, ['screens', other]);
+      expect(readdirSync(other).sort()).toEqual(names);
+      for (const name of names)
+        expect(readFileSync(join(other, name)).equals(readFileSync(join(out, name))), name).toBe(true);
+    }
     const pictures = names.map((name) => readFileSync(join(out, name)));
     expect(
       pictures.every((picture) => picture.length === pictureBytes && picture.some((byte) => byte !== 0)),

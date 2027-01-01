@@ -63,15 +63,62 @@ export function measure(map: string, image: Buffer, decoder: Prototype | 'stock'
   };
 }
 
+export function measureFull(map: string, image: Buffer) {
+  const owners = [...map.matchAll(/^LOAD \.pio\/build\/rust-full\/src\/(\S+)/gm)].map((m) => m[1]);
+  if (owners.join(',') !== 'vendor.cpp.o') throw new Error('Unexpected application objects in Rust image');
+  for (const [, file] of map.matchAll(/^LOAD (.+)$/gm)) {
+    if (!file) continue;
+    if (
+      file === '.pio/build/rust-full/src/vendor.cpp.o' ||
+      file === '.pio/build/rust-full/libFrameworkArduino.a'
+    )
+      continue;
+    if (
+      /^\.pio\/build\/rust-full\/lib[\da-f]+\/lib(?:WiFi|WiFiClientSecure|Preferences|Update|qrcodegen|ESP32 HUB75 LED MATRIX PANEL DMA Display)\.a$/.test(
+        file,
+      )
+    )
+      continue;
+    if (file.endsWith('/rust/target/full/xtensa-esp32s3-none-elf/release/libwall_picture.a')) continue;
+    if (/\/(?:framework-arduinoespressif32|toolchain-xtensa-esp32s3)\//.test(file)) continue;
+    throw new Error('Unexpected archive or object in Rust image: ' + file);
+  }
+  const rust = 'libwall_picture.a(wall_picture-';
+  for (const name of [
+    '_Z5setupv',
+    '_Z4loopv',
+    '_Z27getArduinoLoopTaskStackSizev',
+    'fd_http',
+    'fd_event',
+    'fd_transfer',
+    'verifyRollbackLater',
+    'fd_wifi',
+    'fd_tls',
+    'fd_ota_state',
+    'fd_panel',
+    'fd_http_start',
+    'fd_hash_start',
+    'fd_partition',
+  ]) {
+    const owner = new RegExp(`^${name}\\s+(\\S+)`, 'm').exec(map)?.[1];
+    if (!owner?.includes(rust)) throw new Error(`Missing Rust owner for ${name}`);
+  }
+  for (const [, name, owner] of map.matchAll(/^(fd_\w+)[ \t]+(\S+)/gm)) {
+    if (!owner?.includes(rust)) throw new Error('Unexpected non-Rust definition of ' + name);
+  }
+  return measure(map, image, 'stock', false);
+}
+
 export function checkOta(
   map: string,
   image: Buffer,
   staged: Buffer,
   version: string,
-  decoder: Prototype = 'rust',
+  decoder: Prototype | 'rust-full' = 'rust',
   elf?: Buffer,
 ) {
-  measure(map, image, decoder, true);
+  if (decoder === 'rust-full') measureFull(map, image);
+  else measure(map, image, decoder, true);
   if (decoder === 'blood-direct') {
     const field = (offset: number) =>
       image
@@ -90,7 +137,8 @@ export function checkOta(
     )
       throw new Error('Wrong image digest');
   }
-  if (!image.equals(staged)) throw new Error(`Staged image differs from ${decoder}-shared`);
+  if (!image.equals(staged))
+    throw new Error(`Staged image differs from ${decoder === 'rust-full' ? decoder : `${decoder}-shared`}`);
   if (!image.includes(Buffer.from(`Version ${version}\0`))) throw new Error('Wrong embedded version');
 }
 
@@ -104,7 +152,8 @@ function compile(prototype: 'blood' | 'rust', builds: string[]) {
   });
 }
 
-export function trialBuild(variant: Prototype) {
+export function trialBuild(variant: Prototype | 'rust-full') {
+  if (variant === 'rust-full') return join(wall, '.pio/build', variant, 'firmware');
   return variant === 'blood-direct'
     ? join(wall, '../.work/blood/direct/device/build/flightwall')
     : join(wall, '.pio/build', variant + '-shared', 'firmware');
@@ -150,6 +199,7 @@ if (import.meta.main && ['--stage-blood', '--stage-app', '--stage-direct'].inclu
   checkOta(readFileSync(file + '.map', 'utf8'), readFileSync(file + '.bin'), readFileSync(staged), version);
 } else if (import.meta.main) {
   const builds = ['wall', 'rust', 'shared', 'rust-shared'];
+  if (process.argv[2] === '--full') builds.push('rust-full');
   const app = process.argv[2] === '--app';
   const blood = app || process.argv[2] === '--blood';
   if (blood) builds.push('blood', 'blood-shared');
@@ -159,6 +209,7 @@ if (import.meta.main && ['--stage-blood', '--stage-app', '--stage-direct'].inclu
     const file = join(wall, '.pio/build', build, 'firmware');
     const map = readFileSync(file + '.map', 'utf8');
     const image = readFileSync(file + '.bin');
+    if (build === 'rust-full') return { build, ...measureFull(map, image) };
     const decoder = build.startsWith('blood-app')
       ? 'blood-app'
       : build.startsWith('rust')

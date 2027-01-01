@@ -56,7 +56,11 @@ esp_err_t esp_partition_erase_range(const esp_partition_t* partition, size_t off
   bool cut = operations == cutAt;
   memset(bytes() + offset, 0xFF, cut ? size / 2 : size);
   save(offset, size);
+#ifdef FD_BENCH
+  if (cut) return ESP_FAIL;
+#else
   if (cut) throw PowerCut();
+#endif
   return ESP_OK;
 }
 
@@ -73,7 +77,11 @@ esp_err_t esp_partition_write(const esp_partition_t* partition, size_t offset, c
     cell &= from[i];
   }
   save(offset, size);
+#ifdef FD_BENCH
+  if (cut) return ESP_FAIL;
+#else
   if (cut) throw PowerCut();
+#endif
   return ESP_OK;
 }
 

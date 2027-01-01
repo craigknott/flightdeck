@@ -1,4 +1,9 @@
 #include <WiFi.h>
+#include "roots.h"
+#ifdef FD_BENCH
+extern "C" bool fd_scripted();
+extern "C" bool fd_test_captive();
+#endif
 #include <WiFiClientSecure.h>
 #include <WiFiUdp.h>
 #include <arpa/inet.h>
@@ -9,9 +14,13 @@
 #include <sys/time.h>
 #include <unistd.h>
 #include <deque>
+#include <new>
 #include <vector>
 #include "bench.h"
 #include "portal.h"
+#ifdef FD_TEST_CERT
+#include <openssl/ssl.h>
+#endif
 
 constexpr uint64_t LAG = 2;
 constexpr size_t RATE = 1024;
@@ -21,6 +30,9 @@ constexpr uint32_t SHAKING = 500, NAMELESS = 14000;
 struct Batch { uint64_t from; size_t size; };
 
 struct Wire {
+#ifdef FD_TEST_CERT
+  SSL* tls;
+#endif
   int fd;
   unsigned port;
   size_t sent, told, got, ready, taken;
@@ -30,10 +42,31 @@ struct Wire {
   std::deque<Batch> coming;
 };
 
+#ifdef FD_TEST_CERT
+static SSL* encrypted(int fd, const char* host) {
+  SSL_CTX* context = SSL_CTX_new(TLS_client_method());
+  if (!context || SSL_CTX_load_verify_locations(context, FD_TEST_CERT, nullptr) != 1)
+    bench::broken("missing bench certificate");
+  SSL_CTX_set_verify(context, SSL_VERIFY_PEER, nullptr);
+  SSL* tls = SSL_new(context);
+  SSL_CTX_free(context);
+  if (!tls || SSL_set_fd(tls, fd) != 1 || SSL_set_tlsext_host_name(tls, host) != 1 ||
+      SSL_set1_host(tls, host) != 1 || SSL_connect(tls) != 1 || SSL_get_verify_result(tls) != X509_V_OK)
+    bench::broken("TLS handshake failed");
+  return tls;
+}
+#endif
+
 static std::vector<Wire*> wires;
 
 static void forget(Wire* wire) {
   for (size_t i = 0; i < wires.size(); i++) if (wires[i] == wire) { wires.erase(wires.begin() + i); break; }
+#ifdef FD_TEST_CERT
+  if (wire->tls) {
+    SSL_shutdown(wire->tls);
+    SSL_free(wire->tls);
+  }
+#endif
   close(wire->fd);
   delete wire;
 }
@@ -43,7 +76,12 @@ static void take(Wire& wire, size_t promised, bool ended) {
   size_t before = wire.got;
   while (!wire.shut && wire.got < promised) {
     size_t room = promised - wire.got;
-    ssize_t n = recv(wire.fd, part, room < sizeof part ? room : sizeof part, 0);
+    size_t size = room < sizeof part ? room : sizeof part;
+#ifdef FD_TEST_CERT
+    ssize_t n = wire.tls ? SSL_read(wire.tls, part, size) : recv(wire.fd, part, size, 0);
+#else
+    ssize_t n = recv(wire.fd, part, size, 0);
+#endif
     if (n > 0) { wire.data.append(part, n); wire.got += n; continue; }
     if (n < 0 && errno == EINTR) continue;
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) bench::broken("bytes that the server sent never came");
@@ -123,6 +161,9 @@ int WiFiClient::dial(const char* address, const char* name, uint16_t port, int32
   if (getsockname(fd, (sockaddr*)&mine, &size) != 0) bench::broken("no port");
   wire = new Wire();
   wire->fd = fd;
+#ifdef FD_TEST_CERT
+  if (!strcmp(kind, "safe")) wire->tls = encrypted(fd, name);
+#endif
   wire->port = ntohs(mine.sin_port);
   wires.push_back(wire);
   bench::say("open " + std::to_string(wire->port));
@@ -133,7 +174,11 @@ int WiFiClient::dial(const char* address, const char* name, uint16_t port, int32
 size_t WiFiClient::write(const uint8_t* data, size_t size) {
   if (!wire) return 0;
   for (size_t done = 0; done < size;) {
+#ifdef FD_TEST_CERT
+    ssize_t n = wire->tls ? SSL_write(wire->tls, data + done, size - done) : send(wire->fd, data + done, size - done, 0);
+#else
     ssize_t n = send(wire->fd, data + done, size - done, 0);
+#endif
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) break;
     done += n;
@@ -185,9 +230,28 @@ static int shaken = 0;
 
 int safeWires() { return shaken; }
 
-WiFiClientSecure::WiFiClientSecure() : sslclient(&context) {}
+#ifdef FD_BENCH
+static int tlsFault, tlsAttempts, tlsAlive;
+extern "C" void fd_tls_fault(int mode) {
+  if (tlsAlive || (tlsFault && tlsAttempts != 2)) bench::broken("TLS allocation or cleanup mismatch");
+  tlsFault = mode;
+  tlsAttempts = 0;
+}
+#endif
+WiFiClientSecure::WiFiClientSecure() : sslclient(&context) {
+#ifdef FD_BENCH
+  ++tlsAttempts;
+  if (tlsFault == 1) throw std::bad_alloc();
+  ++tlsAlive;
+#endif
+}
 
-WiFiClientSecure::~WiFiClientSecure() { stop(); }
+WiFiClientSecure::~WiFiClientSecure() {
+  stop();
+#ifdef FD_BENCH
+  --tlsAlive;
+#endif
+}
 
 int WiFiClientSecure::setTimeout(uint32_t seconds) {
   knock = seconds * 1000;
@@ -197,14 +261,22 @@ int WiFiClientSecure::setTimeout(uint32_t seconds) {
 void WiFiClientSecure::setHandshakeTimeout(unsigned long seconds) { shake = (uint32_t)seconds * 1000; }
 
 int WiFiClientSecure::connect(IPAddress address, uint16_t port, const char* host, const char* roots, const char* cert, const char* key) {
+#ifdef FD_BENCH
+  if (tlsFault == 2) return 0;
+#endif
   if (portalOpen()) bench::broken("no memory for TLS while the setup page is open");
   if (shaken) bench::broken("no memory for a second TLS connection");
   if (!knock || knock > 10000 || !shake || shake > 10000) bench::broken("a TLS connection without a limit for its time");
-  if (!host || !roots || !strstr(roots, "-----BEGIN CERTIFICATE-----") || cert || key) bench::broken("a TLS connection that checks nothing");
+  if (!host || !roots || strcmp(roots, ROOTS) != 0 || cert || key) bench::broken("a TLS connection that checks nothing");
   if (!dial(address.toString().c_str(), host, port, knock, "safe")) return 0;
   shaken++;
   up = true;
   context.socket_timeout = knock;
+#ifdef FD_TEST_CERT
+  bench::pass(SHAKING);
+  place = std::string(host) + ":" + std::to_string(port);
+  return 1;
+#else
   std::string hello = std::string("TLS ") + host + "\n";
   write((const uint8_t*)hello.data(), hello.size());
   bench::pass(SHAKING);
@@ -216,6 +288,7 @@ int WiFiClientSecure::connect(IPAddress address, uint16_t port, const char* host
   }
   stop();
   return 0;
+#endif
 }
 
 size_t WiFiClientSecure::write(const uint8_t* data, size_t size) {
@@ -232,7 +305,7 @@ void WiFiClientSecure::stop() {
   place.clear();
 }
 
-struct Listener { WiFiEventSysCb call; arduino_event_id_t event; };
+struct Listener { WiFiEventFuncCb call; WiFiEventSysCb system; arduino_event_id_t event; };
 
 static std::vector<Listener> listeners;
 static std::string network;
@@ -242,7 +315,11 @@ static void tell(arduino_event_id_t event, uint8_t reason) {
   arduino_event_info_t info;
   memset(&info, 0, sizeof info);
   info.wifi_sta_disconnected.reason = reason;
-  for (const Listener& each : listeners) if (each.event == event || each.event == ARDUINO_EVENT_MAX) each.call(event, info);
+  arduino_event_t system = {event, info};
+  for (const Listener& each : listeners) if (each.event == event || each.event == ARDUINO_EVENT_MAX) {
+    if (each.system) each.system(&system);
+    else each.call(event, info);
+  }
 }
 
 WiFiClass WiFi;
@@ -280,7 +357,12 @@ bool WiFiClass::setHostname(const char*) { return true; }
 bool WiFiClass::setSleep(bool) { return true; }
 
 int WiFiClass::onEvent(WiFiEventSysCb callback, arduino_event_id_t event) {
-  Listener listener = {callback, event};
+  listeners.push_back({nullptr, callback, event});
+  return (int)listeners.size();
+}
+
+int WiFiClass::onEvent(WiFiEventFuncCb callback, arduino_event_id_t event) {
+  Listener listener = {callback, nullptr, event};
   listeners.push_back(listener);
   return (int)listeners.size();
 }
@@ -296,29 +378,51 @@ int WiFiClass::hostByName(const char* name, IPAddress& address) {
   return 1;
 }
 
-IPAddress WiFiClass::localIP() { return joined ? IPAddress(127, 0, 0, 1) : IPAddress(); }
+IPAddress WiFiClass::localIP() {
+#ifdef FD_BENCH
+  if (fd_scripted()) return IPAddress(192, 168, 7, 20);
+#endif
+  return joined ? IPAddress(127, 0, 0, 1) : IPAddress(); }
 
 IPAddress WiFiClass::subnetMask() { return joined ? IPAddress(255, 0, 0, 0) : IPAddress(); }
 
 String WiFiClass::SSID() { return String(joined ? network.c_str() : ""); }
 
-int8_t WiFiClass::RSSI() { return selected.signal; }
+int8_t WiFiClass::RSSI() {
+#ifdef FD_BENCH
+  if (fd_scripted()) return -60;
+#endif
+  return selected.signal;
+}
 
 int32_t WiFiClass::channel() { return selected.channel; }
 
-uint8_t WiFiUDP::begin(uint16_t) {
+uint8_t WiFiUDP::begin(uint16_t port) {
   open = true;
   held = false;
   coming.clear();
+#ifdef FD_BENCH
+  captive = port == 53 && fd_test_captive();
+  if (captive) {
+    const uint8_t query[] = {3, 4, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'a', 0, 0, 1, 0, 1};
+    coming.emplace_back(0, IPAddress(192, 168, 4, 42), std::string((const char*)query, sizeof query));
+    coming.back().port = 49217;
+    replied = false;
+  }
+#else
+  (void)port;
+#endif
   return 1;
 }
 
 void WiFiUDP::stop() {
+  if (captive && !replied) bench::broken("missing DNS answer");
   open = held = false;
   coming.clear();
 }
 
-int WiFiUDP::beginPacket(IPAddress, uint16_t) {
+int WiFiUDP::beginPacket(IPAddress to, uint16_t port) {
+  if (captive && ((uint32_t)to != here.from || port != 49217)) bench::broken("wrong DNS destination");
   question.clear();
   return open ? 1 : 0;
 }
@@ -329,6 +433,12 @@ size_t WiFiUDP::write(const uint8_t* buffer, size_t size) {
 }
 
 int WiFiUDP::endPacket() {
+  if (captive) {
+    if (question.size() != 35 || question[0] != 3 || question[1] != 4 || question[7] != 1 ||
+        question.substr(31) != "\xc0\xa8\x04\x01") bench::broken("wrong DNS answer");
+    replied = true;
+    return 1;
+  }
   bench::say("seek " + bench::hex((const uint8_t*)question.data(), question.size()));
   for (const bench::Answer& each : bench::answers()) coming.push_back(Packet(bench::now() + LAG, each.from, each.bytes));
   return 1;
