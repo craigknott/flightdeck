@@ -80,9 +80,11 @@ pub fn hw_nv_write(key: [u8], value: [u8]) -> u32 needs { Sdk } {
     for i in 0..value.len { buf[i] = value[i] }
     buf[value.len] = 0
     let handle = storage_nvs_handle()
-    if Sdk.storage_nvs_set_str(handle, Sdk.ptr(name[..]), Sdk.ptr(buf[..])) != STORAGE_ERR_OK.to_i32() { return 0 }
-    if Sdk.storage_nvs_commit(handle) != STORAGE_ERR_OK.to_i32() { return 0 }
-    zlen(buf[..]).to_u32()
+    let length = zlen(buf[..]).to_u32()
+    let result = Sdk.storage_nvs_set_str(handle, Sdk.ptr(name[..]), Sdk.ptr(buf[..]))
+    Sdk.wipe(Sdk.buf(mut buf), 81)
+    if result != STORAGE_ERR_OK.to_i32() || Sdk.storage_nvs_commit(handle) != STORAGE_ERR_OK.to_i32() { return 0 }
+    length
 }
 
 pub fn hw_nv_number(key: [u8]) -> u32 needs { Sdk } {

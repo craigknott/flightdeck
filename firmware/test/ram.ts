@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { maxFirmwareOfferBytes, minFirmwareOfferBytes } from '../../packages/server/src/firmware.ts';
 
-type Prototype = 'rust' | 'blood' | 'blood-app';
+type Prototype = 'rust' | 'blood' | 'blood-app' | 'blood-direct';
 
 export function measure(map: string, image: Buffer, decoder: Prototype | 'stock', shared: boolean) {
   if (
@@ -31,8 +31,23 @@ export function measure(map: string, image: Buffer, decoder: Prototype | 'stock'
       throw new Error(`Unexpected fd_blood_${name} linkage`);
   }
   for (const name of ['setup', 'loop', 'button', 'portal_request']) {
-    if (Boolean(symbol(`fd_blood_${name}`)) !== (decoder === 'blood-app'))
+    if (Boolean(symbol(`fd_blood_${name}`)) !== (decoder === 'blood-app' || decoder === 'blood-direct'))
       throw new Error(`Unexpected fd_blood_${name} linkage`);
+  }
+  const direct = decoder === 'blood-direct';
+  for (const name of ['radio_event', 'sample', 'http_state', 'http_join', 'http_scan', 'http_page']) {
+    if (Boolean(symbol('fd_blood_' + name)) !== direct)
+      throw new Error('Unexpected fd_blood_' + name + ' linkage');
+  }
+  if (direct) {
+    if (!symbol('app_main')) throw new Error('Missing native app_main');
+    if (!map.includes('blood$wall_wall.start_wall$')) throw new Error('Missing start_wall');
+    if (
+      /\bfd_(?:(?:hw|check)_\w+|blood_secure_server\b)|wall_data_secure_|wall_wall\.(?:test_wall|loader_check|matrix_check|secure_check)\$/.test(
+        map,
+      )
+    )
+      throw new Error('Unexpected device binding or test image');
   }
   if (Boolean(symbol('wallTransfer')) !== shared) throw new Error('Unexpected wallTransfer linkage');
   const data = section('.dram0.data');
@@ -54,8 +69,27 @@ export function checkOta(
   staged: Buffer,
   version: string,
   decoder: Prototype = 'rust',
+  elf?: Buffer,
 ) {
   measure(map, image, decoder, true);
+  if (decoder === 'blood-direct') {
+    const field = (offset: number) =>
+      image
+        .subarray(offset, offset + 32)
+        .toString('utf8')
+        .split('\0')[0];
+    if (image.readUInt32LE(32) !== 0xabcd5432 || field(48) !== version || field(80) !== 'flightwall')
+      throw new Error('Unexpected direct image descriptor');
+    const roots = /R"PEM\(([\s\S]+?)\)PEM"/.exec(readFileSync(join(wall, 'src/roots.h'), 'utf8'))?.[1];
+    if (!roots || !image.includes(Buffer.from(roots + '\0'))) throw new Error('Missing production roots');
+    if (!elf || !image.subarray(176, 208).equals(createHash('sha256').update(elf).digest()))
+      throw new Error('Release ELF mismatch');
+    if (
+      image[23] !== 1 ||
+      !image.subarray(-32).equals(createHash('sha256').update(image.subarray(0, -32)).digest())
+    )
+      throw new Error('Wrong image digest');
+  }
   if (!image.equals(staged)) throw new Error(`Staged image differs from ${decoder}-shared`);
   if (!image.includes(Buffer.from(`Version ${version}\0`))) throw new Error('Wrong embedded version');
 }
@@ -70,15 +104,24 @@ function compile(prototype: 'blood' | 'rust', builds: string[]) {
   });
 }
 
-if (import.meta.main && ['--stage-blood', '--stage-app'].includes(process.argv[2] ?? '')) {
+export function trialBuild(variant: Prototype) {
+  return variant === 'blood-direct'
+    ? join(wall, '../.work/blood/direct/device/build/flightwall')
+    : join(wall, '.pio/build', variant + '-shared', 'firmware');
+}
+
+if (import.meta.main && ['--stage-blood', '--stage-app', '--stage-direct'].includes(process.argv[2] ?? '')) {
+  const direct = process.argv[2] === '--stage-direct';
   const app = process.argv[2] === '--stage-app';
-  const variant = app ? 'blood-app' : 'blood';
-  const version = readFileSync(join(wall, app ? '../blood/app/VERSION' : '../blood/VERSION'), 'utf8').trim();
-  if (app && version === readFileSync(join(wall, '../blood/VERSION'), 'utf8').trim())
+  const variant = direct ? 'blood-direct' : app ? 'blood-app' : 'blood';
+  const versionOf = (folder: string) =>
+    readFileSync(join(wall, '../blood', folder, 'VERSION'), 'utf8').trim();
+  const version = versionOf(direct ? 'direct' : app ? 'app' : '');
+  if (((app || direct) && version === versionOf('')) || (direct && version === versionOf('app')))
     throw new Error('The Blood application needs a new version');
   if (!/^[\w.-]{1,23}$/.test(version) || version === readFileSync(join(wall, 'VERSION'), 'utf8').trim())
     throw new Error('The Blood trial needs its own wall version');
-  const built = join(wall, `.pio/build/${variant}-shared/firmware`);
+  const built = trialBuild(variant);
   const image = readFileSync(built + '.bin');
   const sha256 = createHash('sha256').update(image).digest('hex');
   const stage = join(wall, `../.work/${variant}-ota`);
@@ -86,7 +129,14 @@ if (import.meta.main && ['--stage-blood', '--stage-app'].includes(process.argv[2
   const file = `firmware-${sha256.slice(0, 12)}.bin`;
   const temp = join(stage, `.${process.pid}.tmp`);
   writeFileSync(temp, image);
-  checkOta(readFileSync(built + '.map', 'utf8'), image, readFileSync(temp), version, variant);
+  checkOta(
+    readFileSync(built + '.map', 'utf8'),
+    image,
+    readFileSync(temp),
+    version,
+    variant,
+    direct ? readFileSync(built + '.elf') : undefined,
+  );
   renameSync(temp, join(stage, file));
   writeFileSync(temp, JSON.stringify({ version, file, sha256 }, null, 2) + '\n');
   renameSync(temp, join(stage, 'manifest.json'));

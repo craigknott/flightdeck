@@ -1,5 +1,9 @@
 # FlightWall Mini in Blood
 
+The [direct ESP-IDF build](direct/README.md) runs **0.6.1-blood.3** with the
+FlightWall board bindings and entry point in Blood. It has its own build,
+offline verification and staging directory.
+
 The opt-in **0.6.1-blood.2** application runs natively on ESP32-S3. Use
 `blood-app-shared` for the bench. Both application variants run Blood from boot
 through the main loop, including the setup and input callbacks. Arduino starts the

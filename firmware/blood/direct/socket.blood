@@ -451,8 +451,12 @@ pub fn hw_tcp_connect(socket: u32, host: [u8], port: u32, ms: u32) -> bool needs
     true
 }
 
+pub fn sock_tls_active() -> bool needs { Sdk } {
+    sock_st_get(SOCK_OFF_TLS_STATE) != SOCK_TLS_IDLE
+}
+
 pub fn hw_tls_begin(socket: u32, knock: u32, shake: u32) -> bool needs { Sdk } {
-    if socket >= SOCK_SLOTS || sock_st_get(SOCK_OFF_TLS_STATE) != SOCK_TLS_IDLE { return false }
+    if socket >= SOCK_SLOTS || sock_tls_active() || http_portal_open() { return false }
     sock_plain_close(socket)
     let h = Sdk.socket_tls_init()
     if h == 0 { return false }
@@ -469,7 +473,7 @@ pub fn hw_tls_begin(socket: u32, knock: u32, shake: u32) -> bool needs { Sdk } {
 
 @overflow(wrap)
 pub fn hw_tls_connect(socket: u32, ip: u32, host: [u8], port: u32) -> bool needs { Sdk } {
-    if socket >= SOCK_SLOTS || ip == 0 || port == 0 || port > 65535 { return false }
+    if socket >= SOCK_SLOTS { return false }
     let h = sock_st_get(SOCK_OFF_TLS_HANDLE)
     if sock_st_get(SOCK_OFF_TLS_STATE) != SOCK_TLS_RESERVED
         || sock_st_get(SOCK_OFF_TLS_OWNER) != socket || h == 0 {
@@ -477,7 +481,7 @@ pub fn hw_tls_connect(socket: u32, ip: u32, host: [u8], port: u32) -> bool needs
     }
     let n = zlen(host)
     let roots = Sdk.roots()
-    if n == 0 || n >= host.len || roots == 0 || ROOTS_BYTES <= 1 {
+    if ip == 0 || port == 0 || port > 65535 || n == 0 || n >= host.len || roots == 0 || ROOTS_BYTES <= 1 {
         sock_tls_release()
         return false
     }

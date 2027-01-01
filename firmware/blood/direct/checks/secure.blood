@@ -33,7 +33,9 @@ priv fn sec_fill_loopback(addr: u32, port: u32) needs { Sdk } {
 priv fn sec_set_sock_timeouts(fd: i32, secs: u32) needs { Sdk } {
     let tv = Sdk.secure_srv_tv()
     Sdk.zero(tv, SECURE_TIMEVAL_SIZE)
+    if SECURE_TIMEVAL_SEC_SIZE != 8 { Sdk.stop() }
     Sdk.set32(tv + SECURE_TIMEVAL_SEC, secs)
+    Sdk.set32(tv + SECURE_TIMEVAL_SEC + 4, 0)
     let _ = Sdk.socket_setsockopt(fd, SOCKET_SOL_SOCKET.to_i32(), SECURE_SO_RCVTIMEO.to_i32(), tv, SECURE_TIMEVAL_SIZE)
     let _ = Sdk.socket_setsockopt(fd, SOCKET_SOL_SOCKET.to_i32(), SECURE_SO_SNDTIMEO.to_i32(), tv, SECURE_TIMEVAL_SIZE)
 }
@@ -209,7 +211,11 @@ priv fn sec_run_cases(ip: u32, port: u32) -> bool needs { Sdk } {
     let bad_host = b"wrong.test\x00"[..]
     if hw_tls_connect(0, ip, good_host, port) { return false }
     if hw_tls_begin(3, 5, 5) { return false }
+    if !hw_tls_begin(1, 5, 5) || hw_tls_connect(1, 0, good_host, port) { return false }
+    if !hw_tls_begin(2, 5, 5) || hw_tls_connect(2, ip, good_host, 65536) { return false }
     if !hw_tls_begin(0, 5, 5) { return false }
+    hw_portal_serve(19553)
+    if hw_portal_listening() { return false }
     if hw_tls_begin(1, 5, 5) || hw_tls_begin(0, 5, 5) { return false }
     if hw_tls_connect(1, ip, good_host, port) { return false }
     hw_close(1)

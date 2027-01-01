@@ -1,0 +1,227 @@
+namespace wall
+
+priv fn check_hash() -> bool needs { Sdk } {
+    let expected = b"\xba\x78\x16\xbf\x8f\x01\xcf\xea\x41\x41\x40\xde\x5d\xae\x22\x23\xb0\x03\x61\xa3\x96\x17\x7a\x9c\xb4\x10\xff\x61\xf2\x00\x15\xad"
+    let result = [0u8; 32]
+    if !hw_sha(b"abc"[..], mut result) || !same(expected, result) { hw_log(b"hw_sha failed"[..]); return false }
+    if !hw_sha_start() || !hw_sha_add(b"a"[..]) || !hw_sha_add(b"bc"[..]) { hw_log(b"hw_sha_start failed"[..]); return false }
+    if !hw_sha_end(mut result) || !same(expected, result) { hw_log(b"hw_sha_end failed"[..]); return false }
+    if hw_sha_end(mut result) || result[0] != 0 { hw_log(b"hw_sha_end failed"[..]); return false }
+    if hw_flash_partition() != 0x180000 || hw_flash_address() != 0x670000 || !hw_flash_map(0x180000) { hw_log(b"hw_flash_partition failed"[..]); return false }
+    if !hw_flash_erase(0, 4096) || !hw_flash_write(0, b"abc"[..]) { hw_log(b"hw_flash_erase failed"[..]); return false }
+    if !hw_flash_hash(0, 3, mut result) || !same(result, expected) { hw_log(b"hw_flash_hash failed"[..]); return false }
+    if !hw_flash_read(0, mut result) || !same(result[..3], b"abc"[..]) { hw_log(b"hw_flash_read failed"[..]); return false }
+    !hw_flash_read(0x17ffff, mut result) && !hw_flash_read(0xfffffffe, mut result)
+}
+
+priv fn check_storage() -> bool needs { Sdk } {
+    if storage_recovery_allowed(NVS_FULL.to_i32(), UNSURE, SDK_POWER_ON)
+        || storage_recovery_allowed(NVS_INCOMPATIBLE.to_i32(), TRYING, SDK_POWER_ON)
+        || storage_recovery_allowed(NVS_FULL.to_i32(), SETTLED, 3)
+        || storage_recovery_allowed(1, SETTLED, SDK_POWER_ON) { return false }
+    hw_nv_open(b"wall"[..])
+    let buf = [0u8; 32]
+    if hw_nv_write(b"sample"[..], b"test"[..]) != 4 { hw_log(b"hw_nv_write failed"[..]); return false }
+    hw_nv_read(b"sample"[..], mut buf)
+    if !equal(buf, b"test"[..]) || !hw_nv_remove(b"sample"[..]) || hw_nv_has(b"sample"[..]) { hw_log(b"equal failed"[..]); return false }
+    hw_nv_put_number(b"count"[..], 127)
+    if hw_nv_number(b"count"[..]) != 127 || !hw_nv_remove(b"count"[..]) { hw_log(b"hw_nv_number failed"[..]); return false }
+    if hw_nv_put_bytes(b"blob"[..], b"\x00\x7f\x80\xff"[..]) != 4 || hw_nv_size(b"blob"[..]) != 4 { hw_log(b"hw_nv_put_bytes failed"[..]); return false }
+    if hw_nv_get_bytes(b"blob"[..], mut buf[..4]) != 4 || le32(buf, 0) != 0xff807f00 { hw_log(b"hw_nv_get_bytes failed"[..]); return false }
+    if !hw_nv_remove(b"blob"[..]) || hw_ota_slots() != 2 { hw_log(b"hw_nv_remove failed"[..]); return false }
+    if hw_ota_begin(0x330001) || !hw_ota_begin(131072) { hw_log(b"hw_ota_begin failed"[..]); return false }
+    let wrong = [0u8; 64]
+    if hw_ota_write(mut wrong) != 0 { hw_log(b"hw_ota_write failed"[..]); return false }
+    hw_ota_abort()
+    !hw_ota_end()
+}
+
+priv fn check_assets() -> bool needs { Sdk } {
+    let code = [0u8; 107]
+    if hw_qr_encode(b"abc"[..], mut code) != 0 || hw_qr_encode(b"abc\x00"[..], mut code) != 29 { hw_log(b"hw_qr_encode failed"[..]); return false }
+    if hw_qr_module(code, 0, 0) != 1 || hw_qr_module(code, 1, 1) != 0 { hw_log(b"hw_qr_module failed"[..]); return false }
+    hw_font_span(0) == 0x5f20 && hw_font_span(3) == 0xb30 && hw_font_glyph(0, 1) == 0x81048084
+        && hw_font_row(0, 1, 0) == 3 && hw_font_row(3, 0, 0) == 0x7f0 && hw_font_glyph(4, 0) == 0
+}
+
+@overflow(wrap)
+priv fn check_input() -> bool needs { Sdk } {
+    let start = hw_now()
+    let state = Sdk.button_record()
+    let _ = Sdk.button(state, 0, start)
+    let initial = if Sdk.pin_value(17) == 0 { 0u32 } else { 1u32 }
+    let _ = Sdk.button(state, initial, start)
+    if Sdk.get8(state + 1).to_u32() != initial { return false }
+    if !hw_sample(17, 5000) { hw_log(b"hw_sample failed"[..]); return false }
+    hw_delay(25)
+    if hw_now() - start < 24 { hw_log(b"hw_now failed"[..]); return false }
+    if Sdk.get8(state + 1).to_u32() == initial || Sdk.get32(state + 8) == start { hw_log(b"Timer callback missing"[..]); return false }
+    let _ = hw_buttons()
+    let _ = Sdk.atomic_or(Sdk.button_flags(), 2)
+    let _ = Sdk.atomic_or(Sdk.button_flags(), 4)
+    if (hw_buttons() & 6) != 6 || (hw_buttons() & 6) != 0 { hw_log(b" failed"[..]); return false }
+    true
+}
+
+@overflow(wrap)
+priv fn check_response(request: [u8], status: [u8], token: [u8]) -> bool needs { Sdk } {
+    if !hw_tcp_connect(0, b"127.0.0.1\x00"[..], 80, 2000) { hw_log(b"hw_tcp_connect failed"[..]); return false }
+    let response = [0u8; 768]
+    if !hw_send(0, request[..9], 1000) || !hw_send(0, request[9..], 1000) { hw_log(b"hw_send failed"[..]); return false }
+    let start = hw_now()
+    let n = 0u64
+    while n < response.len && hw_now() - start < 2000 {
+        if hw_available(0) == 0 {
+            if !hw_connected(0) { break }
+            hw_delay(1)
+            continue
+        }
+        let got = hw_read(0, mut response[n..])
+        if got <= 0 { break }
+        n += got.to_u64()
+        if n >= status.len && same(response[..status.len], status) && n >= token.len {
+            for i in 0..(n - token.len + 1) {
+                if same(response[i..i + token.len], token) { hw_close(0); return true }
+            }
+        }
+    }
+    hw_close(0)
+    false
+}
+
+@overflow(wrap)
+priv fn check_dns(local: u32) -> bool needs { Sdk } {
+    if !hw_udp_begin(19962) { return false }
+    let query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01a\x00\x00\x01\x00\x01"
+    hw_udp_send(local, 19553, query)
+    let start = hw_now()
+    while !hw_udp_pending() && hw_now() - start < 1000 {
+        portal_run()
+        hw_delay(1)
+    }
+    let result = [0u8; 64]
+    let sender = 0u32
+    let size = hw_udp_read(mut result, mut sender)
+    hw_udp_stop()
+    size == 35 && sender == local && same(result[..8], b"\x12\x34\x85\x80\x00\x01\x00\x01"[..])
+        && same(result[19..31], b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x05\x00\x04"[..])
+}
+
+@overflow(wrap)
+priv fn check_network() -> bool needs { Sdk } {
+    if Sdk.radio_netif_init() != 0 || Sdk.radio_event_loop() != 0 { hw_log(b"Sdk.radio_netif_init failed"[..]); return false }
+    let local = 0u32
+    if !hw_host_by_name(b"127.0.0.1\x00"[..], mut local) || local != 0x0100007f { hw_log(b"hw_host_by_name failed"[..]); return false }
+    if !hw_udp_begin(19961) { hw_log(b"hw_udp_begin failed"[..]); return false }
+    hw_udp_send(local, 19961, b"abc"[..])
+    let start = hw_now()
+    while !hw_udp_pending() && hw_now() - start < 1000 { hw_delay(1) }
+    let ip = 0u32
+    let packet = [0u8; 3]
+    if hw_udp_read(mut packet, mut ip) != 3 || ip != local || !same(packet, b"abc"[..]) { hw_log(b"hw_udp_read failed"[..]); return false }
+    hw_udp_stop()
+    hw_log(b"UDP OK"[..])
+    let p = Portal {}
+    hw_portal_acquire(mut p, false)
+    p.active = true
+    copy_text(mut p.state, b"idle"[..])
+    hw_portal_release(p, false)
+    hw_portal_serve(19553)
+    if hw_tls_begin(0, 5, 5) { hw_log(b"TLS during setup"[..]); return false }
+    if !hw_portal_listening() { hw_log(b"hw_portal_listening failed"[..]); return false }
+    if !check_dns(local) { hw_log(b"DNS failed"[..]); return false }
+    if !check_response(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n"[..], b"HTTP/1.1 200"[..], b"<!doctype html>"[..]) { hw_log(b"Page failed"[..]); return false }
+    if !check_response(b"GET /networks HTTP/1.0\r\nHost: localhost\r\n\r\n"[..], b"HTTP/1.1 200"[..], b"\"networks\":[]"[..]) { hw_log(b"Scan failed"[..]); return false }
+    if !check_response(b"GET /state HTTP/1.0\r\nHost: localhost\r\n\r\n"[..], b"HTTP/1.1 200"[..], b"\"idle\""[..]) { hw_log(b"check_response failed"[..]); return false }
+    if !check_response(b"POST /join HTTP/1.0\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nssid="[..], b"HTTP/1.1 400"[..], b"error"[..]) { hw_log(b"check_response failed"[..]); return false }
+    if !check_response(b"POST /join HTTP/1.0\r\nHost: localhost\r\nContent-Length: 9\r\n\r\nssid=test"[..], b"HTTP/1.1 200"[..], b"busy"[..]) { hw_log(b"check_response failed"[..]); return false }
+    hw_portal_acquire(mut p, false)
+    let ok = p.wished && equal(p.wish.ssid, b"test"[..])
+    p.active = false
+    hw_portal_release(p, false)
+    hw_portal_shutdown()
+    ok && !hw_portal_listening()
+}
+
+@overflow(wrap)
+priv fn check_radio_events() -> bool needs { Sdk } {
+    let network = Sdk.get32(Sdk.radio_wifi_event_base())
+    let address = Sdk.get32(Sdk.radio_ip_event_base())
+    let data = [0u8; 128]
+    data[RADIO_DISCONN_REASON.to_u64()] = 202
+    if Sdk.post(network, RADIO_EVT_STA_DISCONNECTED.to_i32(), Sdk.ptr(data), 128, 50) != 0 { return false }
+    let start = hw_now()
+    while hw_reason() != 202 && hw_now() - start < 500 { hw_delay(1) }
+    if hw_reason() != 202 { return false }
+    if Sdk.post(address, RADIO_EVT_GOT_IP.to_i32(), Sdk.ptr(data), 128, 50) != 0 { return false }
+    while !hw_joined() && hw_now() - start < 1000 { hw_delay(1) }
+    if !hw_joined() || hw_rejoins() != 1 { return false }
+    if Sdk.post(address, RADIO_EVT_LOST_IP.to_i32(), Sdk.ptr(data), 128, 50) != 0 { return false }
+    while hw_joined() && hw_now() - start < 1500 { hw_delay(1) }
+    !hw_joined()
+}
+
+@overflow(wrap)
+priv fn check_station() -> bool needs { Sdk } {
+    if !radio_prepare(true, true) { return false }
+    Sdk.store_reg(Sdk.radio_state() + RADIO_ST_INIT, 1)
+    if !check_radio_events() { hw_log(b"Event delivery failed"[..]); return false }
+    let raw = [0u8; 256]
+    let cfg = (Sdk.buf(mut raw) + 3) & 0xfffffffc
+    let details = [0u8; 128]
+    details[RADIO_DISCONN_REASON.to_u64()] = RADIO_REASON_NO_AP_FOUND.to_u8()
+    for i in 0..2u32 {
+        if i == 0 { hw_wifi_begin(b"offline-test\x00"[..], b"\x00"[..]) }
+        else { hw_wifi_begin(b"offline-test\x00"[..], b"test-only\x00"[..]) }
+        if Sdk.radio_get_config(RADIO_IF_STA, cfg) != 0 { return false }
+        if Sdk.get32(cfg + RADIO_STA_SCAN_METHOD) != RADIO_ALL_CHANNEL_SCAN
+            || Sdk.get32(cfg + RADIO_STA_SORT_METHOD) != RADIO_SORT_SIGNAL
+            || Sdk.get8(cfg + RADIO_STA_SSID) != 111
+            || Sdk.get8(cfg + RADIO_STA_CHANNEL) != 0
+            || Sdk.get8(cfg + RADIO_STA_BSSID_SET) != 0 { return false }
+        if radio_take_rejoin() { return false }
+        radio_event(1, 0, RADIO_EVT_STA_DISCONNECTED, Sdk.ptr(details))
+        if !radio_take_rejoin() || radio_take_rejoin() { return false }
+        radio_event(1, 0, RADIO_EVT_STA_DISCONNECTED, Sdk.ptr(details))
+    }
+    hw_wifi_stop()
+    !radio_take_rejoin()
+}
+
+pub fn check_heap() needs { Sdk } {
+    let line = [0u8; 100]
+    copy_text(mut line, b"Internal heap free "[..])
+    decimal(mut line, hw_heap(), 0)
+    append(mut line, b" largest "[..])
+    decimal(mut line, hw_block(), 0)
+    append(mut line, b" minimum "[..])
+    decimal(mut line, hw_low(), 0)
+    hw_log(line)
+}
+
+@export("app_main")
+pub fn test_wall() needs { Sdk } {
+    sdk_init()
+    if !loader_check() { return }
+    hw_log(b"Direct SDK test"[..])
+    if !check_storage() { hw_log(b"Storage failed"[..]); return }
+    if !check_hash() { hw_log(b"Digest or flash failed"[..]); return }
+    if !check_assets() { hw_log(b"QR or glyphs failed"[..]); return }
+    if !check_input() { hw_log(b"Input failed"[..]); return }
+    hw_log(b"Storage, digest, flash, assets and input OK"[..])
+    if !check_network() { hw_log(b"Network failed"[..]); return }
+    hw_log(b"HTTP OK"[..])
+    if !matrix_check() { hw_log(b"Panel failed"[..]); return }
+    if !check_station() { hw_log(b"Station failed"[..]); return }
+    hw_log(b"Station OK"[..])
+    check_heap()
+    if !secure_check() { hw_log(b"TLS failed"[..]); return }
+    hw_log(b"TLS OK"[..])
+    check_heap()
+    hw_arm(40)
+    if Sdk.tick(Sdk.wall_record(), Sdk.transfer(), 2047) != 0 { return }
+    for _ in 0..4u32 {
+        if Sdk.tick(Sdk.wall_record(), Sdk.transfer(), 2048) != 1 { return }
+    }
+    hw_log(b"Direct SDK OK"[..])
+}

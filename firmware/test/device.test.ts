@@ -43,7 +43,7 @@ import {
   wallSourceNames,
   wallVersion,
 } from './build.ts';
-import { checkOta } from './ram.ts';
+import { checkOta, trialBuild } from './ram.ts';
 import { awayScreen, flashOf, keep, settleBench, startUp, until, Wall, Wires } from './device.ts';
 import { bigFilm, FilmBench, filmOf, liveFilm } from './film.ts';
 import { Script, VirtualWall } from './wall.ts';
@@ -65,8 +65,15 @@ const settled = wallVersion();
 const trialFolder = process.env['FLIGHTDECK_OTA_TRIAL'];
 const variant = process.env['FLIGHTDECK_WALL_BUILD'];
 const prototype =
-  variant === 'blood-app-shared' ? 'blood-app' : variant === 'blood-shared' ? 'blood' : 'rust';
-const versionFolder = prototype === 'blood-app' ? 'blood/app' : prototype;
+  variant === 'blood-direct-shared'
+    ? 'blood-direct'
+    : variant === 'blood-app-shared'
+      ? 'blood-app'
+      : variant === 'blood-shared'
+        ? 'blood'
+        : 'rust';
+const versionFolder =
+  prototype === 'blood-direct' ? 'blood/direct' : prototype === 'blood-app' ? 'blood/app' : prototype;
 const newer = trialFolder
   ? readFileSync(join(import.meta.dirname, '..', versionFolder, 'VERSION'), 'utf8').trim()
   : `${settled}.1`;
@@ -1648,13 +1655,14 @@ describe.each(ways)('the wall firmware on the bench, $way', { timeout: 60_000 },
     const installTrial = async () => {
       const candidate = new FirmwareStore(trialFolder).read();
       if (!candidate || candidate.offer.version !== newer) throw new Error('Wrong staged OTA firmware');
-      const builtImage = join(import.meta.dirname, `../wall/.pio/build/${prototype}-shared/firmware`);
+      const builtImage = trialBuild(prototype);
       checkOta(
         readFileSync(builtImage + '.map', 'utf8'),
         readFileSync(builtImage + '.bin'),
         candidate.bytes,
         newer,
         prototype,
+        prototype === 'blood-direct' ? readFileSync(builtImage + '.elf') : undefined,
       );
       const stock = readFileSync(join(import.meta.dirname, '../wall/.pio/build/wall/firmware.bin'));
       expect(stock.includes(Buffer.from(`Version ${settled}\0`))).toBe(true);

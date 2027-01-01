@@ -66,8 +66,33 @@ pub fn hw_buttons() -> u32 needs { Sdk } {
     Sdk.atomic_exchange(Sdk.button_flags(), 0)
 }
 
+pub fn storage_recovery_allowed(error: i32, boot: u32, reset: u32) -> bool {
+    boot == SETTLED && reset == SDK_POWER_ON && (error == NVS_FULL.to_i32() || error == NVS_INCOMPATIBLE.to_i32())
+}
+
+priv fn boot_storage() needs { Sdk } {
+    let error = Sdk.init_storage()
+    if error == 0 { return }
+    let u = UpdateState { boot: UNSURE, first: 0, last: 0, looked: 0, tries: 0 }
+    update_boot(mut u)
+    if u.boot == TRYING {
+        hw_log(b"Storage unavailable during trial"[..])
+        hw_ota_rollback()
+        Sdk.stop()
+        return
+    }
+    if storage_recovery_allowed(error, u.boot, hw_reset_reason()) {
+        if Sdk.reset_storage() == 0 && Sdk.init_storage() == 0 {
+            hw_log(b"Storage recovered"[..])
+            return
+        }
+    }
+    hw_log(b"Storage unavailable, power cycle required"[..])
+    while true { hw_delay(1000) }
+}
+
 pub fn sdk_init() needs { Sdk } {
-    if Sdk.init_storage() != 0 { Sdk.stop() }
+    boot_storage()
     Sdk.set32(Sdk.radio_defaults(), Sdk.wifi_os_table())
     Sdk.copy(Sdk.radio_defaults() + WIFI_CRYPTO, Sdk.wifi_crypto_table(), WIFI_CRYPTO_BYTES)
 }
