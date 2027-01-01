@@ -1,0 +1,409 @@
+namespace wall
+
+priv const HTTP_RECORD_CAP: u32 = 768
+priv const HTTP_MUTEX_CAP: u32 = 160
+priv const HTTP_CFG_CAP: u32 = 192
+priv const HTTP_URI_CAP: u32 = 64
+priv const HTTP_DNS_CAP: u32 = 32
+priv const HTTP_BUF_LIMIT: u32 = 65536
+priv const HTTP_JOIN_LIMIT: u32 = 1200
+
+priv const HTTP_ST_LOCK: u32 = 0
+priv const HTTP_ST_WEB: u32 = 4
+priv const HTTP_ST_DNS_FD: u32 = 8
+priv const HTTP_ST_DNS_LEN: u32 = 12
+priv const HTTP_ST_NET_PTR: u32 = 16
+priv const HTTP_ST_NET_LEN: u32 = 20
+priv const HTTP_ST_NET_CAP: u32 = 24
+priv const HTTP_ST_REP_PTR: u32 = 28
+priv const HTTP_ST_REP_LEN: u32 = 32
+priv const HTTP_ST_REP_CAP: u32 = 36
+priv const HTTP_ST_NET_ERR: u32 = 40
+priv const HTTP_ST_REP_ERR: u32 = 44
+priv const HTTP_ST_ACTIVE: u32 = 48
+priv const HTTP_ST_STOPPING: u32 = 52
+priv const HTTP_ST_TMP: u32 = 56
+
+@overflow(wrap)
+priv fn http_ensure_lock() -> u32 needs { Sdk } {
+    let st = Sdk.http_state()
+    let handle = Sdk.get32(st + HTTP_ST_LOCK)
+    if handle == 0 && HTTP_STATIC_QUEUE_SIZE <= HTTP_MUTEX_CAP {
+        handle = Sdk.http_mutex_new(HTTP_QUEUE_TYPE_MUTEX, Sdk.http_mutex_buf())
+        Sdk.set32(st + HTTP_ST_LOCK, handle)
+    }
+    handle
+}
+
+priv fn http_lock() needs { Sdk } {
+    let handle = http_ensure_lock()
+    if handle != 0 {
+        while Sdk.http_mutex_take(handle, HTTP_PORT_MAX_DELAY) == 0 {}
+    }
+}
+
+@overflow(wrap)
+priv fn http_unlock() needs { Sdk } {
+    let handle = Sdk.get32(Sdk.http_state() + HTTP_ST_LOCK)
+    if handle != 0 {
+        let _ = Sdk.http_mutex_give(handle, 0, 0, HTTP_QUEUE_SEND_BACK.to_i32())
+    }
+}
+
+@overflow(wrap)
+priv fn http_buf_free(base_off: u32, err_off: u32) needs { Sdk } {
+    let st = Sdk.http_state()
+    let ptr = Sdk.get32(st + base_off)
+    let cap = Sdk.get32(st + base_off + 8)
+    if ptr != 0 {
+        if cap != 0 { Sdk.zero(ptr, cap) }
+        Sdk.release(ptr)
+    }
+    Sdk.set32(st + base_off, 0)
+    Sdk.set32(st + base_off + 4, 0)
+    Sdk.set32(st + base_off + 8, 0)
+    Sdk.set32(st + err_off, 0)
+}
+
+@overflow(wrap)
+priv fn http_buf_append(base_off: u32, err_off: u32, src: u32, add: u32) needs { Sdk } {
+    if add == 0 { return }
+    let st = Sdk.http_state()
+    if Sdk.get32(st + err_off) != 0 { return }
+    let ptr = Sdk.get32(st + base_off)
+    let len = Sdk.get32(st + base_off + 4)
+    let cap = Sdk.get32(st + base_off + 8)
+    if add > HTTP_BUF_LIMIT || len > HTTP_BUF_LIMIT - add {
+        Sdk.set32(st + err_off, 1)
+        return
+    }
+    let need = len + add
+    if need > cap {
+        let next_cap = if cap == 0 { 256u32 } else { cap }
+        while next_cap < need { next_cap = next_cap * 2 }
+        let next = Sdk.alloc(next_cap, HTTP_MALLOC_CAP)
+        if next == 0 {
+            Sdk.set32(st + err_off, 1)
+            return
+        }
+        if ptr != 0 {
+            if len != 0 { Sdk.copy(next, ptr, len) }
+            if cap != 0 { Sdk.zero(ptr, cap) }
+            Sdk.release(ptr)
+        }
+        ptr = next
+        cap = next_cap
+        Sdk.set32(st + base_off, ptr)
+        Sdk.set32(st + base_off + 8, cap)
+    }
+    Sdk.copy(ptr + len, src, add)
+    Sdk.set32(st + base_off + 4, need)
+}
+
+@overflow(wrap)
+priv fn http_respond(req: u32, route: u32, body_ptr: u32, body_len: u32) -> u32 needs { Sdk } {
+    let st = Sdk.http_state()
+    http_lock()
+    if Sdk.get32(st + HTTP_ST_STOPPING) != 0 {
+        http_unlock()
+        return HTTP_ESP_FAIL
+    }
+    http_buf_free(HTTP_ST_REP_PTR, HTTP_ST_REP_ERR)
+    let status = Sdk.portal_body(Sdk.http_record(), route, body_ptr, body_len)
+    let rep_ptr = Sdk.get32(st + HTTP_ST_REP_PTR)
+    let rep_len = Sdk.get32(st + HTTP_ST_REP_LEN)
+    let rep_cap = Sdk.get32(st + HTTP_ST_REP_CAP)
+    let rep_err = Sdk.get32(st + HTTP_ST_REP_ERR)
+    Sdk.set32(st + HTTP_ST_REP_PTR, 0)
+    Sdk.set32(st + HTTP_ST_REP_LEN, 0)
+    Sdk.set32(st + HTTP_ST_REP_CAP, 0)
+    Sdk.set32(st + HTTP_ST_REP_ERR, 0)
+    http_unlock()
+    if status == 0 || rep_err != 0 {
+        if rep_ptr != 0 {
+            if rep_cap != 0 { Sdk.zero(rep_ptr, rep_cap) }
+            Sdk.release(rep_ptr)
+        }
+        return HTTP_ESP_FAIL
+    }
+    let status_text = if status == 200 { b"200 OK\x00"[..] } else { b"400 Bad Request\x00"[..] }
+    let content_type = b"application/json\x00"[..]
+    let hdr_name = b"Cache-Control\x00"[..]
+    let hdr_val = b"no-store\x00"[..]
+    let _ = Sdk.http_resp_status(req, Sdk.ptr(status_text))
+    let _ = Sdk.http_resp_type(req, Sdk.ptr(content_type))
+    let _ = Sdk.http_resp_hdr(req, Sdk.ptr(hdr_name), Sdk.ptr(hdr_val))
+    let send_ptr = if rep_ptr != 0 { rep_ptr } else { Sdk.http_empty() }
+    let err = Sdk.http_resp_send(req, send_ptr, rep_len.to_i32())
+    if rep_ptr != 0 {
+        if rep_cap != 0 { Sdk.zero(rep_ptr, rep_cap) }
+        Sdk.release(rep_ptr)
+    }
+    err.to_u32()
+}
+
+@export("fd_blood_http_scan")
+pub fn http_handler_scan(req: u32) -> u32 needs { Sdk } {
+    let route = if Sdk.http_req_query_len(req) != 0 { 2u32 } else { 1u32 }
+    http_respond(req, route, Sdk.http_empty(), 0)
+}
+
+@export("fd_blood_http_state")
+pub fn http_handler_state(req: u32) -> u32 needs { Sdk } {
+    http_respond(req, 3, Sdk.http_empty(), 0)
+}
+
+@export("fd_blood_http_join")
+@overflow(wrap)
+pub fn http_handler_join(req: u32) -> u32 needs { Sdk } {
+    if Sdk.get32(Sdk.http_state() + HTTP_ST_STOPPING) != 0 { return HTTP_ESP_FAIL }
+    let raw_len = Sdk.get32(req + HTTP_REQ_CONTENT_LEN)
+    let size = if raw_len > HTTP_JOIN_LIMIT { HTTP_JOIN_LIMIT } else { raw_len }
+    if size == 0 {
+        return http_respond(req, 4, Sdk.http_empty(), 0)
+    }
+    let buf = Sdk.alloc(size, HTTP_MALLOC_CAP)
+    if buf == 0 { return HTTP_ESP_FAIL }
+    let at = 0u32
+    while at < size {
+        let got = Sdk.http_req_recv(req, buf + at, size - at)
+        if got <= 0 {
+            Sdk.zero(buf, size)
+            Sdk.release(buf)
+            return HTTP_ESP_FAIL
+        }
+        let chunk = got.to_u32()
+        if chunk > size - at {
+            Sdk.zero(buf, size)
+            Sdk.release(buf)
+            return HTTP_ESP_FAIL
+        }
+        at += chunk
+    }
+    let err = http_respond(req, 4, buf, size)
+    Sdk.zero(buf, size)
+    Sdk.release(buf)
+    err
+}
+
+@export("fd_blood_http_page")
+pub fn http_handler_page(req: u32) -> u32 needs { Sdk } {
+    let content_type = b"text/html; charset=utf-8\x00"[..]
+    let hdr_name = b"Cache-Control\x00"[..]
+    let hdr_val = b"no-store\x00"[..]
+    let _ = Sdk.http_resp_type(req, Sdk.ptr(content_type))
+    let _ = Sdk.http_resp_hdr(req, Sdk.ptr(hdr_name), Sdk.ptr(hdr_val))
+    Sdk.http_resp_send(req, Sdk.page(), PAGE_BYTES.to_i32()).to_u32()
+}
+
+@overflow(wrap)
+priv fn http_register_route(web: u32, path: [u8], method: u32, handler: u32) needs { Sdk } {
+    if HTTP_URI_SIZE > HTTP_URI_CAP { return }
+    let uri = Sdk.http_uri_buf()
+    Sdk.zero(uri, HTTP_URI_SIZE)
+    Sdk.set32(uri + HTTP_URI_PATH, Sdk.ptr(path))
+    if HTTP_URI_METHOD_SIZE == 1 { Sdk.set8(uri + HTTP_URI_METHOD, method.to_u8()) }
+    else if HTTP_URI_METHOD_SIZE == 2 { Sdk.set16(uri + HTTP_URI_METHOD, method) }
+    else { Sdk.set32(uri + HTTP_URI_METHOD, method) }
+    Sdk.set32(uri + HTTP_URI_HANDLER, handler)
+    Sdk.set32(uri + HTTP_URI_CTX, 0)
+    let _ = Sdk.http_register(web, uri)
+}
+
+@overflow(wrap)
+priv fn http_dns_close() needs { Sdk } {
+    let st = Sdk.http_state()
+    let slot = Sdk.get32(st + HTTP_ST_DNS_FD)
+    Sdk.set32(st + HTTP_ST_DNS_FD, 0)
+    Sdk.set32(st + HTTP_ST_DNS_LEN, 0)
+    if HTTP_SIN_SIZE <= HTTP_DNS_CAP {
+        Sdk.zero(Sdk.http_dns_peer(), HTTP_SIN_SIZE)
+    }
+    if slot != 0 {
+        let _ = Sdk.http_close((slot - 1).to_i32())
+    }
+}
+
+@overflow(wrap)
+priv fn http_dns_open(port: u32) needs { Sdk } {
+    http_dns_close()
+    if port == 0 || port > 65535 || HTTP_SIN_SIZE > HTTP_DNS_CAP { return }
+    let st = Sdk.http_state()
+    let fd = Sdk.http_socket(HTTP_AF_INET.to_i32(), HTTP_SOCK_DGRAM.to_i32(), 0)
+    if fd < 0 { return }
+    Sdk.set32(st + HTTP_ST_TMP, 1)
+    let _ = Sdk.http_setsockopt(fd, HTTP_SOL_SOCKET.to_i32(), HTTP_SO_REUSEADDR.to_i32(), st + HTTP_ST_TMP, 4)
+    let flags = Sdk.http_fcntl(fd, HTTP_F_GETFL.to_i32(), 0)
+    if flags >= 0 {
+        let _ = Sdk.http_fcntl(fd, HTTP_F_SETFL.to_i32(), flags | HTTP_O_NONBLOCK.to_i32())
+    }
+    let addr = Sdk.http_dns_bind()
+    Sdk.zero(addr, HTTP_SIN_SIZE)
+    if HTTP_SIN_FAMILY_SIZE == 1 { Sdk.set8(addr + HTTP_SIN_FAMILY, HTTP_AF_INET.to_u8()) }
+    else if HTTP_SIN_FAMILY_SIZE == 2 { Sdk.set16(addr + HTTP_SIN_FAMILY, HTTP_AF_INET) }
+    else { Sdk.set32(addr + HTTP_SIN_FAMILY, HTTP_AF_INET) }
+    Sdk.set8(addr + HTTP_SIN_PORT, ((port >> 8) & 255).to_u8())
+    Sdk.set8(addr + HTTP_SIN_PORT + 1, (port & 255).to_u8())
+    if Sdk.http_bind(fd, addr, HTTP_SIN_SIZE) < 0 {
+        let _ = Sdk.http_close(fd)
+        return
+    }
+    Sdk.set32(st + HTTP_ST_DNS_FD, (fd + 1).to_u32())
+    Sdk.set32(st + HTTP_ST_DNS_LEN, 0)
+}
+
+@overflow(wrap)
+pub fn hw_portal_acquire(mut p: Portal, poll: bool) needs { Sdk } {
+    let _ = poll
+    http_lock()
+    let n = if PORTAL_BYTES <= HTTP_RECORD_CAP { PORTAL_BYTES } else { HTTP_RECORD_CAP }
+    Sdk.copy(Sdk.portal_buf(mut p), Sdk.http_record(), n)
+}
+
+@overflow(wrap)
+pub fn hw_portal_release(p: Portal, notify: bool) needs { Sdk } {
+    let _ = notify
+    let st = Sdk.http_state()
+    let n = if PORTAL_BYTES <= HTTP_RECORD_CAP { PORTAL_BYTES } else { HTTP_RECORD_CAP }
+    Sdk.copy(Sdk.http_record(), Sdk.portal_ptr(p), n)
+    let was_active = Sdk.get32(st + HTTP_ST_ACTIVE)
+    if was_active != 0 && !p.active {
+        Sdk.set32(st + HTTP_ST_STOPPING, 1)
+    }
+    Sdk.set32(st + HTTP_ST_ACTIVE, if p.active { 1 } else { 0 })
+    http_unlock()
+}
+
+pub fn hw_portal_emit(cache: bool, data: [u8]) needs { Sdk } {
+    if data.len == 0 { return }
+    let n = data.len.to_u32()
+    if cache {
+        http_buf_append(HTTP_ST_NET_PTR, HTTP_ST_NET_ERR, Sdk.ptr(data), n)
+    } else {
+        http_buf_append(HTTP_ST_REP_PTR, HTTP_ST_REP_ERR, Sdk.ptr(data), n)
+    }
+}
+
+@overflow(wrap)
+pub fn hw_portal_clear() needs { Sdk } {
+    let st = Sdk.http_state()
+    Sdk.set32(st + HTTP_ST_NET_LEN, 0)
+    Sdk.set32(st + HTTP_ST_NET_ERR, 0)
+}
+
+@overflow(wrap)
+pub fn hw_portal_cached() needs { Sdk } {
+    let st = Sdk.http_state()
+    if Sdk.get32(st + HTTP_ST_NET_ERR) != 0 { return }
+    let net_ptr = Sdk.get32(st + HTTP_ST_NET_PTR)
+    let net_len = Sdk.get32(st + HTTP_ST_NET_LEN)
+    if net_ptr != 0 && net_len != 0 {
+        http_buf_append(HTTP_ST_REP_PTR, HTTP_ST_REP_ERR, net_ptr, net_len)
+    }
+}
+
+@overflow(wrap)
+pub fn hw_portal_serve(port: u32) needs { Sdk } {
+    let st = Sdk.http_state()
+    http_lock()
+    let prev = Sdk.get32(st + HTTP_ST_WEB)
+    Sdk.set32(st + HTTP_ST_WEB, 0)
+    Sdk.set32(st + HTTP_ST_STOPPING, 1)
+    http_unlock()
+    if prev != 0 {
+        let _ = Sdk.http_stop(prev)
+    }
+    http_dns_open(port)
+    if HTTP_CFG_SIZE > HTTP_CFG_CAP || HTTP_URI_SIZE > HTTP_URI_CAP { return }
+    http_lock()
+    Sdk.set32(st + HTTP_ST_STOPPING, 0)
+    http_unlock()
+    let cfg = Sdk.http_cfg_buf()
+    Sdk.copy(cfg, Sdk.http_defaults(), HTTP_CFG_SIZE)
+    Sdk.set32(cfg + HTTP_CFG_STACK_SIZE, 8192)
+    Sdk.set8(cfg + HTTP_CFG_LRU_PURGE, 1)
+    Sdk.set32(cfg + HTTP_CFG_URI_MATCH, Sdk.http_match())
+    Sdk.set32(st + HTTP_ST_TMP, 0)
+    if Sdk.http_start(st + HTTP_ST_TMP, cfg) != HTTP_ESP_OK.to_i32() {
+        Sdk.set32(st + HTTP_ST_WEB, 0)
+        return
+    }
+    let web = Sdk.get32(st + HTTP_ST_TMP)
+    http_lock()
+    Sdk.set32(st + HTTP_ST_WEB, web)
+    http_unlock()
+    http_register_route(web, b"/networks\x00"[..], HTTP_METHOD_GET, Sdk.http_cb_scan())
+    http_register_route(web, b"/state\x00"[..], HTTP_METHOD_GET, Sdk.http_cb_state())
+    http_register_route(web, b"/join\x00"[..], HTTP_METHOD_POST, Sdk.http_cb_join())
+    http_register_route(web, b"/*\x00"[..], HTTP_METHOD_GET, Sdk.http_cb_page())
+}
+
+@overflow(wrap)
+pub fn hw_portal_shutdown() needs { Sdk } {
+    let st = Sdk.http_state()
+    http_lock()
+    Sdk.set32(st + HTTP_ST_STOPPING, 1)
+    let web = Sdk.get32(st + HTTP_ST_WEB)
+    Sdk.set32(st + HTTP_ST_WEB, 0)
+    http_unlock()
+    if web != 0 {
+        let _ = Sdk.http_stop(web)
+    }
+    http_dns_close()
+    http_lock()
+    http_buf_free(HTTP_ST_NET_PTR, HTTP_ST_NET_ERR)
+    http_buf_free(HTTP_ST_REP_PTR, HTTP_ST_REP_ERR)
+    http_unlock()
+    radio_ap_stop()
+}
+
+@overflow(wrap)
+pub fn hw_portal_listening() -> bool needs { Sdk } {
+    Sdk.get32(Sdk.http_state() + HTTP_ST_DNS_FD) != 0
+}
+
+@overflow(wrap)
+pub fn hw_portal_query(mut question: [u8], mut ip: [u8]) -> i32 needs { Sdk } {
+    let st = Sdk.http_state()
+    let slot = Sdk.get32(st + HTTP_ST_DNS_FD)
+    if slot == 0 || ip.len < 4 || question.len == 0 || HTTP_SIN_SIZE > HTTP_DNS_CAP { return 0 }
+    let fd = (slot - 1).to_i32()
+    let peer = Sdk.http_dns_peer()
+    Sdk.zero(peer, HTTP_SIN_SIZE)
+    Sdk.set32(st + HTTP_ST_DNS_LEN, HTTP_SIN_SIZE)
+    let got = Sdk.http_recvfrom(
+        fd,
+        Sdk.buf(mut question),
+        question.len.to_u32(),
+        HTTP_MSG_DONTWAIT.to_i32(),
+        peer,
+        st + HTTP_ST_DNS_LEN
+    )
+    if got <= 0 {
+        Sdk.set32(st + HTTP_ST_DNS_LEN, 0)
+        return 0
+    }
+    let addr = radio_ap_ip()
+    ip[0] = (addr & 255).to_u8()
+    ip[1] = ((addr >> 8) & 255).to_u8()
+    ip[2] = ((addr >> 16) & 255).to_u8()
+    ip[3] = ((addr >> 24) & 255).to_u8()
+    got
+}
+
+@overflow(wrap)
+pub fn hw_portal_answer(data: [u8]) needs { Sdk } {
+    let st = Sdk.http_state()
+    let slot = Sdk.get32(st + HTTP_ST_DNS_FD)
+    let peer_len = Sdk.get32(st + HTTP_ST_DNS_LEN)
+    if slot == 0 || peer_len == 0 || peer_len > HTTP_DNS_CAP || data.len == 0 { return }
+    let fd = (slot - 1).to_i32()
+    let _ = Sdk.http_sendto(
+        fd,
+        Sdk.ptr(data),
+        data.len.to_u32(),
+        HTTP_MSG_DONTWAIT.to_i32(),
+        Sdk.http_dns_peer(),
+        peer_len
+    )
+}

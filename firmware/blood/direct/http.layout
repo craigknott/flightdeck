@@ -1,0 +1,38 @@
+#include <stddef.h>
+#include <esp_heap_caps.h>
+#include <esp_http_server.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <lwip/sockets.h>
+HTTP_CFG_SIZE = sizeof(httpd_config_t)
+HTTP_CFG_STACK_SIZE = offsetof(httpd_config_t, stack_size)
+HTTP_CFG_LRU_PURGE = offsetof(httpd_config_t, lru_purge_enable)
+HTTP_CFG_URI_MATCH = offsetof(httpd_config_t, uri_match_fn)
+HTTP_URI_SIZE = sizeof(httpd_uri_t)
+HTTP_URI_PATH = offsetof(httpd_uri_t, uri)
+HTTP_URI_METHOD = offsetof(httpd_uri_t, method)
+HTTP_URI_METHOD_SIZE = sizeof(httpd_method_t)
+HTTP_URI_HANDLER = offsetof(httpd_uri_t, handler)
+HTTP_URI_CTX = offsetof(httpd_uri_t, user_ctx)
+HTTP_REQ_CONTENT_LEN = offsetof(httpd_req_t, content_len)
+HTTP_METHOD_GET = HTTP_GET
+HTTP_METHOD_POST = HTTP_POST
+HTTP_ESP_OK = (uint32_t)(ESP_OK)
+HTTP_ESP_FAIL = (uint32_t)(ESP_FAIL)
+HTTP_MALLOC_CAP = MALLOC_CAP_8BIT
+HTTP_STATIC_QUEUE_SIZE = sizeof(StaticQueue_t)
+HTTP_QUEUE_TYPE_MUTEX = queueQUEUE_TYPE_MUTEX
+HTTP_QUEUE_SEND_BACK = queueSEND_TO_BACK
+HTTP_PORT_MAX_DELAY = portMAX_DELAY
+HTTP_AF_INET = AF_INET
+HTTP_SOCK_DGRAM = SOCK_DGRAM
+HTTP_SOL_SOCKET = SOL_SOCKET
+HTTP_SO_REUSEADDR = SO_REUSEADDR
+HTTP_F_GETFL = F_GETFL
+HTTP_F_SETFL = F_SETFL
+HTTP_O_NONBLOCK = O_NONBLOCK
+HTTP_MSG_DONTWAIT = MSG_DONTWAIT
+HTTP_SIN_SIZE = sizeof(struct sockaddr_in)
+HTTP_SIN_FAMILY = offsetof(struct sockaddr_in, sin_family)
+HTTP_SIN_FAMILY_SIZE = sizeof(sa_family_t)
+HTTP_SIN_PORT = offsetof(struct sockaddr_in, sin_port)
