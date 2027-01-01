@@ -1,0 +1,404 @@
+namespace wall
+
+priv fn storage_nvs_name(src: [u8], mut dst: [u8]) -> bool {
+    if src.len == 0 || src.len >= dst.len { return false }
+    for i in 0..src.len {
+        if src[i] == 0 {
+            dst[i] = 0
+            return i > 0
+        }
+        dst[i] = src[i]
+    }
+    dst[src.len] = 0
+    true
+}
+
+priv fn storage_nvs_ready() -> bool needs { Sdk } {
+    Sdk.get32(Sdk.storage_nvs_state() + 4) != 0
+}
+
+priv fn storage_nvs_handle() -> u32 needs { Sdk } {
+    Sdk.get32(Sdk.storage_nvs_state())
+}
+
+pub fn hw_nv_open(space: [u8]) needs { Sdk } {
+    let base = Sdk.storage_nvs_state()
+    if Sdk.get32(base + 4) != 0 { return }
+    let name = [0u8; 16]
+    if !storage_nvs_name(space, mut name) { return }
+    let scratch = Sdk.storage_scratch()
+    Sdk.set32(scratch, 0)
+    if Sdk.storage_nvs_open(Sdk.ptr(name[..]), STORAGE_NVS_READWRITE, scratch) == STORAGE_ERR_OK.to_i32() {
+        Sdk.set32(base, Sdk.get32(scratch))
+        Sdk.set32(base + 4, 1)
+    }
+}
+
+pub fn hw_nv_has(key: [u8]) -> bool needs { Sdk } {
+    if !storage_nvs_ready() { return false }
+    let name = [0u8; 16]
+    if !storage_nvs_name(key, mut name) { return false }
+    Sdk.storage_nvs_find_key(storage_nvs_handle(), Sdk.ptr(name[..]), 0) == STORAGE_ERR_OK.to_i32()
+}
+
+pub fn hw_nv_remove(key: [u8]) -> bool needs { Sdk } {
+    if !storage_nvs_ready() { return false }
+    let name = [0u8; 16]
+    if !storage_nvs_name(key, mut name) { return false }
+    let handle = storage_nvs_handle()
+    if Sdk.storage_nvs_erase_key(handle, Sdk.ptr(name[..])) != STORAGE_ERR_OK.to_i32() { return false }
+    Sdk.storage_nvs_commit(handle) == STORAGE_ERR_OK.to_i32()
+}
+
+pub fn hw_nv_read(key: [u8], mut out: [u8]) needs { Sdk } {
+    if out.len == 0 { return }
+    out[out.len - 1] = 0
+    if !storage_nvs_ready() { return }
+    let name = [0u8; 16]
+    if !storage_nvs_name(key, mut name) { return }
+    let handle = storage_nvs_handle()
+    let scratch = Sdk.storage_scratch()
+    Sdk.set32(scratch, 0)
+    if Sdk.storage_nvs_get_str(handle, Sdk.ptr(name[..]), 0, scratch) != STORAGE_ERR_OK.to_i32() { return }
+    let len = Sdk.get32(scratch)
+    if len == 0 { return }
+    if len.to_u64() > out.len {
+        out[0] = 0
+        return
+    }
+    Sdk.set32(scratch, len)
+    if Sdk.storage_nvs_get_str(handle, Sdk.ptr(name[..]), Sdk.buf(mut out), scratch) == STORAGE_ERR_OK.to_i32() {
+        out[out.len - 1] = 0
+    }
+}
+
+pub fn hw_nv_write(key: [u8], value: [u8]) -> u32 needs { Sdk } {
+    if !storage_nvs_ready() || value.len >= 81 { return 0 }
+    let name = [0u8; 16]
+    if !storage_nvs_name(key, mut name) { return 0 }
+    let buf = [0u8; 81]
+    for i in 0..value.len { buf[i] = value[i] }
+    buf[value.len] = 0
+    let handle = storage_nvs_handle()
+    if Sdk.storage_nvs_set_str(handle, Sdk.ptr(name[..]), Sdk.ptr(buf[..])) != STORAGE_ERR_OK.to_i32() { return 0 }
+    if Sdk.storage_nvs_commit(handle) != STORAGE_ERR_OK.to_i32() { return 0 }
+    zlen(buf[..]).to_u32()
+}
+
+pub fn hw_nv_number(key: [u8]) -> u32 needs { Sdk } {
+    if !storage_nvs_ready() { return 0 }
+    let name = [0u8; 16]
+    if !storage_nvs_name(key, mut name) { return 0 }
+    let scratch = Sdk.storage_scratch()
+    Sdk.set8(scratch, 0)
+    if Sdk.storage_nvs_get_u8(storage_nvs_handle(), Sdk.ptr(name[..]), scratch) != STORAGE_ERR_OK.to_i32() { return 0 }
+    Sdk.get8(scratch).to_u32()
+}
+
+pub fn hw_nv_put_number(key: [u8], value: u32) needs { Sdk } {
+    if !storage_nvs_ready() { return }
+    let name = [0u8; 16]
+    if !storage_nvs_name(key, mut name) { return }
+    let handle = storage_nvs_handle()
+    if Sdk.storage_nvs_set_u8(handle, Sdk.ptr(name[..]), value & 255) == STORAGE_ERR_OK.to_i32() {
+        let _ = Sdk.storage_nvs_commit(handle)
+    }
+}
+
+pub fn hw_nv_size(key: [u8]) -> u32 needs { Sdk } {
+    if !storage_nvs_ready() { return 0 }
+    let name = [0u8; 16]
+    if !storage_nvs_name(key, mut name) { return 0 }
+    let scratch = Sdk.storage_scratch()
+    Sdk.set32(scratch, 0)
+    if Sdk.storage_nvs_get_blob(storage_nvs_handle(), Sdk.ptr(name[..]), 0, scratch) != STORAGE_ERR_OK.to_i32() { return 0 }
+    Sdk.get32(scratch)
+}
+
+pub fn hw_nv_get_bytes(key: [u8], mut out: [u8]) -> u32 needs { Sdk } {
+    if !storage_nvs_ready() { return 0 }
+    let name = [0u8; 16]
+    if !storage_nvs_name(key, mut name) { return 0 }
+    let handle = storage_nvs_handle()
+    let scratch = Sdk.storage_scratch()
+    Sdk.set32(scratch, 0)
+    if Sdk.storage_nvs_get_blob(handle, Sdk.ptr(name[..]), 0, scratch) != STORAGE_ERR_OK.to_i32() { return 0 }
+    let len = Sdk.get32(scratch)
+    if len == 0 { return 0 }
+    if out.len == 0 { return len }
+    if len.to_u64() > out.len { return 0 }
+    Sdk.set32(scratch, len)
+    if Sdk.storage_nvs_get_blob(handle, Sdk.ptr(name[..]), Sdk.buf(mut out), scratch) != STORAGE_ERR_OK.to_i32() { return 0 }
+    Sdk.get32(scratch)
+}
+
+pub fn hw_nv_put_bytes(key: [u8], data: [u8]) -> u32 needs { Sdk } {
+    if !storage_nvs_ready() || data.len == 0 || data.len > 0xffffffffu64 { return 0 }
+    let name = [0u8; 16]
+    if !storage_nvs_name(key, mut name) { return 0 }
+    let handle = storage_nvs_handle()
+    let n = data.len.to_u32()
+    if Sdk.storage_nvs_set_blob(handle, Sdk.ptr(name[..]), Sdk.ptr(data), n) != STORAGE_ERR_OK.to_i32() { return 0 }
+    if Sdk.storage_nvs_commit(handle) != STORAGE_ERR_OK.to_i32() { return 0 }
+    n
+}
+
+@overflow(wrap)
+pub fn hw_ota_lookup(mut state: u32, mut slot: u32) -> u32 needs { Sdk } {
+    let part = Sdk.storage_ota_running()
+    if part == 0 { return 3 }
+    slot = Sdk.get32(part + STORAGE_PART_SUBTYPE) - STORAGE_PART_SUBTYPE_OTA_MIN
+    let scratch = Sdk.storage_scratch()
+    Sdk.set32(scratch, STORAGE_OTA_IMG_UNDEFINED)
+    let result = Sdk.storage_ota_get_state(part, scratch)
+    state = Sdk.get32(scratch)
+    if result == STORAGE_ERR_OK.to_i32() { return 0 }
+    if result == STORAGE_ERR_NOT_FOUND.to_i32() { return 1 }
+    if result == STORAGE_ERR_NOT_SUPPORTED.to_i32() { return 2 }
+    3
+}
+
+pub fn hw_ota_slots() -> u32 needs { Sdk } {
+    Sdk.storage_ota_app_count() & 255
+}
+
+pub fn hw_ota_read(offset: u32, mut out: [u8]) -> bool needs { Sdk } {
+    let part = Sdk.storage_part_find(STORAGE_PART_TYPE_DATA, STORAGE_PART_SUBTYPE_DATA_OTA, 0)
+    if part == 0 { return false }
+    if out.len == 0 { return offset <= Sdk.get32(part + STORAGE_PART_SIZE) }
+    if out.len > 0xffffffffu64 { return false }
+    Sdk.storage_part_read(part, offset, Sdk.buf(mut out), out.len.to_u32()) == STORAGE_ERR_OK.to_i32()
+}
+
+pub fn hw_ota_accept() -> bool needs { Sdk } {
+    Sdk.storage_ota_mark_valid() == STORAGE_ERR_OK.to_i32()
+}
+
+pub fn hw_ota_rollback() needs { Sdk } {
+    let _ = Sdk.storage_ota_rollback()
+}
+
+priv fn storage_ota_clear(base: u32) needs { Sdk } {
+    Sdk.set32(base, 0)
+    Sdk.set32(base + 4, 0)
+    Sdk.set32(base + 8, 0)
+    Sdk.set32(base + 12, 0)
+    Sdk.set32(base + 16, 0)
+}
+
+pub fn hw_ota_begin(size: u32) -> bool needs { Sdk } {
+    let base = Sdk.storage_ota_state()
+    if Sdk.get32(base) != 0 {
+        Sdk.set32(base + 20, STORAGE_ERR_INVALID_STATE)
+        return false
+    }
+    Sdk.set32(base + 20, STORAGE_ERR_OK)
+    if size == 0 {
+        Sdk.set32(base + 20, STORAGE_ERR_INVALID_SIZE)
+        return false
+    }
+    let part = Sdk.storage_ota_next(0)
+    if part == 0 {
+        Sdk.set32(base + 20, STORAGE_ERR_NOT_FOUND)
+        return false
+    }
+    let room = Sdk.get32(part + STORAGE_PART_SIZE)
+    if size > room {
+        Sdk.set32(base + 20, STORAGE_ERR_INVALID_SIZE)
+        return false
+    }
+    let scratch = Sdk.storage_scratch()
+    Sdk.set32(scratch, 0)
+    let err = Sdk.storage_ota_begin(part, STORAGE_OTA_SEQ_WRITES, scratch)
+    if err != STORAGE_ERR_OK.to_i32() {
+        Sdk.set32(base + 20, err.to_u32())
+        return false
+    }
+    Sdk.set32(base, 1)
+    Sdk.set32(base + 4, Sdk.get32(scratch))
+    Sdk.set32(base + 8, part)
+    Sdk.set32(base + 12, size)
+    Sdk.set32(base + 16, 0)
+    true
+}
+
+@overflow(wrap)
+pub fn hw_ota_write(mut data: [u8]) -> u32 needs { Sdk } {
+    let base = Sdk.storage_ota_state()
+    if Sdk.get32(base) == 0 || data.len == 0 { return 0 }
+    let expected = Sdk.get32(base + 12)
+    let written = Sdk.get32(base + 16)
+    if written > expected || data.len > (expected - written).to_u64() {
+        Sdk.set32(base + 20, STORAGE_ERR_INVALID_SIZE)
+        return 0
+    }
+    if written == 0 && data[0].to_u32() != STORAGE_IMAGE_MAGIC {
+        Sdk.set32(base + 20, STORAGE_ERR_OTA_VALIDATE)
+        return 0
+    }
+    let n = data.len.to_u32()
+    let err = Sdk.storage_ota_write(Sdk.get32(base + 4), Sdk.buf(mut data), n)
+    if err != STORAGE_ERR_OK.to_i32() {
+        Sdk.set32(base + 20, err.to_u32())
+        return 0
+    }
+    Sdk.set32(base + 16, written + n)
+    n
+}
+
+pub fn hw_ota_abort() needs { Sdk } {
+    let base = Sdk.storage_ota_state()
+    if Sdk.get32(base) == 0 { return }
+    let handle = Sdk.get32(base + 4)
+    storage_ota_clear(base)
+    let _ = Sdk.storage_ota_abort(handle)
+    if Sdk.get32(base + 20) == STORAGE_ERR_OK {
+        Sdk.set32(base + 20, STORAGE_ERR_FAIL)
+    }
+}
+
+pub fn hw_ota_end() -> bool needs { Sdk } {
+    let base = Sdk.storage_ota_state()
+    if Sdk.get32(base) == 0 {
+        if Sdk.get32(base + 20) == STORAGE_ERR_OK {
+            Sdk.set32(base + 20, STORAGE_ERR_INVALID_STATE)
+        }
+        return false
+    }
+    let handle = Sdk.get32(base + 4)
+    let part = Sdk.get32(base + 8)
+    let expected = Sdk.get32(base + 12)
+    let written = Sdk.get32(base + 16)
+    storage_ota_clear(base)
+    if expected == 0 || written != expected {
+        let _ = Sdk.storage_ota_abort(handle)
+        Sdk.set32(base + 20, STORAGE_ERR_INVALID_SIZE)
+        return false
+    }
+    let err = Sdk.storage_ota_end(handle)
+    if err != STORAGE_ERR_OK.to_i32() {
+        Sdk.set32(base + 20, err.to_u32())
+        return false
+    }
+    let boot = Sdk.storage_ota_set_boot(part)
+    if boot != STORAGE_ERR_OK.to_i32() {
+        Sdk.set32(base + 20, boot.to_u32())
+        return false
+    }
+    Sdk.set32(base + 20, STORAGE_ERR_OK)
+    true
+}
+
+pub fn hw_ota_error(mut out: [u8]) needs { Sdk } {
+    if out.len == 0 || out.len > 0xffffffffu64 { return }
+    let code = Sdk.get32(Sdk.storage_ota_state() + 20).to_i32()
+    let _ = Sdk.storage_err_name(code, Sdk.buf(mut out), out.len.to_u32())
+    out[out.len - 1] = 0
+}
+
+pub fn hw_ota_restart() needs { Sdk } {
+    Sdk.storage_restart()
+}
+
+priv fn storage_flash_unmap(base: u32) needs { Sdk } {
+    if Sdk.get32(base + 16) != 0 {
+        Sdk.storage_part_munmap(Sdk.get32(base + 12))
+        Sdk.set32(base + 12, 0)
+        Sdk.set32(base + 16, 0)
+    }
+    Sdk.set32(base + 4, 0)
+    Sdk.set32(base + 8, 0)
+}
+
+pub fn hw_flash_partition() -> u32 needs { Sdk } {
+    let base = Sdk.storage_flash_state()
+    storage_flash_unmap(base)
+    let place = Sdk.storage_part_find(STORAGE_PART_TYPE_DATA, STORAGE_PART_SUBTYPE_DATA_SPIFFS, 0)
+    Sdk.set32(base, place)
+    if place == 0 { return 0 }
+    Sdk.get32(place + STORAGE_PART_SIZE)
+}
+
+pub fn hw_flash_address() -> u32 needs { Sdk } {
+    let place = Sdk.get32(Sdk.storage_flash_state())
+    if place == 0 { return 0 }
+    Sdk.get32(place + STORAGE_PART_ADDRESS)
+}
+
+pub fn hw_flash_encrypted() -> bool needs { Sdk } {
+    let place = Sdk.get32(Sdk.storage_flash_state())
+    place == 0 || Sdk.get8(place + STORAGE_PART_ENCRYPTED) != 0
+}
+
+pub fn hw_flash_map(size: u32) -> bool needs { Sdk } {
+    let base = Sdk.storage_flash_state()
+    let place = Sdk.get32(base)
+    if place == 0 || size == 0 || size > Sdk.get32(place + STORAGE_PART_SIZE) { return false }
+    storage_flash_unmap(base)
+    let scratch = Sdk.storage_scratch()
+    Sdk.set32(scratch, 0)
+    Sdk.set32(scratch + 4, 0)
+    let err = Sdk.storage_part_mmap(place, 0, size, STORAGE_PART_MMAP_DATA, scratch, scratch + 4)
+    let data = Sdk.get32(scratch)
+    let handle = Sdk.get32(scratch + 4)
+    if err != STORAGE_ERR_OK.to_i32() || data == 0 { return false }
+    Sdk.set32(base + 4, data)
+    Sdk.set32(base + 8, size)
+    Sdk.set32(base + 12, handle)
+    Sdk.set32(base + 16, 1)
+    true
+}
+
+priv fn storage_flash_refresh() -> bool needs { Sdk } {
+    let base = Sdk.storage_flash_state()
+    Sdk.get32(base + 16) != 2 || hw_flash_map(Sdk.get32(base + 8))
+}
+
+priv fn storage_flash_contains(at: u32, size: u32) -> bool needs { Sdk } {
+    let base = Sdk.storage_flash_state()
+    let mapped = Sdk.get32(base + 4)
+    let capacity = Sdk.get32(base + 8)
+    mapped != 0 && at <= capacity && size <= capacity - at
+}
+
+priv fn storage_flash_contains64(at: u32, size: u64) -> bool needs { Sdk } {
+    let base = Sdk.storage_flash_state()
+    let mapped = Sdk.get32(base + 4)
+    let capacity = Sdk.get32(base + 8)
+    mapped != 0 && at <= capacity && size <= (capacity - at).to_u64()
+}
+
+@overflow(wrap)
+pub fn hw_flash_hash(at: u32, size: u32, mut digest: [u8]) -> bool needs { Sdk } {
+    if digest.len != 32 || !storage_flash_contains(at, size) || !storage_flash_refresh() { return false }
+    let mapped = Sdk.get32(Sdk.storage_flash_state() + 4)
+    if Sdk.digest(mapped + at, size, Sdk.buf(mut digest), 0) == 0 { return true }
+    for i in 0..32u64 { digest[i] = 0 }
+    false
+}
+
+@overflow(wrap)
+pub fn hw_flash_read(at: u32, mut out: [u8]) -> bool needs { Sdk } {
+    if !storage_flash_contains64(at, out.len) || !storage_flash_refresh() { return false }
+    if out.len != 0 {
+        let mapped = Sdk.get32(Sdk.storage_flash_state() + 4)
+        Sdk.copy(Sdk.buf(mut out), mapped + at, out.len.to_u32())
+    }
+    true
+}
+
+pub fn hw_flash_erase(at: u32, size: u32) -> bool needs { Sdk } {
+    if !storage_flash_contains(at, size) { return false }
+    let place = Sdk.get32(Sdk.storage_flash_state())
+    Sdk.set32(Sdk.storage_flash_state() + 16, 2)
+    place != 0 && Sdk.storage_part_erase(place, at, size) == STORAGE_ERR_OK.to_i32()
+}
+
+pub fn hw_flash_write(at: u32, data: [u8]) -> bool needs { Sdk } {
+    if !storage_flash_contains64(at, data.len) { return false }
+    let place = Sdk.get32(Sdk.storage_flash_state())
+    if place == 0 { return false }
+    if data.len == 0 { return true }
+    Sdk.set32(Sdk.storage_flash_state() + 16, 2)
+    Sdk.storage_part_write(place, at, Sdk.ptr(data), data.len.to_u32()) == STORAGE_ERR_OK.to_i32()
+}
