@@ -1,0 +1,11 @@
+namespace wall
+
+@export("app_main")
+pub fn start_wall() needs { Sdk } {
+    sdk_init()
+    let wall = Sdk.wall_record()
+    if Sdk.setup(wall) != 1 { Sdk.stop() }
+    while true {
+        if Sdk.tick(wall, Sdk.transfer(), 2048) != 1 { Sdk.stop() }
+    }
+}

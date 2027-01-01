@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.22)
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+idf_build_set_property(MINIMAL_BUILD ON)
+project(flightwall)
+if(NOT IDF_TARGET STREQUAL "esp32s3")
+    message(FATAL_ERROR "The HD-WF2 requires an ESP32-S3")
+endif()
+set_property(TARGET flightwall.elf APPEND PROPERTY LINK_DEPENDS "$ENV{WALL_OUT}/wall.a")
