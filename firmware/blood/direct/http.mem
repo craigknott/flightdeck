@@ -1,0 +1,13 @@
+http_record 768
+http_mutex_buf 160
+http_state 64
+http_dns_peer 32
+http_dns_bind 32
+http_cfg_buf 192
+http_uri_buf 64
+http_empty 4
+http_match &httpd_uri_match_wildcard
+http_cb_scan &fd_blood_http_scan
+http_cb_state &fd_blood_http_state
+http_cb_join &fd_blood_http_join
+http_cb_page &fd_blood_http_page
