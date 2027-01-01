@@ -1,0 +1,4 @@
+storage_nvs_state 8
+storage_ota_state 24
+storage_flash_state 20
+storage_scratch 8

@@ -1,0 +1,186 @@
+namespace wall
+
+priv const LOADER_ROLLBACK_INVALID: u32 = 1
+priv const LOADER_ROLLBACK_ABORT: u32 = 2
+priv const LOADER_ACCEPT: u32 = 3
+priv const LOADER_UPGRADE_STOCK: u32 = 4
+
+priv const LOADER_OTA_NEW: u32 = 0
+priv const LOADER_OTA_PENDING: u32 = 1
+priv const LOADER_OTA_VALID: u32 = 2
+
+priv const LOADER_CHUNK: u32 = 2048
+priv const LOADER_HDR_BYTES: u32 = 20
+
+priv fn loader_fail(msg: [u8]) -> bool needs { Sdk } {
+    hw_log(msg)
+    false
+}
+
+priv fn loader_read_otadata(mut s0: u32, mut st0: u32, mut s1: u32, mut st1: u32) -> bool needs { Sdk } {
+    let first = [0u8; 32]
+    let second = [0u8; 32]
+    if !hw_ota_read(0, mut first) || !hw_ota_read(4096, mut second) { return false }
+    s0 = le32(first[..], 0)
+    st0 = le32(first[..], 24)
+    s1 = le32(second[..], 0)
+    st1 = le32(second[..], 24)
+    true
+}
+
+priv fn loader_check_boot(expected_state: u32, expected_boot: u32) -> bool needs { Sdk } {
+    if hw_ota_slots() != 2 { return loader_fail(b"LOADER_FAIL slots"[..]) }
+    let state = 0u32
+    let slot = 0u32
+    let lookup = hw_ota_lookup(mut state, mut slot)
+    if lookup != 0 || slot != 1 || state != expected_state {
+        return loader_fail(b"LOADER_FAIL lookup"[..])
+    }
+    let s0 = 0u32
+    let st0 = 0u32
+    let s1 = 0u32
+    let st1 = 0u32
+    if !loader_read_otadata(mut s0, mut st0, mut s1, mut st1) {
+        return loader_fail(b"LOADER_FAIL otadata read"[..])
+    }
+    if s0 != 1 || st0 != LOADER_OTA_VALID || s1 != 2 || st1 != expected_state {
+        return loader_fail(b"LOADER_FAIL otadata values"[..])
+    }
+    let u = UpdateState { boot: 0, first: 0, last: 0, looked: 0, tries: 0 }
+    update_boot(mut u)
+    if u.boot != expected_boot {
+        return loader_fail(b"LOADER_FAIL update_boot"[..])
+    }
+    let ver = [0u8; 24]
+    hw_version(mut ver)
+    if zlen(ver[..]) < 11 || !same(ver[0..11], b"0.6.1-blood"[..]) {
+        return loader_fail(b"LOADER_FAIL version"[..])
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn loader_upgrade_stock(offset: u32, size: u32, room: u32) -> bool needs { Sdk } {
+    if size <= 100000 || offset > room || size > room - offset {
+        return loader_fail(b"LOADER_FAIL payload range"[..])
+    }
+    let bad = [0u8; 256]
+    bad[0] = 0xe9
+    bad[1] = 1
+    bad[2] = 2
+    bad[12] = 0xff
+    if !hw_ota_begin(256) {
+        return loader_fail(b"LOADER_FAIL bad ota begin"[..])
+    }
+    if hw_ota_write(mut bad[..]) != 256 {
+        hw_ota_abort()
+        return loader_fail(b"LOADER_FAIL bad ota write"[..])
+    }
+    if hw_ota_end() {
+        return loader_fail(b"LOADER_FAIL bad ota accepted"[..])
+    }
+    let s0 = 0u32
+    let st0 = 0u32
+    let s1 = 0u32
+    let st1 = 0u32
+    if !loader_read_otadata(mut s0, mut st0, mut s1, mut st1)
+        || s0 != 0xffffffff || st0 != 0xffffffff || s1 != 2 || st1 != LOADER_OTA_VALID {
+        return loader_fail(b"LOADER_FAIL bad ota changed otadata"[..])
+    }
+    hw_log(b"LOADER_BAD_REJECT_OK"[..])
+    if !hw_ota_begin(size) {
+        return loader_fail(b"LOADER_FAIL stock ota begin"[..])
+    }
+    let buf = [0u8; 2048]
+    let written = 0u32
+    let chunks = 0u32
+    while written < size {
+        let left = size - written
+        let take = if left < LOADER_CHUNK { left } else { LOADER_CHUNK }
+        if !hw_flash_read(offset + written, mut buf[..take.to_u64()]) {
+            hw_ota_abort()
+            return loader_fail(b"LOADER_FAIL stock flash read"[..])
+        }
+        if hw_ota_write(mut buf[..take.to_u64()]) != take {
+            hw_ota_abort()
+            return loader_fail(b"LOADER_FAIL stock ota write"[..])
+        }
+        written += take
+        chunks += 1
+        if (chunks & 31) == 0 { hw_delay(1) }
+    }
+    if !hw_ota_end() {
+        let err = [0u8; 64]
+        hw_ota_error(mut err)
+        hw_log(err[..])
+        return loader_fail(b"LOADER_FAIL stock ota end"[..])
+    }
+    if !loader_read_otadata(mut s0, mut st0, mut s1, mut st1)
+        || s0 != 3 || st0 != LOADER_OTA_NEW || s1 != 2 || st1 != LOADER_OTA_VALID {
+        return loader_fail(b"LOADER_FAIL stock otadata"[..])
+    }
+    hw_log(b"LOADER_UPGRADE_OK"[..])
+    hw_ota_restart()
+    loader_fail(b"LOADER_FAIL upgrade restart returned"[..])
+}
+
+pub fn loader_check() -> bool needs { Sdk } {
+    let state = 0u32
+    let slot = 0u32
+    let lookup = hw_ota_lookup(mut state, mut slot)
+    if slot != 1 { return true }
+    let room = hw_flash_partition()
+    if room < 4096 || !hw_flash_map(room) { return true }
+    let hdr = [0u8; 20]
+    if !hw_flash_read(0, mut hdr) || !same(hdr[0..8], b"FDLDR001"[..]) {
+        let _ = hw_flash_partition()
+        return true
+    }
+    let mode = le32(hdr[..], 8)
+    let payload_size = le32(hdr[..], 12)
+    let payload_offset = le32(hdr[..], 16)
+    if mode == LOADER_ROLLBACK_INVALID {
+        if !loader_check_boot(LOADER_OTA_PENDING, TRYING) { return false }
+        hw_log(b"LOADER_PENDING_OK"[..])
+        hw_log(b"LOADER_ROLLBACK_INVALID"[..])
+        hw_ota_rollback()
+        return loader_fail(b"LOADER_FAIL rollback returned"[..])
+    }
+    if mode == LOADER_ROLLBACK_ABORT {
+        if !loader_check_boot(LOADER_OTA_PENDING, TRYING) { return false }
+        hw_log(b"LOADER_PENDING_OK"[..])
+        hw_log(b"LOADER_ABORT_RESTART"[..])
+        hw_ota_restart()
+        return loader_fail(b"LOADER_FAIL abort restart returned"[..])
+    }
+    if mode == LOADER_ACCEPT {
+        if lookup == 0 && state == LOADER_OTA_PENDING {
+            if !loader_check_boot(LOADER_OTA_PENDING, TRYING) { return false }
+            hw_log(b"LOADER_PENDING_OK"[..])
+            if !hw_ota_accept() { return loader_fail(b"LOADER_FAIL accept"[..]) }
+            if !loader_check_boot(LOADER_OTA_VALID, SETTLED) { return false }
+            hw_log(b"LOADER_ACCEPT_OK"[..])
+            hw_ota_restart()
+            return loader_fail(b"LOADER_FAIL accept restart returned"[..])
+        }
+        if lookup == 0 && state == LOADER_OTA_VALID {
+            if !loader_check_boot(LOADER_OTA_VALID, SETTLED) { return false }
+            hw_log(b"LOADER_VALID_REBOOT_OK"[..])
+            hw_ota_restart()
+            return loader_fail(b"LOADER_FAIL valid restart returned"[..])
+        }
+        return loader_fail(b"LOADER_FAIL accept unexpected state"[..])
+    }
+    if mode == LOADER_UPGRADE_STOCK {
+        if lookup == 0 && state == LOADER_OTA_PENDING {
+            if !loader_check_boot(LOADER_OTA_PENDING, TRYING) { return false }
+            hw_log(b"LOADER_PENDING_OK"[..])
+            if !hw_ota_accept() { return loader_fail(b"LOADER_FAIL upgrade accept"[..]) }
+            if !loader_check_boot(LOADER_OTA_VALID, SETTLED) { return false }
+        } else if !loader_check_boot(LOADER_OTA_VALID, SETTLED) {
+            return false
+        }
+        return loader_upgrade_stock(payload_offset, payload_size, room)
+    }
+    loader_fail(b"LOADER_FAIL unknown mode"[..])
+}
