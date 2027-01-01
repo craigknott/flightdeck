@@ -1,6 +1,12 @@
 #![no_std]
 
-#[cfg(not(test))]
+#[cfg(feature = "full")]
+extern crate alloc;
+#[cfg(any(test, feature = "bench"))]
+extern crate std;
+#[cfg(feature = "full")]
+mod full;
+#[cfg(not(any(test, feature = "bench")))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     unsafe extern "C" {
@@ -10,7 +16,7 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, Copy, Clone)]
 struct Cursor {
     at: u16,
     row: u8,
@@ -96,6 +102,7 @@ impl Cursor {
     }
 }
 
+#[cfg(not(feature = "full"))]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn fd_picture(
     cursor: &mut Cursor,
