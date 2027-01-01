@@ -47,21 +47,20 @@ priv fn check_assets() -> bool needs { Sdk } {
 @overflow(wrap)
 priv fn check_input() -> bool needs { Sdk } {
     let start = hw_now()
+    let state = Sdk.button_record()
+    let _ = Sdk.button(state, 0, start)
+    let initial = if Sdk.pin_value(17) == 0 { 0u32 } else { 1u32 }
+    let _ = Sdk.button(state, initial, start)
+    if Sdk.get8(state + 1).to_u32() != initial { return false }
     if !hw_sample(17, 5000) { hw_log(b"hw_sample failed"[..]); return false }
     hw_delay(25)
     if hw_now() - start < 24 { hw_log(b"hw_now failed"[..]); return false }
+    if Sdk.get8(state + 1).to_u32() == initial || Sdk.get32(state + 8) == start { hw_log(b"Timer callback missing"[..]); return false }
     let _ = hw_buttons()
     let _ = Sdk.atomic_or(Sdk.button_flags(), 2)
     let _ = Sdk.atomic_or(Sdk.button_flags(), 4)
     if (hw_buttons() & 6) != 6 || (hw_buttons() & 6) != 0 { hw_log(b" failed"[..]); return false }
-    let details = [0u8; 128]
-    details[RADIO_DISCONN_REASON.to_u64()] = 202
-    radio_event(1, 0, RADIO_EVT_STA_DISCONNECTED, Sdk.ptr(details))
-    if hw_reason() != 202 { hw_log(b"hw_reason failed"[..]); return false }
-    radio_event(2, 0, RADIO_EVT_GOT_IP, 0)
-    if !hw_joined() || hw_rejoins() != 1 { hw_log(b"hw_joined failed"[..]); return false }
-    radio_event(2, 0, RADIO_EVT_LOST_IP, 0)
-    !hw_joined()
+    true
 }
 
 @overflow(wrap)
@@ -91,6 +90,24 @@ priv fn check_response(request: [u8], status: [u8], token: [u8]) -> bool needs {
 }
 
 @overflow(wrap)
+priv fn check_dns(local: u32) -> bool needs { Sdk } {
+    if !hw_udp_begin(19962) { return false }
+    let query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01a\x00\x00\x01\x00\x01"
+    hw_udp_send(local, 19553, query)
+    let start = hw_now()
+    while !hw_udp_pending() && hw_now() - start < 1000 {
+        portal_run()
+        hw_delay(1)
+    }
+    let result = [0u8; 64]
+    let sender = 0u32
+    let size = hw_udp_read(mut result, mut sender)
+    hw_udp_stop()
+    size == 35 && sender == local && same(result[..8], b"\x12\x34\x85\x80\x00\x01\x00\x01"[..])
+        && same(result[19..31], b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x05\x00\x04"[..])
+}
+
+@overflow(wrap)
 priv fn check_network() -> bool needs { Sdk } {
     if Sdk.radio_netif_init() != 0 || Sdk.radio_event_loop() != 0 { hw_log(b"Sdk.radio_netif_init failed"[..]); return false }
     let local = 0u32
@@ -112,6 +129,9 @@ priv fn check_network() -> bool needs { Sdk } {
     hw_portal_serve(19553)
     if hw_tls_begin(0, 5, 5) { hw_log(b"TLS during setup"[..]); return false }
     if !hw_portal_listening() { hw_log(b"hw_portal_listening failed"[..]); return false }
+    if !check_dns(local) { hw_log(b"DNS failed"[..]); return false }
+    if !check_response(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n"[..], b"HTTP/1.1 200"[..], b"<!doctype html>"[..]) { hw_log(b"Page failed"[..]); return false }
+    if !check_response(b"GET /networks HTTP/1.0\r\nHost: localhost\r\n\r\n"[..], b"HTTP/1.1 200"[..], b"\"networks\":[]"[..]) { hw_log(b"Scan failed"[..]); return false }
     if !check_response(b"GET /state HTTP/1.0\r\nHost: localhost\r\n\r\n"[..], b"HTTP/1.1 200"[..], b"\"idle\""[..]) { hw_log(b"check_response failed"[..]); return false }
     if !check_response(b"POST /join HTTP/1.0\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nssid="[..], b"HTTP/1.1 400"[..], b"error"[..]) { hw_log(b"check_response failed"[..]); return false }
     if !check_response(b"POST /join HTTP/1.0\r\nHost: localhost\r\nContent-Length: 9\r\n\r\nssid=test"[..], b"HTTP/1.1 200"[..], b"busy"[..]) { hw_log(b"check_response failed"[..]); return false }
@@ -124,9 +144,28 @@ priv fn check_network() -> bool needs { Sdk } {
 }
 
 @overflow(wrap)
+priv fn check_radio_events() -> bool needs { Sdk } {
+    let network = Sdk.get32(Sdk.radio_wifi_event_base())
+    let address = Sdk.get32(Sdk.radio_ip_event_base())
+    let data = [0u8; 128]
+    data[RADIO_DISCONN_REASON.to_u64()] = 202
+    if Sdk.post(network, RADIO_EVT_STA_DISCONNECTED.to_i32(), Sdk.ptr(data), 128, 50) != 0 { return false }
+    let start = hw_now()
+    while hw_reason() != 202 && hw_now() - start < 500 { hw_delay(1) }
+    if hw_reason() != 202 { return false }
+    if Sdk.post(address, RADIO_EVT_GOT_IP.to_i32(), Sdk.ptr(data), 128, 50) != 0 { return false }
+    while !hw_joined() && hw_now() - start < 1000 { hw_delay(1) }
+    if !hw_joined() || hw_rejoins() != 1 { return false }
+    if Sdk.post(address, RADIO_EVT_LOST_IP.to_i32(), Sdk.ptr(data), 128, 50) != 0 { return false }
+    while hw_joined() && hw_now() - start < 1500 { hw_delay(1) }
+    !hw_joined()
+}
+
+@overflow(wrap)
 priv fn check_station() -> bool needs { Sdk } {
     if !radio_prepare(true, true) { return false }
     Sdk.store_reg(Sdk.radio_state() + RADIO_ST_INIT, 1)
+    if !check_radio_events() { hw_log(b"Event delivery failed"[..]); return false }
     let raw = [0u8; 256]
     let cfg = (Sdk.buf(mut raw) + 3) & 0xfffffffc
     let details = [0u8; 128]

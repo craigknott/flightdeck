@@ -9,7 +9,7 @@ def emulate(image, log, marker, timeout=60, *, extra=()):
     command = [
         "qemu-system-xtensa", *extra, "-M", "esp32s3", "-m", "32M", "-display", "none",
         "-serial", f"file:{log}", "-monitor", "none", "-nic", "none", "-no-reboot",
-        "-drive", f"file={image},if=mtd,format=raw",
+        "-drive", f"file={image},if=mtd,format=raw,cache=writethrough",
         "-global", "driver=timer.esp32s3.timg,property=wdt_disable,value=true",
     ]
     log.write_bytes(b"")

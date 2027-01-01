@@ -6,6 +6,7 @@ cd "$(dirname "$0")/../../.."
 unset FLIGHTDECK_WALL_BUILD FLIGHTDECK_OTA_TRIAL
 export WALL_SERVER=""
 make -C firmware/blood app-host scripted
+make -C firmware/blood/tests/panel host
 for target in device test; do
     ./firmware/blood/direct/build.sh "$target"
 done

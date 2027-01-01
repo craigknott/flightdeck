@@ -1,0 +1,1 @@
+pub fn post(base: u32, id: i32, data: u32, size: u32, delay: u32) -> i32 = "esp_event_post";
