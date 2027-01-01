@@ -108,6 +108,9 @@ it('refuses Arduino bindings, missing SDK callbacks and test images in a direct 
   for (const name of symbols) {
     expect(() => measure(linked.replace(name, 'other'), bytes, 'blood-direct', true)).toThrow(name);
   }
+  expect(() => measure(linked + '\n0x42000400 fd_blood_secure_server', bytes, 'blood-direct', true)).toThrow(
+    'binding',
+  );
   expect(() => measure(linked + '\n0x42000400 fd_hw_now', bytes, 'blood-direct', true)).toThrow('binding');
   expect(() => measure(linked + '\n0x42000010 fd_check_main', bytes, 'blood-direct', true)).toThrow(
     'binding',

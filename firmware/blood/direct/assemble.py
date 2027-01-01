@@ -35,7 +35,25 @@ def service(paths, addresses):
     return "\n".join(functions.values()), aliases
 
 
+def check_bindings():
+    application = Path("../app")
+    expected, supplied = {}, {}
+    calls = set()
+    for path in sorted(application.glob("*.ffi")):
+        for name, signature in re.findall(r'pub fn (\w+)(.+?) = "', path.read_text()):
+            expected[name] = re.sub(r"\w+: ", "", signature)
+    for path in sorted(application.glob("*.blood")):
+        calls.update(re.findall(r"\bHw\.(\w+)\(", path.read_text()))
+    for path in sorted(Path(".").glob("*.blood")):
+        for name, signature in re.findall(r"pub fn hw_(\w+)(.+?) needs ", path.read_text()):
+            supplied[name] = re.sub(r"\w+: ", "", signature)
+    if not calls or calls != set(expected) or supplied != expected:
+        raise ValueError(f"Direct operations disagree: {calls ^ set(expected)}, {supplied.items() ^ expected.items()}")
+    print(f"{len(calls)} application operations called and matched by Blood definitions")
+
+
 def assemble(out, test):
+    check_bindings()
     paths = [Path("."), Path("checks")] if test else [Path(".")]
 
     def files(ext):

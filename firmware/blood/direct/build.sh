@@ -4,6 +4,7 @@ umask 077
 cd "$(dirname "$0")"
 : "${BLOOD_S3:?Use the pinned private Blood ESP32-S3 checkout}"
 test "$(git -C "$BLOOD_S3" rev-parse HEAD)" = ec5666585e97b290aadba6685a77e40e0b5ac9ab
+export WALL_SERVER=""
 export TOOLS="$BLOOD_S3/.tools"
 export HOME="$TOOLS/home" TMPDIR="$TOOLS/tmp" BLOOD_OFFLINE=1
 export IDF_PATH="$TOOLS/flight-idf" IDF_TOOLS_PATH="$TOOLS" IDF_PYTHON_ENV_PATH="$TOOLS/venv" ESP_ROM_ELF_DIR="$TOOLS"

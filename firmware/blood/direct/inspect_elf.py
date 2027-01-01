@@ -44,13 +44,15 @@ def paths(out, table, linked):
                          "esp_ota_begin esp_ota_end esp_ota_set_boot_partition esp_ota_mark_app_valid_cancel_rollback "
                          "esp_ota_mark_app_invalid_rollback_and_reboot httpd_start httpd_register_uri_handler",
         "fd_blood_sample": "fd_blood_button gpio_get_level",
-        "fd_blood_radio_event": "esp_wifi_connect",
+        "fd_blood_radio_event": "esp_wifi_set_ps",
         "fd_blood_http_scan": "fd_blood_portal_request",
         "fd_blood_http_state": "fd_blood_portal_request",
         "fd_blood_http_join": "fd_blood_portal_request httpd_req_recv",
         "fd_blood_http_page": "httpd_resp_send",
         "fd_blood_portal_request": "form_value",
     }
+    require(not ({"esp_wifi_connect", "esp_wifi_set_config"} & reachable(edges, "fd_blood_radio_event")),
+            "Event callback must defer reconnect to the application task")
     used = set()
     for root, names in checks.items():
         seen = reachable(edges, root)
@@ -68,7 +70,21 @@ def paths(out, table, linked):
     require(b"Direct SDK test" not in (out / "build/flightwall.bin").read_bytes(), "Offline code in device image")
 
 
+def check_records(out):
+    values = json.loads((out / "layout.json").read_text())
+    layouts = {"setup": "WALL_BYTES", "run": "WALL_BYTES", "button_step": "BUTTON_BYTES", "portal_request": "PORTAL_BYTES"}
+    pattern = r"^define .*?@blood\$wall_wall\.(\w+)\$\w+\(ptr [^,\n]*?align (\d+) dereferenceable\((\d+)\) %arg_0"
+    found = set()
+    for path in (out / "ir").glob("*.ll"):
+        for name, alignment, size in re.findall(pattern, path.read_text(), re.M):
+            if name in layouts:
+                require(int(size) == values[layouts[name]] and 16 % int(alignment) == 0, "Record ABI mismatch in " + name)
+                found.add(name)
+    require(found == set(layouts), f"Unverified record ABI: {set(layouts) - found}")
+
+
 def check(out, test):
+    check_records(out)
     build = out / "build"
     path = build / "flightwall.elf"
     image = (build / "flightwall.bin").read_bytes()
@@ -76,7 +92,7 @@ def check(out, test):
     config = (build / "sdkconfig").read_text()
     for setting in ("CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y", "CONFIG_LWIP_SO_RCVBUF=y",
                     "CONFIG_FREERTOS_HZ=1000", "CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=240",
-                    "CONFIG_ESP_MAIN_TASK_STACK_SIZE=12288", "CONFIG_ESP_TASK_WDT_TIMEOUT_S=40",
+                    "CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096", "CONFIG_ESP_MAIN_TASK_STACK_SIZE=12288", "CONFIG_ESP_TASK_WDT_TIMEOUT_S=40",
                     "CONFIG_ESP_TASK_WDT_PANIC=y", "CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y"):
         require(setting in config.splitlines(), "Missing " + setting)
     require("CONFIG_ESP_TLS_INSECURE=y" not in config, "Insecure TLS")
@@ -107,6 +123,8 @@ def check(out, test):
     require(members and all(re.fullmatch(r"\d+-(?:(?:const_)?shard_\d+|library_metadata)\.o|data\.o", m)
                             for m in members), "Unexpected archive members")
     if not test:
+        require("fd_blood_secure_server" not in linked, "Test TLS server in device")
+        require(json.loads((out / "layout.json").read_text())["DEFAULT_BYTES"] == 1, "Embedded trial server")
         paths(out, table, linked)
         require(Path("../../wall/src/page.html").read_bytes() + b"\0" in image, "Missing setup page")
         require(next(s["st_size"] for s in syms if s.name == "wallTransfer") == 2048, "Transfer buffer")

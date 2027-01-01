@@ -41,7 +41,10 @@ export function measure(map: string, image: Buffer, decoder: Prototype | 'stock'
   }
   if (direct) {
     if (!symbol('app_main')) throw new Error('Missing native app_main');
-    if (/\bfd_(?:hw|check)_\w+/.test(map) || image.includes(Buffer.from('Direct SDK test')))
+    if (
+      /\bfd_(?:(?:hw|check)_\w+|blood_secure_server\b)/.test(map) ||
+      image.includes(Buffer.from('Direct SDK test'))
+    )
       throw new Error('Unexpected device binding or test image');
   }
   if (Boolean(symbol('wallTransfer')) !== shared) throw new Error('Unexpected wallTransfer linkage');
