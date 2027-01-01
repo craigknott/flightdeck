@@ -173,6 +173,33 @@ def run_stock_boot(flash_path, log_path, timeout=30):
     return text
 
 
+def check_nvs(root, bootloader, partitions, stock_fw, blood_fw):
+    require(parse_partitions(partitions)["nvs"] == (1, 2, 0x9000, 0x5000, 0), "NVS partition changed")
+    flash = root / "nvs.bin"
+    log = root / "nvs.log"
+    for version, name in [(0xfd, "future version"), (0xfe, "no free page")]:
+        nvs = bytearray(b"\xff" * 0x5000)
+        for i in range(5):
+            header = struct.pack("<IB", i, version) + b"\xff" * 19
+            page = struct.pack("<I", 0xfffffffc) + header + struct.pack("<I", zlib.crc32(header, 0xffffffff))
+            nvs[i * 4096:i * 4096 + 32] = page
+        for trial in (False, True):
+            build_flash(flash, bootloader, partitions, stock_fw, blood_fw,
+                        ota_entry(1, OTA_VALID), ota_entry(2, OTA_NEW if trial else OTA_VALID), MODE_ACCEPT)
+            with flash.open("r+b") as f:
+                f.seek(0x9000)
+                f.write(nvs)
+            if trial:
+                run_until_exit(flash, log, ["Storage unavailable during trial"])
+                check_otadata(flash, [(1, OTA_VALID), (2, OTA_INVALID)], "NVS rollback")
+                require(flash.read_bytes()[0x9000:0xe000] == nvs, "Trial erased NVS")
+            else:
+                run_until_exit(flash, log, ["Storage recovered", "LOADER_VALID_REBOOT_OK"])
+                check_otadata(flash, [(1, OTA_VALID), (2, OTA_VALID)], "NVS recovery")
+                require(flash.read_bytes()[0x9000:0xe000] != nvs, "Unrecovered NVS")
+        print(f"cross-loader OK: {name} recovered on settled power-on, preserved on trial rollback")
+
+
 def verify_all(test_out):
     stock_dir = Path("../../wall/.pio/build/wall").resolve()
     bootloader = (stock_dir / "bootloader.bin").read_bytes()
@@ -195,6 +222,7 @@ def verify_all(test_out):
 
     with tempfile.TemporaryDirectory(prefix="blood-loader-") as tmp:
         root = Path(tmp)
+        check_nvs(root, bootloader, partitions, stock_fw, blood_fw)
 
         flash = root / "rollback-invalid.bin"
         log = root / "rollback-invalid.log"

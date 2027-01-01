@@ -47,3 +47,5 @@ pub fn sha_update(ctx: u32, data: u32, size: u32) -> i32 = "mbedtls_sha256_updat
 pub fn sha_finish(ctx: u32, dest: u32) -> i32 = "mbedtls_sha256_finish";
 pub fn encode(data: u32, work: u32, code: u32, ecc: i32, first: i32, last: i32, mask: i32, boost: bool) -> bool = "qrcodegen_encodeText";
 pub fn qr_pixel(data: u32, x: u32, y: u32) -> bool = "qrcodegen_getModule";
+pub fn reset_storage() -> i32 = "nvs_flash_erase";
+pub fn wipe(ptr: u32, size: u32) = "mbedtls_platform_zeroize";
