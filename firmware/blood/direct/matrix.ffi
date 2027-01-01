@@ -1,0 +1,13 @@
+    pub fn dma_periph_enable(periph: i32) = "periph_module_enable";
+    pub fn dma_periph_reset(periph: i32) = "periph_module_reset";
+    pub fn dma_gpio_out_signal(gpio_num: u32, signal_idx: u32, out_inv: bool, oen_inv: bool) = "esp_rom_gpio_connect_out_signal";
+    pub fn dma_gpio_func_sel(gpio_num: i32, func: u32) -> i32 = "gpio_func_sel";
+    pub fn dma_gpio_set_drive_cap(gpio_num: i32, strength: i32) -> i32 = "gpio_set_drive_capability";
+    pub fn dma_gdma_new_ahb_channel(config: u32, ret_chan: u32) -> i32 = "gdma_new_ahb_channel";
+    pub fn dma_gdma_connect(dma_chan: u32, periph: i32, instance_id: i32, bus_id: i32) -> i32 = "gdma_connect";
+    pub fn dma_gdma_disconnect(dma_chan: u32) -> i32 = "gdma_disconnect";
+    pub fn dma_gdma_del_channel(dma_chan: u32) -> i32 = "gdma_del_channel";
+    pub fn dma_gdma_apply_strategy(dma_chan: u32, config: u32) -> i32 = "gdma_apply_strategy";
+    pub fn dma_gdma_config_transfer(dma_chan: u32, config: u32) -> i32 = "gdma_config_transfer";
+    pub fn dma_gdma_reset(dma_chan: u32) -> i32 = "gdma_reset";
+    pub fn dma_gdma_start(dma_chan: u32, desc_base_addr: u32) -> i32 = "gdma_start";

@@ -1,0 +1,3 @@
+dma_state 32
+dma_rows 256
+dma_cfg_buf 64
