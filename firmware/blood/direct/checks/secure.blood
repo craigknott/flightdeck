@@ -1,0 +1,295 @@
+namespace wall
+
+priv const SEC_OFF_LISTEN_FD: u32 = 0
+priv const SEC_OFF_CERT_MODE: u32 = 4
+priv const SEC_OFF_STOP: u32 = 8
+priv const SEC_OFF_READY: u32 = 12
+priv const SEC_OFF_DONE: u32 = 16
+priv const SEC_OFF_HANDLED: u32 = 20
+priv const SEC_OFF_OK: u32 = 24
+priv const SEC_OFF_FAIL: u32 = 28
+
+priv const SEC_LOOPBACK_IP: u32 = 0x0100007f
+priv const SEC_TIMEOUT_MS: u32 = 5000
+
+priv fn sec_load(off: u32) -> u32 needs { Sdk } {
+    Sdk.atomic_or(Sdk.secure_state() + off, 0)
+}
+
+priv fn sec_store(off: u32, v: u32) needs { Sdk } {
+    let _ = Sdk.atomic_exchange(Sdk.secure_state() + off, v)
+}
+
+priv fn sec_fill_loopback(addr: u32, port: u32) needs { Sdk } {
+    Sdk.zero(addr, SOCKET_SIN_SIZE)
+    if SOCKET_SIN_FAMILY_SIZE == 1 { Sdk.set8(addr + SOCKET_SIN_FAMILY, SOCKET_AF_INET.to_u8()) }
+    else if SOCKET_SIN_FAMILY_SIZE == 2 { Sdk.set16(addr + SOCKET_SIN_FAMILY, SOCKET_AF_INET) }
+    else { Sdk.set32(addr + SOCKET_SIN_FAMILY, SOCKET_AF_INET) }
+    Sdk.set8(addr + SOCKET_SIN_PORT, ((port >> 8) & 255).to_u8())
+    Sdk.set8(addr + SOCKET_SIN_PORT + 1, (port & 255).to_u8())
+    Sdk.set32(addr + SOCKET_SIN_ADDR, SEC_LOOPBACK_IP)
+}
+
+priv fn sec_set_sock_timeouts(fd: i32, secs: u32) needs { Sdk } {
+    let tv = Sdk.secure_srv_tv()
+    Sdk.zero(tv, SECURE_TIMEVAL_SIZE)
+    Sdk.set32(tv + SECURE_TIMEVAL_SEC, secs)
+    let _ = Sdk.socket_setsockopt(fd, SOCKET_SOL_SOCKET.to_i32(), SECURE_SO_RCVTIMEO.to_i32(), tv, SECURE_TIMEVAL_SIZE)
+    let _ = Sdk.socket_setsockopt(fd, SOCKET_SOL_SOCKET.to_i32(), SECURE_SO_SNDTIMEO.to_i32(), tv, SECURE_TIMEVAL_SIZE)
+}
+
+@overflow(wrap)
+priv fn sec_srv_read_exact(tls: u32, expected: [u8]) -> bool needs { Sdk } {
+    let buf = Sdk.secure_srv_buf()
+    let got = 0u64
+    let start = hw_now()
+    while got < expected.len {
+        if hw_now() - start >= SEC_TIMEOUT_MS { return false }
+        let want = (expected.len - got).to_u32()
+        let r = Sdk.socket_tls_read(tls, buf + got.to_u32(), want)
+        if r > 0 {
+            got += r.to_u64()
+            continue
+        }
+        if r == SOCKET_TLS_WANT_READ.to_i32() || r == SOCKET_TLS_WANT_WRITE.to_i32() {
+            hw_delay(1)
+            continue
+        }
+        return false
+    }
+    for i in 0..expected.len {
+        if Sdk.get8(buf + i.to_u32()) != expected[i] { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn sec_srv_write_all(tls: u32, data: [u8]) -> bool needs { Sdk } {
+    let sent = 0u64
+    let start = hw_now()
+    while sent < data.len {
+        if hw_now() - start >= SEC_TIMEOUT_MS { return false }
+        let left = (data.len - sent).to_u32()
+        let r = Sdk.socket_tls_write(tls, Sdk.ptr(data[sent..]), left)
+        if r > 0 {
+            sent += r.to_u64()
+            continue
+        }
+        if r == SOCKET_TLS_WANT_READ.to_i32() || r == SOCKET_TLS_WANT_WRITE.to_i32() {
+            hw_delay(1)
+            continue
+        }
+        return false
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn sec_srv_handle(cfd: i32) needs { Sdk } {
+    sec_set_sock_timeouts(cfd, 5)
+    let tls = Sdk.socket_tls_init()
+    if tls != 0 {
+        let cfg = Sdk.secure_srv_cfg()
+        Sdk.zero(cfg, SECURE_TLS_CFG_SIZE)
+        if sec_load(SEC_OFF_CERT_MODE) == 0 {
+            Sdk.set32(cfg + SECURE_TLS_SRV_CERT_BUF, Sdk.secure_server_cert())
+            Sdk.set32(cfg + SECURE_TLS_SRV_CERT_BYTES, SECURE_SERVER_CERT_BYTES)
+        } else {
+            Sdk.set32(cfg + SECURE_TLS_SRV_CERT_BUF, Sdk.secure_other_cert())
+            Sdk.set32(cfg + SECURE_TLS_SRV_CERT_BYTES, SECURE_OTHER_CERT_BYTES)
+        }
+        Sdk.set32(cfg + SECURE_TLS_SRV_KEY_BUF, Sdk.secure_server_key())
+        Sdk.set32(cfg + SECURE_TLS_SRV_KEY_BYTES, SECURE_SERVER_KEY_BYTES)
+        Sdk.set32(cfg + SECURE_TLS_SRV_TIMEOUT_MS, SEC_TIMEOUT_MS)
+        if Sdk.secure_tls_server_create(cfg, cfd, tls) == 0 {
+            if sec_srv_read_exact(tls, b"PING\n"[..])
+                && sec_srv_write_all(tls, b"PONG:0123456789"[..])
+                && sec_srv_read_exact(tls, b"NEXT\n"[..])
+                && sec_srv_write_all(tls, b"DONE!"[..]) {
+                sec_store(SEC_OFF_OK, sec_load(SEC_OFF_OK) + 1)
+            }
+        } else {
+            sec_store(SEC_OFF_FAIL, sec_load(SEC_OFF_FAIL) + 1)
+        }
+        Sdk.secure_tls_server_delete(tls)
+    }
+    let _ = Sdk.socket_close(cfd)
+    sec_store(SEC_OFF_HANDLED, sec_load(SEC_OFF_HANDLED) + 1)
+}
+
+@export("fd_blood_secure_server")
+@overflow(wrap)
+pub fn secure_server_task(arg: u32) needs { Sdk } {
+    let _ = arg
+    let slot = sec_load(SEC_OFF_LISTEN_FD)
+    sec_store(SEC_OFF_READY, 1)
+    if slot != 0 {
+        let lfd = (slot - 1).to_i32()
+        let p = Sdk.secure_srv_poll()
+        while sec_load(SEC_OFF_STOP) == 0 {
+            Sdk.zero(p, SOCKET_POLLFD_SIZE)
+            Sdk.set32(p + SOCKET_POLLFD_FD, lfd.to_u32())
+            Sdk.set16(p + SOCKET_POLLFD_EVENTS, SOCKET_POLLIN)
+            let rc = Sdk.socket_poll(p, 1, 25)
+            if rc > 0 && (Sdk.get16(p + SOCKET_POLLFD_REVENTS) & SOCKET_POLLIN) != 0 {
+                let cfd = Sdk.secure_accept(lfd, 0, 0)
+                if cfd >= 0 { sec_srv_handle(cfd) }
+            }
+        }
+    }
+    sec_store(SEC_OFF_DONE, 1)
+    Sdk.secure_task_delete(0)
+}
+
+@overflow(wrap)
+priv fn sec_wait_u32(off: u32, want: u32, ms: u32) -> bool needs { Sdk } {
+    let start = hw_now()
+    while sec_load(off) < want {
+        if hw_now() - start >= ms { return false }
+        hw_delay(1)
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn sec_wait_avail(slot: u32, ms: u32) -> u32 needs { Sdk } {
+    let start = hw_now()
+    while hw_now() - start < ms {
+        let n = hw_available(slot)
+        if n > 0 { return n }
+        hw_delay(1)
+    }
+    hw_available(slot)
+}
+
+@overflow(wrap)
+priv fn sec_wait_closed(slot: u32, ms: u32) -> bool needs { Sdk } {
+    let start = hw_now()
+    while hw_now() - start < ms {
+        if !hw_connected(slot) { return true }
+        hw_delay(1)
+    }
+    !hw_connected(slot)
+}
+
+@overflow(wrap)
+priv fn sec_open_listener(mut port: u32) -> i32 needs { Sdk } {
+    port = 0
+    let fd = Sdk.socket_open(SOCKET_AF_INET.to_i32(), SOCKET_SOCK_STREAM.to_i32(), 0)
+    if fd < 0 { return -1 }
+    let w = Sdk.secure_srv_word()
+    Sdk.set32(w, 1)
+    if Sdk.socket_setsockopt(fd, SOCKET_SOL_SOCKET.to_i32(), SOCKET_SO_REUSEADDR.to_i32(), w, 4) < 0 {
+        let _ = Sdk.socket_close(fd)
+        return -1
+    }
+    let sa = Sdk.secure_srv_addr()
+    sec_fill_loopback(sa, 0)
+    if Sdk.socket_bind(fd, sa, SOCKET_SIN_SIZE) < 0 || Sdk.secure_listen(fd, 4) < 0 {
+        let _ = Sdk.socket_close(fd)
+        return -1
+    }
+    Sdk.zero(sa, SOCKET_SIN_SIZE)
+    Sdk.set32(w, SOCKET_SIN_SIZE)
+    if Sdk.secure_getsockname(fd, sa, w) < 0 || Sdk.get32(w) < SOCKET_SIN_SIZE {
+        let _ = Sdk.socket_close(fd)
+        return -1
+    }
+    port = (Sdk.get8(sa + SOCKET_SIN_PORT).to_u32() << 8) | Sdk.get8(sa + SOCKET_SIN_PORT + 1).to_u32()
+    if port == 0 {
+        let _ = Sdk.socket_close(fd)
+        return -1
+    }
+    fd
+}
+
+@overflow(wrap)
+priv fn sec_run_cases(ip: u32, port: u32) -> bool needs { Sdk } {
+    let good_host = b"wall.test\x00"[..]
+    let bad_host = b"wrong.test\x00"[..]
+    if hw_tls_connect(0, ip, good_host, port) { return false }
+    if hw_tls_begin(3, 5, 5) { return false }
+    if !hw_tls_begin(0, 5, 5) { return false }
+    if hw_tls_begin(1, 5, 5) || hw_tls_begin(0, 5, 5) { return false }
+    if hw_tls_connect(1, ip, good_host, port) { return false }
+    hw_close(1)
+    if hw_tls_begin(1, 5, 5) { return false }
+
+    sec_store(SEC_OFF_CERT_MODE, 0)
+    if !hw_tls_connect(0, ip, good_host, port) { return false }
+    if !hw_connected(0) { return false }
+    if hw_tls_begin(1, 5, 5) || hw_tls_connect(1, ip, good_host, port) { return false }
+    if hw_connected(1) || hw_available(1) != 0 || hw_read_byte(1) != -1 { return false }
+    if hw_send(1, b"X"[..], 100) { return false }
+    hw_close(1)
+    if !hw_connected(0) { return false }
+
+    if !hw_send(0, b"PING\n"[..], SEC_TIMEOUT_MS) { return false }
+    if sec_wait_avail(0, SEC_TIMEOUT_MS) != 15 { return false }
+    if !hw_connected(0) { return false }
+    if hw_read_byte(0) != 80 { return false }
+    if hw_available(0) != 14 { return false }
+    let chunk = [0u8; 8]
+    if hw_read(0, mut chunk[..6]) != 6 || !same(chunk[..6], b"ONG:01"[..]) { return false }
+    if hw_available(0) != 8 { return false }
+    if hw_read_byte(0) != 50 { return false }
+    if hw_read(0, mut chunk[..7]) != 7 || !same(chunk[..7], b"3456789"[..]) { return false }
+    if hw_available(0) != 0 { return false }
+
+    if !hw_send(0, b"NEXT\n"[..], SEC_TIMEOUT_MS) { return false }
+    if sec_wait_avail(0, SEC_TIMEOUT_MS) != 5 { return false }
+    let tail = [0u8; 8]
+    if hw_read(0, mut tail) != 5 || !same(tail[..5], b"DONE!"[..]) { return false }
+    if !sec_wait_closed(0, SEC_TIMEOUT_MS) { return false }
+    if hw_available(0) != 0 || hw_read_byte(0) != -1 || hw_read(0, mut tail[..4]) != -1 { return false }
+    hw_close(0)
+    if !sec_wait_u32(SEC_OFF_HANDLED, 1, SEC_TIMEOUT_MS) { return false }
+
+    sec_store(SEC_OFF_CERT_MODE, 0)
+    if !hw_tls_begin(1, 5, 5) { return false }
+    if hw_tls_connect(1, ip, bad_host, port) { return false }
+    if hw_connected(1) || hw_available(1) != 0 || hw_read_byte(1) != -1 { return false }
+    if !sec_wait_u32(SEC_OFF_HANDLED, 2, SEC_TIMEOUT_MS) { return false }
+
+    sec_store(SEC_OFF_CERT_MODE, 1)
+    if !hw_tls_begin(2, 5, 5) { return false }
+    if hw_tls_connect(2, ip, good_host, port) { return false }
+    if hw_connected(2) || hw_available(2) != 0 || hw_read_byte(2) != -1 { return false }
+    if !sec_wait_u32(SEC_OFF_HANDLED, 3, SEC_TIMEOUT_MS) { return false }
+
+    sec_load(SEC_OFF_OK) == 1 && sec_load(SEC_OFF_FAIL) == 2
+}
+
+@overflow(wrap)
+pub fn secure_check() -> bool needs { Sdk } {
+    let ip = 0u32
+    if !hw_host_by_name(b"127.0.0.1\x00"[..], mut ip) || ip != SEC_LOOPBACK_IP { return false }
+    Sdk.zero(Sdk.secure_state(), 32)
+    let port = 0u32
+    let lfd = sec_open_listener(mut port)
+    if lfd < 0 { return false }
+    sec_store(SEC_OFF_LISTEN_FD, (lfd + 1).to_u32())
+    let created = Sdk.secure_task_create(
+        Sdk.secure_server_cb(),
+        Sdk.ptr(b"tls_srv\x00"[..]),
+        8192,
+        0,
+        1,
+        0,
+        SECURE_TSK_NO_AFFINITY.to_i32()
+    )
+    if created != SECURE_PD_PASS.to_i32() {
+        let _ = Sdk.socket_close(lfd)
+        sec_store(SEC_OFF_LISTEN_FD, 0)
+        return false
+    }
+    let ok = sec_wait_u32(SEC_OFF_READY, 1, SEC_TIMEOUT_MS) && sec_run_cases(ip, port)
+    hw_close(0)
+    hw_close(1)
+    hw_close(2)
+    sec_store(SEC_OFF_STOP, 1)
+    let stopped = sec_wait_u32(SEC_OFF_DONE, 1, SEC_TIMEOUT_MS + 1000)
+    let _ = Sdk.socket_close(lfd)
+    sec_store(SEC_OFF_LISTEN_FD, 0)
+    ok && stopped
+}

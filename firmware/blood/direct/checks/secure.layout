@@ -1,0 +1,18 @@
+#include <stddef.h>
+#include <sys/time.h>
+#include <lwip/sockets.h>
+#include <esp_tls.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+SECURE_SO_RCVTIMEO = SO_RCVTIMEO
+SECURE_SO_SNDTIMEO = SO_SNDTIMEO
+SECURE_TIMEVAL_SIZE = sizeof(struct timeval)
+SECURE_TIMEVAL_SEC = offsetof(struct timeval, tv_sec)
+SECURE_TLS_CFG_SIZE = sizeof(esp_tls_cfg_server_t) > sizeof(esp_tls_cfg_t) ? sizeof(esp_tls_cfg_server_t) : sizeof(esp_tls_cfg_t)
+SECURE_TLS_SRV_CERT_BUF = offsetof(esp_tls_cfg_server_t, servercert_buf)
+SECURE_TLS_SRV_CERT_BYTES = offsetof(esp_tls_cfg_server_t, servercert_bytes)
+SECURE_TLS_SRV_KEY_BUF = offsetof(esp_tls_cfg_server_t, serverkey_buf)
+SECURE_TLS_SRV_KEY_BYTES = offsetof(esp_tls_cfg_server_t, serverkey_bytes)
+SECURE_TLS_SRV_TIMEOUT_MS = offsetof(esp_tls_cfg_server_t, tls_handshake_timeout_ms)
+SECURE_PD_PASS = pdPASS
+SECURE_TSK_NO_AFFINITY = (uint32_t)(int32_t)(tskNO_AFFINITY)

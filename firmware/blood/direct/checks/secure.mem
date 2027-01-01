@@ -1,0 +1,8 @@
+secure_state 32
+secure_srv_cfg SECURE_TLS_CFG_SIZE
+secure_srv_addr SOCKET_SIN_SIZE
+secure_srv_poll SOCKET_POLLFD_SIZE
+secure_srv_tv SECURE_TIMEVAL_SIZE
+secure_srv_word 16
+secure_srv_buf 64
+secure_server_cb &fd_blood_secure_server
