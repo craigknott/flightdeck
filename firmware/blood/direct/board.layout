@@ -1,0 +1,24 @@
+#include <driver/gpio.h>
+#include <esp_heap_caps.h>
+#include <esp_timer.h>
+#include <esp_task_wdt.h>
+#include <esp_system.h>
+#include <esp_wifi.h>
+#include <esp_http_server.h>
+#include <mbedtls/sha256.h>
+#include <qrcodegen.h>
+INTERNAL_RAM = MALLOC_CAP_INTERNAL
+TIMER_ARGS = sizeof(esp_timer_create_args_t)
+TIMER_CALLBACK = offsetof(esp_timer_create_args_t, callback)
+TIMER_NAME = offsetof(esp_timer_create_args_t, name)
+INPUT_ONLY = GPIO_MODE_INPUT
+PULL_UP = GPIO_PULLUP_ONLY
+WIFI_CRYPTO = offsetof(wifi_init_config_t, wpa_crypto_funcs)
+WIFI_CRYPTO_BYTES = sizeof(wpa_crypto_funcs_t)
+RADIO_BYTES = sizeof(wifi_init_config_t)
+SHA_BYTES = sizeof(mbedtls_sha256_context)
+QR_BYTES = qrcodegen_BUFFER_LEN_FOR_VERSION(3)
+TICKS_PER_SECOND = configTICK_RATE_HZ
+WDT_SECONDS = CONFIG_ESP_TASK_WDT_TIMEOUT_S
+SERIAL_BAUD = CONFIG_ESP_CONSOLE_UART_BAUDRATE
+SDK_POWER_ON = ESP_RST_POWERON

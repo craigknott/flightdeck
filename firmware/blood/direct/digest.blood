@@ -1,0 +1,40 @@
+namespace wall
+
+pub fn hw_sha(data: [u8], mut out: [u8]) -> bool needs { Sdk } {
+    if out.len != 32 { return false }
+    if Sdk.digest(Sdk.ptr(data), data.len.to_u32(), Sdk.buf(mut out), 0) == 0 { return true }
+    Sdk.zero(Sdk.buf(mut out), 32)
+    false
+}
+
+priv fn finish_digest() needs { Sdk } {
+    if Sdk.get32(Sdk.sha_active()) != 0 {
+        Sdk.sha_free(Sdk.sha_context())
+        Sdk.set32(Sdk.sha_active(), 0)
+    }
+}
+
+pub fn hw_sha_start() -> bool needs { Sdk } {
+    finish_digest()
+    Sdk.sha_init(Sdk.sha_context())
+    Sdk.set32(Sdk.sha_active(), 1)
+    if Sdk.sha_starts(Sdk.sha_context(), 0) != 0 { finish_digest(); return false }
+    true
+}
+
+pub fn hw_sha_add(data: [u8]) -> bool needs { Sdk } {
+    if Sdk.get32(Sdk.sha_active()) == 0 { return false }
+    if data.len > 0 && Sdk.sha_update(Sdk.sha_context(), Sdk.ptr(data), data.len.to_u32()) != 0 {
+        finish_digest()
+        return false
+    }
+    true
+}
+
+pub fn hw_sha_end(mut out: [u8]) -> bool needs { Sdk } {
+    if out.len != 32 { return false }
+    let ok = Sdk.get32(Sdk.sha_active()) != 0 && Sdk.sha_finish(Sdk.sha_context(), Sdk.buf(mut out)) == 0
+    finish_digest()
+    if !ok { Sdk.zero(Sdk.buf(mut out), 32) }
+    ok
+}

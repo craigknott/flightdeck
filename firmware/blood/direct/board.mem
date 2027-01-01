@@ -1,0 +1,12 @@
+wall_record WALL_BYTES
+button_record BUTTON_BYTES
+transfer 2048
+button_input 4
+button_timer 4
+button_flags 4
+button_callback &fd_blood_sample
+sha_context SHA_BYTES
+sha_active 4
+wifi_crypto_table &g_wifi_default_wpa_crypto_funcs
+wifi_os_table &g_wifi_osi_funcs
+button_args TIMER_ARGS

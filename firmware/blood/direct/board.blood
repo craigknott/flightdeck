@@ -1,0 +1,73 @@
+namespace wall
+
+pub fn hw_now() -> u32 needs { Sdk } { Sdk.tick_count() }
+pub fn hw_delay(ms: u32) needs { Sdk } { Sdk.sleep(ms) }
+pub fn hw_random() -> u32 needs { Sdk } { Sdk.rng() }
+pub fn hw_reset_reason() -> u32 needs { Sdk } { Sdk.reset_cause() }
+pub fn hw_heap() -> u32 needs { Sdk } { Sdk.free_ram(INTERNAL_RAM) }
+pub fn hw_low() -> u32 needs { Sdk } { Sdk.lowest_ram(INTERNAL_RAM) }
+pub fn hw_block() -> u32 needs { Sdk } { Sdk.biggest_ram(INTERNAL_RAM) }
+
+pub fn hw_serial(rate: u32) needs { Sdk } {
+    if rate != SERIAL_BAUD { Sdk.stop() }
+}
+
+pub fn hw_log(text: [u8]) needs { Sdk } {
+    for i in 0..zlen(text) { let _ = Sdk.console(text[i].to_i32()) }
+    let _ = Sdk.console(10)
+}
+
+pub fn hw_arm(seconds: u32) needs { Sdk } {
+    if seconds != WDT_SECONDS || Sdk.watch(0) != 0 { Sdk.stop() }
+}
+
+pub fn hw_watchdog() needs { Sdk } {
+    if Sdk.feed_watch() != 0 { Sdk.stop() }
+}
+
+pub fn hw_version(mut out: [u8]) needs { Sdk } {
+    if out.len < VERSION_BYTES.to_u64() { Sdk.stop(); return }
+    Sdk.copy(Sdk.buf(mut out), Sdk.version_label() + 8, VERSION_BYTES)
+}
+
+pub fn hw_default_server(mut out: [u8]) needs { Sdk } {
+    if out.len < DEFAULT_BYTES.to_u64() { Sdk.stop(); return }
+    Sdk.copy(Sdk.buf(mut out), Sdk.server_name(), DEFAULT_BYTES)
+}
+
+priv fn sample_pin() -> u32 needs { Sdk } {
+    let down = if Sdk.pin_value(Sdk.get32(Sdk.button_input())) == 0 { 1u32 } else { 0u32 }
+    Sdk.button(Sdk.button_record(), down, hw_now())
+}
+
+@export("fd_blood_sample")
+pub fn button_tick(arg: u32) needs { Sdk } {
+    if arg == 0 { let _ = Sdk.atomic_or(Sdk.button_flags(), sample_pin()) }
+}
+
+pub fn hw_sample(pin: u32, interval: u32) -> bool needs { Sdk } {
+    Sdk.set32(Sdk.button_input(), pin)
+    if Sdk.pin_mode(pin, INPUT_ONLY) != 0 || Sdk.pull_mode(pin, PULL_UP) != 0 { return false }
+    let at = Sdk.button_args()
+    Sdk.set32(at + TIMER_CALLBACK, Sdk.button_callback())
+    Sdk.set32(at + TIMER_NAME, Sdk.button_name())
+    let timer = 0u32
+    if Sdk.timer_new(at, mut timer) != 0 { return false }
+    if Sdk.timer_go(timer, interval.to_u64()) != 0 {
+        let _ = Sdk.timer_delete(timer)
+        return false
+    }
+    Sdk.set32(Sdk.button_timer(), timer)
+    true
+}
+
+pub fn hw_buttons() -> u32 needs { Sdk } {
+    if Sdk.get32(Sdk.button_timer()) == 0 { return sample_pin() }
+    Sdk.atomic_exchange(Sdk.button_flags(), 0)
+}
+
+pub fn sdk_init() needs { Sdk } {
+    if Sdk.init_storage() != 0 { Sdk.stop() }
+    Sdk.set32(Sdk.radio_defaults(), Sdk.wifi_os_table())
+    Sdk.copy(Sdk.radio_defaults() + WIFI_CRYPTO, Sdk.wifi_crypto_table(), WIFI_CRYPTO_BYTES)
+}
