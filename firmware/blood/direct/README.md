@@ -53,15 +53,24 @@ The regular build, earlier trial directories and any live offer remain separate.
 
 ## Evidence and limits
 
-The device check inspects the ELF, application descriptor, image digest, link
+The device check inspects the ELF, application descriptor, image and ELF digests, link
 map, archive members, SDK inputs, partition table, firmware version, callbacks,
-shared buffer and Xtensa call paths. The release image boots on trial from
-slot 1 through the existing Arduino bootloader and reaches PHY calibration.
+shared buffer, production roots and Xtensa call paths. The test descriptor
+starts with `offline-`. The staging check validates the release descriptor,
+ELF digest and image checksum. The suite pairs the real offline image with
+the release map to verify rejection.
+
+On a single emulated flash, stock boots first, the release image boots on
+trial in slot 1 and reaches PHY calibration, and an unconfirmed restart
+returns to stock. The quick-start counter in NVS advances from 1 to 2 to 0.
+This checks persistent state across the two SDKs. Real credentials are never
+used.
 QEMU has no physical Wi-Fi or panel. A separate test entry point runs against
 the real SDK using emulated flash, an offline loopback interface and ephemeral
-test certificates. It exercises the application loop, callbacks delivered by
-the timer task, storage, SHA, font access, QR, Wi-Fi configuration and events,
-HTTP forms, UDP, verified TLS, buffered reads and rejection of a wrong name
+test certificates. It exercises the application loop, a GPIO sample from
+the timer task, storage, SHA, font access, QR, Wi-Fi configuration, synthetic
+events posted through the SDK event queue, all four setup HTTP handlers,
+captive DNS, UDP, verified TLS, buffered reads and rejection of a wrong name
 or issuer. The test image contains destructive flash fixtures and must stay
 in the emulator.
 
@@ -117,10 +126,16 @@ and its heap starts 9,856 bytes higher. SDK, configuration, driver and linker
 changes all contribute. The sample ELF has 206 reachable Blood functions
 occupying 145,027 bytes, excluding ABI wrappers, literals, assets and SDK code.
 
+The ELF audit rejects recursion in Blood and checks cumulative stack use.
+The longest application path uses 7,328 bytes of Blood frames, and
+the path to ESP-TLS uses 3,968 bytes. The HTTP join handler uses 2,784 bytes.
+The event and timer callbacks use 96 bytes each. These calculations exclude
+SDK frames and interrupt overhead.
+
 In a separate emulated run with the panel buffers allocated and the Wi-Fi
-driver initialized, the test image reported 101,104 free internal bytes before
-loopback TLS. After the TLS cases, 91,764 bytes were free and the minimum
-observed was 65,516 bytes. These figures include running the test server on
+driver initialized, the test image reported 100,968 free internal bytes before
+loopback TLS. After the TLS cases, 100,316 bytes were free and the minimum
+observed was 66,876 bytes. These figures include running the test server on
 the same chip. RF was off. They do not predict free memory on a physical wall.
 
 Physical RF selection, panel output and timing, live heap under TLS and DMA
